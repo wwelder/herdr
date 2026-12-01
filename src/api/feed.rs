@@ -38,6 +38,13 @@ pub(crate) fn feeds_dir() -> PathBuf {
 /// its reply. Hidden files (a script's `.id.json.tmp` before its rename) are skipped, so a
 /// card is never read half written. A missing folder is an empty list.
 pub(crate) fn list(dir: &Path) -> Vec<FeedCardInfo> {
+    let mut found = scan(dir);
+    found.truncate(MAX_CARDS);
+    found
+}
+
+/// Every card under `dir`, newest-written first, uncapped.
+fn scan(dir: &Path) -> Vec<FeedCardInfo> {
     let mut found: Vec<(SystemTime, FeedCardInfo)> = Vec::new();
     for source in names(dir) {
         let source_dir = dir.join(&source);
@@ -74,15 +81,16 @@ pub(crate) fn list(dir: &Path) -> Vec<FeedCardInfo> {
         }
     }
     found.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
-    found.truncate(MAX_CARDS);
     found.into_iter().map(|(_, card)| card).collect()
 }
 
 /// How many cards still wait for the owner: they ask something (`actions` or `input`)
 /// and have no reply, no `outcome` and have not expired. HerdrUp's `FeedEntry.isPending`
 /// is the same rule; the Live Activity shows this count.
+///
+/// Uncapped: an old open question behind `MAX_CARDS` newer cards still counts.
 pub(crate) fn pending_count(dir: &Path, now: OffsetDateTime) -> usize {
-    list(dir)
+    scan(dir)
         .into_iter()
         .filter(|info| info.reply.is_none())
         .filter_map(|info| serde_json::from_str::<Card>(info.card.as_deref()?).ok())

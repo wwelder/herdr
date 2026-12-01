@@ -78,6 +78,24 @@ pub(crate) fn list(dir: &Path) -> Vec<FeedCardInfo> {
     found.into_iter().map(|(_, card)| card).collect()
 }
 
+/// How many cards still wait for the owner: they ask something (`actions` or `input`)
+/// and have no reply, no `outcome` and have not expired. HerdrUp's `FeedEntry.isPending`
+/// is the same rule; the Live Activity shows this count.
+pub(crate) fn pending_count(dir: &Path, now: OffsetDateTime) -> usize {
+    list(dir)
+        .into_iter()
+        .filter(|info| info.reply.is_none())
+        .filter_map(|info| serde_json::from_str::<Card>(info.card.as_deref()?).ok())
+        .filter(|card| {
+            (!card.actions.is_empty() || card.input.is_some())
+                && card.outcome.is_none()
+                && !card.expires.as_deref().is_some_and(|expires| {
+                    OffsetDateTime::parse(expires, &Rfc3339).is_ok_and(|expires| now >= expires)
+                })
+        })
+        .count()
+}
+
 /// `feed.act`, answered on the API connection thread so a slow handler never holds up
 /// the app loop.
 pub(crate) fn act_response(request_id: String, params: &FeedActParams) -> String {
@@ -173,6 +191,9 @@ struct Card {
     input: Option<String>,
     #[serde(default)]
     expires: Option<String>,
+    /// Set by the card's script once it settled the question some other way.
+    #[serde(default)]
+    outcome: Option<serde_json::Value>,
     /// Set by `feed.ask`: the agent waiting for the answer.
     #[serde(default)]
     asker: Option<Asker>,
@@ -584,6 +605,25 @@ mod tests {
 
     const NOW: &str = "2026-11-05T12:00:00Z";
     const CARD: &str = r#"{"title":"Add?","actions":[{"id":"add","label":"Add"},{"id":"skip","label":"Skip"}],"input":"Why?","expires":"2026-11-06T00:00:00Z"}"#;
+
+    #[test]
+    fn pending_counts_open_questions_only() {
+        let dir = temp_dir("pending");
+        let kg = dir.join("kg");
+        std::fs::create_dir_all(&kg).unwrap();
+        std::fs::write(kg.join("open.json"), CARD).unwrap();
+        std::fs::write(kg.join("answered.json"), CARD).unwrap();
+        std::fs::write(kg.join("answered.reply.json"), r#"{"action":"add"}"#).unwrap();
+        std::fs::write(kg.join("settled.json"), r#"{"input":"?","outcome":"done"}"#).unwrap();
+        std::fs::write(kg.join("info.json"), r#"{"title":"just news"}"#).unwrap();
+        std::fs::write(kg.join("text.json"), r#"{"input":"Why?"}"#).unwrap();
+        assert_eq!(pending_count(&dir, at(NOW)), 2);
+        assert_eq!(
+            pending_count(&dir, at("2026-11-06T00:00:00Z")),
+            1,
+            "an expired card no longer waits"
+        );
+    }
 
     #[test]
     fn list_serves_cards_with_their_replies_newest_first() {

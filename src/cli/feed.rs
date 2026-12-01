@@ -2,7 +2,7 @@ use std::io::Read;
 
 use crate::api::schema::{FeedAskParams, Method, Request};
 
-const USAGE: &str = "usage: herdr feed ask [--source NAME] < card.json";
+const USAGE: &str = "usage: herdr feed ask [--source NAME] < card.json | herdr feed pending";
 
 /// `herdr feed ask` — ask the owner something on their phone. The card is JSON on stdin
 /// (`title`, markdown `body`, `actions` [{id, label, role?: "destructive"}] and/or
@@ -11,6 +11,16 @@ const USAGE: &str = "usage: herdr feed ask [--source NAME] < card.json";
 /// this pane (`HERDR_PANE_ID`) as a prompt. They may always answer in their own words
 /// instead of picking an action, whether or not the card has `input`.
 pub(super) fn run_feed_command(args: &[String]) -> std::io::Result<i32> {
+    // `herdr feed pending`: how many cards on this machine wait for the owner. Each
+    // machine's APM tick reports it to the hub, so the Live Activity counts all of them.
+    if matches!(args, [pending] if pending == "pending") {
+        let now = time::OffsetDateTime::now_utc();
+        println!(
+            "{}",
+            crate::api::feed::pending_count(&crate::api::feed::feeds_dir(), now)
+        );
+        return Ok(0);
+    }
     let source = match args {
         [ask] if ask == "ask" => None,
         [ask, flag, source] if ask == "ask" && flag == "--source" => Some(source.clone()),

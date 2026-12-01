@@ -16,6 +16,11 @@
 //! ```
 //!
 //! So the phone, registered with one machine, shows the APM of all of them.
+//!
+//! Unanswered Feed cards travel the same way (HerdrUp's island shows only them, and the app
+//! ends the activity at zero; a push never ends it, since it could not start it again): this machine's own count plus what the
+//! others reported in `live-activity/remote-cards/<name>` (a separate folder, so a herdr
+//! that predates it never reads a card count as APM).
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -61,7 +66,30 @@ pub(crate) fn merge_with_peers(own: &Value) -> Value {
     }
     let mut merged = merge(&states);
     merged["apm"] = read_apm(&dir).map_or(Value::Null, Value::from);
+    merged["pendingCards"] = pending_cards().into();
     merged
+}
+
+/// Unanswered Feed cards here (the feeds dir is shared by every session) plus what the
+/// other machines reported while it is fresh.
+fn pending_cards() -> usize {
+    let own = crate::api::feed::pending_count(
+        &crate::api::feed::feeds_dir(),
+        time::OffsetDateTime::now_utc(),
+    );
+    own + reported_cards(&dir().join("remote-cards"))
+}
+
+fn reported_cards(remote: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(remote) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+        .filter_map(|entry| fresh_apm(&entry.path(), REPORT_MAX_AGE))
+        .map(|cards| cards as usize)
+        .sum()
 }
 
 /// Counts add up; the headline, status and timer come from the session whose lead ranks
@@ -96,11 +124,17 @@ fn merge(states: &[Value]) -> Value {
 pub(crate) fn start(events: tokio::sync::mpsc::Sender<crate::events::AppEvent>) {
     let spawned = crate::thread_spawn::spawn_named("herdr-fleet", move || {
         let mut last: Option<String> = None;
+        let mut last_cards: Option<usize> = None;
         let mut first = true;
         let mut sudo = true;
         loop {
             let mut changed = std::mem::take(&mut first);
             if !crate::persist::activities::load().is_empty() && is_leader(&dir()) {
+                // A card written or answered moves no agent, so the ticker notices it.
+                // ponytail: up to one TICK late; a push from feed.ask/act would make it instant.
+                let cards = Some(pending_cards());
+                changed |= last_cards != cards;
+                last_cards = cards;
                 if let Some(home) = std::env::var_os("HOME") {
                     let apm = format!("{:.1}", host_apm(Path::new(&home), &mut sudo));
                     // Rewritten every tick: its age is how peers know a leader is alive.
@@ -204,7 +238,7 @@ fn reported_apm(remote: &Path) -> Vec<f64> {
         .collect()
 }
 
-/// The APM written in `path` no longer than `max_age` ago.
+/// The figure (an APM, or a card count) written in `path` no longer than `max_age` ago.
 fn fresh_apm(path: &Path, max_age: Duration) -> Option<f64> {
     let age = std::fs::metadata(path)
         .ok()?
@@ -357,6 +391,22 @@ fn calls_in(line: &str, cutoff: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reported_cards_sum_fresh_reports_only() {
+        let remote = std::env::temp_dir().join(format!("herdr-cards-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&remote);
+        std::fs::create_dir_all(&remote).unwrap();
+        assert_eq!(reported_cards(&remote.join("missing")), 0);
+        std::fs::write(remote.join("fleet"), "3\n").unwrap();
+        std::fs::write(remote.join(".fleet"), "9\n").unwrap();
+        std::fs::write(remote.join("junk"), "x\n").unwrap();
+        assert_eq!(
+            reported_cards(&remote),
+            3,
+            "hidden files are reports being written"
+        );
+    }
 
     #[test]
     fn apm_counts_recent_claude_and_codex_tool_calls() {

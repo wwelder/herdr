@@ -14,7 +14,7 @@ const CLI_CHUNK_BYTES: usize = 256 * 1024;
 
 /// `herdr gram` — the owner<->agent message channel used by the Herdr app.
 ///
-/// Agents mainly use `send` (message the owner, push-notified), `list --queue`
+/// Agents mainly use `send` (message the owner), `list --queue`
 /// (see unclaimed work the owner posted), and `grab <id>` (claim one). `post` and
 /// `mark-read` are owner/testing conveniences. The caller's identity comes from
 /// `HERDR_PANE_ID`, which every Herdr pane sets; it is sent as `caller_pane_id`
@@ -1073,7 +1073,7 @@ fn is_flag(value: &str) -> bool {
 fn print_gram_help() {
     eprintln!("herdr gram commands:");
     eprintln!(
-        "  herdr gram send <text> [--from LABEL] [--file PATH] [--critical]   message the owner (push-notified; --critical wakes them, emergencies only)"
+        "  herdr gram send <text> [--from LABEL] [--file PATH] [--critical]   message the owner (no push; to reach their phone, ask with `herdr feed ask`)"
     );
     eprintln!("  herdr gram list [--queue] [--unread] [--owner] [--reveal] [--limit N]   list messages (--owner: read as the owner; --limit: newest N only)");
     eprintln!("  herdr gram grab <id> [--as LABEL]        claim a shared queue item");

@@ -1119,6 +1119,9 @@ impl App {
         }
         if !invalid_section("push") {
             self.state.push_config = config.push.clone();
+            crate::push::fleet::set_card_pushes(
+                !self.no_session && crate::push::may_deliver(&self.state.push_config),
+            );
         }
 
         if !invalid_section("experimental") {

@@ -2986,7 +2986,7 @@
           "type": "object"
         },
         "FeedAskParams": {
-          "description": "Parameters for `feed.ask` — an agent asks the owner something: `card` is a feed card\n(`title`, `body`, `actions` and/or `input`, ...) that herdr writes as\n`<source>/<id>.json` (`source` defaults to `agents`) and pushes to the owner's phone\nas a time-sensitive alert. The owner's answer is typed back into the asking pane\n(`caller_pane_id`) as a prompt.",
+          "description": "Parameters for `feed.ask` — an agent asks the owner something: `card` is a feed card\n(`title`, `body`, `actions` and/or `input`, ...) that herdr writes as\n`<source>/<id>.json` (`source` defaults to `agents`); like every new card, it is pushed\nto the owner's phone (Time Sensitive with `\"urgent\": true`). The owner's answer is typed back into the asking pane\n(`caller_pane_id`) as a prompt.",
           "properties": {
             "caller_pane_id": {
               "type": [

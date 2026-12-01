@@ -140,9 +140,13 @@ pub(crate) fn new_cards(dir: &Path, seen: &Path, now: OffsetDateTime) -> Vec<New
             .flat_map(|text| text.lines())
             .map(str::to_owned)
             .collect();
+        // One id per line: a name with a line break would never match itself again, so it
+        // is skipped (never pushed) rather than pushed on every look.
         let fresh: Vec<FeedCardInfo> = cards
             .into_iter()
-            .filter(|info| ids.insert(format!("{}/{}", info.source, info.id)))
+            .map(|info| (format!("{}/{}", info.source, info.id), info))
+            .filter(|(key, _)| !key.contains(['\n', '\r']))
+            .filter_map(|(key, info)| ids.insert(key).then_some(info))
             .collect();
         if fresh.is_empty() && known.is_some() {
             return Ok(Vec::new());

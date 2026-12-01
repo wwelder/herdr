@@ -184,20 +184,15 @@ pub(super) fn build_curl_config_typed(
 /// dynamic ContentState — its keys must match the app's `AgentActivityAttributes.State`
 /// (headline / status / needsYouCount / workingCount / totalCount). `timestamp` is Unix
 /// seconds; Apple uses it to order updates and drop stale ones.
-///
-/// The activity lives only while Feed cards wait for the owner, so `pendingCards: 0`
-/// ENDS it at once. The app mints a new one when a card arrives while it is open.
 pub(super) fn live_activity_payload(content_state: &serde_json::Value, timestamp: u64) -> String {
-    let mut aps = serde_json::json!({
-        "timestamp": timestamp,
-        "event": "update",
-        "content-state": content_state,
-    });
-    if content_state["pendingCards"].as_u64() == Some(0) {
-        aps["event"] = "end".into();
-        aps["dismissal-date"] = timestamp.into();
-    }
-    serde_json::json!({ "aps": aps }).to_string()
+    serde_json::json!({
+        "aps": {
+            "timestamp": timestamp,
+            "event": "update",
+            "content-state": content_state,
+        }
+    })
+    .to_string()
 }
 
 /// Split curl's combined stdout into `(body, status)`. `stdout` is
@@ -552,15 +547,6 @@ mod tests {
         assert_eq!(payload["aps"]["timestamp"], 1_700_000_000u64);
         assert_eq!(payload["aps"]["content-state"]["headline"], "claude");
         assert_eq!(payload["aps"]["content-state"]["status"], "working");
-
-        let none_waiting = serde_json::json!({ "headline": "claude", "pendingCards": 0 });
-        let payload: serde_json::Value =
-            serde_json::from_str(&live_activity_payload(&none_waiting, 1_700_000_000)).unwrap();
-        assert_eq!(
-            payload["aps"]["event"], "end",
-            "no unanswered card ends the activity"
-        );
-        assert_eq!(payload["aps"]["dismissal-date"], 1_700_000_000u64);
     }
 
     #[test]

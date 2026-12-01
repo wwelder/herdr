@@ -17,7 +17,8 @@
 //!
 //! So the phone, registered with one machine, shows the APM of all of them.
 //!
-//! Unanswered Feed cards travel the same way: this machine's own count plus what the
+//! Unanswered Feed cards travel the same way (HerdrUp's island shows only them, and the app
+//! ends the activity at zero; a push never ends it, since it could not start it again): this machine's own count plus what the
 //! others reported in `live-activity/remote-cards/<name>` (a separate folder, so a herdr
 //! that predates it never reads a card count as APM).
 

@@ -91,17 +91,114 @@ fn scan(dir: &Path) -> Vec<FeedCardInfo> {
 /// Uncapped: an old open question behind `MAX_CARDS` newer cards still counts.
 pub(crate) fn pending_count(dir: &Path, now: OffsetDateTime) -> usize {
     scan(dir)
-        .into_iter()
-        .filter(|info| info.reply.is_none())
-        .filter_map(|info| serde_json::from_str::<Card>(info.card.as_deref()?).ok())
-        .filter(|card| {
-            (!card.actions.is_empty() || card.input.is_some())
-                && card.outcome.is_none()
-                && !card.expires.as_deref().is_some_and(|expires| {
-                    OffsetDateTime::parse(expires, &Rfc3339).is_ok_and(|expires| now >= expires)
-                })
-        })
+        .iter()
+        .filter_map(|info| waiting(info, now))
         .count()
+}
+
+/// The card, when it still waits for the owner (see [`pending_count`]).
+fn waiting(info: &FeedCardInfo, now: OffsetDateTime) -> Option<Card> {
+    if info.reply.is_some() {
+        return None;
+    }
+    let card = serde_json::from_str::<Card>(info.card.as_deref()?).ok()?;
+    let expired = card.expires.as_deref().is_some_and(|expires| {
+        OffsetDateTime::parse(expires, &Rfc3339).is_ok_and(|expires| now >= expires)
+    });
+    ((!card.actions.is_empty() || card.input.is_some()) && card.outcome.is_none() && !expired)
+        .then_some(card)
+}
+
+/// A card that appeared since the last look and waits for the owner: HerdrUp's one push.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NewCard {
+    pub source: String,
+    pub id: String,
+    pub title: String,
+    pub body: String,
+    /// `"urgent": true` in the card: the push is Time Sensitive.
+    pub urgent: bool,
+}
+
+/// The waiting cards whose `<source>/<id>` `seen` has never recorded, once each: every
+/// card id under `dir` is added to `seen` (one per line) under a lock, so of the sessions
+/// that look at the same feeds only one gets a card. A card edited, re-published or
+/// answered is not new; an archived card has left `dir`. With no `seen` file yet this
+/// records what is there and returns nothing, so a first start pushes no backlog.
+// ponytail: `seen` keeps every id it was given; about 40 bytes a card, so years of cards
+// are a few MB. Drop ids gone from `dir` for a month if it ever matters.
+pub(crate) fn new_cards(dir: &Path, seen: &Path, now: OffsetDateTime) -> Vec<NewCard> {
+    let claimed = with_lock(&seen.with_file_name(".feeds-pushed.lock"), || {
+        let known = match std::fs::read_to_string(seen) {
+            Ok(text) => Some(text),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err),
+        };
+        let cards = scan(dir);
+        let mut ids: std::collections::BTreeSet<String> = known
+            .iter()
+            .flat_map(|text| text.lines())
+            .map(str::to_owned)
+            .collect();
+        // One id per line: a name with a line break would never match itself again, so it
+        // is skipped (never pushed) rather than pushed on every look.
+        let fresh: Vec<FeedCardInfo> = cards
+            .into_iter()
+            .map(|info| (format!("{}/{}", info.source, info.id), info))
+            .filter(|(key, _)| !key.contains(['\n', '\r']))
+            .filter_map(|(key, info)| ids.insert(key).then_some(info))
+            .collect();
+        if fresh.is_empty() && known.is_some() {
+            return Ok(Vec::new());
+        }
+        let mut text = ids.into_iter().collect::<Vec<_>>().join("\n");
+        text.push('\n');
+        let temp = seen.with_file_name(format!(".feeds-pushed.{}.tmp", std::process::id()));
+        std::fs::write(&temp, text)?;
+        std::fs::rename(&temp, seen)?;
+        Ok(if known.is_some() { fresh } else { Vec::new() })
+    });
+    let fresh = match claimed {
+        Ok(fresh) => fresh,
+        Err(err) => {
+            tracing::warn!(error = %err, "feed: couldn't record the cards seen; no card push");
+            return Vec::new();
+        }
+    };
+    fresh
+        .iter()
+        .filter_map(|info| {
+            let card = waiting(info, now)?;
+            let text = |value: &Option<serde_json::Value>| {
+                value
+                    .as_ref()
+                    .and_then(|value| value.as_str())
+                    .map(str::to_owned)
+            };
+            Some(NewCard {
+                source: info.source.clone(),
+                id: info.id.clone(),
+                body: text(&card.summary)
+                    .or_else(|| text(&card.body))
+                    .unwrap_or_default(),
+                title: card.title,
+                urgent: card.urgent == Some(serde_json::Value::Bool(true)),
+            })
+        })
+        .collect()
+}
+
+fn with_lock<T>(path: &Path, operation: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    lock.lock()?;
+    operation()
 }
 
 /// `feed.act`, answered on the API connection thread so a slow handler never holds up
@@ -205,6 +302,15 @@ struct Card {
     /// Set by `feed.ask`: the agent waiting for the answer.
     #[serde(default)]
     asker: Option<Asker>,
+    /// What a new card's push says under the title: `summary`, else `body`. Loose
+    /// types, so a card that writes something else here still parses.
+    #[serde(default)]
+    summary: Option<serde_json::Value>,
+    #[serde(default)]
+    body: Option<serde_json::Value>,
+    /// `true` makes the new card's push Time Sensitive.
+    #[serde(default)]
+    urgent: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -631,6 +737,65 @@ mod tests {
             1,
             "an expired card no longer waits"
         );
+    }
+
+    #[test]
+    fn new_cards_are_new_ids_that_wait_once_and_a_first_look_pushes_no_backlog() {
+        let dir = temp_dir("new-cards");
+        let fleet = dir.join("fleet");
+        std::fs::create_dir_all(&fleet).unwrap();
+        let seen = dir.join("feeds-pushed");
+        std::fs::write(fleet.join("old.json"), CARD).unwrap();
+        assert_eq!(
+            new_cards(&dir, &seen, at(NOW)),
+            vec![],
+            "the backlog is only recorded"
+        );
+
+        std::fs::write(
+            fleet.join("q-1.json"),
+            r#"{"title":"Ship?","summary":"PR 7 is green","input":"Say","urgent":true}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            fleet.join("q-2.json"),
+            r#"{"title":"Merge?","body":"b","actions":[{"id":"y","label":"Yes"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(fleet.join("digest.json"), r#"{"title":"news"}"#).unwrap();
+        std::fs::write(fleet.join("done.json"), CARD).unwrap();
+        std::fs::write(fleet.join("done.reply.json"), r#"{"action":"add"}"#).unwrap();
+        let mut added = new_cards(&dir, &seen, at(NOW));
+        added.sort_by(|a, b| a.id.cmp(&b.id));
+        assert_eq!(
+            added,
+            vec![
+                NewCard {
+                    source: "fleet".into(),
+                    id: "q-1".into(),
+                    title: "Ship?".into(),
+                    body: "PR 7 is green".into(),
+                    urgent: true,
+                },
+                NewCard {
+                    source: "fleet".into(),
+                    id: "q-2".into(),
+                    title: "Merge?".into(),
+                    body: "b".into(),
+                    urgent: false,
+                },
+            ],
+            "info and answered cards never push"
+        );
+
+        // Re-published, edited, or turned into a question later: not new.
+        std::fs::write(
+            fleet.join("q-1.json"),
+            r#"{"title":"Ship now?","input":"Say"}"#,
+        )
+        .unwrap();
+        std::fs::write(fleet.join("digest.json"), r#"{"title":"news","input":"?"}"#).unwrap();
+        assert_eq!(new_cards(&dir, &seen, at(NOW)), vec![]);
     }
 
     #[test]

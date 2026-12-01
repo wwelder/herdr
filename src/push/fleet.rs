@@ -29,6 +29,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 const TICK: Duration = Duration::from_secs(20);
+
+/// Whether this server can push new cards: set at start and on every config reload.
+static CARD_PUSHES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_card_pushes(on: bool) {
+    CARD_PUSHES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
 /// How long a machine's reported APM counts. Reports come once a minute, so a machine that
 /// misses two drops out of the sum.
 const REPORT_MAX_AGE: Duration = Duration::from_secs(150);
@@ -121,6 +128,11 @@ fn merge(states: &[Value]) -> Value {
 /// Start the ticker that measures APM (on the lowest live pid only) and asks the app loop
 /// to push whenever it changes. Every server also pushes once at start, so a session that
 /// stays quiet after a restart or live handoff is still in the merge.
+///
+/// While this server can push ([`set_card_pushes`]) it also hands the app loop each new card
+/// that waits for the owner, once across all sessions (`feed::new_cards`), within one
+/// [`TICK`]. That is HerdrUp's one notification, so cards a script writes straight into the
+/// feeds folder (the fleet orchestrator's `q-*.json`) notify as `herdr feed ask` cards do.
 pub(crate) fn start(events: tokio::sync::mpsc::Sender<crate::events::AppEvent>) {
     let spawned = crate::thread_spawn::spawn_named("herdr-fleet", move || {
         let mut last: Option<String> = None;
@@ -128,6 +140,21 @@ pub(crate) fn start(events: tokio::sync::mpsc::Sender<crate::events::AppEvent>) 
         let mut first = true;
         let mut sudo = true;
         loop {
+            // Checked every tick: a server that cannot push must not claim cards a peer could.
+            if CARD_PUSHES.load(std::sync::atomic::Ordering::Relaxed) {
+                let added = crate::api::feed::new_cards(
+                    &crate::api::feed::feeds_dir(),
+                    &crate::config::config_dir().join("feeds-pushed"),
+                    time::OffsetDateTime::now_utc(),
+                );
+                if !added.is_empty()
+                    && events
+                        .blocking_send(crate::events::AppEvent::FeedCardsAdded(added))
+                        .is_err()
+                {
+                    return;
+                }
+            }
             let mut changed = std::mem::take(&mut first);
             if !crate::persist::activities::load().is_empty() && is_leader(&dir()) {
                 // A card written or answered moves no agent, so the ticker notices it.

@@ -76,10 +76,14 @@ fn payload_body_in(notification: &PushNotification, session: &str) -> String {
         PushKind::Died => Some("died"),
     };
     match kind {
-        // An agent's question opens its card, and breaks through Focus: it is waiting.
+        // A new card opens that card; an urgent one breaks through Focus.
         None if notification.kind == PushKind::Feed => {
-            payload["feed"] = serde_json::json!(notification.feed);
-            payload["aps"]["interruption-level"] = serde_json::json!("time-sensitive");
+            if let Some(feed) = &notification.feed {
+                payload["feed"] = serde_json::json!(feed.card);
+                if feed.urgent {
+                    payload["aps"]["interruption-level"] = serde_json::json!("time-sensitive");
+                }
+            }
         }
         None => payload["gram"] = serde_json::Value::Bool(true),
         Some(kind) => {
@@ -488,14 +492,22 @@ mod tests {
     }
 
     #[test]
-    fn payload_body_opens_an_asked_card_and_breaks_through_focus() {
+    fn payload_body_opens_a_new_card_time_sensitive_only_when_urgent() {
         let mut notification = sample_notification();
         notification.kind = PushKind::Feed;
         notification.pane_id = String::new();
-        notification.feed = Some("agents/ask-1".into());
+        notification.feed = Some(super::super::PushFeed {
+            card: "fleet/q-1".into(),
+            urgent: false,
+        });
+        let normal: serde_json::Value =
+            serde_json::from_str(&payload_body_in(&notification, "default")).unwrap();
+        assert_eq!(normal["feed"], "fleet/q-1");
+        assert!(normal["aps"].get("interruption-level").is_none());
+        notification.feed.as_mut().unwrap().urgent = true;
         let payload: serde_json::Value =
             serde_json::from_str(&payload_body_in(&notification, "default")).unwrap();
-        assert_eq!(payload["feed"], "agents/ask-1");
+        assert_eq!(payload["feed"], "fleet/q-1");
         assert_eq!(payload["aps"]["interruption-level"], "time-sensitive");
         assert!(payload.get("gram").is_none());
         assert!(payload.get("kind").is_none());

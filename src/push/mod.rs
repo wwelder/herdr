@@ -75,8 +75,24 @@ pub(crate) struct PushNotification {
     /// The question this alert lets the owner answer (`herdr_ask`), filled on
     /// the push thread from `ask_source`.
     pub ask: Option<PushAsk>,
-    /// A `Feed` alert's card, `<source>/<id>`: tapping it opens that card.
-    pub feed: Option<String>,
+    /// A `Feed` alert's card: tapping it opens that card.
+    pub feed: Option<PushFeed>,
+}
+
+/// The card a `Feed` alert announces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PushFeed {
+    /// `<source>/<id>`, the deep link HerdrUp opens.
+    pub card: String,
+    /// The card says `"urgent": true`: a Time Sensitive alert, else a normal one.
+    pub urgent: bool,
+}
+
+/// HerdrUp's one notification is a new Feed card (the owner, 2026-12-01): every other
+/// alert (agent needs input / finished / died, Gram, critical Gram, guests' copies) is
+/// dropped here, on the way out, so the code that builds them stays as upstream has it.
+fn keep_sendable(notifications: &mut Vec<PushNotification>) {
+    notifications.retain(|notification| notification.kind == PushKind::Feed);
 }
 
 /// True when the push config is complete enough to attempt delivery: the master
@@ -238,7 +254,7 @@ pub(crate) fn dispatch(cfg: PushConfig, notifications: Vec<PushNotification>) {
 /// Like [`dispatch`], for alerts only guests get: a Gram whose owner copy
 /// lives on another machine that notifies the owner itself.
 #[cfg(unix)]
-pub(crate) fn dispatch_guests(cfg: PushConfig, notifications: Vec<PushNotification>) {
+pub(crate) fn dispatch_guests(cfg: PushConfig, mut notifications: Vec<PushNotification>) {
     if notifications.is_empty() || !may_deliver(&cfg) {
         return;
     }
@@ -248,7 +264,10 @@ pub(crate) fn dispatch_guests(cfg: PushConfig, notifications: Vec<PushNotificati
     }
     if let Err(err) = std::thread::Builder::new()
         .name("herdr-guest-push".to_string())
-        .spawn(move || crate::guest::push::deliver(&cfg, &notifications))
+        .spawn(move || {
+            keep_sendable(&mut notifications);
+            crate::guest::push::deliver(&cfg, &notifications)
+        })
     {
         tracing::warn!(error = %err, "failed to spawn guest push thread; dropping batch");
     }
@@ -373,6 +392,7 @@ pub(crate) fn sanitized_notification_text(value: &str, max_chars: usize) -> Opti
 /// Best-effort throughout: every failure is logged and swallowed so a slow or
 /// failing push never affects the app loop.
 pub(crate) fn deliver(cfg: PushConfig, mut notifications: Vec<PushNotification>) {
+    keep_sendable(&mut notifications);
     if notifications.is_empty() || !may_deliver(&cfg) {
         return;
     }

@@ -265,6 +265,9 @@ pub enum AppEvent {
     /// The host's APM changed, or this server just started: push the machine's Live
     /// Activity again (see `push::fleet`).
     LiveActivityTick,
+    /// Cards that appeared in the feeds folder and wait for the owner: push each once
+    /// (see `push::fleet`).
+    FeedCardsAdded(Vec<crate::api::feed::NewCard>),
     /// A plugin action or event command finished.
     PluginCommandFinished {
         log_id: String,

@@ -18,8 +18,8 @@ pub struct FeedCardInfo {
 
 /// Parameters for `feed.ask` — an agent asks the owner something: `card` is a feed card
 /// (`title`, `body`, `actions` and/or `input`, ...) that herdr writes as
-/// `<source>/<id>.json` (`source` defaults to `agents`) and pushes to the owner's phone
-/// as a time-sensitive alert. The owner's answer is typed back into the asking pane
+/// `<source>/<id>.json` (`source` defaults to `agents`); like every new card, it is pushed
+/// to the owner's phone (Time Sensitive with `"urgent": true`). The owner's answer is typed back into the asking pane
 /// (`caller_pane_id`) as a prompt.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FeedAskParams {

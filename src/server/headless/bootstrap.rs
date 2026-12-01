@@ -112,6 +112,9 @@ pub fn run_server() -> io::Result<()> {
         #[cfg(unix)]
         server.start_guest_link();
         server.app.run_plugin_startup_hooks();
+        crate::push::fleet::set_card_pushes(
+            !server.app.no_session && crate::push::may_deliver(&server.app.state.push_config),
+        );
         crate::push::fleet::start(server.app.event_tx.clone());
 
         server.run().await
@@ -239,6 +242,9 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
         info!("handoff import server started");
         print_ready_message(&api::socket_path(), &client_socket_path());
         server.app.run_plugin_startup_hooks();
+        crate::push::fleet::set_card_pushes(
+            !server.app.no_session && crate::push::may_deliver(&server.app.state.push_config),
+        );
         crate::push::fleet::start(server.app.event_tx.clone());
         server.run().await
     });

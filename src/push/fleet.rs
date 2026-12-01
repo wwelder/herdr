@@ -121,13 +121,32 @@ fn merge(states: &[Value]) -> Value {
 /// Start the ticker that measures APM (on the lowest live pid only) and asks the app loop
 /// to push whenever it changes. Every server also pushes once at start, so a session that
 /// stays quiet after a restart or live handoff is still in the merge.
-pub(crate) fn start(events: tokio::sync::mpsc::Sender<crate::events::AppEvent>) {
+///
+/// With `cards` (this server can push) it also hands the app loop each new card that waits
+/// for the owner, once across all sessions (`feed::new_cards`), within one [`TICK`]. That
+/// is HerdrUp's one notification, so cards a script writes straight into the feeds folder
+/// (the fleet orchestrator's `q-*.json`) notify as `herdr feed ask` cards do.
+pub(crate) fn start(events: tokio::sync::mpsc::Sender<crate::events::AppEvent>, cards: bool) {
     let spawned = crate::thread_spawn::spawn_named("herdr-fleet", move || {
         let mut last: Option<String> = None;
         let mut last_cards: Option<usize> = None;
         let mut first = true;
         let mut sudo = true;
         loop {
+            if cards {
+                let added = crate::api::feed::new_cards(
+                    &crate::api::feed::feeds_dir(),
+                    &crate::config::config_dir().join("feeds-pushed"),
+                    time::OffsetDateTime::now_utc(),
+                );
+                if !added.is_empty()
+                    && events
+                        .blocking_send(crate::events::AppEvent::FeedCardsAdded(added))
+                        .is_err()
+                {
+                    return;
+                }
+            }
             let mut changed = std::mem::take(&mut first);
             if !crate::persist::activities::load().is_empty() && is_leader(&dir()) {
                 // A card written or answered moves no agent, so the ticker notices it.

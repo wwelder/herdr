@@ -63,6 +63,10 @@ impl App {
                 self.emit_live_activity(true);
                 false
             }
+            AppEvent::FeedCardsAdded(cards) => {
+                self.emit_apns_new_cards(cards);
+                false
+            }
             AppEvent::UsageRefreshed { account_id, usage } => {
                 self.handle_usage_refreshed(account_id, usage);
                 // Live usage is surfaced only through the `accounts.list` API,
@@ -1198,6 +1202,37 @@ impl App {
             });
         }
 
+        crate::push::dispatch(self.state.push_config.clone(), notifications);
+    }
+
+    /// HerdrUp's one notification: each new card that waits for the owner, opening it.
+    fn emit_apns_new_cards(&self, cards: Vec<crate::api::feed::NewCard>) {
+        if self.no_session || !crate::push::may_deliver(&self.state.push_config) {
+            return;
+        }
+        let notifications = cards
+            .into_iter()
+            .map(|card| crate::push::PushNotification {
+                title: sanitized_notification_text(&card.title, 80)
+                    .unwrap_or_else(|| "A new card".to_owned()),
+                body: sanitized_notification_text(&card.body, 240).unwrap_or_default(),
+                pane_id: String::new(),
+                workspace_id: String::new(),
+                kind: crate::push::PushKind::Feed,
+                agent: String::new(),
+                request: None,
+                critical: false,
+                // The owner's own cards: guests never see them.
+                #[cfg(unix)]
+                guest_scope: None,
+                ask_source: None,
+                ask: None,
+                feed: Some(crate::push::PushFeed {
+                    card: format!("{}/{}", card.source, card.id),
+                    urgent: card.urgent,
+                }),
+            })
+            .collect();
         crate::push::dispatch(self.state.push_config.clone(), notifications);
     }
 

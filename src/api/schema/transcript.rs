@@ -18,7 +18,41 @@ cli_params! {
         pub limit: Option<u32> => Field::new(None).input(bindings::transcript_limit()),
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub subagent: Option<String> => Field::new(None).input(bindings::transcript_subagent()),
+        /// Page this topic's own conversation instead of the agent's (an id
+        /// from `agent.topics.list` or the agent's `topic_sessions`). With
+        /// `subagent`, pages that topic's subagent. Honoured by servers that
+        /// advertise `capabilities.agent_transcript_topic`; older ones ignore
+        /// it and page the main conversation, so never send it to them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub topic: Option<String> => Field::new(None).input(bindings::transcript_topic()),
+        /// Byte budget for a newest or `before` page: the page keeps only its
+        /// newest entries whose JSON fits, and at least one record's entries.
+        /// Its `before` cursor pages the rest. Honoured by servers that
+        /// advertise `capabilities.transcript_max_bytes`; older ones ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub max_bytes: Option<u32> => Field::new(None).input(bindings::transcript_max_bytes()),
+        /// With `after`: the `before` cursor of the oldest page the client
+        /// holds, or `""` when it holds the session from its start, so origin
+        /// marks that changed are re-sent for the history it scrolled in too.
+        /// Older servers ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub held_from: Option<String> => Field::new(None::<String>),
+        /// Show the messages omp hands between the agent's Inbox and its
+        /// topics as `relay` entries; without it they stay `user`/`note`
+        /// entries, as before. Honoured by servers that advertise
+        /// `capabilities.transcript_relay_entries`; older ones ignore it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub relay_entries: bool => Field::new(false),
     }
+}
+
+/// Which way a `relay` entry went: into the topic whose page shows it, or
+/// from a topic into the Inbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptRelayDirection {
+    ToTopic,
+    ToInbox,
 }
 
 /// Who wrote a `user` entry: the owner at the terminal, or a guest whose prompt
@@ -59,8 +93,11 @@ pub enum TranscriptTurnStatus {
 pub struct TranscriptModel {
     pub provider: String,
     pub id: String,
-    /// The effort omp runs the model at: minimal, low, medium, high, xhigh or
-    /// max. Absent when thinking is off or the level is unknown.
+    /// The agent harness running this session (`"omp"`, `"agy"`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    /// The effort the agent runs the model at: minimal, low, medium, high,
+    /// xhigh or max. Absent when thinking is off or the level is unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_level: Option<String>,
     /// omp picks the level per turn (`/thinking auto`).
@@ -141,6 +178,115 @@ pub struct AskQuestion {
     pub recommended: Option<u32>,
 }
 
+/// An omp (≥ 18.18.3) `ask` HTML form, reduced the way omp's terminal form
+/// draws it (upstream `packages/tui/src/html-form/parse.ts`). Hidden inputs
+/// are left out: omp submits them itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AskForm {
+    /// Plain text of the context blocks before the first section or field;
+    /// paragraphs are separated by a blank line.
+    #[serde(default)]
+    pub intro: Option<String>,
+    /// The same context blocks as `intro`, as Markdown: inline bold, italic
+    /// and code, lists, GFM pipe tables and fenced code; present exactly
+    /// when `intro` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intro_markdown: Option<String>,
+    /// The answerable fields in document (and terminal focus) order.
+    pub fields: Vec<AskFormField>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AskFormFieldKind {
+    /// A radio group, checkbox group or `<select>`.
+    Choice,
+    /// A text `<input>` or `<textarea>`.
+    Text,
+}
+
+/// One field of an [`AskForm`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AskFormField {
+    /// The control `name`; the key of this field in `agent.answer_form` values.
+    pub name: String,
+    pub kind: AskFormFieldKind,
+    /// The section `<legend>`, else the field's own label, else null.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Plain text of the context blocks in this field's section before it.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// The same context blocks as `description`, as Markdown (like the form's
+    /// `intro_markdown`); present exactly when `description` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description_markdown: Option<String>,
+    /// A checkbox group or `<select multiple>`.
+    #[serde(default)]
+    pub multi: bool,
+    /// Drawn from a `<select>` (never has Other).
+    #[serde(default)]
+    pub select: bool,
+    /// omp adds a free-text "Other: type your own" answer to this group.
+    #[serde(default)]
+    pub other: bool,
+    #[serde(default)]
+    pub required: bool,
+    /// Choice fields only; empty for text fields.
+    #[serde(default)]
+    pub options: Vec<AskFormOption>,
+    /// Text fields only: the `<input type>` (`text`, `number`, `email`, …) or
+    /// `textarea`.
+    #[serde(default)]
+    pub input_type: Option<String>,
+    #[serde(default)]
+    pub placeholder: Option<String>,
+    /// Text fields only: the prefilled text (the default answer).
+    #[serde(default)]
+    pub value: Option<String>,
+    #[serde(default)]
+    pub min: Option<serde_json::Number>,
+    #[serde(default)]
+    pub max: Option<serde_json::Number>,
+    #[serde(default)]
+    pub minlength: Option<u64>,
+    #[serde(default)]
+    pub maxlength: Option<u64>,
+    #[serde(default)]
+    pub pattern: Option<String>,
+}
+
+/// One option of a choice field. `checked` marks the agent's recommendation,
+/// which is also the default.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AskFormOption {
+    pub value: String,
+    pub label: String,
+    #[serde(default)]
+    pub checked: bool,
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+/// One answered field, copied from the ask result's `details.answers`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AskFormAnswer {
+    pub name: String,
+    pub question: String,
+    /// The chosen label, `Other: <text>`, comma-joined labels, or the text.
+    pub answer: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AskFormStatus {
+    Answered,
+    /// The form timed out (`details.timedOut`); omp submitted the defaults.
+    TimedOut,
+    /// The ask failed or was cancelled (an error result or empty details).
+    Cancelled,
+}
+
 /// The newest `ask` still waiting for an answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PendingAsk {
@@ -148,8 +294,20 @@ pub struct PendingAsk {
     pub id: String,
     pub questions: Vec<AskQuestion>,
     /// One single-select question with at least one option, and a caller that
-    /// may answer it (guests never may).
+    /// may answer it. Always false for an HTML form ask.
     pub answerable: bool,
+    /// An HTML form ask (omp ≥ 18.18.3); `questions` then lists one
+    /// compatibility entry per choice field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<AskForm>,
+    /// herdr can drive this form through `agent.answer_form` for this caller.
+    #[serde(default)]
+    pub form_answerable: bool,
+    /// This caller may close the ask as cancelled with `agent.dismiss_ask`
+    /// (omp cancels a plain ask and an HTML form alike on Esc). Clients
+    /// gate their Dismiss button on it.
+    #[serde(default)]
+    pub dismissable: bool,
 }
 
 /// The tool step the agent is running now.
@@ -172,6 +330,27 @@ pub enum TranscriptEntry {
         author: TranscriptAuthor,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         author_name: Option<String>,
+        /// `other` when herdr brokered this prompt for someone other than the
+        /// owner (a script, the CLI, gitmoot, another agent or a guest);
+        /// omitted for the owner's turns and when unknown.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<crate::terminal::TurnOrigin>,
+    },
+    /// A message omp handed between an agent's Inbox and one of its topics
+    /// (or between two topics), not one the owner typed. `from` is `Inbox`
+    /// or the sending topic's title, and `topic_id` the sending topic's id
+    /// (absent when the Inbox sent it). `text` is the message alone, without
+    /// omp's `<irc>` wrapper, its header line and its reply instructions.
+    /// Older servers send these as `user` or `note` entries, one `user`
+    /// entry for a turn that carried several.
+    Relay {
+        id: String,
+        ts_ms: u64,
+        from: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        topic_id: Option<String>,
+        direction: TranscriptRelayDirection,
+        text: String,
     },
     /// Assistant text parts joined with a blank line; `final` marks an answer
     /// that ended the model's turn (stop reason `stop`/`length`).
@@ -215,12 +394,21 @@ pub enum TranscriptEntry {
         items: Vec<TranscriptPlanItem>,
     },
     /// An `ask` tool call; `id` is the tool call id, `answer` the selection once made.
+    /// For an HTML form ask, `form` holds the form, `questions`/`answer` stay as a
+    /// compatibility view and `form_answer`/`form_status` arrive with the result.
+    /// A plain ask that ended without a selection has `form_status: cancelled`.
     Ask {
         id: String,
         ts_ms: u64,
         questions: Vec<AskQuestion>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         answer: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        form: Option<AskForm>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        form_answer: Option<Vec<AskFormAnswer>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        form_status: Option<AskFormStatus>,
     },
     TurnEnd {
         id: String,
@@ -235,4 +423,43 @@ pub enum TranscriptEntry {
         ts_ms: u64,
         text: String,
     },
+    /// A topic the agent suggests starting from some of its messages (omp
+    /// with topics). `id` is the suggestion id `agent.topics.accept_suggestion`
+    /// and `agent.topics.dismiss_suggestion` take. Its newest state wins: an
+    /// `after` page re-sends the entry under the same id when it changes.
+    TopicSuggestion {
+        id: String,
+        ts_ms: u64,
+        title: String,
+        reason: String,
+        /// The entries of this conversation the topic would start with.
+        message_ids: Vec<String>,
+        message_count: u64,
+        state: super::topics::TopicSuggestionState,
+        /// The topic started from it, once `accepted`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        topic_id: Option<String>,
+        /// Who accepted or dismissed it: `owner`, or the guest's name as
+        /// the owner's share names them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+    },
+}
+
+impl TranscriptEntry {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::User { id, .. }
+            | Self::Relay { id, .. }
+            | Self::Reply { id, .. }
+            | Self::Thinking { id, .. }
+            | Self::Step { id, .. }
+            | Self::Note { id, .. }
+            | Self::Plan { id, .. }
+            | Self::Ask { id, .. }
+            | Self::TurnEnd { id, .. }
+            | Self::Summary { id, .. }
+            | Self::TopicSuggestion { id, .. } => id,
+        }
+    }
 }

@@ -13,7 +13,7 @@ use tracing::{debug, error, info, warn};
 #[cfg(all(test, unix))]
 use std::fs;
 
-use crate::api::answer::answer_agent;
+use crate::api::answer::{answer_agent, answer_agent_form, dismiss_agent_ask};
 use crate::api::client::{
     parse_response_value, ApiClient, ApiClientError, ProxyError, FEDERATION_STREAM_IDLE_TIMEOUT,
 };
@@ -51,8 +51,16 @@ mod gram_upload_stream;
 #[cfg(unix)]
 mod guest_gate;
 mod guest_owner;
+mod owner_access;
+#[cfg(unix)]
+mod owner_gate;
+mod pair_keys;
+#[cfg(unix)]
+mod remote_gate;
 #[cfg(unix)]
 pub(crate) use guest_gate::serve_guest_stream;
+#[cfg(unix)]
+pub(crate) use owner_gate::{serve_owner_stream, serves_gram};
 mod pane_input_stream;
 mod pane_output_stream;
 #[cfg(all(test, unix))]
@@ -96,7 +104,7 @@ const FEDERATION_POLL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// generous, and a (malicious or faulty) peer returning a larger line is degraded
 /// rather than allowed to drive unbounded allocation — an OOM — on the polling
 /// home daemon.
-const FEDERATION_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+pub(crate) const FEDERATION_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 /// Upper bound on the randomized backoff added after a failed poll.
 const FEDERATION_POLL_MAX_JITTER: Duration = Duration::from_secs(2);
 /// Total wall-clock bound on a single proxied federation request's response read.
@@ -158,7 +166,9 @@ impl Drop for ServerHandle {
 }
 
 impl ServerHandle {
-    pub(crate) fn remove_socket_file_if_owned(&self) -> std::io::Result<()> {
+    pub(crate) fn remove_socket_file_if_owned(
+        &self,
+    ) -> std::io::Result<crate::ipc::SocketFileRemoval> {
         remove_socket_file_if_owned(&self.path, &self.identity)
     }
 
@@ -191,6 +201,32 @@ pub(crate) fn start_server_with_stop_control(
     )
 }
 
+/// Whether `[topics] omp_binary` is configured, so ping can advertise
+/// `agent_topics_switch`. Follows config reloads.
+static TOPICS_SWITCH_CONFIGURED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_topics_switch_configured(configured: bool) {
+    TOPICS_SWITCH_CONFIGURED.store(configured, std::sync::atomic::Ordering::Release);
+}
+
+fn topics_switch_configured() -> bool {
+    TOPICS_SWITCH_CONFIGURED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// `capabilities` as advertised with the live Topics switch. Ping and
+/// `agent.list` (what federation polls) both answer through this.
+pub(crate) fn advertise_topics_switch(
+    capabilities: Option<ServerCapabilities>,
+    configured: bool,
+) -> Option<ServerCapabilities> {
+    capabilities.map(|mut capabilities| {
+        capabilities.agent_topics_switch = configured;
+        capabilities.agent_topics_switch_when_idle = configured;
+        capabilities
+    })
+}
+
 pub(crate) fn default_capabilities() -> Option<ServerCapabilities> {
     Some(ServerCapabilities {
         live_handoff: crate::platform::capabilities().live_handoff,
@@ -211,11 +247,43 @@ pub(crate) fn default_capabilities() -> Option<ServerCapabilities> {
         agent_forget: true,
         agent_avatar: true,
         agent_groups: true,
-        api_bridge_multi: cfg!(unix),
+        api_bridge_multi: true,
         pane_history: true,
         agent_answer: true,
         agent_transcript: true,
         server_update: true,
+        turn_origin: true,
+        rename_preconditions: true,
+        ask_form: true,
+        ask_dismiss: true,
+        // The control socket client is Unix-only.
+        agent_topics: cfg!(unix),
+        // Topic pages are read from the session files on disk, on every platform.
+        agent_transcript_topic: true,
+        // Follows `[topics] omp_binary`; ping fills it in from the live config.
+        agent_topics_switch: false,
+        agent_topics_switch_when_idle: false,
+        // Suggestions go through the same Unix-only control socket.
+        agent_topic_suggestions: cfg!(unix),
+        // The owner gate that stamps owner-browser writes is Unix-only.
+        owner_browser_origin: cfg!(unix),
+        gram_reachable: true,
+        transcript_max_bytes: true,
+        api_bridge_frames: true,
+        // Only where a frame write can time out: Windows named pipes cannot.
+        pane_stream_resync: cfg!(unix),
+        compressed_replies: true,
+        gram_thumbnails: true,
+        pane_send_text_bracketed: true,
+        pane_send_bracketed_text: true,
+        // Guest RPCs are Unix-only.
+        guest_relabel: cfg!(unix),
+        guest_relabel_rev: cfg!(unix),
+        // `authorized_keys` device keys are Unix-only.
+        pair_add_key: cfg!(unix),
+        transcript_relay_entries: true,
+        transcript_agy: true,
+        prompt_log: true,
     })
 }
 
@@ -281,7 +349,7 @@ fn start_server_inner(
     let session = crate::session::active_name();
     federation_manager.reconcile_config_for_session(federation, session.as_deref());
     #[cfg(unix)]
-    guest_gate::install_context(api_tx.clone(), event_hub.clone(), Arc::clone(&running));
+    remote_gate::install_context(api_tx.clone(), event_hub.clone(), Arc::clone(&running));
 
     let listener_running = Arc::clone(&running);
     let listener_api_tx = api_tx.clone();
@@ -819,18 +887,13 @@ fn poll_once_into_cache(
         Ok(snapshot) => {
             if let Some(route) = route {
                 route.observe_remote_boot(snapshot.remote_boot_id.as_deref());
-                route.observe_api_bridge_multi(
-                    snapshot
-                        .observation
-                        .remote_capabilities
-                        .as_ref()
-                        .is_some_and(|capabilities| capabilities.api_bridge_multi),
-                );
+                route.observe_capabilities(snapshot.observation.remote_capabilities.as_ref());
             }
             let mut rejected = 0usize;
             let presentation = presentation
                 .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
             let prefixed = snapshot
                 .agents
                 .into_iter()
@@ -870,7 +933,6 @@ fn poll_once_into_cache(
                 PeerCacheEntry::reachable_observed(prefixed, Instant::now(), snapshot.observation),
                 poll_started,
             );
-            drop(presentation);
             reachability
         }
         Err(err) => {
@@ -1297,6 +1359,18 @@ fn federation_identity_unverified_error(id: String, alias: &str) -> ErrorRespons
     }
 }
 
+fn federation_rename_preconditions_unsupported_error(id: String, alias: &str) -> ErrorResponse {
+    ErrorResponse {
+        id,
+        error: ErrorBody {
+            code: "precondition_unsupported".into(),
+            message: format!(
+                "machine {alias} has not advertised rename_preconditions, so it would ignore expected_name and expect_inactive; update Herdr there"
+            ),
+        },
+    }
+}
+
 /// Starts one connection's worker. When the OS refuses a thread, only this
 /// connection is dropped; the accept loop keeps serving.
 fn spawn_connection_handler(work: impl FnOnce() + Send + 'static) {
@@ -1468,6 +1542,20 @@ pub(crate) enum ConnectionPrincipal {
     /// A HerdrUp guest through the guest relay, gated to one agent.
     #[cfg(unix)]
     Guest(crate::guest::GuestPrincipal),
+    /// The owner's browser on an owner grant, through the guest relay, gated
+    /// to its grant's scope.
+    #[cfg(unix)]
+    OwnerBrowser(crate::guest::owner::OwnerPrincipal),
+}
+
+/// Stamp `pane.report_agent_control` with the connection's peer pid, the
+/// kernel's word for who sent it. Every other request, agent session and
+/// state reports included, is left as sent: their `agent_process_pid` may
+/// name another process (`--agent-process-pid`, a reporting helper).
+fn stamp_agent_reporter(method: &mut Method, peer_pid: Option<u32>) {
+    if let Method::PaneReportAgentControl(params) = method {
+        params.reporter_pid = peer_pid;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1500,6 +1588,33 @@ fn handle_connection_with_stop(
     )
 }
 
+/// One request line as a typed request, or the `invalid_request` error that
+/// answers it.
+fn parse_request_line(line: &str) -> Result<Request, ErrorResponse> {
+    serde_json::from_str::<Request>(line).map_err(|request_error| {
+        // Recover correlation without relaxing typed request validation or accepting
+        // ambiguous duplicate IDs. Invalid JSON and non-string IDs stay uncorrelated.
+        #[derive(serde::Deserialize)]
+        struct RequestId {
+            id: String,
+        }
+        let id = if line.starts_with('{') {
+            serde_json::from_str::<RequestId>(line)
+                .map(|request| request.id)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        retired_pane_graphics_method_error(line, &id).unwrap_or_else(|| ErrorResponse {
+            id,
+            error: ErrorBody {
+                code: "invalid_request".into(),
+                message: format!("invalid request: {request_error}"),
+            },
+        })
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_principal_connection(
     mut stream: ApiStream,
@@ -1525,30 +1640,9 @@ fn handle_principal_connection(
         return Ok(());
     }
 
-    let mut request = match serde_json::from_str::<Request>(line) {
+    let mut request = match parse_request_line(line) {
         Ok(request) => request,
-        Err(request_error) => {
-            // Recover correlation without relaxing typed request validation or accepting
-            // ambiguous duplicate IDs. Invalid JSON and non-string IDs stay uncorrelated.
-            #[derive(serde::Deserialize)]
-            struct RequestId {
-                id: String,
-            }
-            let id = if line.starts_with('{') {
-                serde_json::from_str::<RequestId>(line)
-                    .map(|request| request.id)
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
-            let response =
-                retired_pane_graphics_method_error(line, &id).unwrap_or_else(|| ErrorResponse {
-                    id,
-                    error: ErrorBody {
-                        code: "invalid_request".into(),
-                        message: format!("invalid request: {request_error}"),
-                    },
-                });
+        Err(response) => {
             write_json_line_allow_disconnect(&mut stream, &response)?;
             return Ok(());
         }
@@ -1557,17 +1651,37 @@ fn handle_principal_connection(
     let request_id = request.id.clone();
     let method = api_method_name(&request.method);
     let changes_ui = request_changes_ui(&request);
+    // `pane.report_agent_control` is accepted only from the pane's omp
+    // process: the socket names the caller, the request body cannot.
+    if matches!(request.method, Method::PaneReportAgentControl(_)) {
+        let peer_pid = match &stream {
+            ApiStream::Local(local) => crate::platform::local_stream_peer_pid(local),
+            ApiStream::Tcp(_) => None,
+        };
+        stamp_agent_reporter(&mut request.method, peer_pid);
+    }
 
     // A guest never reaches the owner or federation paths below: its gate is
     // an explicit allowlist bound to one agent.
     #[cfg(unix)]
     if let ConnectionPrincipal::Guest(guest) = &principal {
-        return guest_gate::serve_request(stream, request, guest, api_tx, event_hub, running);
+        return guest_gate::serve_session(stream, request, guest, api_tx, event_hub, running);
+    }
+    // Nor does the owner's browser: its gate is an explicit allowlist per
+    // grant scope, and it never routes to federation peers.
+    #[cfg(unix)]
+    if let ConnectionPrincipal::OwnerBrowser(owner) = &principal {
+        return owner_gate::serve_session(stream, request, owner, api_tx, event_hub, running);
     }
     let federation = match &principal {
         ConnectionPrincipal::Federation(peer) => Some(peer),
         _ => None,
     };
+    // `input_source: "app"` speaks for the owner, so only the owner's own
+    // connection may claim it.
+    if federation.is_some() {
+        request.method.clear_input_source();
+    }
 
     // Federation capability gate. Local (unix-socket) connections carry `None`
     // here and are never filtered; only a connection bound to a federation
@@ -1575,10 +1689,13 @@ fn handle_principal_connection(
     // or that requires a higher tier than this peer holds, is refused before any
     // dispatch or stream is set up.
     if let Some(peer) = &federation {
-        let permitted = matches!(
-            federation_access(method),
-            FederationAccess::AllowedAt(required) if required <= peer.tier
-        );
+        // `prompt_log.changed` is owner-only at every tier, like the
+        // `prompt_log.*` methods it announces.
+        let permitted = !crate::api::subscriptions::owner_only_subscription(&request.method)
+            && matches!(
+                federation_access(method),
+                FederationAccess::AllowedAt(required) if required <= peer.tier
+            );
         if !permitted {
             warn!(
                 method,
@@ -1603,6 +1720,39 @@ fn handle_principal_connection(
         }
     }
 
+    // Pane fence gate (docs/next/design/pane-fence.md, section 8). Only local
+    // owner connections are checked, and only while a fence can exist: with the
+    // fence off and no fenced pane alive this costs one atomic load.
+    let mut fenced_stream_namespace = None;
+    if matches!(principal, ConnectionPrincipal::Owner) && crate::fence::api_gate_active() {
+        let peer = match &stream {
+            ApiStream::Local(local) => crate::platform::local_stream_fence_peer(local),
+            ApiStream::Tcp(_) => crate::platform::FencePeer::Unfenced,
+        };
+        match fence_gate(&mut request, peer, federation_peers) {
+            FenceGate::Pass => {}
+            FenceGate::Stream(mount_namespace) => fenced_stream_namespace = Some(mount_namespace),
+            FenceGate::Refuse(message) => {
+                warn!(method, "api request refused by pane fence");
+                crate::logging::api_request_started(&request_id, method, changes_ui);
+                let response = error_response_json(request_id.clone(), "fence_refused", message);
+                let result = write_text_line_allow_disconnect(&mut stream, &response);
+                match &result {
+                    Ok(()) => crate::logging::api_request_completed(
+                        &request_id,
+                        method,
+                        "fence_refused",
+                        changes_ui,
+                    ),
+                    Err(err) => {
+                        crate::logging::api_request_failed(&request_id, method, &err.to_string())
+                    }
+                }
+                return result;
+            }
+        }
+    }
+
     crate::logging::api_request_started(&request_id, method, changes_ui);
     // Remote Gram is opt-in on the remote daemon too. Its local clients keep
     // using the ordinary Gram API, but requests go to the coordinator's
@@ -1610,11 +1760,7 @@ fn handle_principal_connection(
     // gateway stamps the pinned machine alias; TCP federation never enters here.
     #[cfg(unix)]
     if federation.is_none() {
-        if let Some(response) = crate::api::reverse::forward_local(&request) {
-            let written = write_text_line_allow_disconnect(&mut stream, &response);
-            // The coordinator keeps the Gram; the guests of the sending agent
-            // on this machine get their own copy.
-            guest_gate::after_relayed_gram(&request, &response, api_tx);
+        if let Some(written) = guest_gate::relay_gram(&mut stream, &request, api_tx) {
             return written;
         }
     }
@@ -1638,8 +1784,9 @@ fn handle_principal_connection(
         return result;
     }
 
-    // Owner-only guest RPCs. Federation peers were refused above (the method
-    // table denies every guest.*), and guests never get here.
+    // Owner-only guest RPCs and saved-machine `prompt_log.*` routing.
+    // Federation peers were refused above (the method table denies every
+    // guest.* and prompt_log.*), and guests never get here.
     if let Some(result) = guest_owner::maybe_handle(
         &mut stream,
         &mut request,
@@ -1648,6 +1795,17 @@ fn handle_principal_connection(
         running,
         changes_ui,
     ) {
+        return result;
+    }
+
+    // Owner-only `owner_access.*`, local to this machine. Federation peers and
+    // fenced callers were refused above, and guests never get here.
+    if let Some(result) = owner_access::maybe_handle(&mut stream, &request, changes_ui) {
+        return result;
+    }
+
+    // Owner-only `pair.*`, local to this machine, refused as `owner_access.*` is.
+    if let Some(result) = pair_keys::maybe_handle(&mut stream, &request, changes_ui) {
         return result;
     }
 
@@ -1744,8 +1902,14 @@ fn handle_principal_connection(
             result
         }
         Method::PaneInputStream(params) => {
-            let result =
-                pane_input_stream::serve(stream, request_id.clone(), params, api_tx, running);
+            let result = pane_input_stream::serve(
+                stream,
+                request_id.clone(),
+                params,
+                fenced_stream_namespace,
+                api_tx,
+                running,
+            );
             match &result {
                 Ok(()) => crate::logging::api_request_completed(
                     &request_id,
@@ -1838,6 +2002,14 @@ fn handle_principal_connection(
             let response = crate::api::feed::act_response(request_id.clone(), &params);
             finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
         }
+        Method::AgentAnswerForm(params) => {
+            let response = answer_agent_form(request_id.clone(), params, api_tx);
+            finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
+        }
+        Method::AgentDismissAsk(params) => {
+            let response = dismiss_agent_ask(request_id.clone(), params, api_tx);
+            finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
+        }
         Method::PaneWaitForOutput(params) => {
             let response =
                 wait_for_output(request_id.clone(), params, &mut stream, api_tx, running)?;
@@ -1873,12 +2045,7 @@ fn handle_principal_connection(
             let result = write_text_line_allow_disconnect(&mut stream, &response);
             let _ = response_write_tx.send(());
             match &result {
-                Ok(()) => crate::logging::api_request_completed(
-                    &request_id,
-                    method,
-                    api_response_outcome(&response),
-                    changes_ui,
-                ),
+                Ok(()) => log_api_response_completed(&request_id, method, &response, changes_ui),
                 Err(err) => {
                     crate::logging::api_request_failed(&request_id, method, &err.to_string())
                 }
@@ -1906,12 +2073,7 @@ fn finish_wait_response(
     };
     let result = write_text_line_allow_disconnect(stream, &response);
     match &result {
-        Ok(()) => crate::logging::api_request_completed(
-            request_id,
-            method,
-            api_response_outcome(&response),
-            changes_ui,
-        ),
+        Ok(()) => log_api_response_completed(request_id, method, &response, changes_ui),
         Err(err) => crate::logging::api_request_failed(request_id, method, &err.to_string()),
     }
     result
@@ -1936,6 +2098,20 @@ fn routable_target_mut(method: &mut Method) -> Option<&mut String> {
         Method::AgentGet(params) => Some(&mut params.target),
         Method::AgentRead(params) => Some(&mut params.target),
         Method::AgentTranscript(params) => Some(&mut params.target),
+        // A remote agent's topics are served by its own Herdr, which reaches
+        // the agent's control socket locally; the socket never crosses machines.
+        Method::AgentTopicsList(params) => Some(&mut params.target),
+        Method::AgentTopicsNew(params) => Some(&mut params.target),
+        Method::AgentTopicsSend(params) => Some(&mut params.target),
+        Method::AgentTopicsClose(params) | Method::AgentTopicsReopen(params) => {
+            Some(&mut params.target)
+        }
+        Method::AgentTopicsRename(params) => Some(&mut params.target),
+        // The restart runs where the agent's process is.
+        Method::AgentTopicsSetEnabled(params) => Some(&mut params.target),
+        Method::AgentTopicsAcceptSuggestion(params) => Some(&mut params.target),
+        Method::AgentTopicsDismissSuggestion(params) => Some(&mut params.target),
+        Method::AgentTopicsOrganise(params) => Some(&mut params.target),
         Method::AgentExplain(params) => Some(&mut params.target),
         // `agent.restart` routes to the owning peer so a federated `<alias>/pane`
         // agent can be restarted from home; the resume runs where the process is.
@@ -1943,6 +2119,8 @@ fn routable_target_mut(method: &mut Method) -> Option<&mut String> {
         // `agent.answer` drives the selector on the pane's own daemon, which is
         // the one that can read the agent's session file.
         Method::AgentAnswer(params) => Some(&mut params.target),
+        Method::AgentAnswerForm(params) => Some(&mut params.target),
+        Method::AgentDismissAsk(params) => Some(&mut params.target),
         // Admin methods that name a pane/agent. `federation.rs` classifies all of these
         // as AllowedAt(Admin) - remote admin is INTENDED - but without an arm here they
         // fall through to `_ => None`, dispatch locally, and fail to resolve an
@@ -1972,6 +2150,7 @@ fn routable_target_mut(method: &mut Method) -> Option<&mut String> {
         Method::PaneHistory(params) => Some(&mut params.pane_id),
         Method::PaneTurns(params) => Some(&mut params.pane_id),
         Method::PaneSendText(params) => Some(&mut params.pane_id),
+        Method::PaneSendBracketedText(params) => Some(&mut params.pane_id),
         Method::PaneSendInput(params) => Some(&mut params.pane_id),
         // `pane.set_pty_size` carries the target in `pane_id` too (an
         // `Option<String>`); a `None`/current-pane resize stays local, while a
@@ -2015,6 +2194,67 @@ fn federated_split<'a, T>(
 /// request's own id is preserved so the peer echoes it and the originating client
 /// correlates the reply. Owns the completed/failed request logging for the
 /// proxied path.
+enum FenceGate {
+    /// Unfenced caller, or an allowed request (possibly rewritten to its scoped form).
+    Pass,
+    /// `pane.input.stream` from a fenced caller: every frame is checked against the
+    /// caller's own pane in this mount namespace.
+    Stream(u64),
+    Refuse(String),
+}
+
+/// Decide a request from a local connection while the pane fence is active.
+fn fence_gate<T>(
+    request: &mut Request,
+    peer: crate::platform::FencePeer,
+    federation_peers: &HashMap<String, T>,
+) -> FenceGate {
+    use crate::api::fence_policy::{fenced_access, FencedAccess};
+    use crate::platform::FencePeer;
+
+    let mount_namespace = match peer {
+        FencePeer::Unfenced => return FenceGate::Pass,
+        FencePeer::Unknown => {
+            return FenceGate::Refuse(
+                "refused by pane fence: the calling process could not be identified".into(),
+            );
+        }
+        FencePeer::Fenced { mount_namespace } => mount_namespace,
+    };
+    let name = api_method_name(&request.method);
+    // `input_source: "app"` speaks for the owner.
+    request.method.clear_input_source();
+    let remote = {
+        let mut probe = request.method.clone();
+        routable_target_mut(&mut probe)
+            .is_some_and(|target| federated_split(target, federation_peers).is_some())
+    };
+    let refuse = |why: &str| {
+        FenceGate::Refuse(format!(
+            "refused by pane fence: {name} {why}; see herdr fence explain"
+        ))
+    };
+    match fenced_access(&request.method) {
+        FencedAccess::Read => FenceGate::Pass,
+        _ if remote => refuse("acts on another machine, which a fenced pane may only read"),
+        FencedAccess::Talk => FenceGate::Pass,
+        FencedAccess::Create if crate::fence::new_panes_are_fenced() => FenceGate::Pass,
+        FencedAccess::Create => refuse("would start a pane outside the fence (the fence is now off)"),
+        FencedAccess::Own(_) => {
+            let method = std::mem::replace(&mut request.method, Method::Ping(Default::default()));
+            request.method = Method::FenceScoped(crate::api::schema::FenceScopedParams {
+                mount_namespace,
+                method: Box::new(method),
+            });
+            FenceGate::Pass
+        }
+        FencedAccess::OwnStream => FenceGate::Stream(mount_namespace),
+        FencedAccess::Denied => refuse(
+            "acts outside this pane (other panes, server, config, plugins, worktrees and accounts are owner-only)",
+        ),
+    }
+}
+
 fn maybe_route_to_peer(
     stream: &mut ApiStream,
     request: &mut Request,
@@ -2052,6 +2292,165 @@ fn maybe_route_to_peer(
     let peer_target = peer_route;
     // Federated: strip the `<alias>/` prefix so the peer sees its own local id.
     *target = rest;
+    // A peer that does not advertise `rename_preconditions` ignores them and
+    // renames unconditionally, so a guarded rename never reaches it.
+    if matches!(&request.method, Method::AgentRename(params) if params.has_preconditions())
+        && !peer_target.rename_preconditions()
+    {
+        let response =
+            federation_rename_preconditions_unsupported_error(request_id.to_owned(), &alias);
+        let result = write_json_line_allow_disconnect(stream, &response);
+        match &result {
+            Ok(()) => crate::logging::api_request_completed(
+                request_id,
+                method,
+                "precondition_unsupported",
+                changes_ui,
+            ),
+            Err(err) => crate::logging::api_request_failed(request_id, method, &err.to_string()),
+        }
+        return Some(result);
+    }
+    // A peer that does not advertise `pane_send_text_bracketed` ignores
+    // `bracketed` and writes the text as it is, so a shell would run its
+    // lines; one that does not advertise `pane_send_bracketed_text` cannot
+    // serve that method. Refuse with the code a caller already handles for a
+    // pane whose program has bracketed paste off, never writing raw.
+    let missing_bracketed = match &request.method {
+        Method::PaneSendText(params)
+            if params.bracketed && !peer_target.pane_send_text_bracketed() =>
+        {
+            Some("pane_send_text_bracketed")
+        }
+        Method::PaneSendBracketedText(_) if !peer_target.pane_send_bracketed_text() => {
+            Some("pane_send_bracketed_text")
+        }
+        _ => None,
+    };
+    if let Some(capability) = missing_bracketed {
+        let response = ErrorResponse {
+            id: request_id.to_owned(),
+            error: ErrorBody {
+                code: "bracketed_paste_unavailable".into(),
+                message: format!(
+                    "machine {alias} has not advertised {capability}, so it would not write the text bracketed; nothing was written; update Herdr there"
+                ),
+            },
+        };
+        let result = write_json_line_allow_disconnect(stream, &response);
+        match &result {
+            Ok(()) => crate::logging::api_request_completed(
+                request_id,
+                method,
+                "bracketed_paste_unavailable",
+                changes_ui,
+            ),
+            Err(err) => crate::logging::api_request_failed(request_id, method, &err.to_string()),
+        }
+        return Some(result);
+    }
+    // A peer without topics would refuse `agent.topics.*`, and one without
+    // topic suggestions their methods; one that does not honour `topic` on
+    // `agent.transcript` would page the agent's own conversation instead, as
+    // a success.
+    let unsupported = if request.method.is_agent_topics() && !peer_target.agent_topics() {
+        Some("agent_topics")
+    } else if matches!(&request.method, Method::AgentTopicsSetEnabled(_))
+        && !peer_target.agent_topics_switch()
+    {
+        Some("agent_topics_switch")
+    } else if matches!(&request.method, Method::AgentTopicsSetEnabled(params) if params.when_idle)
+        && !peer_target.agent_topics_switch_when_idle()
+    {
+        // An older peer ignores `when_idle` and would cut the running turn.
+        Some("agent_topics_switch_when_idle")
+    } else if request.method.is_agent_topic_suggestions() && !peer_target.agent_topic_suggestions()
+    {
+        Some("agent_topic_suggestions")
+    } else if matches!(&request.method, Method::AgentTranscript(params) if params.topic.is_some())
+        && !peer_target.agent_transcript_topic()
+    {
+        Some("agent_transcript_topic")
+    } else {
+        None
+    };
+    if let Some(capability) = unsupported {
+        let response = ErrorResponse {
+            id: request_id.to_owned(),
+            error: ErrorBody {
+                code: "topics_unsupported".into(),
+                message: format!(
+                    "machine {alias} has not advertised {capability}, so it cannot serve topics; update Herdr there"
+                ),
+            },
+        };
+        let result = write_json_line_allow_disconnect(stream, &response);
+        match &result {
+            Ok(()) => crate::logging::api_request_completed(
+                request_id,
+                method,
+                "topics_unsupported",
+                changes_ui,
+            ),
+            Err(err) => crate::logging::api_request_failed(request_id, method, &err.to_string()),
+        }
+        return Some(result);
+    }
+    // A peer that does not advertise `transcript_relay_entries` would ignore
+    // `relay_entries`; drop it so the page plainly comes without relays
+    // (its `relay_entries` is absent), as the peer serves it.
+    if let Method::AgentTranscript(params) = &mut request.method {
+        if params.relay_entries && !peer_target.transcript_relay_entries() {
+            params.relay_entries = false;
+        }
+    }
+    // A peer that does not advertise `ask_form` has no `agent.answer_form`;
+    // refuse here with the code an app already handles.
+    if matches!(&request.method, Method::AgentAnswerForm(_)) && !peer_target.ask_form() {
+        let response = ErrorResponse {
+            id: request_id.to_owned(),
+            error: ErrorBody {
+                code: "ask_unsupported".into(),
+                message: format!(
+                    "machine {alias} has not advertised ask_form, so it cannot answer HTML form asks; update Herdr there"
+                ),
+            },
+        };
+        let result = write_json_line_allow_disconnect(stream, &response);
+        match &result {
+            Ok(()) => crate::logging::api_request_completed(
+                request_id,
+                method,
+                "ask_unsupported",
+                changes_ui,
+            ),
+            Err(err) => crate::logging::api_request_failed(request_id, method, &err.to_string()),
+        }
+        return Some(result);
+    }
+    // Likewise a peer without `ask_dismiss` has no `agent.dismiss_ask`.
+    if matches!(&request.method, Method::AgentDismissAsk(_)) && !peer_target.ask_dismiss() {
+        let response = ErrorResponse {
+            id: request_id.to_owned(),
+            error: ErrorBody {
+                code: "ask_unsupported".into(),
+                message: format!(
+                    "machine {alias} has not advertised ask_dismiss, so it cannot dismiss asks; update Herdr there"
+                ),
+            },
+        };
+        let result = write_json_line_allow_disconnect(stream, &response);
+        match &result {
+            Ok(()) => crate::logging::api_request_completed(
+                request_id,
+                method,
+                "ask_unsupported",
+                changes_ui,
+            ),
+            Err(err) => crate::logging::api_request_failed(request_id, method, &err.to_string()),
+        }
+        return Some(result);
+    }
 
     let stamp = peer_target.stamp();
     let response = proxy_federated_response(&peer_target, &stamp, request, running);
@@ -2072,12 +2471,7 @@ fn maybe_route_to_peer(
         }
     };
     match &result {
-        Ok(()) => crate::logging::api_request_completed(
-            request_id,
-            method,
-            api_response_outcome(&response),
-            changes_ui,
-        ),
+        Ok(()) => log_api_response_completed(request_id, method, &response, changes_ui),
         Err(err) => crate::logging::api_request_failed(request_id, method, &err.to_string()),
     }
     Some(result)
@@ -2219,6 +2613,32 @@ fn proxy_federated_pane_stream(
     peer_route: PeerRoute,
     running: &Arc<AtomicBool>,
 ) -> std::io::Result<()> {
+    // Every client-facing write goes through the same stall-aware writer as a
+    // local stream, so a slow federated reader is waited out (and told why the
+    // stream ended) instead of cut off mid-frame by the 5 s write timeout.
+    let mut writer = pane_output_stream::FrameWriter::new(&mut client_stream, running);
+    let result = proxy_federated_pane_stream_to(
+        &mut writer,
+        request_id.clone(),
+        alias,
+        params,
+        peer_route,
+        running,
+    );
+    if let Err(err) = &result {
+        writer.farewell(&request_id, err);
+    }
+    result
+}
+
+fn proxy_federated_pane_stream_to(
+    writer: &mut pane_output_stream::FrameWriter<'_>,
+    request_id: String,
+    alias: &str,
+    params: PaneStreamParams,
+    peer_route: PeerRoute,
+    running: &Arc<AtomicBool>,
+) -> std::io::Result<()> {
     let stamp = peer_route.stamp();
     let client = ApiClient::for_target(peer_route.target().clone());
     let request = Request {
@@ -2231,7 +2651,7 @@ fn proxy_federated_pane_stream(
     let opened = peer_route.with_current(&stamp, || client.open_frame_stream_classified(&request));
     let Some(opened) = opened else {
         let response = stale_peer_generation_response(request_id, &stamp);
-        return write_text_line_allow_disconnect(&mut client_stream, &response);
+        return writer.write_text(&response).map(drop);
     };
     let mut peer_stream = match opened {
         Ok(peer_stream) => peer_stream,
@@ -2247,7 +2667,7 @@ fn proxy_federated_pane_stream(
                 "peer_unreachable",
                 format!("could not reach federation peer: {err}"),
             );
-            return write_text_line_allow_disconnect(&mut client_stream, &response);
+            return writer.write_text(&response).map(drop);
         }
         Err(ProxyError::Read(err)) => {
             warn!(
@@ -2261,7 +2681,7 @@ fn proxy_federated_pane_stream(
                 "delivery_unknown",
                 format!("federation peer may have received the pane stream request: {err}"),
             );
-            return write_text_line_allow_disconnect(&mut client_stream, &response);
+            return writer.write_text(&response).map(drop);
         }
     };
     // Phase 2: the first line is the peer's `stream_started` ack or an error line.
@@ -2279,7 +2699,7 @@ fn proxy_federated_pane_stream(
                 "delivery_unknown",
                 "federation peer closed the pane stream before it started".into(),
             );
-            return write_text_line_allow_disconnect(&mut client_stream, &response);
+            return writer.write_text(&response).map(drop);
         }
         Err(err) => {
             warn!(
@@ -2293,7 +2713,7 @@ fn proxy_federated_pane_stream(
                 "delivery_unknown",
                 format!("federation peer pane stream could not be read: {err}"),
             );
-            return write_text_line_allow_disconnect(&mut client_stream, &response);
+            return writer.write_text(&response).map(drop);
         }
     };
 
@@ -2301,9 +2721,7 @@ fn proxy_federated_pane_stream(
     // error verbatim. `keep_streaming` is false for anything but a real ack, so a
     // peer error ends the proxy after this single line.
     let (first_line, keep_streaming) = prepare_first_stream_line(&first, alias);
-    match peer_route.with_current(&stamp, || {
-        emit_line_to_client(&mut client_stream, &first_line)
-    }) {
+    match peer_route.with_current(&stamp, || writer.write_text(&first_line)) {
         Some(result) => {
             if !result? || !keep_streaming {
                 return Ok(());
@@ -2311,20 +2729,21 @@ fn proxy_federated_pane_stream(
         }
         None => {
             let response = stale_peer_generation_response(request_id, &stamp);
-            return write_text_line_allow_disconnect(&mut client_stream, &response);
+            return writer.write_text(&response).map(drop);
         }
     }
 
     // Phase 3: pipe every subsequent frame verbatim. Read-one / write-one: a slow
     // client blocks the write, which blocks the read, so the peer's OutputRing (and
-    // its snapshot-collapse) absorbs backpressure — the home buffers nothing.
+    // its snapshot-collapse) absorbs backpressure — the home buffers nothing. The
+    // writer waits out a stalled reader up to its stall limit.
     loop {
         if !running.load(Ordering::Relaxed) {
             break;
         }
         if !peer_route.is_current(&stamp) {
             let response = stale_peer_generation_response(request_id.clone(), &stamp);
-            let _ = write_text_line_allow_disconnect(&mut client_stream, &response);
+            let _ = writer.write_text(&response);
             break;
         }
         match peer_stream.next_frame(
@@ -2333,15 +2752,13 @@ fn proxy_federated_pane_stream(
             running,
         ) {
             Ok(Some(frame)) => {
-                match peer_route
-                    .with_current(&stamp, || emit_line_to_client(&mut client_stream, &frame))
-                {
+                match peer_route.with_current(&stamp, || writer.write_text(&frame)) {
                     Some(Ok(true)) => {}
                     Some(Ok(false)) => break,
                     Some(Err(error)) => return Err(error),
                     None => {
                         let response = stale_peer_generation_response(request_id.clone(), &stamp);
-                        let _ = write_text_line_allow_disconnect(&mut client_stream, &response);
+                        let _ = writer.write_text(&response);
                         break;
                     }
                 }
@@ -2402,19 +2819,6 @@ fn prepare_first_stream_line(first: &str, alias: &str) -> (String, bool) {
     }
 }
 
-/// Write one raw NDJSON line to the requesting client, returning `false` when the
-/// client has closed so the proxy loop can stop cleanly. Mirrors the `emit`
-/// pattern in [`pane_output_stream`]: a genuine (non-disconnect) write error still
-/// propagates. A wedged socket write is bounded by the connection-wide send
-/// timeout and tears down only this connection.
-fn emit_line_to_client(stream: &mut ApiStream, line: &str) -> std::io::Result<bool> {
-    match write_text_line(stream, line) {
-        Ok(()) => Ok(true),
-        Err(err) if is_connection_closed_error(&err) => Ok(false),
-        Err(err) => Err(err),
-    }
-}
-
 #[cfg(unix)]
 pub(crate) fn handle_reverse_gram(request: Request, tx: &ApiRequestSender) -> String {
     // Only api::reverse creates this envelope, after accepting its seven-method
@@ -2432,6 +2836,7 @@ fn handle_request(
     response_write_complete: Option<std::sync::mpsc::Receiver<()>>,
 ) -> String {
     if matches!(&request.method, Method::Ping(_)) {
+        let capabilities = advertise_topics_switch(capabilities, topics_switch_configured());
         return serde_json::to_string(&SuccessResponse {
             id: request.id,
             result: ResponseResult::Pong {
@@ -2527,9 +2932,25 @@ pub(crate) fn api_method_name(method: &Method) -> &'static str {
     method.operation().name
 }
 
-fn api_response_outcome(response: &str) -> &'static str {
+pub(super) fn log_api_response_completed(
+    request_id: &str,
+    method: &'static str,
+    response: &str,
+    changes_ui: bool,
+) {
+    let (outcome, error_code) = api_response_outcome_and_code(response);
+    crate::logging::api_request_completed_with_code(
+        request_id,
+        method,
+        outcome,
+        error_code.as_deref(),
+        changes_ui,
+    );
+}
+
+fn api_response_outcome_and_code(response: &str) -> (&'static str, Option<String>) {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(response) else {
-        return "error";
+        return ("error", None);
     };
 
     match value
@@ -2537,10 +2958,14 @@ fn api_response_outcome(response: &str) -> &'static str {
         .and_then(|error| error.get("code"))
         .and_then(|code| code.as_str())
     {
-        Some("timeout") => "timeout",
-        Some(_) => "error",
-        None => "ok",
+        Some("timeout") => ("timeout", Some("timeout".to_string())),
+        Some(code) => ("error", Some(code.to_string())),
+        None => ("ok", None),
     }
+}
+
+fn api_response_outcome(response: &str) -> &'static str {
+    api_response_outcome_and_code(response).0
 }
 
 fn read_initial_request_line(stream: &mut ApiStream) -> std::io::Result<Option<String>> {
@@ -2812,6 +3237,32 @@ fn stream_subscriptions_with_heartbeat(
     running: &Arc<AtomicBool>,
     heartbeat_interval: Duration,
 ) -> std::io::Result<()> {
+    stream_subscriptions_watched(
+        &mut stream,
+        request_id,
+        params,
+        api_tx,
+        event_hub,
+        running,
+        heartbeat_interval,
+        None,
+    )
+}
+
+/// The subscription stream with an optional watch, asked on every poll:
+/// when it returns a line, that line is written and the stream ends (the
+/// owner gate's removal and expiry check).
+#[allow(clippy::too_many_arguments)]
+fn stream_subscriptions_watched(
+    stream: &mut ApiStream,
+    request_id: String,
+    params: crate::api::schema::EventsSubscribeParams,
+    api_tx: &ApiRequestSender,
+    event_hub: &EventHub,
+    running: &Arc<AtomicBool>,
+    heartbeat_interval: Duration,
+    mut watch: Option<&mut dyn FnMut() -> Option<String>>,
+) -> std::io::Result<()> {
     let events_v2 = params.events_v2;
     let local_only = params.local_only;
     let event_start_sequence = event_hub.current_sequence();
@@ -2837,13 +3288,13 @@ fn stream_subscriptions_with_heartbeat(
             }
             Err(mut response) => {
                 response.id = request_id;
-                return write_json_line_allow_disconnect(&mut stream, &response);
+                return write_json_line_allow_disconnect(stream, &response);
             }
         }
     }
 
     if !write_subscription_line(
-        &mut stream,
+        stream,
         &SuccessResponse {
             id: request_id.clone(),
             result: ResponseResult::SubscriptionStarted { rejected },
@@ -2856,15 +3307,18 @@ fn stream_subscriptions_with_heartbeat(
     let mut last_write = Instant::now();
     let mut lines = Vec::new();
     loop {
-        if should_stop_connection(&mut stream, running)? {
+        if should_stop_connection(stream, running)? {
             return Ok(());
+        }
+        if let Some(line) = watch.as_mut().and_then(|watch| watch()) {
+            return write_text_line_allow_disconnect(stream, &line);
         }
 
         let batch = match event_hub.read_checked(cursor, !local_only) {
             Ok(batch) => batch,
             Err(error) => {
                 return write_json_line_allow_disconnect(
-                    &mut stream,
+                    stream,
                     &ErrorResponse {
                         id: request_id,
                         error: history_error(error),
@@ -2877,7 +3331,7 @@ fn stream_subscriptions_with_heartbeat(
         // reader gets a `lagged` line below and continues.
         if batch.missed.is_some() && !events_v2 {
             return write_json_line_allow_disconnect(
-                &mut stream,
+                stream,
                 &ErrorResponse {
                     id: request_id,
                     error: history_error(EventHistoryError::Lost),
@@ -2904,7 +3358,7 @@ fn stream_subscriptions_with_heartbeat(
                 first_missed_seq: missed.first,
                 last_missed_seq: missed.last,
             };
-            if !write_subscription_line(&mut stream, &lagged)? {
+            if !write_subscription_line(stream, &lagged)? {
                 return Ok(());
             }
             wrote = true;
@@ -2914,7 +3368,7 @@ fn stream_subscriptions_with_heartbeat(
                 seq: line.seq,
                 payload: line.payload,
             };
-            if !write_subscription_line(&mut stream, &event)? {
+            if !write_subscription_line(stream, &event)? {
                 return Ok(());
             }
             wrote = true;
@@ -2923,7 +3377,7 @@ fn stream_subscriptions_with_heartbeat(
             last_write = Instant::now();
         } else if events_v2 && last_write.elapsed() >= heartbeat_interval {
             let heartbeat = crate::api::schema::SubscriptionControlLine::Heartbeat { seq: cursor };
-            if !write_subscription_line(&mut stream, &heartbeat)? {
+            if !write_subscription_line(stream, &heartbeat)? {
                 return Ok(());
             }
             last_write = Instant::now();
@@ -3070,6 +3524,8 @@ fn caller_timeout_dispatch_uses_timeout_error() {
         Request {
             id: "prompt-timeout".into(),
             method: Method::AgentPrompt(crate::api::schema::AgentPromptParams {
+                input_source: None,
+                guest_prompt: None,
                 target: "reviewer".into(),
                 text: "review this".into(),
                 wait: None,
@@ -3522,6 +3978,18 @@ mod tests {
         let generic_error =
             r#"{"id":"req","error":{"code":"server_unavailable","message":"boom"}}"#;
         assert_eq!(api_response_outcome(generic_error), "error");
+        assert_eq!(
+            api_response_outcome_and_code(ok_with_error_text),
+            ("ok", None)
+        );
+        assert_eq!(
+            api_response_outcome_and_code(timeout),
+            ("timeout", Some("timeout".to_string()))
+        );
+        assert_eq!(
+            api_response_outcome_and_code(generic_error),
+            ("error", Some("server_unavailable".to_string()))
+        );
     }
 
     #[test]
@@ -3646,6 +4114,30 @@ mod tests {
                 agent_answer: false,
                 agent_transcript: false,
                 server_update: false,
+                turn_origin: false,
+                rename_preconditions: false,
+                ask_form: false,
+                ask_dismiss: false,
+                agent_topics: false,
+                agent_transcript_topic: false,
+                agent_topics_switch: false,
+                agent_topics_switch_when_idle: false,
+                agent_topic_suggestions: false,
+                owner_browser_origin: false,
+                gram_reachable: false,
+                transcript_max_bytes: false,
+                api_bridge_frames: false,
+                pane_stream_resync: false,
+                compressed_replies: false,
+                gram_thumbnails: false,
+                pane_send_text_bracketed: false,
+                pane_send_bracketed_text: false,
+                guest_relabel: false,
+                guest_relabel_rev: false,
+                pair_add_key: false,
+                transcript_relay_entries: false,
+                transcript_agy: false,
+                prompt_log: false,
             }),
             None,
             None,
@@ -4215,6 +4707,7 @@ mod tests {
         event_hub.push(crate::api::schema::EventEnvelope {
             event: crate::api::schema::EventKind::PaneTurnCompleted,
             data: crate::api::schema::EventData::PaneTurnCompleted {
+                turn_origin: None,
                 pane: pane_info("pane_3", crate::api::schema::AgentStatus::Done),
                 turn: 1,
                 turn_epoch: 9,
@@ -4442,7 +4935,57 @@ mod tests {
     }
 
     #[test]
-    fn ping_advertises_api_bridge_multi_on_unix() {
+    fn ping_advertises_api_bridge_multi() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let response = handle_request(
+            Request {
+                id: "req_1".into(),
+                method: Method::Ping(crate::api::schema::PingParams::default()),
+            },
+            &tx,
+            default_capabilities(),
+            None,
+            None,
+            None,
+        );
+        let value: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(value["result"]["capabilities"]["api_bridge_multi"], true);
+        assert_eq!(
+            value["result"]["capabilities"]["transcript_max_bytes"],
+            true
+        );
+        assert_eq!(value["result"]["capabilities"]["api_bridge_frames"], true);
+        assert_eq!(
+            value["result"]["capabilities"]["pane_stream_resync"],
+            cfg!(unix)
+        );
+        assert_eq!(value["result"]["capabilities"]["compressed_replies"], true);
+    }
+
+    /// Clients check this before asking `gram.get_file` for a `thumbnail`,
+    /// which older servers ignore (they send the whole file).
+    #[test]
+    fn ping_advertises_gram_thumbnails() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let response = handle_request(
+            Request {
+                id: "req_1".into(),
+                method: Method::Ping(crate::api::schema::PingParams::default()),
+            },
+            &tx,
+            default_capabilities(),
+            None,
+            None,
+            None,
+        );
+        let value: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(value["result"]["capabilities"]["gram_thumbnails"], true);
+    }
+
+    /// Callers check this before sending `agent.rename` preconditions, which
+    /// older servers ignore.
+    #[test]
+    fn ping_advertises_rename_preconditions() {
         let (tx, _rx) = mpsc::unbounded_channel();
         let response = handle_request(
             Request {
@@ -4457,9 +5000,83 @@ mod tests {
         );
         let value: serde_json::Value = serde_json::from_str(&response).unwrap();
         assert_eq!(
-            value["result"]["capabilities"]["api_bridge_multi"],
+            value["result"]["capabilities"]["rename_preconditions"],
+            true
+        );
+    }
+
+    /// Clients check this before sending `pane.send_text` with `bracketed`,
+    /// which older servers ignore (they write the text unwrapped).
+    #[test]
+    fn ping_advertises_pane_send_text_bracketed() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let response = handle_request(
+            Request {
+                id: "req_1".into(),
+                method: Method::Ping(crate::api::schema::PingParams::default()),
+            },
+            &tx,
+            default_capabilities(),
+            None,
+            None,
+            None,
+        );
+        let value: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(
+            value["result"]["capabilities"]["pane_send_text_bracketed"],
+            true
+        );
+        assert_eq!(
+            value["result"]["capabilities"]["pane_send_bracketed_text"],
+            true
+        );
+        assert_eq!(value["result"]["capabilities"]["guest_relabel"], cfg!(unix));
+        assert_eq!(
+            value["result"]["capabilities"]["guest_relabel_rev"],
             cfg!(unix)
         );
+        assert_eq!(value["result"]["capabilities"]["pair_add_key"], cfg!(unix));
+        assert_eq!(value["result"]["capabilities"]["transcript_agy"], true);
+    }
+
+    /// A daemon refuses a method it does not list before anything reaches the
+    /// app, so `pane.send_bracketed_text` sent to a daemon that predates it
+    /// writes nothing (unlike `bracketed` on `pane.send_text`, which such a
+    /// daemon ignores). Shown with a method this build does not list either.
+    #[test]
+    fn an_unlisted_write_method_is_refused_before_the_app() {
+        let (mut client, server, _path) = local_stream_pair("unlisted-write");
+        let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
+        client
+            .write_all(
+                b"{\"id\":\"w\",\"method\":\"pane.send_bracketed_text_v2\",\"params\":{\"pane_id\":\"w1:p1\",\"text\":\"rm -rf ~\\n\"}}\n",
+            )
+            .unwrap();
+        client.flush().unwrap();
+
+        handle_connection(
+            server,
+            &api_tx,
+            &EventHub::default(),
+            &Arc::new(AtomicBool::new(true)),
+            None,
+        )
+        .unwrap();
+
+        let response: serde_json::Value = serde_json::from_str(&read_line(&mut client)).unwrap();
+        assert_eq!(response["id"], "w");
+        assert!(response.get("result").is_none(), "{response}");
+        assert_eq!(response["error"]["code"], "invalid_request", "{response}");
+        assert!(api_rx.try_recv().is_err(), "the write reached the app");
+
+        // This build lists `pane.send_bracketed_text`.
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "id": "w",
+            "method": "pane.send_bracketed_text",
+            "params": {"pane_id": "w1:p1", "text": "a\n"},
+        }))
+        .unwrap();
+        assert!(matches!(request.method, Method::PaneSendBracketedText(_)));
     }
 
     #[test]
@@ -5023,8 +5640,18 @@ mod federation_tests {
             ("guest.list", Denied),
             ("guest.revoke", Denied),
             ("guest.update", Denied),
+            ("guest.remove_device", Denied),
             ("guest.audit", Denied),
             ("guest.agent_probe", Denied),
+            ("owner_access.info", Denied),
+            ("owner_access.list", Denied),
+            ("owner_access.add", Denied),
+            ("owner_access.renew", Denied),
+            ("owner_access.remove", Denied),
+            ("pair.add_key", Denied),
+            ("pair.keys.list", Denied),
+            ("pair.keys.remove", Denied),
+            ("fence.scoped", Denied),
             ("client.window_title.set", Denied),
             ("client.window_title.clear", Denied),
             ("client_shell.surface.set", Denied),
@@ -5054,7 +5681,18 @@ mod federation_tests {
             ("agent.get", AllowedAt(Observe)),
             ("agent.read", AllowedAt(Observe)),
             ("agent.transcript", AllowedAt(Observe)),
+            ("agent.topics.list", AllowedAt(Observe)),
+            ("agent.topics.new", AllowedAt(Interact)),
+            ("agent.topics.send", AllowedAt(Interact)),
+            ("agent.topics.close", AllowedAt(Admin)),
+            ("agent.topics.reopen", AllowedAt(Admin)),
+            ("agent.topics.rename", AllowedAt(Admin)),
+            ("agent.topics.set_enabled", AllowedAt(Admin)),
+            ("agent.topics.accept_suggestion", AllowedAt(Interact)),
+            ("agent.topics.dismiss_suggestion", AllowedAt(Interact)),
+            ("agent.topics.organise", AllowedAt(Interact)),
             ("agent.explain", AllowedAt(Observe)),
+            ("fence.explain", Denied),
             ("agent.send_keys", AllowedAt(Interact)),
             ("agent.rename", AllowedAt(Admin)),
             ("agent.avatar.set", AllowedAt(Admin)),
@@ -5083,6 +5721,8 @@ mod federation_tests {
             ("agent.prompt", AllowedAt(Interact)),
             ("agent.wait", AllowedAt(Observe)),
             ("agent.answer", AllowedAt(Admin)),
+            ("agent.answer_form", AllowedAt(Admin)),
+            ("agent.dismiss_ask", AllowedAt(Admin)),
             ("pane.copy_motion", Denied),
             ("pane.copy_search", Denied),
             ("pane.edit_scrollback", Denied),
@@ -5112,6 +5752,7 @@ mod federation_tests {
             ("pane.input.set", AllowedAt(Admin)),
             ("pane.rename", AllowedAt(Admin)),
             ("pane.send_text", AllowedAt(Interact)),
+            ("pane.send_bracketed_text", AllowedAt(Interact)),
             ("pane.send_keys", AllowedAt(Interact)),
             ("pane.send_input", AllowedAt(Admin)),
             ("pane.read", AllowedAt(Observe)),
@@ -5127,6 +5768,8 @@ mod federation_tests {
             ("gram.upload.stream.open", Denied),
             ("pane.report_agent", Denied),
             ("pane.report_agent_session", Denied),
+            ("pane.report_agent_control", Denied),
+            ("pane.report_agent_prompt", Denied),
             ("pane.report_metadata", Denied),
             ("pane.clear_agent_authority", Denied),
             ("pane.release_agent", Denied),
@@ -5150,6 +5793,8 @@ mod federation_tests {
             ("plugin.pane.focus", Denied),
             ("plugin.pane.close", Denied),
             ("product_announcement.dismiss", Denied),
+            ("prompt_log.list", Denied),
+            ("prompt_log.mark_read", Denied),
             ("release_notes.dismiss", Denied),
         ];
 
@@ -5264,6 +5909,8 @@ mod federation_tests {
             &mut prompt,
             "prompt",
             Method::AgentPrompt(AgentPromptParams {
+                input_source: None,
+                guest_prompt: None,
                 target: "a".into(),
                 text: "hi".into(),
                 wait: None,
@@ -5317,6 +5964,37 @@ mod federation_tests {
     }
 
     #[test]
+    fn prompt_log_changed_subscription_is_forbidden_at_every_tier() {
+        for tier in [
+            CapabilityTier::Observe,
+            CapabilityTier::Interact,
+            CapabilityTier::Admin,
+        ] {
+            let mut fed = start_federation(one_peer("peer", tier));
+            let mut stream = raw_hello(fed.addr, "peer");
+            send_request(
+                &mut stream,
+                "sub",
+                Method::EventsSubscribe(crate::api::schema::EventsSubscribeParams {
+                    subscriptions: vec![
+                        crate::api::schema::Subscription::PaneClosed {},
+                        crate::api::schema::Subscription::PromptLogChanged {},
+                    ],
+                    events_v2: false,
+                    local_only: false,
+                }),
+            );
+            let resp = read_json_line(&stream);
+            assert_eq!(resp["error"]["code"], "forbidden", "{tier:?}: {resp}");
+            assert_eq!(resp["id"], "sub");
+            assert!(
+                fed.api_rx.try_recv().is_err(),
+                "{tier:?}: a forbidden subscription reached the dispatch path"
+            );
+        }
+    }
+
+    #[test]
     fn interact_peer_allows_prompt_and_denies_admin() {
         let mut fed = start_federation(one_peer("act", CapabilityTier::Interact));
 
@@ -5326,6 +6004,8 @@ mod federation_tests {
             &mut stream,
             "prompt",
             Method::AgentPrompt(AgentPromptParams {
+                input_source: None,
+                guest_prompt: None,
                 target: "a".into(),
                 text: "hi".into(),
                 wait: None,
@@ -5343,6 +6023,8 @@ mod federation_tests {
             Method::AgentRename(AgentRenameParams {
                 target: "a".into(),
                 name: Some("n".into()),
+                expected_name: None,
+                expect_inactive: None,
             }),
         );
         assert_eq!(read_json_line(&stream)["error"]["code"], "forbidden");
@@ -5351,8 +6033,8 @@ mod federation_tests {
     #[test]
     fn admin_federation_peers_are_forbidden_every_guest_method() {
         use crate::api::schema::{
-            GuestAuditParams, GuestInviteCreateParams, GuestListParams, GuestRevokeParams,
-            GuestUpdateParams,
+            GuestAuditParams, GuestInviteCreateParams, GuestListParams, GuestRemoveDeviceParams,
+            GuestRevokeParams, GuestUpdateParams,
         };
         let mut fed = start_federation(one_peer("adm", CapabilityTier::Admin));
         for method in [
@@ -5361,6 +6043,7 @@ mod federation_tests {
                 name: "friend".into(),
                 owner_name: "Jerry".into(),
                 machine_label: "Mac".into(),
+                machine_label_rev: None,
                 ttl_secs: None,
                 share_gram: true,
                 machine: None,
@@ -5371,8 +6054,17 @@ mod federation_tests {
                 ..Default::default()
             }),
             Method::GuestUpdate(GuestUpdateParams {
+                guest_id: Some("g".into()),
+                share_gram: Some(true),
+                ..Default::default()
+            }),
+            Method::GuestUpdate(GuestUpdateParams {
+                machine_label: Some("Mac".into()),
+                ..Default::default()
+            }),
+            Method::GuestRemoveDevice(GuestRemoveDeviceParams {
                 guest_id: "g".into(),
-                share_gram: true,
+                fingerprint: "SHA256:0000·0000·0000·0000".into(),
                 machine: None,
             }),
             Method::GuestAudit(GuestAuditParams::default()),
@@ -5391,6 +6083,83 @@ mod federation_tests {
     }
 
     #[test]
+    fn admin_federation_peers_are_forbidden_every_owner_access_method() {
+        use crate::api::schema::{
+            OwnerAccessAddParams, OwnerAccessInfoParams, OwnerAccessListParams,
+            OwnerAccessRemoveParams, OwnerAccessRenewParams, OwnerScope,
+        };
+        let mut fed = start_federation(one_peer("adm", CapabilityTier::Admin));
+        for method in [
+            Method::OwnerAccessInfo(OwnerAccessInfoParams {}),
+            Method::OwnerAccessList(OwnerAccessListParams {}),
+            Method::OwnerAccessAdd(OwnerAccessAddParams {
+                device_pub: "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI".into(),
+                device_name: "Chrome on macOS".into(),
+                scope: OwnerScope::Terminal,
+                ttl_secs: 3600,
+                account_statement: "a.b.c".into(),
+                approved_by: "Mac".into(),
+            }),
+            Method::OwnerAccessRenew(OwnerAccessRenewParams {
+                grant_id: "g".into(),
+                ttl_secs: 3600,
+                scope: None,
+            }),
+            Method::OwnerAccessRemove(OwnerAccessRemoveParams {
+                grant_id: Some("g".into()),
+                ..Default::default()
+            }),
+        ] {
+            let mut stream = raw_hello(fed.addr, "adm");
+            send_request(&mut stream, "owner", method);
+            let mut line = String::new();
+            BufReader::new(stream).read_line(&mut line).unwrap();
+            let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(value["error"]["code"], "forbidden", "{line}");
+        }
+        assert!(
+            fed.api_rx.try_recv().is_err(),
+            "no owner_access RPC reached the app"
+        );
+    }
+
+    #[test]
+    fn admin_federation_peers_are_forbidden_every_pair_method() {
+        use crate::api::schema::{PairAddKeyParams, PairKeysListParams, PairKeysRemoveParams};
+        let names: Vec<&str> = Method::OPERATIONS
+            .iter()
+            .map(|operation| operation.name)
+            .filter(|name| name.starts_with("pair."))
+            .collect();
+        assert_eq!(
+            names,
+            ["pair.add_key", "pair.keys.list", "pair.keys.remove"]
+        );
+        let mut fed = start_federation(one_peer("adm", CapabilityTier::Admin));
+        for method in [
+            Method::PairAddKey(PairAddKeyParams {
+                public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDYBEgq6QqJ3tTOxBY+efdRE3BnChf8Bpq2SozDhVhUF".into(),
+                label: "peer".into(),
+            }),
+            Method::PairKeysList(PairKeysListParams {}),
+            Method::PairKeysRemove(PairKeysRemoveParams {
+                fingerprint: "SHA256:vL7GMFHkifrUqP8D1g/8YJGKWxWjkvRaHfKjeLXytuc".into(),
+            }),
+        ] {
+            let mut stream = raw_hello(fed.addr, "adm");
+            send_request(&mut stream, "owner", method);
+            let mut line = String::new();
+            BufReader::new(stream).read_line(&mut line).unwrap();
+            let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(value["error"]["code"], "forbidden", "{line}");
+        }
+        assert!(
+            fed.api_rx.try_recv().is_err(),
+            "no pair RPC reached the app"
+        );
+    }
+
+    #[test]
     fn admin_peer_allows_admin_methods() {
         let mut fed = start_federation(one_peer("adm", CapabilityTier::Admin));
 
@@ -5401,6 +6170,8 @@ mod federation_tests {
             Method::AgentRename(AgentRenameParams {
                 target: "a".into(),
                 name: Some("n".into()),
+                expected_name: None,
+                expect_inactive: None,
             }),
         );
         let message = recv_dispatched(&mut fed.api_rx);
@@ -5429,6 +6200,8 @@ mod federation_tests {
             Method::AgentRename(AgentRenameParams {
                 target: "a".into(),
                 name: Some("n".into()),
+                expected_name: None,
+                expect_inactive: None,
             }),
         );
         assert_eq!(read_json_line(&stream)["error"]["code"], "forbidden");
@@ -5441,6 +6214,8 @@ mod federation_tests {
             Method::AgentRename(AgentRenameParams {
                 target: "a".into(),
                 name: Some("n".into()),
+                expected_name: None,
+                expect_inactive: None,
             }),
         );
         let message = recv_dispatched(&mut fed.api_rx);
@@ -5980,6 +6755,78 @@ mod federation_tests {
         }
 
         manager.join_all();
+        peer_srv.shutdown();
+    }
+
+    #[test]
+    fn poll_holding_stale_presentation_cannot_revert_renamed_peer_labels() {
+        let peer_srv = SeededPeer::spawn("builder");
+        let cache = Arc::new(Mutex::new(FederationStore::default()));
+        let running = Arc::new(AtomicBool::new(true));
+        let peer_stop = Arc::new(AtomicBool::new(false));
+        let token = std::fs::read_to_string(&peer_srv.token_path)
+            .expect("read token")
+            .trim()
+            .to_owned();
+        let client = tcp_client(peer_srv.addr, Some(&token));
+
+        // Reconcile has already updated the store's authoritative presentation
+        // to "After" while an in-flight poll still holds a stale handle
+        // presentation ("Before").
+        cache.lock().expect("cache lock").update_peer_presentation(
+            "home",
+            Some("prof-home"),
+            "After",
+        );
+        let stale_presentation = Arc::new(RwLock::new(PeerPresentation {
+            profile_id: Some("prof-home".into()),
+            label: "Before".into(),
+        }));
+        let mut tracker = ReachabilityTracker::default();
+        let reachability = poll_once_into_cache(
+            &client,
+            "home",
+            None,
+            None,
+            &stale_presentation,
+            &cache,
+            &mut tracker,
+            &running,
+            &peer_stop,
+        );
+        assert_eq!(reachability, Reachability::Reachable);
+
+        let mut ws_refresh = WorkspaceRefresh::default();
+        refresh_workspaces_into_cache(
+            &client,
+            "home",
+            &stale_presentation,
+            &cache,
+            &mut ws_refresh,
+            Instant::now(),
+            &running,
+            &peer_stop,
+        );
+
+        let store = cache.lock().expect("cache lock");
+        assert_eq!(
+            store.peer_labels().get("home").map(String::as_str),
+            Some("After")
+        );
+        let entry = store.peer("home").expect("peer cached");
+        assert_eq!(entry.agents.len(), 1);
+        assert_eq!(entry.agents[0].machine_label.as_deref(), Some("After"));
+        assert_eq!(
+            entry.agents[0].machine_profile_id.as_deref(),
+            Some("prof-home")
+        );
+        assert!(!entry.workspaces.is_empty());
+        assert_eq!(entry.workspaces[0].machine_label.as_deref(), Some("After"));
+        assert_eq!(
+            entry.workspaces[0].machine_profile_id.as_deref(),
+            Some("prof-home")
+        );
+        drop(store);
         peer_srv.shutdown();
     }
 
@@ -7046,6 +7893,14 @@ mod federation_tests {
                 serde_json::json!({ "target": "remote/w1:p1", "ask_id": "call_1", "option": "A" }),
             ),
             (
+                "agent.answer_form",
+                serde_json::json!({ "target": "remote/w1:p1", "ask_id": "call_1", "values": {} }),
+            ),
+            (
+                "agent.dismiss_ask",
+                serde_json::json!({ "target": "remote/w1:p1", "ask_id": "call_1" }),
+            ),
+            (
                 "pane.send_text",
                 serde_json::json!({ "pane_id": "remote/w1:p1", "text": "hi" }),
             ),
@@ -7084,10 +7939,205 @@ mod federation_tests {
         }
     }
 
+    fn fence_request(json: &str) -> Request {
+        serde_json::from_str(json).unwrap_or_else(|err| panic!("{json}: {err}"))
+    }
+
+    #[test]
+    fn only_the_control_report_is_stamped_and_session_reports_may_name_another_process() {
+        // `--agent-process-pid` may name another process than the sender (a
+        // reporting helper): the session report passes exactly as sent.
+        let mut session = fence_request(
+            r#"{"id":"1","method":"pane.report_agent_session","params":{"pane_id":"w1:p1","source":"herdr:omp","agent":"omp","agent_session_path":"/tmp/s.jsonl","agent_process_pid":41}}"#,
+        )
+        .method;
+        let before = session.clone();
+        stamp_agent_reporter(&mut session, Some(77));
+        assert_eq!(session, before);
+
+        let mut control = fence_request(
+            r#"{"id":"1","method":"pane.report_agent_control","params":{"pane_id":"w1:p1","source":"herdr:omp","agent":"omp","agent_process_pid":41}}"#,
+        )
+        .method;
+        stamp_agent_reporter(&mut control, Some(41));
+        let Method::PaneReportAgentControl(params) = control else {
+            unreachable!()
+        };
+        assert_eq!(params.reporter_pid, Some(41));
+    }
+
+    #[test]
+    fn fence_gate_lets_unfenced_callers_through_unchanged() {
+        let peers: HashMap<String, ()> = HashMap::new();
+        let mut request =
+            fence_request(r#"{"id":"1","method":"server.reload_config","params":{}}"#);
+        let before = request.clone();
+        assert!(matches!(
+            fence_gate(&mut request, crate::platform::FencePeer::Unfenced, &peers),
+            FenceGate::Pass
+        ));
+        assert_eq!(request, before);
+    }
+
+    #[test]
+    fn fence_gate_refuses_unidentified_callers() {
+        let peers: HashMap<String, ()> = HashMap::new();
+        let mut request = fence_request(r#"{"id":"1","method":"pane.list","params":{}}"#);
+        assert!(matches!(
+            fence_gate(&mut request, crate::platform::FencePeer::Unknown, &peers),
+            FenceGate::Refuse(_)
+        ));
+    }
+
+    #[test]
+    fn fence_gate_classifies_fenced_requests() {
+        let fenced = crate::platform::FencePeer::Fenced {
+            mount_namespace: 4026532000,
+        };
+        let mut peers = HashMap::new();
+        peers.insert("w1".to_string(), ());
+
+        // Owner-only methods are refused, naming the method.
+        for json in [
+            r#"{"id":"1","method":"server.reload_config","params":{}}"#,
+            r#"{"id":"1","method":"server.stop","params":{}}"#,
+            r#"{"id":"1","method":"plugin.link","params":{"path":"/tmp"}}"#,
+            r#"{"id":"1","method":"owner_access.info","params":{}}"#,
+            r#"{"id":"1","method":"owner_access.list","params":{}}"#,
+            r#"{"id":"1","method":"owner_access.add","params":{"device_pub":"QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI","device_name":"Chrome","ttl_secs":3600,"account_statement":"a.b.c","approved_by":"Mac"}}"#,
+            r#"{"id":"1","method":"owner_access.renew","params":{"grant_id":"g","ttl_secs":3600}}"#,
+            r#"{"id":"1","method":"owner_access.remove","params":{"grant_id":"g"}}"#,
+            r#"{"id":"1","method":"pair.add_key","params":{"public_key":"ssh-ed25519 AAAA","label":"x"}}"#,
+            r#"{"id":"1","method":"pair.keys.list","params":{}}"#,
+            r#"{"id":"1","method":"pair.keys.remove","params":{"fingerprint":"SHA256:x"}}"#,
+        ] {
+            let mut request = fence_request(json);
+            match fence_gate(&mut request, fenced, &peers) {
+                FenceGate::Refuse(message) => {
+                    assert!(message.contains("refused by pane fence"), "{message}")
+                }
+                _ => panic!("{json} must be refused"),
+            }
+        }
+
+        // Reads pass untouched, also on another machine.
+        let mut read =
+            fence_request(r#"{"id":"1","method":"agent.get","params":{"target":"w1/builder"}}"#);
+        assert!(matches!(
+            fence_gate(&mut read, fenced, &peers),
+            FenceGate::Pass
+        ));
+        assert!(matches!(read.method, Method::AgentGet(_)));
+
+        // Talking to a local agent passes; to an agent on another machine it does not.
+        let mut local_prompt = fence_request(
+            r#"{"id":"1","method":"agent.prompt","params":{"target":"builder","text":"hi"}}"#,
+        );
+        assert!(matches!(
+            fence_gate(&mut local_prompt, fenced, &peers),
+            FenceGate::Pass
+        ));
+        let mut remote_prompt = fence_request(
+            r#"{"id":"1","method":"agent.prompt","params":{"target":"w1/builder","text":"hi"}}"#,
+        );
+        assert!(matches!(
+            fence_gate(&mut remote_prompt, fenced, &peers),
+            FenceGate::Refuse(_)
+        ));
+
+        // Own-pane requests are wrapped so the app checks the target against the caller.
+        let mut send = fence_request(
+            r#"{"id":"1","method":"pane.send_text","params":{"pane_id":"w2:p1","text":"ls","input_source":"app"}}"#,
+        );
+        assert!(matches!(
+            fence_gate(&mut send, fenced, &peers),
+            FenceGate::Pass
+        ));
+        match &send.method {
+            Method::FenceScoped(scoped) => {
+                assert_eq!(scoped.mount_namespace, 4026532000);
+                match scoped.method.as_ref() {
+                    // A fenced caller cannot speak for the owner's app.
+                    Method::PaneSendText(params) => assert_eq!(params.input_source, None),
+                    other => panic!("unexpected inner method {other:?}"),
+                }
+            }
+            other => panic!("expected a scoped request, got {other:?}"),
+        }
+
+        // An input stream is checked per frame.
+        let mut stream = fence_request(
+            r#"{"id":"1","method":"pane.input.stream","params":{"pane_id":"w2:p1"}}"#,
+        );
+        assert!(matches!(
+            fence_gate(&mut stream, fenced, &peers),
+            FenceGate::Stream(4026532000)
+        ));
+    }
+
+    #[test]
+    fn fence_gate_treats_topic_suggestions_like_agent_topics_new() {
+        let fenced = crate::platform::FencePeer::Fenced {
+            mount_namespace: 4026532000,
+        };
+        let mut peers = HashMap::new();
+        peers.insert("w1".to_string(), ());
+        for (method, extra) in [
+            ("agent.topics.new", r#","title":"t","message":"m""#),
+            (
+                "agent.topics.accept_suggestion",
+                r#","suggestion_id":"sg_1""#,
+            ),
+            (
+                "agent.topics.dismiss_suggestion",
+                r#","suggestion_id":"sg_1""#,
+            ),
+            ("agent.topics.organise", ""),
+        ] {
+            // A fenced pane may talk to a local agent, unchanged…
+            let mut local = fence_request(&format!(
+                r#"{{"id":"1","method":"{method}","params":{{"target":"builder"{extra}}}}}"#
+            ));
+            let before = local.clone();
+            assert!(
+                matches!(fence_gate(&mut local, fenced, &peers), FenceGate::Pass),
+                "{method}"
+            );
+            assert_eq!(local, before, "{method}");
+            // …but not to one on another machine.
+            let mut remote = fence_request(&format!(
+                r#"{{"id":"1","method":"{method}","params":{{"target":"w1/builder"{extra}}}}}"#
+            ));
+            match fence_gate(&mut remote, fenced, &peers) {
+                FenceGate::Refuse(message) => {
+                    assert!(message.contains(method), "{message}")
+                }
+                _ => panic!("{method} on another machine must be refused"),
+            }
+        }
+    }
+
+    #[test]
+    fn fence_gate_refuses_pane_creation_while_new_panes_start_unfenced() {
+        // With the fence off, a new pane would not be fenced, so a fenced caller
+        // (a pane left from before) must not create one.
+        crate::fence::set_config(&crate::config::FenceConfig::default());
+        let peers: HashMap<String, ()> = HashMap::new();
+        let fenced = crate::platform::FencePeer::Fenced { mount_namespace: 7 };
+        let mut split =
+            fence_request(r#"{"id":"1","method":"pane.split","params":{"direction":"right"}}"#);
+        assert!(matches!(
+            fence_gate(&mut split, fenced, &peers),
+            FenceGate::Refuse(_)
+        ));
+    }
+
     #[test]
     fn routable_target_mut_selects_the_proxyable_target_field() {
         // Agent methods carry the target in `target`; a rewrite is reflected.
         let mut prompt = Method::AgentPrompt(AgentPromptParams {
+            input_source: None,
+            guest_prompt: None,
             target: "remote/a".into(),
             text: "hi".into(),
             wait: None,
@@ -7423,6 +8473,50 @@ mod federation_tests {
         response.trim().to_string()
     }
 
+    /// The owner's own connection reaches `owner_access.*` without the app:
+    /// these checks answer before the guest store is touched.
+    #[cfg(unix)]
+    #[test]
+    fn owner_connections_reach_owner_access_without_the_app() {
+        let mut conn = drive_home(HashMap::new());
+        let renew = home_roundtrip(
+            &mut conn,
+            serde_json::json!({"id": "r", "method": "owner_access.renew", "params": {"grant_id": "g", "ttl_secs": 3599}}),
+        );
+        let renew: serde_json::Value = serde_json::from_str(&renew).unwrap();
+        assert_eq!(renew["error"]["code"], "owner_ttl_invalid", "{renew}");
+        let mut conn = drive_home(HashMap::new());
+        let remove = home_roundtrip(
+            &mut conn,
+            serde_json::json!({"id": "x", "method": "owner_access.remove", "params": {"grant_id": "g", "fingerprint": "f"}}),
+        );
+        let remove: serde_json::Value = serde_json::from_str(&remove).unwrap();
+        assert_eq!(remove["error"]["code"], "invalid_params", "{remove}");
+        assert!(conn.api_rx.try_recv().is_err(), "nothing reached the app");
+    }
+
+    /// The owner's own connection reaches `pair.*`: these refusals come from the
+    /// handler itself, before `authorized_keys` is touched.
+    #[cfg(unix)]
+    #[test]
+    fn owner_connections_reach_pair_keys_without_the_app() {
+        let mut conn = drive_home(HashMap::new());
+        let rsa = home_roundtrip(
+            &mut conn,
+            serde_json::json!({"id": "a", "method": "pair.add_key", "params": {"public_key": "ssh-rsa AAAAB3NzaC1yc2E user@host", "label": "Mac"}}),
+        );
+        let rsa: serde_json::Value = serde_json::from_str(&rsa).unwrap();
+        assert_eq!(rsa["error"]["code"], "pair_key_invalid", "{rsa}");
+        let mut conn = drive_home(HashMap::new());
+        let label = home_roundtrip(
+            &mut conn,
+            serde_json::json!({"id": "b", "method": "pair.add_key", "params": {"public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDYBEgq6QqJ3tTOxBY+efdRE3BnChf8Bpq2SozDhVhUF", "label": "a\nb"}}),
+        );
+        let label: serde_json::Value = serde_json::from_str(&label).unwrap();
+        assert_eq!(label["error"]["code"], "pair_label_invalid", "{label}");
+        assert!(conn.api_rx.try_recv().is_err(), "nothing reached the app");
+    }
+
     #[test]
     fn proxy_returns_the_peers_agent_prompted_verbatim() {
         // The peer answers agent.prompt for its LOCAL agent id (prefix stripped)
@@ -7480,6 +8574,387 @@ mod federation_tests {
             "a proxied prompt reached the local app dispatch path"
         );
         assert_eq!(peer.seen.lock().expect("seen lock").len(), 1);
+    }
+
+    /// A route to a peer whose `agent.list` poll reported `capabilities`, and
+    /// the requests the peer saw. The peer answers every other request with
+    /// `reply`.
+    fn polled_rename_peer(
+        capabilities: ServerCapabilities,
+        reply: String,
+    ) -> (ProxyPeer, PeerRoute) {
+        let peer = start_proxy_peer(move |request, mut sock| {
+            let parsed: serde_json::Value =
+                serde_json::from_str(request).expect("peer request is json");
+            let line = if parsed["method"] == "agent.list" {
+                serde_json::to_string(&SuccessResponse {
+                    id: parsed["id"].as_str().unwrap_or_default().to_owned(),
+                    result: ResponseResult::AgentList {
+                        agents: Vec::new(),
+                        origin_machine_id: None,
+                        origin_boot_id: Some("boot-peer".into()),
+                        origin_version: Some("test".into()),
+                        origin_protocol: Some(crate::protocol::PROTOCOL_VERSION),
+                        origin_capabilities: Some(capabilities.clone()),
+                    },
+                })
+                .expect("encode agent.list response")
+            } else {
+                reply.clone()
+            };
+            writeln!(sock, "{line}").expect("peer writes response");
+            let _ = sock.flush();
+        });
+        let target = ConnectionTarget::Tcp {
+            addr: peer.addr,
+            token: Some("tok".into()),
+        };
+        let route = PeerRoute::for_test(target.clone());
+        assert_eq!(
+            poll_once_into_cache(
+                &ApiClient::for_target(target),
+                "remote",
+                None,
+                Some(&route),
+                &shared_presentation("remote"),
+                &Mutex::new(FederationStore::default()),
+                &mut ReachabilityTracker::default(),
+                &Arc::new(AtomicBool::new(true)),
+                &Arc::new(AtomicBool::new(false)),
+            ),
+            Reachability::Reachable
+        );
+        (peer, route)
+    }
+
+    /// #377: an `agent.rename` for a peer's agent carries its preconditions to
+    /// a peer that advertises `rename_preconditions`, which checks them against
+    /// its own state, and the peer's refusal comes back unchanged.
+    #[test]
+    fn proxy_forwards_rename_preconditions_to_the_peer() {
+        let refusal = serde_json::json!({
+            "id": "r1",
+            "error": {"code": "agent_name_changed", "message": "agent name changed: expected \"deimos\", the current name is \"customer\""},
+        })
+        .to_string();
+        let (peer, route) = polled_rename_peer(
+            default_capabilities().expect("capabilities"),
+            refusal.clone(),
+        );
+        let mut home = drive_home_routes(HashMap::from([("remote".to_string(), route)]));
+
+        let response = home_roundtrip(
+            &mut home,
+            serde_json::json!({
+                "id": "r1",
+                "method": "agent.rename",
+                "params": {"target": "remote/deimos", "expected_name": "deimos", "expect_inactive": true},
+            }),
+        );
+
+        assert_eq!(response, refusal);
+        let seen = peer.seen.lock().expect("seen lock");
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        let forwarded: serde_json::Value = serde_json::from_str(&seen[1]).unwrap();
+        assert_eq!(
+            forwarded["params"],
+            serde_json::json!({"target": "deimos", "expected_name": "deimos", "expect_inactive": true})
+        );
+        assert!(home.api_rx.try_recv().is_err());
+    }
+
+    /// #379-f1: a peer that does not advertise `rename_preconditions` would
+    /// ignore them and rename anyway, so a guarded rename is refused at home
+    /// and never forwarded. Its unconditional renames still are.
+    #[test]
+    fn proxy_refuses_rename_preconditions_a_peer_does_not_advertise() {
+        let renamed = serde_json::json!({"id": "u1", "result": {"type": "ok"}}).to_string();
+        let old_peer = ServerCapabilities {
+            rename_preconditions: false,
+            ..default_capabilities().expect("capabilities")
+        };
+        let (peer, route) = polled_rename_peer(old_peer, renamed.clone());
+        let home = || drive_home_routes(HashMap::from([("remote".to_string(), route.clone())]));
+
+        for params in [
+            serde_json::json!({"target": "remote/customer", "expected_name": "deimos", "expect_inactive": true}),
+            serde_json::json!({"target": "remote/customer", "name": "forge", "expected_name": ""}),
+            serde_json::json!({"target": "remote/customer", "expect_inactive": true}),
+        ] {
+            let mut home = home();
+            let response = home_roundtrip(
+                &mut home,
+                serde_json::json!({"id": "r1", "method": "agent.rename", "params": params}),
+            );
+            assert!(home.api_rx.try_recv().is_err());
+            let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(response["id"], "r1", "{response}");
+            assert_eq!(
+                response["error"]["code"], "precondition_unsupported",
+                "{params} -> {response}"
+            );
+        }
+        assert_eq!(peer.seen.lock().expect("seen lock").len(), 1);
+
+        let mut home = home();
+        let response = home_roundtrip(
+            &mut home,
+            serde_json::json!({"id": "u1", "method": "agent.rename", "params": {"target": "remote/customer"}}),
+        );
+        assert_eq!(response, renamed);
+        let seen = peer.seen.lock().expect("seen lock");
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        let forwarded: serde_json::Value = serde_json::from_str(&seen[1]).unwrap();
+        assert_eq!(
+            forwarded["params"],
+            serde_json::json!({"target": "customer"})
+        );
+        assert!(home.api_rx.try_recv().is_err());
+    }
+
+    /// A bracketed `pane.send_text` reaches a peer that advertises
+    /// `pane_send_text_bracketed`. An older peer would ignore `bracketed` and
+    /// write the text unwrapped, so there it is refused at home and never
+    /// forwarded; plain writes still are.
+    #[test]
+    fn proxy_sends_bracketed_text_only_to_a_peer_advertising_it() {
+        let sent = serde_json::json!({"id": "t1", "result": {"type": "ok"}}).to_string();
+        let bracketed = serde_json::json!({
+            "id": "t1",
+            "method": "pane.send_text",
+            "params": {"pane_id": "remote/w1:p1", "text": "a\nb\n", "bracketed": true},
+        });
+
+        let (peer, route) =
+            polled_rename_peer(default_capabilities().expect("capabilities"), sent.clone());
+        let mut home = drive_home_routes(HashMap::from([("remote".to_string(), route)]));
+        assert_eq!(home_roundtrip(&mut home, bracketed.clone()), sent);
+        let seen = peer.seen.lock().expect("seen lock");
+        let forwarded: serde_json::Value = serde_json::from_str(&seen[1]).unwrap();
+        assert_eq!(
+            forwarded["params"],
+            serde_json::json!({"pane_id": "w1:p1", "text": "a\nb\n", "bracketed": true})
+        );
+
+        let old_peer = ServerCapabilities {
+            pane_send_text_bracketed: false,
+            ..default_capabilities().expect("capabilities")
+        };
+        let (peer, route) = polled_rename_peer(old_peer, sent.clone());
+        let home = || drive_home_routes(HashMap::from([("remote".to_string(), route.clone())]));
+        let mut refused = home();
+        let response: serde_json::Value =
+            serde_json::from_str(&home_roundtrip(&mut refused, bracketed)).unwrap();
+        assert_eq!(
+            response["error"]["code"], "bracketed_paste_unavailable",
+            "{response}"
+        );
+        assert!(refused.api_rx.try_recv().is_err());
+        assert_eq!(peer.seen.lock().expect("seen lock").len(), 1);
+
+        let mut plain = home();
+        let response = home_roundtrip(
+            &mut plain,
+            serde_json::json!({"id": "t1", "method": "pane.send_text", "params": {"pane_id": "remote/w1:p1", "text": "ls"}}),
+        );
+        assert_eq!(response, sent);
+        assert_eq!(peer.seen.lock().expect("seen lock").len(), 2);
+    }
+
+    /// `pane.send_bracketed_text` reaches a peer that advertises
+    /// `pane_send_bracketed_text` and is refused at home, never forwarded and
+    /// never turned into a plain write, for one that does not (even one that
+    /// honours `bracketed` on `pane.send_text`).
+    #[test]
+    fn proxy_sends_bracketed_text_method_only_to_a_peer_advertising_it() {
+        let sent = serde_json::json!({"id": "t1", "result": {"type": "ok"}}).to_string();
+        let request = serde_json::json!({
+            "id": "t1",
+            "method": "pane.send_bracketed_text",
+            "params": {"pane_id": "remote/w1:p1", "text": "a\nb\n"},
+        });
+
+        let (peer, route) =
+            polled_rename_peer(default_capabilities().expect("capabilities"), sent.clone());
+        let mut home = drive_home_routes(HashMap::from([("remote".to_string(), route)]));
+        assert_eq!(home_roundtrip(&mut home, request.clone()), sent);
+        let seen = peer.seen.lock().expect("seen lock");
+        let forwarded: serde_json::Value = serde_json::from_str(&seen[1]).unwrap();
+        assert_eq!(forwarded["method"], "pane.send_bracketed_text");
+        assert_eq!(
+            forwarded["params"],
+            serde_json::json!({"pane_id": "w1:p1", "text": "a\nb\n"})
+        );
+        drop(seen);
+
+        let old_peer = ServerCapabilities {
+            pane_send_bracketed_text: false,
+            guest_relabel: false,
+            guest_relabel_rev: false,
+            ..default_capabilities().expect("capabilities")
+        };
+        let (peer, route) = polled_rename_peer(old_peer, sent);
+        let mut refused = drive_home_routes(HashMap::from([("remote".to_string(), route)]));
+        let response: serde_json::Value =
+            serde_json::from_str(&home_roundtrip(&mut refused, request)).unwrap();
+        assert_eq!(
+            response["error"]["code"], "bracketed_paste_unavailable",
+            "{response}"
+        );
+        assert!(response["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("pane_send_bracketed_text")));
+        assert!(refused.api_rx.try_recv().is_err());
+        assert_eq!(peer.seen.lock().expect("seen lock").len(), 1);
+    }
+
+    /// `relay_entries` on `agent.transcript` reaches a peer that advertises
+    /// `transcript_relay_entries`; for one that does not it is dropped, so
+    /// the page plainly comes without relays rather than ignored unseen.
+    #[test]
+    fn proxy_asks_relay_entries_only_of_a_peer_advertising_them() {
+        let page = serde_json::json!({"id": "x1", "result": {"type": "ok"}}).to_string();
+        let request = serde_json::json!({
+            "id": "x1",
+            "method": "agent.transcript",
+            "params": {"target": "remote/ordinals", "relay_entries": true},
+        });
+        let forwarded_params = |capabilities: ServerCapabilities| {
+            let (peer, route) = polled_rename_peer(capabilities, page.clone());
+            let mut home = drive_home_routes(HashMap::from([("remote".to_string(), route)]));
+            assert_eq!(home_roundtrip(&mut home, request.clone()), page);
+            let seen = peer.seen.lock().expect("seen lock");
+            let forwarded: serde_json::Value = serde_json::from_str(&seen[1]).unwrap();
+            assert_eq!(forwarded["method"], "agent.transcript");
+            forwarded["params"].clone()
+        };
+
+        let params = forwarded_params(default_capabilities().expect("capabilities"));
+        assert_eq!(params["relay_entries"], true, "{params}");
+        let params = forwarded_params(ServerCapabilities {
+            transcript_relay_entries: false,
+            ..default_capabilities().expect("capabilities")
+        });
+        assert!(params.get("relay_entries").is_none(), "{params}");
+    }
+
+    /// `agent.topics.set_enabled` reaches a peer that advertises the switch in the
+    /// `agent.list` it is polled with, and is refused at home for one that does not.
+    #[test]
+    fn proxy_forwards_the_topics_switch_only_to_a_peer_advertising_it() {
+        let switched = serde_json::json!({"id": "s1", "result": {"type": "ok"}}).to_string();
+        let request = serde_json::json!({
+            "id": "s1",
+            "method": "agent.topics.set_enabled",
+            "params": {"target": "remote/ordinals", "enabled": true},
+        });
+
+        let with_switch = ServerCapabilities {
+            agent_topics_switch: true,
+            ..default_capabilities().expect("capabilities")
+        };
+        let (peer, route) = polled_rename_peer(with_switch, switched.clone());
+        let mut home = drive_home_routes(HashMap::from([("remote".to_string(), route)]));
+        assert_eq!(home_roundtrip(&mut home, request.clone()), switched);
+        let seen = peer.seen.lock().expect("seen lock");
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        let forwarded: serde_json::Value = serde_json::from_str(&seen[1]).unwrap();
+        assert_eq!(forwarded["method"], "agent.topics.set_enabled");
+        assert_eq!(
+            forwarded["params"],
+            serde_json::json!({"target": "ordinals", "enabled": true})
+        );
+        drop(seen);
+
+        let without_switch = ServerCapabilities {
+            agent_topics_switch: false,
+            ..default_capabilities().expect("capabilities")
+        };
+        let (peer, route) = polled_rename_peer(without_switch, switched);
+        let mut home = drive_home_routes(HashMap::from([("remote".to_string(), route)]));
+        let response: serde_json::Value =
+            serde_json::from_str(&home_roundtrip(&mut home, request)).unwrap();
+        assert_eq!(
+            response["error"]["code"], "topics_unsupported",
+            "{response}"
+        );
+        assert_eq!(peer.seen.lock().expect("seen lock").len(), 1);
+    }
+
+    /// A `when_idle` switch reaches only a peer that honours it: an older peer
+    /// would ignore the field and cut the running turn with an immediate restart.
+    #[test]
+    fn proxy_forwards_a_when_idle_topics_switch_only_to_a_peer_honouring_it() {
+        let switched = serde_json::json!({"id": "s1", "result": {"type": "ok"}}).to_string();
+        let request = serde_json::json!({
+            "id": "s1",
+            "method": "agent.topics.set_enabled",
+            "params": {"target": "remote/ordinals", "enabled": true, "when_idle": true},
+        });
+
+        let old_peer = ServerCapabilities {
+            agent_topics_switch: true,
+            agent_topics_switch_when_idle: false,
+            ..default_capabilities().expect("capabilities")
+        };
+        let (peer, route) = polled_rename_peer(old_peer, switched.clone());
+        let mut home = drive_home_routes(HashMap::from([("remote".to_string(), route)]));
+        let response: serde_json::Value =
+            serde_json::from_str(&home_roundtrip(&mut home, request.clone())).unwrap();
+        assert_eq!(
+            response["error"]["code"], "topics_unsupported",
+            "{response}"
+        );
+        assert_eq!(peer.seen.lock().expect("seen lock").len(), 1);
+
+        let new_peer = ServerCapabilities {
+            agent_topics_switch: true,
+            agent_topics_switch_when_idle: true,
+            ..default_capabilities().expect("capabilities")
+        };
+        let (peer, route) = polled_rename_peer(new_peer, switched.clone());
+        let mut home = drive_home_routes(HashMap::from([("remote".to_string(), route)]));
+        assert_eq!(home_roundtrip(&mut home, request), switched);
+        let seen = peer.seen.lock().expect("seen lock");
+        let forwarded: serde_json::Value = serde_json::from_str(&seen[1]).unwrap();
+        assert_eq!(
+            forwarded["params"],
+            serde_json::json!({"target": "ordinals", "enabled": true, "when_idle": true})
+        );
+    }
+
+    /// A peer's `seed_too_large` refusal of `agent.topics.accept_suggestion`
+    /// reaches the client unchanged.
+    #[test]
+    fn proxy_forwards_a_peers_seed_too_large_refusal_unchanged() {
+        let refusal = serde_json::json!({"id": "a1", "error": {
+            "code": "seed_too_large",
+            "message": "The picked messages do not fit the topic's model.",
+        }})
+        .to_string();
+        let with_suggestions = ServerCapabilities {
+            agent_topic_suggestions: true,
+            owner_browser_origin: true,
+            ..default_capabilities().expect("capabilities")
+        };
+        let (peer, route) = polled_rename_peer(with_suggestions, refusal.clone());
+        let mut home = drive_home_routes(HashMap::from([("remote".to_string(), route)]));
+        let response = home_roundtrip(
+            &mut home,
+            serde_json::json!({
+                "id": "a1",
+                "method": "agent.topics.accept_suggestion",
+                "params": {"target": "remote/ordinals", "suggestion_id": "sg_big"},
+            }),
+        );
+        assert_eq!(response, refusal);
+        let seen = peer.seen.lock().expect("seen lock");
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        let forwarded: serde_json::Value = serde_json::from_str(&seen[1]).unwrap();
+        assert_eq!(
+            forwarded["params"],
+            serde_json::json!({"target": "ordinals", "suggestion_id": "sg_big"})
+        );
     }
 
     #[test]
@@ -8088,6 +9563,123 @@ mod federation_tests {
             "stale peer frame must not cross the generation fence"
         );
         peer.join().unwrap();
+    }
+
+    /// #443: a federated stream's reader that reads nothing for longer than the
+    /// connection's 5 s write timeout is waited out like a local one: every
+    /// frame arrives afterwards, whole, and the stream ends only with the peer.
+    /// The client is on a local socket, as a local API client is: there a
+    /// blocked write times out cleanly instead of trickling into a growing
+    /// loopback TCP window.
+    #[cfg(unix)]
+    #[test]
+    fn proxy_waits_out_a_reader_that_stalls_past_the_write_timeout() {
+        const FRAMES: usize = 128;
+        let started = serde_json::to_string(&SuccessResponse {
+            id: "slow".into(),
+            result: ResponseResult::StreamStarted {
+                pane_id: "screen".into(),
+                epoch: 1,
+                cols: 80,
+                rows: 24,
+                base_seq: 0,
+                resync: true,
+            },
+        })
+        .unwrap();
+        // 128 frames of 256 KiB base64 each (32 MiB): far more than the
+        // socket buffers between the home and its client hold, so the home's
+        // writes block while the client is not reading.
+        let payload = "A".repeat(256 * 1024);
+        let peer = start_proxy_peer(move |_request, mut sock| {
+            writeln!(sock, "{started}").expect("peer writes stream_started");
+            for seq in 0..FRAMES {
+                let frame = serde_json::json!({
+                    "stream": "pane.bytes",
+                    "frame": "data",
+                    "seq": seq,
+                    "epoch": 1,
+                    "data_b64": payload,
+                });
+                writeln!(sock, "{frame}").expect("peer writes data");
+            }
+            writeln!(
+                sock,
+                r#"{{"stream":"pane.bytes","frame":"exited","seq":{FRAMES},"epoch":1}}"#
+            )
+            .expect("peer writes exited");
+            let _ = sock.flush();
+        });
+        use interprocess::local_socket::traits::{ListenerExt as _, Stream as _};
+        let path = std::env::temp_dir().join(format!("hfs443-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = crate::ipc::bind_local_listener(&path).unwrap();
+        let client = crate::ipc::connect_local_stream(&path).unwrap();
+        let server = listener.incoming().next().unwrap().unwrap();
+        let _ = std::fs::remove_file(&path);
+        let (api_tx, _api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
+        let running = Arc::new(AtomicBool::new(true));
+        let home = {
+            let running = Arc::clone(&running);
+            std::thread::spawn(move || {
+                let registry = HashMap::from([(
+                    "remote".to_string(),
+                    PeerRoute::for_test(ConnectionTarget::Tcp {
+                        addr: peer.addr,
+                        token: Some("tok".into()),
+                    }),
+                )]);
+                let _ = handle_connection_with_stop(
+                    ApiStream::Local(server),
+                    &api_tx,
+                    &EventHub::default(),
+                    &running,
+                    None,
+                    None,
+                    None,
+                    &registry,
+                    None,
+                );
+            })
+        };
+        let request = serde_json::json!({
+            "id": "slow",
+            "method": "pane.stream",
+            "params": { "pane_id": "remote/screen" },
+        });
+        let mut client = client;
+        writeln!(client, "{request}").expect("write home request");
+        client
+            .set_recv_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        let mut reader = BufReader::new(client);
+
+        // Read nothing for longer than two 5 s write timeouts: a blocked write
+        // that already copied part of a frame returns that count after the
+        // first, so only the next write call fails.
+        std::thread::sleep(Duration::from_secs(12));
+
+        let mut lines = Vec::new();
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            if reader.read_until(b'\n', &mut line).expect("stream read") == 0 {
+                break;
+            }
+            let value: serde_json::Value = serde_json::from_slice(&line)
+                .unwrap_or_else(|err| panic!("truncated frame ({err}): {} bytes", line.len()));
+            lines.push(value);
+        }
+        assert_eq!(lines.len(), FRAMES + 2, "frames were lost");
+        assert_eq!(lines[0]["result"]["type"], "stream_started");
+        for (seq, frame) in lines[1..=FRAMES].iter().enumerate() {
+            assert_eq!(frame["frame"], "data");
+            assert_eq!(frame["seq"], seq);
+        }
+        assert_eq!(lines[FRAMES + 1]["frame"], "exited");
+        running.store(false, Ordering::Relaxed);
+        drop(reader);
+        home.join().unwrap();
     }
 
     #[test]
@@ -9211,6 +10803,7 @@ mod federation_tests {
         peer.event_hub.push(EventEnvelope {
             event: EventKind::PaneTurnCompleted,
             data: EventData::PaneTurnCompleted {
+                turn_origin: None,
                 pane,
                 turn: 3,
                 turn_epoch: 1,
@@ -9548,6 +11141,7 @@ mod federation_tests {
         peer.event_hub.push(EventEnvelope {
             event: EventKind::PaneTurnCompleted,
             data: EventData::PaneTurnCompleted {
+                turn_origin: None,
                 pane,
                 turn: 5,
                 turn_epoch: 2,

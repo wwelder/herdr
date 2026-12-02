@@ -18,6 +18,11 @@ pub struct GuestInviteCreateParams {
     pub name: String,
     pub owner_name: String,
     pub machine_label: String,
+    /// Revision of `machine_label` (see `guest.update`). The guest who
+    /// accepts the invite inherits it. Default: 0. Served where ping reports
+    /// `guest_relabel_rev`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_label_rev: Option<u64>,
     /// Invite lifetime in seconds (60 to 604800). Default: 86400.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl_secs: Option<u64>,
@@ -31,12 +36,37 @@ pub struct GuestInviteCreateParams {
     pub machine: Option<String>,
 }
 
-/// `guest.update`: change an accepted guest's settings.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+/// `guest.update`: change shares on this machine, either `share_gram` or
+/// `machine_label`, never both. `share_gram` needs `guest_id`.
+/// `machine_label` (1 to 64 printable characters, as for
+/// `guest.invite.create`) relabels the machine for the guest picked by
+/// `guest_id`, the pending invite picked by `invite_id`, or, with neither,
+/// every active guest and pending invite. Guests see the new label in their
+/// next hello reply; a pending invite's links keep showing the old label
+/// until it is accepted. Served where ping reports `guest_relabel`.
+///
+/// With `machine_label_rev` (where ping reports `guest_relabel_rev`) the
+/// label reaches only records whose stored revision is lower, which then
+/// store this one; an equal or lower revision leaves the record as it is
+/// and still succeeds, the reply showing each record's current label and
+/// revision, so a relabel held across a reconnect never reverts a newer
+/// one. Without it the label overwrites unconditionally and the stored
+/// revisions stay as they are.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct GuestUpdateParams {
-    pub guest_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite_id: Option<String>,
     /// Share the agent's Gram with this guest (see `guest.invite.create`).
-    pub share_gram: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_gram: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_label: Option<String>,
+    /// Revision of `machine_label`, for example the unix-ms it was chosen.
+    /// Needs `machine_label`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_label_rev: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
 }
@@ -48,14 +78,30 @@ pub struct GuestListParams {
     pub machine: Option<String>,
 }
 
-/// `guest.revoke`: exactly one of `guest_id` or `invite_id`. Revoking a guest
-/// closes its live sessions immediately.
+/// `guest.revoke`: exactly one of `guest_id`, `invite_id` or `person`.
+/// Revoking a guest closes its live sessions immediately; `person` revokes
+/// every share of one person at once (a `person` from `guest.list`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct GuestRevokeParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invite_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+}
+
+/// `guest.remove_device`: drop one device from an account-bound share for
+/// good, closing its live sessions. The person's other devices keep the
+/// share, and no statement brings the removed device back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct GuestRemoveDeviceParams {
+    pub guest_id: String,
+    /// The device's fingerprint, from `guest.list` (`fingerprint` or a
+    /// `devices[].fingerprint`).
+    pub fingerprint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
 }
@@ -115,6 +161,9 @@ pub struct GuestInviteInfo {
     pub grant: GuestGrantInfo,
     pub owner_name: String,
     pub machine_label: String,
+    /// Revision of `machine_label` (`guest.update`); 0 when never given.
+    #[serde(default)]
+    pub machine_label_rev: u64,
     pub created_ms: u64,
     pub expires_ms: u64,
     /// Guest id that accepted this invite, once used.
@@ -140,6 +189,35 @@ pub struct GuestInfo {
     /// `created_ms` on, with its files and push notifications.
     #[serde(default)]
     pub share_gram: bool,
+    /// The guest bound this share to their HerdrUp account, so each of their
+    /// devices may use it ("on all my devices").
+    #[serde(default)]
+    pub account_bound: bool,
+    /// Who the share belongs to, for grouping and `guest.revoke {person}`:
+    /// the account's id on this host when account-bound, else `fingerprint`.
+    #[serde(default)]
+    pub person: String,
+    /// Devices the person added to an account-bound share after the one
+    /// that accepted (`fingerprint`, `device`), including removed ones.
+    #[serde(default)]
+    pub devices: Vec<GuestDeviceInfo>,
+    /// This machine's name as the guest sees it (`guest.update`).
+    #[serde(default)]
+    pub machine_label: String,
+    /// Revision of `machine_label` (`guest.update`); 0 when never given.
+    #[serde(default)]
+    pub machine_label_rev: u64,
+}
+
+/// One more device of an account-bound share.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct GuestDeviceInfo {
+    pub fingerprint: String,
+    pub device: String,
+    pub added_ms: u64,
+    pub last_seen_ms: Option<u64>,
+    /// The owner removed it (`guest.remove_device`); it is refused for good.
+    pub removed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -171,6 +249,26 @@ pub enum GuestAuditEvent {
     Resumed,
     /// The guest opened a shared Gram's file.
     GramFile,
+    /// The person added a device to an account-bound share (`text` is its
+    /// name, `fingerprint` the device's).
+    DeviceAdded,
+    /// The owner removed a device from an account-bound share.
+    DeviceRemoved,
+    /// The owner allowed a browser (`owner_access.add`). Owner events carry
+    /// the grant id in `guest_id`, the browser's name in `name`, its
+    /// fingerprint, and an empty `pane`; `text` is the approving device.
+    OwnerAdded,
+    /// The owner renewed a browser's grant (`text` is its scope).
+    OwnerRenewed,
+    /// The owner removed a browser, or a newer grant for the same key
+    /// replaced it (`text` is `replaced`).
+    OwnerRemoved,
+    /// An owner browser connected (at most one entry per grant per 10
+    /// minutes).
+    OwnerConnected,
+    /// The owner gate refused a browser's request (`method`; at most one
+    /// entry per grant and method per minute).
+    OwnerDenied,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

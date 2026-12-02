@@ -110,6 +110,7 @@ mod tests {
 
     const SCHEMA_HIDDEN_OPERATIONS: &[&str] = &[
         "guest.agent_probe",
+        "fence.scoped",
         "pane.stream",
         "pane.stream.open",
         "pane.stream.close",
@@ -203,6 +204,8 @@ mod tests {
             "agent.prompt",
             "agent.send_keys",
             "agent.answer",
+            "agent.answer_form",
+            "agent.dismiss_ask",
             "pane.split",
             "pane.swap",
             "pane.move",

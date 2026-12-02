@@ -21,6 +21,12 @@ impl TerminalRuntime {
         self.0.epoch()
     }
 
+    /// Where this runtime's user input stands: `(epoch, user input writes)`. Equal
+    /// marks mean no user or API write reached the PTY in between, by any path.
+    pub(crate) fn user_input_mark(&self) -> (u64, u64) {
+        (self.0.epoch(), self.0.user_input_seq())
+    }
+
     pub fn shutdown(self) {
         self.0.shutdown();
     }
@@ -697,8 +703,8 @@ impl TerminalRuntime {
         ))
     }
 
-    pub(crate) fn test_process_pty_bytes(&self, bytes: &[u8]) {
-        self.0.test_process_pty_bytes(bytes);
+    pub(crate) fn test_process_pty_bytes(&self, bytes: &[u8]) -> Vec<Bytes> {
+        self.0.test_process_pty_bytes(bytes)
     }
 
     pub(crate) fn test_with_scrollback_bytes(

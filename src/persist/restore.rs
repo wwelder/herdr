@@ -459,6 +459,10 @@ fn unavailable_restored_terminal(
     if let Some(pane) = pane {
         terminal.manual_label = pane.label.clone();
         terminal.launch_argv = pane.launch_argv.clone();
+        terminal.fence_identity = pane.fence_identity();
+        // The transcript stays readable, so keep marking its non-owner turns.
+        terminal.other_prompts =
+            crate::agent_transcript::OtherPromptLog::restored(pane.other_prompts.iter().cloned());
         if let Some(session) = restored_terminal_agent_session(pane.agent_session.as_ref(), false) {
             terminal.set_persisted_agent_session(session);
         }
@@ -528,17 +532,7 @@ fn restore_tab(
 
         let cwd = saved_cwd;
         let has_import = old_id.is_some_and(|old_id| imported_panes.contains_key(old_id));
-        if !has_import && !cwd.is_dir() {
-            let terminal = unavailable_restored_terminal(
-                saved_pane,
-                cwd,
-                "Saved directory is unavailable. Restore the directory and restart this session."
-                    .into(),
-            );
-            panes.insert(*id, PaneState::new(terminal.id.clone()));
-            terminals.push(terminal);
-            continue;
-        }
+        let cwd_missing = !has_import && !cwd.is_dir();
 
         let saved_label = saved_pane.and_then(|p| p.label.clone());
         let saved_agent_name = saved_pane.and_then(|p| p.agent_name.clone());
@@ -550,6 +544,16 @@ fn restore_tab(
         // rebuilt from the account registry when the agent is next spawned, so nothing
         // credential-shaped is carried through the snapshot.
         let saved_agent_account = saved_pane.and_then(|p| p.agent_account.clone());
+        let saved_agent_topics_enabled = saved_pane.is_some_and(|p| p.agent_topics_enabled);
+        let saved_topics_switch_pending = saved_pane.and_then(|p| p.topics_switch_pending);
+        let saved_fence = saved_pane
+            .map(super::snapshot::PaneSnapshot::fence_identity)
+            .unwrap_or_default();
+        let saved_other_prompts = crate::agent_transcript::OtherPromptLog::restored(
+            saved_pane
+                .map(|p| p.other_prompts.clone())
+                .unwrap_or_default(),
+        );
         let saved_agent_session = saved_pane.and_then(|p| p.agent_session.as_ref());
         let saved_agent_resume = saved_pane.and_then(saved_reported_resume);
         let saved_history =
@@ -567,6 +571,20 @@ fn restore_tab(
                 &mut agent_restore,
             )
         };
+        // A missing directory fails a plain pane at once. An agent pane is deferred like
+        // any resume and waits for the directory (issue #477): mounts often come up just
+        // after the server, and the wait must not hold up the panes restored after it.
+        if cwd_missing && startup.restore_plan.is_none() {
+            let terminal = unavailable_restored_terminal(
+                saved_pane,
+                cwd,
+                "Saved directory is unavailable. Restore the directory and restart this session."
+                    .into(),
+            );
+            panes.insert(*id, PaneState::new(terminal.id.clone()));
+            terminals.push(terminal);
+            continue;
+        }
         let restored_agent_resume = saved_agent_resume
             .filter(|_| !startup.duplicate_agent_session)
             .map(reported_resume_from_snapshot);
@@ -583,13 +601,15 @@ fn restore_tab(
             .map(String::as_str);
         let launch_env = public_pane_id
             .map(|pane_id| {
-                PaneLaunchEnv::from_extra(Vec::new()).with_identity(
-                    workspace_id.to_string(),
-                    crate::workspace::public_tab_id_for_number(workspace_id, number),
-                    pane_id.to_string(),
-                )
+                PaneLaunchEnv::from_extra(Vec::new())
+                    .with_identity(
+                        workspace_id.to_string(),
+                        crate::workspace::public_tab_id_for_number(workspace_id, number),
+                        pane_id.to_string(),
+                    )
+                    .with_fence_identity(saved_fence.clone())
             })
-            .unwrap_or_default();
+            .unwrap_or_else(|| PaneLaunchEnv::default().with_fence_identity(saved_fence.clone()));
         let imported_runtime = old_pane_id.and_then(|old_id| imported_panes.remove(&old_id));
         let was_imported = imported_runtime.is_some();
         #[cfg(unix)]
@@ -611,12 +631,19 @@ fn restore_tab(
             let mut terminal = TerminalState::new(terminal_id.clone(), cwd.clone())
                 .with_pending_agent_resume_plan(plan)
                 .with_occupant_generation(saved_pane.map(|p| p.occupant_generation).unwrap_or(0));
+            if cwd_missing {
+                terminal.restore_dir_wait = Some(crate::terminal::RestoreDirWait::default());
+            }
             if let Some(label) = saved_label {
                 terminal.set_manual_label(label);
             }
             // Restore account routing. Without this the pane comes back on the harness
             // default and writes to the WRONG account's transcript, which reads as lost work.
             terminal.agent_account = saved_agent_account.clone();
+            terminal.agent_topics_enabled = saved_agent_topics_enabled;
+            terminal.topics_switch_pending = saved_topics_switch_pending;
+            terminal.fence_identity = saved_fence.clone();
+            terminal.other_prompts = saved_other_prompts.clone();
             if let Some(session) = restored_agent_session {
                 terminal.set_persisted_agent_session(session);
             }
@@ -731,6 +758,10 @@ fn restore_tab(
                     terminal.set_manual_label(label);
                 }
                 terminal.agent_account = saved_agent_account.clone();
+                terminal.agent_topics_enabled = saved_agent_topics_enabled;
+                terminal.topics_switch_pending = saved_topics_switch_pending;
+                terminal.fence_identity = saved_fence.clone();
+                terminal.other_prompts = saved_other_prompts.clone();
                 if let Some(session) = restored_agent_session {
                     terminal.set_persisted_agent_session(session);
                 }
@@ -1088,6 +1119,7 @@ mod tests {
                     panes: HashMap::from([(
                         0,
                         super::super::snapshot::PaneSnapshot {
+                            other_prompts: Vec::new(),
                             cwd,
                             label: None,
                             agent_name: None,
@@ -1103,6 +1135,9 @@ mod tests {
                             terminal_id: None,
                             occupant_generation: 0,
                             agent_account: None,
+                            agent_topics_enabled: false,
+                            topics_switch_pending: None,
+                            fence: None,
                         },
                     )]),
                     zoomed: false,
@@ -1380,6 +1415,7 @@ mod tests {
                     panes: HashMap::from([(
                         0,
                         super::super::snapshot::PaneSnapshot {
+                            other_prompts: Vec::new(),
                             cwd: cwd.clone(),
                             label: Some("herdr-app".into()),
                             agent_name: Some("herdr-app".into()),
@@ -1395,6 +1431,9 @@ mod tests {
                             terminal_id: None,
                             occupant_generation: 0,
                             agent_account: Some("claudecrazy".into()),
+                            agent_topics_enabled: true,
+                            topics_switch_pending: Some(false),
+                            fence: None,
                         },
                     )]),
                     zoomed: false,
@@ -1441,6 +1480,10 @@ mod tests {
         // The receipt also requires names and labels to survive, by assertion rather than
         // by the eventual re-registration that happened to rescue us during the incident.
         assert_eq!(terminal.manual_label.as_deref(), Some("herdr-app"));
+        // The Topics switch comes back too, so the resume runs on the same omp build.
+        assert!(terminal.agent_topics_enabled);
+        // A `when_idle` switch still waiting for the agent to go idle stays pending.
+        assert_eq!(terminal.topics_switch_pending, Some(false));
     }
 
     #[test]
@@ -1636,6 +1679,96 @@ mod tests {
     }
 
     #[test]
+    fn pane_restore_startup_deduplicates_a_reported_resume_by_its_session() {
+        let session = super::super::snapshot::PaneAgentSessionSnapshot {
+            source: "herdr:antigravity_cli".into(),
+            agent: "agy".into(),
+            kind: crate::agent_resume::AgentSessionRefKind::Id,
+            value: "conversation-1".into(),
+        };
+        let command = |args: &[&str]| super::super::snapshot::PaneAgentResumeSnapshot {
+            source: "herdr:antigravity_cli".into(),
+            agent: "agy".into(),
+            argv: std::iter::once("agy")
+                .chain(args.iter().copied())
+                .map(String::from)
+                .collect(),
+        };
+        let skip = command(&[
+            "--dangerously-skip-permissions",
+            "--conversation",
+            "conversation-1",
+        ]);
+        let model = command(&["--model", "m", "--conversation", "conversation-1"]);
+        let inline = command(&["--sandbox", "--conversation=conversation-1"]);
+        let cwd = std::path::Path::new("/project");
+        let restore = |panes: &[Option<&super::super::snapshot::PaneAgentResumeSnapshot>]| {
+            let mut resumed = HashSet::new();
+            let mut agent_restore = AgentRestoreState {
+                enabled: true,
+                resumed_sessions: &mut resumed,
+            };
+            panes
+                .iter()
+                .map(|resume| {
+                    pane_restore_startup(Some(&session), *resume, cwd, None, &mut agent_restore)
+                        .duplicate_agent_session
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // Native restore and every spelling of a command for the conversation
+        // launch it once, whatever flags they carry.
+        assert_eq!(
+            restore(&[None, Some(&skip), Some(&model), Some(&inline)]),
+            [false, true, true, true]
+        );
+        assert_eq!(restore(&[Some(&inline), None]), [false, true]);
+
+        // The conversation is what agy would open: across `--conversation`,
+        // `--resume` and `-r`, the last selector wins.
+        let reselected = command(&["--conversation", "conversation-1", "--resume=other"]);
+        let selected_last = command(&["--conversation=other", "-r", "conversation-1"]);
+        assert_eq!(restore(&[None, Some(&reselected)]), [false, false]);
+        assert_eq!(restore(&[None, Some(&selected_last)]), [false, true]);
+        let short = command(&["-r", "conversation-1"]);
+        let long = command(&["--resume=conversation-1"]);
+        assert_eq!(
+            restore(&[None, Some(&short), Some(&long)]),
+            [false, true, true]
+        );
+
+        // The Windows executable name selects the same conversation.
+        let mut windows = command(&["--sandbox=false", "--conversation=conversation-1"]);
+        windows.argv[0] = "agy.exe".into();
+        assert_eq!(restore(&[None, Some(&windows)]), [false, true]);
+
+        // Only the commands the hooks build are keyed by their conversation.
+        // Anything else, including commands agy would reject, keeps its own
+        // directory-and-argv key, so it cannot hold back the native restore.
+        let rejected = [
+            &["--future-flag", "--conversation", "conversation-1"][..],
+            &["--sandbox=typo", "--conversation=conversation-1"],
+            &["-p", "hi", "--conversation", "conversation-1"],
+            &["-i", "hello", "--conversation", "conversation-1"],
+            &["--settings=missing.json", "--conversation=conversation-1"],
+            &["--conversation=conversation-1", "version"],
+            &["--conversation=conversation-1", "--", "version"],
+            &["--conversation=conversation-1", "-"],
+            &["--conversation"],
+        ];
+        for args in rejected {
+            let mut windows = command(args);
+            windows.argv[0] = "agy.exe".into();
+            assert_eq!(
+                restore(&[Some(&command(args)), Some(&windows), None]),
+                [false, false, false],
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
     fn pane_restore_startup_keeps_history_without_native_agent_resume() {
         let session = super::super::snapshot::PaneAgentSessionSnapshot {
             source: "herdr:pi".into(),
@@ -1725,14 +1858,20 @@ mod tests {
             };
             snapshot.workspaces[0].worktree_space = Some(membership.clone());
             let failed = snapshot.workspaces[0].tabs[0].panes.get_mut(&1).unwrap();
+            let saved_prompts = vec![crate::agent_transcript::OtherPrompt::new("review PR 12", 1)];
             failed.cwd = missing.clone();
             failed.label = Some("keep my pane".into());
+            failed.other_prompts = saved_prompts.clone();
             failed.agent_session = Some(super::super::snapshot::PaneAgentSessionSnapshot {
                 source: "herdr:opencode".into(),
                 agent: "opencode".into(),
                 kind: crate::agent_resume::AgentSessionRefKind::Id,
                 value: "keep-my-session".into(),
             });
+            // The other workspace's pane fails to spawn when the shell is missing.
+            for pane in snapshot.workspaces[1].tabs[0].panes.values_mut() {
+                pane.other_prompts = saved_prompts.clone();
+            }
             let (events, _rx) = mpsc::channel(32);
             let (workspaces, terminals, runtimes) = restore(
                 &snapshot,
@@ -1776,6 +1915,16 @@ mod tests {
             );
             assert_eq!(pane.label.as_deref(), Some("keep my pane"));
             assert_eq!(
+                pane.other_prompts, saved_prompts,
+                "an unavailable pane keeps its non-owner prompt digests"
+            );
+            for pane in captured.workspaces[1].tabs[0].panes.values() {
+                assert_eq!(
+                    pane.other_prompts, saved_prompts,
+                    "missing_shell={missing_shell}"
+                );
+            }
+            assert_eq!(
                 pane.agent_session.as_ref().unwrap().value,
                 "keep-my-session"
             );
@@ -1818,6 +1967,7 @@ mod tests {
                     panes: HashMap::from([(
                         0,
                         super::super::snapshot::PaneSnapshot {
+                            other_prompts: Vec::new(),
                             cwd,
                             label: Some("reviewer".into()),
                             agent_name: Some("reviewer".into()),
@@ -1833,6 +1983,9 @@ mod tests {
                             terminal_id: None,
                             occupant_generation: 0,
                             agent_account: None,
+                            agent_topics_enabled: false,
+                            topics_switch_pending: None,
+                            fence: None,
                         },
                     )]),
                     zoomed: false,
@@ -1903,6 +2056,7 @@ mod tests {
                     panes: HashMap::from([(
                         0,
                         super::super::snapshot::PaneSnapshot {
+                            other_prompts: Vec::new(),
                             cwd,
                             label: None,
                             agent_name: None,
@@ -1913,6 +2067,9 @@ mod tests {
                             terminal_id: Some("term_persisted_boot1".into()),
                             occupant_generation: 7,
                             agent_account: None,
+                            agent_topics_enabled: false,
+                            topics_switch_pending: None,
+                            fence: None,
                         },
                     )]),
                     zoomed: false,
@@ -1991,6 +2148,7 @@ mod tests {
                         (
                             10,
                             super::super::snapshot::PaneSnapshot {
+                                other_prompts: Vec::new(),
                                 cwd: cwd.clone(),
                                 label: None,
                                 agent_name: None,
@@ -2001,11 +2159,15 @@ mod tests {
                                 terminal_id: None,
                                 occupant_generation: 0,
                                 agent_account: None,
+                                agent_topics_enabled: false,
+                                topics_switch_pending: None,
+                                fence: None,
                             },
                         ),
                         (
                             20,
                             super::super::snapshot::PaneSnapshot {
+                                other_prompts: Vec::new(),
                                 cwd: cwd.clone(),
                                 label: None,
                                 agent_name: None,
@@ -2016,6 +2178,9 @@ mod tests {
                                 terminal_id: None,
                                 occupant_generation: 0,
                                 agent_account: None,
+                                agent_topics_enabled: false,
+                                topics_switch_pending: None,
+                                fence: None,
                             },
                         ),
                     ]),
@@ -2064,6 +2229,7 @@ mod tests {
             (
                 id.parse::<u32>().unwrap(),
                 super::super::snapshot::PaneSnapshot {
+                    other_prompts: Vec::new(),
                     cwd: cwd.clone(),
                     label: None,
                     agent_name: None,
@@ -2074,10 +2240,14 @@ mod tests {
                     terminal_id: None,
                     occupant_generation: 0,
                     agent_account: None,
+                    agent_topics_enabled: false,
+                    topics_switch_pending: None,
+                    fence: None,
                 },
             )
         };
         let final_pane = super::super::snapshot::PaneSnapshot {
+            other_prompts: Vec::new(),
             cwd: cwd.clone(),
             label: Some("planner".into()),
             agent_name: Some("planner".into()),
@@ -2093,6 +2263,9 @@ mod tests {
             terminal_id: None,
             occupant_generation: 0,
             agent_account: None,
+            agent_topics_enabled: false,
+            topics_switch_pending: None,
+            fence: None,
         };
         let snapshot = SessionSnapshot {
             version: super::super::snapshot::SNAPSHOT_VERSION,
@@ -2242,6 +2415,7 @@ mod tests {
                     panes: HashMap::from([(
                         0,
                         super::super::snapshot::PaneSnapshot {
+                            other_prompts: Vec::new(),
                             cwd,
                             label: None,
                             agent_name: None,
@@ -2257,6 +2431,9 @@ mod tests {
                             terminal_id: None,
                             occupant_generation: 0,
                             agent_account: None,
+                            agent_topics_enabled: false,
+                            topics_switch_pending: None,
+                            fence: None,
                         },
                     )]),
                     zoomed: false,
@@ -2558,6 +2735,7 @@ mod tests {
         panes.insert(
             0,
             super::super::snapshot::PaneSnapshot {
+                other_prompts: Vec::new(),
                 cwd: cwd.clone(),
                 label: None,
                 agent_name: None,
@@ -2568,6 +2746,9 @@ mod tests {
                 terminal_id: None,
                 occupant_generation: 0,
                 agent_account: None,
+                agent_topics_enabled: false,
+                topics_switch_pending: None,
+                fence: None,
             },
         );
         let mut history = SessionHistorySnapshot {

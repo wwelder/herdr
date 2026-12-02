@@ -20,9 +20,10 @@ use super::plugins::{
 use super::server::ServerCapabilities;
 use super::session::SessionSnapshot;
 use super::tabs::TabInfo;
+use super::topics::{AgentTopicInfo, AgentTopicSendMode, AgentTopicSuggestionInfo};
 use super::transcript::{
-    PendingAsk, TranscriptEntry, TranscriptModel, TranscriptPlanItem, TranscriptRecap,
-    TranscriptSubagent, TranscriptWorking,
+    AskFormAnswer, PendingAsk, TranscriptEntry, TranscriptModel, TranscriptPlanItem,
+    TranscriptRecap, TranscriptSubagent, TranscriptWorking,
 };
 use super::update::{
     UpdateAttempt, UpdateLatestBuild, UpdateMode, UpdateModeReason, UpdateRunningBuild,
@@ -117,6 +118,17 @@ pub enum ResponseResult {
     },
     AgentAnswer {
         status: AgentAnswerStatus,
+    },
+    /// `agent.answer_form`: `answered` once the tool result matched the
+    /// typed answers; `answers` is the result's `details.answers` (empty when
+    /// no result arrived in time).
+    AskFormAnswered {
+        status: AgentAnswerStatus,
+        answers: Vec<AskFormAnswer>,
+    },
+    /// `agent.dismiss_ask`: the ask's tool result reads cancelled.
+    AskDismissed {
+        dismissed: bool,
     },
     /// `agent.avatar.set`: the agent's picture now, `null` once cleared.
     AgentAvatarSet {
@@ -267,6 +279,103 @@ pub enum ResponseResult {
         /// newest first, at most 20.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         subagents: Option<Vec<TranscriptSubagent>>,
+        /// On an `after` page: the ids of the entries re-sent from before the
+        /// cursor (origin-mark replays and changed steps), in page order. Every
+        /// other entry was appended since. Absent on newest and `before` pages.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resent: Option<Vec<String>>,
+        /// The page shows the handovers between the agent's Inbox and its
+        /// topics as `relay` entries: asked with `relay_entries`, and the
+        /// session's topics could be read. Absent when the page shows them
+        /// as `user`/`note` entries (not asked, a subagent's page, an
+        /// unreadable topic list, a server or peer without relays).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        relay_entries: bool,
+    },
+    /// `agent.topics.list`: the agent's topics, as Herdr last heard them from
+    /// the agent (or, before the agent first answers, as the session file
+    /// records them: `stale`, every `state` `unknown`). Herdr answers at once
+    /// and asks the agent behind the answer; `agent.topics.changed` with
+    /// reason `listed` follows when that changes the list. Empty when the
+    /// agent has none; an agent that never answered is an error instead.
+    AgentTopics {
+        agent: String,
+        pane_id: String,
+        topics: Vec<AgentTopicInfo>,
+        /// The agent's open topic suggestions, oldest first. Present only when
+        /// the agent's omp serves suggestions
+        /// (`agent.topics.accept_suggestion`); absent for an omp without them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        suggestions: Option<Vec<AgentTopicSuggestionInfo>>,
+        /// When the agent gave this list (unix ms), or when it was read from
+        /// the session file.
+        #[serde(default)]
+        as_of_unix_ms: u64,
+        /// Not the agent's own latest answer: read from the session file,
+        /// changed since (a refresh is under way), or the agent did not
+        /// answer the last refresh. Keep showing it.
+        #[serde(default)]
+        stale: bool,
+    },
+    /// `agent.topics.new`: the topic the agent started.
+    AgentTopicCreated {
+        agent: String,
+        pane_id: String,
+        topic_id: String,
+    },
+    /// `agent.topics.send`: how the agent took the message.
+    AgentTopicSent {
+        agent: String,
+        pane_id: String,
+        topic_id: String,
+        mode: AgentTopicSendMode,
+    },
+    /// `agent.topics.set_enabled`: the agent's state after the switch.
+    /// `changed` is false when the agent was already in the requested state,
+    /// and then nothing was restarted. `scheduled` is true when a `when_idle`
+    /// switch waits for the busy agent's next idle transition; `topics_enabled`
+    /// is then still the build the agent runs now.
+    AgentTopicsSwitched {
+        agent: AgentInfo,
+        changed: bool,
+        topics_enabled: bool,
+        #[serde(default)]
+        scheduled: bool,
+    },
+    /// `agent.topics.close`, `agent.topics.reopen`, `agent.topics.rename`.
+    AgentTopicUpdated {
+        agent: String,
+        pane_id: String,
+        topic_id: String,
+    },
+    /// `agent.topics.accept_suggestion`: the topic started from the
+    /// suggestion. A suggestion accepted before answers the same `topic_id`
+    /// with `already_accepted: true`. Refused with `seed_too_large` when the
+    /// messages the agent picked cannot fit the topic's model even trimmed:
+    /// no topic started and the suggestion stays open, so it can be accepted
+    /// again.
+    AgentTopicSuggestionAccepted {
+        agent: String,
+        pane_id: String,
+        suggestion_id: String,
+        topic_id: String,
+        already_accepted: bool,
+    },
+    /// `agent.topics.dismiss_suggestion`; `already_dismissed` when it was
+    /// dismissed before.
+    AgentTopicSuggestionDismissed {
+        agent: String,
+        pane_id: String,
+        suggestion_id: String,
+        already_dismissed: bool,
+    },
+    /// `agent.topics.organise`: the review turn was started, or `queued`
+    /// behind the agent's running turn. Its suggestions arrive as
+    /// `topic_suggestion` entries of `agent.transcript`.
+    AgentTopicsOrganiseStarted {
+        agent: String,
+        pane_id: String,
+        queued: bool,
     },
     StreamStarted {
         pane_id: String,
@@ -300,6 +409,9 @@ pub enum ResponseResult {
     },
     AgentExplain {
         explain: serde_json::Value,
+    },
+    FenceExplain {
+        explain: super::FenceExplanation,
     },
     SubscriptionStarted {
         /// Entries an `events_v2` request skipped because their pane does not
@@ -337,6 +449,8 @@ pub enum ResponseResult {
         guest_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         invite_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        person: Option<String>,
         /// Live guest streams closed by this revoke.
         closed_streams: usize,
     },
@@ -344,8 +458,83 @@ pub enum ResponseResult {
     GuestUpdated {
         guest: super::guest::GuestInfo,
     },
+    /// `guest.update` with `machine_label` and no `guest_id`: the guests and
+    /// pending invites relabeled.
+    GuestRelabeled {
+        guests: Vec<super::guest::GuestInfo>,
+        invites: Vec<super::guest::GuestInviteInfo>,
+    },
+    /// The share after `guest.remove_device`.
+    GuestDeviceRemoved {
+        guest: super::guest::GuestInfo,
+        /// Live guest streams of that device closed by the removal.
+        closed_streams: usize,
+    },
     GuestAudit {
         entries: Vec<super::guest::GuestAuditEntry>,
+    },
+    PromptLogList {
+        entries: Vec<super::prompt_log::PromptLogListEntry>,
+        open: u32,
+        unread: u32,
+        revision: u64,
+        /// `before_id` for the next (older) page; absent on the last page.
+        /// Pages are bounded by entry count and by encoded size.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_before_id: Option<String>,
+    },
+    PromptLogMarkedRead {
+        marked: u32,
+        revision: u64,
+    },
+    /// This machine's relay identity for owner access. Never includes
+    /// secrets.
+    OwnerAccessInfo {
+        /// Owner access protocol: 1 stores grants (`owner_access.*`); 2 also
+        /// admits owner browsers (owner hello and gate). Approve a browser
+        /// only on machines reporting 2 or more.
+        protocol: u32,
+        /// The relay's id for this machine, unpadded base64url of 16 bytes.
+        host_id: String,
+        /// This machine's X25519 Noise key, unpadded base64url of 32 bytes.
+        node_pub: String,
+        relay_url: String,
+        link: super::guest::GuestLinkInfo,
+        /// The longest grant `owner_access.add` and `owner_access.renew` accept.
+        max_ttl_secs: u64,
+        scopes: Vec<super::owner_access::OwnerScope>,
+        version: String,
+    },
+    OwnerAccessList {
+        grants: Vec<super::owner_access::OwnerGrantInfo>,
+    },
+    OwnerAccessAdded {
+        grant: super::owner_access::OwnerGrantInfo,
+        /// Grants for the same key that this one replaced (now revoked).
+        replaced: Vec<String>,
+    },
+    OwnerAccessRenewed {
+        grant: super::owner_access::OwnerGrantInfo,
+    },
+    OwnerAccessRemoved {
+        /// Grants this call revoked; `[]` when none matched.
+        removed: Vec<String>,
+    },
+    PairKeyAdded {
+        /// False when the key's material was already in `authorized_keys`.
+        added: bool,
+        /// True when nothing was written because the key was already there.
+        already: bool,
+        fingerprint: String,
+        /// The label as stored, after sanitising.
+        label: String,
+    },
+    PairKeysList {
+        keys: Vec<super::pair::PairKeyInfo>,
+    },
+    PairKeysRemoved {
+        /// The lines this call removed; `[]` when none matched.
+        removed: Vec<super::pair::PairKeyInfo>,
     },
     /// Internal: the guest gate's agent lookup plus its live-agent check.
     #[cfg(unix)]
@@ -497,6 +686,20 @@ pub enum ResponseResult {
         name: String,
         mime: String,
         size: u64,
+        data_base64: String,
+    },
+    /// `gram.get_file` with `thumbnail`: a JPEG preview of the attachment,
+    /// upright, its longer edge at most `max_px`. `name`, `size`, `mime` and
+    /// `sha256` describe the attachment itself; the preview is
+    /// `width`x`height`, `thumbnail_size` bytes of `image/jpeg`.
+    GramFileThumbnail {
+        name: String,
+        mime: String,
+        size: u64,
+        sha256: String,
+        width: u32,
+        height: u32,
+        thumbnail_size: u64,
         data_base64: String,
     },
     /// One bounded range of an attachment. `sha256` and `size` describe the

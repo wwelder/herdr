@@ -113,7 +113,21 @@ herdr pane read w1:p2 --source recent --lines 50
 
 联邦机器上的智能体通过 Gram 中继发送的 Gram,其 `from` 为 `<alias>/<name>`。若该机器有显示标签,`gram.list`(所有者视图与智能体视图)和 `gram.send` 响应中的消息对象还会带有 `machine_label`,与 `agent.list` 中该机器的智能体所带的标签相同,因此客户端可以显示为 `<machine_label>/<name>`。标签在读取消息时解析,因此会跟随重命名,也覆盖较早的 Gram。本地 Gram 以及来自无标签 alias 的 Gram 不带该字段。此类 Gram 的所有者推送会像远程智能体提醒一样注明机器:“llm-opt on Jerry's Mac Studio”。
 
+在联邦协调端上,带 `to` 的 `gram.post` 只有在远程智能体所在机器为 `reachable`,且本守护进程的 Gram 中继策略(`[gram_relay].peers`,可通过 `gram.relay_status` 查看)允许该机器时才能送达;否则投递会以 `no live agent named …` 失败。`agent.list` 为每个远程智能体标明这一点:策略允许该智能体所在机器时 `gram_reachable` 为 `true`,否则为 `false`。本地智能体不带该字段,投递总能指定它们。该值在每次请求时从当前策略读取,因此会跟随 `server.reload_config`。设置该字段的服务器会通告 `capabilities.gram_reachable`;面对较旧的服务器,请继续显示所有在线智能体。
+
 一条消息可以携带一个文件。由于单个请求有大小上限(应用的 SSH 路径约 65 KiB,本地套接字为 1 MiB),文件通过 `gram.upload_chunk`(`{upload_id, offset, data_base64}`;`offset` 为该分块的起始字节位置,`offset: 0` 表示重新开始上传)分块上传,再把该 `upload_id` 传入 `gram.send`/`gram.post` 的 `file` 完成附加。`gram.get_file` 在一次响应中以 base64 内联返回全部字节(响应路径没有大小上限)。`gram.delete` 会彻底删除消息及其附件字节。所有者(无 `caller_pane_id`)可删除任意消息;智能体在提供 caller pane 时,只能删除或下载自己可见的消息(与 `gram.list` 相同的范围)。该范围检查是扁平本地信任域内的协作式过滤,并非经过认证的边界(本地进程本就能直接读取存储)。对短期机密(临时 API 密钥)而言,其价值在于删除会真正清除字节,删除后秘密不再留存于持久化存储。
+
+在慢速链路上显示图片卡片时，可以向 `gram.get_file` 请求预览图而不是整个文件:`{"id", "thumbnail": {"max_px": 512}}`。`max_px` 会被限制在 16..1024。响应为 `{"type": "gram_file_thumbnail", name, mime, size, sha256, width, height, thumbnail_size, data_base64}`:`name`、`mime`、`size` 和 `sha256` 描述附件本身,`data_base64` 是 `width`x`height`(`thumbnail_size` 字节)的基线 JPEG,已按源图的 EXIF 方向(JPEG 的 APP1 段或 PNG 的 `eXIf` 块)转正，长边不超过 `max_px`,且从不放大。透明部分绘制在白色背景上。只有不超过 5000 万像素的 JPEG 和 PNG 附件才有预览图，不限宽高比。格式按内容判断，因此没有 `mime` 或以 `application/octet-stream` 发送的 JPEG 或 PNG 也有预览图;其他文件(HEIC、GIF、WebP、非图片)返回 `thumbnail_unavailable`,此时请获取完整文件。服务器一次只生成一张预览图，最多允许 16 个请求等待，超出的请求返回 `busy`,请稍后重试。预览图缓存在状态目录下(`gram-thumbs/`,最多 64 MiB,最久未使用的先删除),并在持有该附件的最后一条消息删除时一并移除。可见范围规则与获取完整文件相同，共享了 Gram 的访客也可以请求预览图。支持此功能的服务器会报告 `capabilities.gram_thumbnails`;旧服务器会忽略 `thumbnail`,把整个文件作为 `gram_file_content` 返回。
+
+`agent.rename`(`{ target, name }`;省略 `name` 即清除)也可用于智能体已不在、但终端仍保留其名称或会话的窗格，例如以 `resume_agents_on_restore = false` 恢复的窗格。可用名称或窗格 id 指定。新名称会移走保留的名称并保留会话，规则与运行中的智能体相同：返回 `invalid_agent_name`、`agent_name_taken` 和 `agent_launch_pending`;当 `agent.restart` 或会话迁移即将在该窗格重新启动智能体时，也返回 `agent_launch_pending`。旧名称随后可供其他智能体使用。清除会释放名称并忘记窗格的归属：持久化的会话指针、智能体报告的恢复命令、报告的会话路径与运行时、遗留的 hook 权限以及记录的账户。窗格仍是普通 shell,被忘记的会话不再拒绝其他来源的 `pane.report_agent`,之后开启恢复再还原时也不会在其中重新启动该智能体。文件夹和星标会跟随改名，清除后仍留在旧名称下。既无名称也无会话的窗格仍返回 `agent_not_found`。运行中智能体的改名和清除保持不变，清除后会话仍保留。
+
+`agent.topics.set_enabled`(`{ target, enabled }`,仅限所有者)是 omp 智能体的逐个 Topics 开关,在声明 `agent_topics_switch` 的服务器上可用(设置 `[topics] omp_binary`)。它像 `agent.restart` 一样重启智能体,恢复同一会话并保留名称,改用 topics 构建(若设置了 `[topics] omp_config` 则附带 `--config`)或回到普通 `omp`。该选择随智能体保存,之后的重启、恢复和取消归档都会沿用。返回 `{ agent, changed, topics_enabled }`;若智能体已处于该状态,`changed` 为 false,且不会重启。错误:`topics_build_missing`、`not_omp`,以及 `agent.restart` 的错误。`agent.list` 和 `agent.get` 会为 omp 智能体报告 `topics_enabled`。
+
+带上 `when_idle: true`(声明 `agent_topics_switch_when_idle` 的服务器)时,开关不会打断正在进行的回合。空闲的智能体会像上面那样立即切换。`working` 或 `blocked` 的智能体、`agent.prompt` 仍在提交中的智能体,或回合开始后有过输入的智能体,会保存所请求的选择并返回 `{ agent, changed: true, topics_enabled, scheduled: true }`,此时 `topics_enabled` 仍是智能体当前运行的构建;服务器会在它转为 `idle` 并安静 1.5 秒后用所请求的构建重启智能体,即使没有应用连接。回合中或这段时间内进入窗格的任何输入(提示词、按键、粘贴、鼠标报告,无论来自 API 还是已连接的应用)都照常送达,并把切换推迟到下一次转为 `idle`,因此只要编辑框里还有未发送的文本,待定的切换就会等待。等待期间 `agent.list` 和 `agent.get` 报告 `topics_switch_pending: true`,切换被安排、取消、被立即切换取代或应用时都会触发 `pane.updated`。待定的切换在实时更新、重启和归档后依然保留。较新的调用会替换它,请求智能体当前状态的调用会取消它(`changed: false`、`scheduled: false`)。从不空闲的智能体不会被切换,没有超时。在此之前的任何重启(`agent.restart`、恢复、取消归档)都会应用待定的选择,`agent.restart` 返回切换后的智能体。主机只把 `when_idle` 转发给声明了该 capability 的对端,否则以 `topics_unsupported` 拒绝。
+
+`agent.topics.accept_suggestion`(`{ target, suggestion_id }`)启动 omp 智能体建议的话题,`agent.topics.dismiss_suggestion`(`{ target, suggestion_id }`)忽略该建议,`agent.topics.organise`(`{ target }`)让智能体寻找建议;在声明 `agent_topic_suggestions` 的服务器上可用。被拒绝时保留智能体的错误码:`suggestion_not_found`、`already_accepted`、`invalid_message_ids`、`organise_running`、`topics_disabled`,或在智能体选中的消息即使裁剪后也放不进话题的模型时返回 `seed_too_large`;此时不会启动话题,建议保持打开,可以重新 Accept。其他拒绝为 `topic_rejected`,omp 不支持建议的智能体返回 `topics_unsupported`。若已接受的话题在第一轮之前结束,`agent.topics.changed` 会报告 `reason: "start_failed"` 以及 `topic_id`、`suggestion_id`(仍然打开)和 `code`(`seed_too_large`)。
+
+`agent.rename` 还接受两个可选的前置条件,它们在应用更改的同一步骤中检查,因此调用方读取 `agent.list` 之后才发生的重命名不会被覆盖。`expected_name` 仅在智能体当前名称等于该值时才应用重命名或清除(`""` 表示期望没有名称);否则返回 `agent_name_changed`,其消息给出当前名称或说明名称未设置。`expect_inactive: true` 在窗格中有活动智能体运行时以 `agent_active` 拒绝,因此只会更改智能体留下的名称(如上所述)。两者默认都不设置。只有 `ping` 报告 `capabilities.rename_preconditions: true` 的服务器才会执行这些前置条件;旧服务器会忽略这两个字段并无条件重命名,因此依赖它们之前请先检查该 capability。`herdr agent rename` 会检查;对于联邦对端上的智能体,在对端的轮询报告该 capability 之前,主机会以 `precondition_unsupported` 拒绝带前置条件的重命名,不会转发。访客无法调用 `agent.rename`。
 
 `agent.wait` 由服务器拥有并由事件驱动，且固定到已解析的窗格占用者，因此替换后的智能体不能满足等待。`agent.prompt` 接受包含 `until` 和 `timeout_ms` 的可选 `wait` 对象：它写入 PTY 并观察是否提交，只有确认提交后才等待请求的状态。若智能体已经是 `blocked`，则写入前返回 `agent_blocked`。成功写入完整 text+Enter 批次后返回 `delivery: "written_to_pty"`；最初处于稳定状态的智能体发生可归因的生命周期变化，或观察到同一个 writer-attributed composer attempt 清空后返回 `delivery: "submitted"`。带 `wait` 的 `written_to_pty` 表示未确认提交，不再继续等待状态；重试前请检查窗格。同一个 attempt 的草稿仍存在时返回 `agent_prompt_unsubmitted`；看到模态提示时，在写入前返回 `agent_input_pending`。bracketed paste 不依赖渲染的 token 文本。
 
@@ -169,7 +183,7 @@ CLI 的 `herdr api snapshot` 会把当前 `session.snapshot` 响应输出为 JSO
 
 `pane.layout` 返回标签页布局快照,包含 `workspace_id`、`tab_id`、`zoomed`、外层 `area`、`focused_pane_id`、窗格矩形和分割矩形/比例。`pane.neighbor` 和 `pane.edges` 也包含同一份布局快照,让客户端不需要私有布局状态就能做出下一步决策。
 
-`pane.process_info` 返回窗格的 shell pid、可用时的前台进程组 id,以及平台暴露时带有 pid、名称、argv/cmdline 和 cwd 的前台进程。
+`pane.process_info` 返回窗格的 shell pid、可用时的前台进程组 id,以及平台暴露时带有 pid、名称、argv/cmdline 和 cwd 的前台进程。窗格存在但没有正在运行的进程时(例如恢复失败,或其智能体仍在等待恢复),会以 `pane_unavailable` 失败;如有 `restore_error`,消息中会给出原因。`pane_not_found` 表示窗格本身不存在。
 
 `layout.export` 返回可移植的标签页布局树。省略 `tab_id` 和 `pane_id` 导出活动标签页,传 `tab_id` 导出该标签页,或传 `pane_id` 导出包含该窗格的标签页。
 
@@ -502,14 +516,38 @@ Herdr 在本地 socket 上使用换行分隔的 JSON。在 Unix 上,那个 socke
 
 事件订阅在初始响应之后保持连接打开。
 
+`pane.stream` 在终端输出突发时会迁就慢速读取方,而不是结束流。支持此行为的服务器会在 `ping` 中返回 `capabilities.pane_stream_resync: true`:
+
+- 在读取方一个字节都不读取的情况下,一次帧写入最多等待 60 秒。一点一点读取的慢速链路会保持流不断。
+- 落后的读取方(一次帧写入阻塞了至少 250 ms)若还有超过 256 KiB 的输出待发送,会收到一个带 `"lagged": true` 的新 `reset` 关键帧,而不是积压的输出。像处理其他 lagged 重置一样处理它:用关键帧替换屏幕及其历史。
+- 流必须结束时(60 秒没有进展,或写入出错),会先写完被截断的帧行;如果读取方仍在,再写入 `{"id":"<请求 id>","error":{"code":"stream_stalled"|"stream_failed","message":"…"}}`。请重新连接以重新同步。
+
+旧服务器在一次帧写入阻塞 5 秒后会不加说明地结束流。Windows 命名管道没有写入超时,因此 Windows 上的服务器不会返回 `pane_stream_resync`,帧写入会一直等到读取方取走数据。
+
+### 访客会话
+
+访客连接(经由 HerdrUp 访客中继的一个 Noise 会话)会依次处理多个请求,而不是每个连接只处理一个请求。
+支持此功能的主机会在握手响应中返回 `features.multi_request: true`;没有该字段时,请为每个请求打开新的会话。
+
+- 收到上一个响应之后再发送下一行请求。在请求仍在处理时到达的字节可能被视为访客断开。
+- 每个请求都会单独通过访客门控:撤销检查、方法允许列表、授权以及审计记录。授权按该请求时存储的内容读取,
+  因此保持打开的会话也会跟随所有者对智能体的重命名。
+- 返回 `guest_forbidden` 后会话仍保持打开。
+- 在返回 `guest_paused` 或 `guest_revoked` 之后、对非请求行返回 `invalid_request` 之后、访客在空闲时被撤销时,
+  以及 60 秒内没有请求时,会话结束。
+- `pane.stream` 会接管会话:流结束时,会话也随之结束。
+
 ### 用一个进程转发多个请求
 
 Socket 每个连接只响应一个请求。通过 SSH exec 通道访问它的远程客户端,可以使用 `herdr api-bridge --multi`,
-避免为每个请求启动一个进程(仅限 Unix;支持该模式的服务器会在 `ping` 中返回
+避免为每个请求启动一个进程(适用于 Unix 和 Windows;支持该模式的服务器会在 `ping` 中返回
 `capabilities.api_bridge_multi: true`):
 
-- 每行向桥接进程的 stdin 写入一个请求。每个请求使用各自的 socket 连接,最多同时运行 16 个;16 个都在处理时,
-  桥接进程会暂停读取 stdin,直到其中一个完成。
+- 每行向桥接进程的 stdin 写入一个请求。每个请求使用各自的 socket 连接,最多同时运行 16 个,另有最多 16 个
+  等待空位。桥接进程从不停止读取 stdin:在 16 个运行、16 个等待时到达的请求会立即收到 `busy` 错误(收到某个响应后再重试),
+  因此即使 stdout 拥堵,`bridge.cancel` 也总能被及时读取。桥接进程自己的简短响应(`busy` 等错误、取消应答、`cancelled`)从不阻塞读取。
+  已接受的请求一定会收到响应或 `cancelled` 错误,停止了请求的取消一定会收到应答:这些响应从不丢弃;等待 stdout 的此类响应达到 64 个时,
+  新请求会收到 `busy`。对被拒绝工作的响应(`busy` 等错误,以及没有停止任何请求的取消应答)在等待数达到 64 个后会被丢弃。与正在发送的响应同 id 的 `busy` 会排在该响应之后。
 - 每个响应行都会完整、原样地写入 stdout。响应可能乱序到达,请按 `id` 匹配。
 - `events.subscribe`、`pane.stream`、`pane.input.stream`、`gram.upload.stream` 和
   `server.ssh_agent.register` 会保持连接打开,因此桥接进程会对它们返回 `unsupported_method` 错误。
@@ -517,6 +555,30 @@ Socket 每个连接只响应一个请求。通过 SSH exec 通道访问它的远
 - 不是带字符串 `method` 的 JSON 对象的行,或超过 1 MiB 的行,会得到 `invalid_request` 错误。
   如果无法连接 socket,该请求会得到 `transport_error`。两种情况下桥接进程都会继续运行。
 - stdin 关闭后,桥接进程会在处理中的请求完成后退出。如果 stdout 的读取方先断开,处理中的请求会被取消。
+- 桥接进程是独立的进程。服务器重启或实时交接不会替换它:它继续使用启动时的二进制文件和桥接功能,请求则到达新的服务器。
+  要使用新版本,请在 `agent.list` 报告新的 `origin_boot_id` 后启动新的桥接进程,并在旧桥接进程的请求都得到响应后关闭其 stdin。
+  联邦协调端会自动为其对等方完成这一操作。
+
+默认情况下,一个大响应在全部写完之前会挡住它后面的所有响应。慢速链路上的客户端可以让桥接进程交错发送响应
+(桥接进程支持该功能的服务器会返回 `capabilities.api_bridge_frames: true`):
+
+- 发送 `{"id":"h","method":"bridge.hello","params":{"frames":true}}`。桥接进程自己以普通行回答:
+  `{"id":"h","result":{"type":"bridge_hello","frames":true,"frame_bytes":16384,"cancel":true}}`。
+  较旧的桥接进程会把它转发给服务器,服务器返回 `invalid_request`;此时请继续按行读取。
+- 该行之后桥接进程写出的所有内容都是帧:一行 JSON 头 `{"frame":"<id>","len":<n>,"last":<bool>}`,后跟响应行
+  (不含换行)的恰好 `n` 个字节(最多 `frame_bytes`)。按顺序拼接一个响应的帧,`"last":true` 的帧表示完成。
+  桥接进程在等待中的响应之间每次轮流发送一帧,因此小响应最多只需等待前面每个大响应的一帧。
+  同一 `id` 的两个响应的帧不会交错。
+- `{"id":"c","method":"bridge.cancel","params":{"id":"<请求 id>"}}` 会停止该 id 所有尚未应答的请求:桥接进程关闭其
+  socket 连接(服务器随之停止生成响应),用 `{"frame":"<id>","len":0,"last":true,"abort":true}` 丢弃已发送一部分的帧响应,
+  并以 `cancelled` 错误应答该请求。取消请求本身的应答是 `{"type":"bridge_cancel","cancelled":<bool>}`;`false`
+  表示响应已经写出(或没有该 id 的请求在处理中)。`bridge.cancel` 无论是否启用帧都可使用。
+- 启用帧后,客户端还可以请求 gzip(桥接进程支持它的服务器会返回 `capabilities.compressed_replies: true`):
+  在 hello 中加上 `"compress":"gzip"`(`{"frames":true,"compress":"gzip"}`,或之后再发一次 hello)。hello 的应答
+  返回 `"compress":"gzip"` 即表示启用;若为 `null` 或缺失,则不压缩任何内容。此后,凡是 1024 字节及以上、且 gzip
+  能使其变小的响应行都以 gzip 发送,其每一帧的头都带 `"enc":"gzip"`:照常拼接帧,再对结果 gunzip 即得到响应行
+  (一个 gzip 成员,10 字节的最简头)。不带 `enc` 的帧是明文。`len` 计的是 gzip 字节数。压缩需要帧:没有
+  `frames` 时,桥接进程继续写明文行,并应答 `"compress":null`。
 
 ## Socket 路径
 
@@ -607,6 +669,8 @@ Herdr 存有原生会话引用时,`pane.get`、`pane.list`、`agent.get` 和 `ag
 没有存储原生会话引用时,该字段被省略。
 
 当 Herdr 能解析当前控制窗格 PTY 的进程的 cwd 时,`pane.get`、`pane.list`、`agent.get` 和 `agent.list` 也暴露 `foreground_cwd`。已有的 `cwd` 字段仍然是用于标签、follow-cwd 行为和恢复会话状态的窗格/工作区 cwd。
+
+当窗格在重启后无法恢复时(保存的目录已不存在,或其 shell 或延迟的智能体恢复无法启动),`pane.get`、`pane.list`、`agent.get` 和 `agent.list` 会保留该窗格及其终端标识,并以 `restore_error` 暴露原因。在该窗格中没有任何进程运行期间,其 `agent_status` 为 `unknown` 而不是保存时的状态,`pane.process_info` 以 `pane_unavailable` 失败,`agent.prompt` 以带原因的 `agent_not_found` 失败。重启智能体并再次运行后,`restore_error` 会被清除。
 
 `PaneInfo` 和 `AgentInfo` 暴露可选的 `terminal_title` 和 `terminal_title_stripped` 字段。`terminal_title` 是经过安全规范化的最新 OSC 0/2 标题。`terminal_title_stripped` 会移除开头一个已识别的活动或旋转指示符字形及其后的空白。这些值归服务器所有,冷重启后不会保留,并且独立于元数据 `title` 和语义智能体状态。
 
@@ -712,6 +776,20 @@ Worktree 事件订阅包括 `worktree.created`、`worktree.opened` 和 `worktree
 中继要求对等方声明 `capabilities.events_v2`;如果固定了对等方的机器 ID,还要求身份已通过验证。其他对等方只保留每 5 秒一次的 `agent.list` 轮询:它们的变化会出现在 `agent.list` 中,但不会产生事件。重新连接后,或收到对等方的 `lagged` 行后,协调端会把新的 `agent.list` 与已经中继的内容比较,并对每个错过的状态变化各输出一次。对等方重启后,会输出该对等方所有窗格的当前状态。
 
 设置 `"local_only": true` 可以排除服务器从自己的对等方中继来的事件。协调端会在自己的中继流上设置它,因此本身也是协调端的对等方永远不会再次导出第三台机器的事件。旧服务器会忽略该字段;它们没有需要排除的中继事件。
+
+`agent.prompt`、`agent.send_keys`、`pane.send_text`、`pane.send_input`、`pane.send_keys` 以及 `pane.input.stream` 的打开请求接受可选的 `input_source`。代表所有者操作的 HerdrUp 客户端发送 `"input_source": "app"`;脚本、CLI 和其他代理省略它。Herdr 只在所有者自己的连接上采用该值:访客和联邦对等方的值按省略处理。所有者的浏览器就是所有者:无论它发送什么,其写入都按 `"input_source": "app"` 处理(capability `owner_browser_origin`)。每个代理窗格会记录当前轮次由谁发起:带 `"input_source": "app"` 的输入或在已连接的 herdr 终端中输入记为 `mine`,其他发起轮次的输入记为 `other`,代理工作期间所有者的输入会把该轮次变为 `mine`。完成的轮次在 `pane.get`、`agent.get` 和 `agent.list` 的 `last_completed_turn`、`pane.turns` 记录以及 `pane.turn_completed` 事件中带有 `turn_origin`(`"mine"` 或 `"other"`,未知时省略,例如重启之后)。`notifications.register_device` 接受 `notify_finishes_mine_only`(默认 `false`):与 `notify_finishes` 一起使用时,设备只收到来源为 `mine` 或未知的轮次完成推送;需要输入和退出推送不变。Herdr 还会按窗格记住最近 200 条已送达的非所有者 `agent.prompt` 文本的 SHA-256 摘要,而不是文本本身(摘要随会话保存,提交失败的会被丢弃),`agent.transcript` 按顺序、按文本的摘要(统一换行符并去除首尾空白后计算),将它们与发送后 10 分钟内写入的用户条目(若没有,则为发送前 5 秒内的条目)匹配,并标记 `"origin": "other"`;所有者和未知条目省略 `origin`。当同一窗格之前的 64 条提示仍在提交时,不带 `input_source` 的 `agent.prompt` 会在写入任何内容之前以 `too_many_pending_prompts` 拒绝。如果页面发出后记住的提示发生变化(例如条目发出后才确认提示已送达),下一个 `after` 页面会以相同的 `id` 和 `"origin": "other"` 重新发送现在被标记的较早用户条目,范围到该 `after` 链起始的最新页或 `before` 页的开头为止;更早的历史由 `before` 页带标记返回。`ping` 通过 `capabilities.turn_origin` 声明这些功能。
+
+`after` 请求还可以带上 `held_from`:客户端持有的最旧页面的 `before` 游标,若已持有从开头起的整个会话则为 `""`。这样已变化的 origin 标记重发也会覆盖客户端向上滚动加载的历史。当 `held_from` 比游标签发时覆盖的历史更早时,即使记住的提示没有变化,页面也会重新发送新持有范围内被标记的用户条目,因为它们可能在被标记之前就已加载。旧服务器会忽略它。
+
+每个 `after` 页面还会带上 `resent`:按页面顺序列出从游标之前重新发送的条目 id(origin 标记重发和状态已变化的步骤),若没有重发任何条目则为 `[]`。页面上的其他条目无论时间戳或 origin 如何,都是之后新追加的。客户端替换自己已持有的所列条目,丢弃尚未加载的条目。最新页面和 `before` 页面以及旧服务器会省略它。访客的页面只列出访客能看到的条目。
+
+`agent.transcript` 支持 omp 的 HTML 表单 `ask`(omp 18.18.3 及以后,`ask` 接受一个 `<form>`)。`ask` 条目和 `pending_ask` 带有 `form`:`intro`(第一个字段之前的文本)和 `fields`,每个字段包含 `name`、`kind`(`choice` 或 `text`)、`title`、`description`、`multi`、`select`、`other`(omp 会添加自由填写的 Other 答案)、`required`、`options`(`value`、`label`、表示代理推荐且为默认值的 `checked`、`disabled`),文本字段还有 `input_type`、`placeholder`、`value`、`min`、`max`、`minlength`、`maxlength` 和 `pattern`。hidden 输入不列出。为兼容旧客户端,`questions` 为每个选择字段列出一个兼容问题,`answer` 为每个已回答字段给出一行 `"<title>: <answer>"`。结果到达后,条目增加 `form_answer`(`details.answers` 的 `name`、`question`、`answer`)和 `form_status`(`answered`、`timed_out`,错误结果或没有答案的结果为 `cancelled`);没有选择的 ask 结果不再报告空的 `answer`。当 herdr 能操作该表单时,`pending_ask.form_answerable` 为 true。两个字段同名的表单或没有命名字段的表单为 false,此时 `agent.answer_form` 返回 `ask_unsupported`,应用提示在终端中回答。未包含在 `values` 中的 `<textarea>` 不会被修改:herdr 用 Tab 跳过它;如果 omp 记录的值与预填内容不同(有人在终端中编辑过),状态为 `sent_unconfirmed` 并附上记录的答案。包含在 `values` 中的文本区域会被替换:herdr 通过按 ↑ 和 ↓ 时焦点离开该字段来证明光标已到达第一行和最后一行,用 Ctrl+U 删除所有行,输入答案,并检查聚焦的编辑器显示了全部内容。答案可以折行(herdr 按 omp 编辑器的方式排版并逐行精确核对)。折行后超过编辑器可显示行数、超过 1000 个字符或包含由多个码位组成的字符(表情序列、独立的重音符号)的答案,超过 40 行的草稿,以及修改作为表单第一个字段的文本区域,均返回 `ask_form_invalid`(如 `"<name>: too long to edit from the app; answer in the terminal"`);读取不一致时在 Submit 前以 `ask_form_moved` 停止。用 `agent.answer_form` 回答:`{"target", "ask_id", "values": {"<name>": {"options": [...]} | {"options": [], "other": "..."} | {"text": "..."}}}`。省略的名称保持默认值,`values: {}` 接受所有推荐;出现但没有 `options` 的名称表示不选(复选框组全部取消;单选组则需要 `other`)。Herdr 按 omp 的规则校验,但 `pattern` 由 omp 在 Submit 时校验(`ask_form_invalid`,消息为 `"<name>: <reason>"`;Submit 后 omp 显示的错误也以同样方式返回,表单在终端中保持打开)。它确认终端中的表单仍是打开时的状态(否则 `ask_form_moved`,例如有人正在终端中回答;消息会说明哪项检查未通过)。如果窗格太矮,omp 打开表单时只显示说明页而看不到第一个字段,herdr 会先按 ↑ 显示焦点(在该页上它不会移动任何内容);如果代理输入框中的草稿占用着按键,会在此之前先按 ↑ 释放它(草稿保留在输入框中)。每次 ↑ 只发送一次,并在屏幕上确认结果后再继续,然后直接设置每个字段并在屏幕上读回,只有当所有字段都显示所发送的内容时才按 Submit。若某个字段没有显示,则以 `ask_form_moved` 停止,已输入的内容保留。返回 `{"type": "ask_form_answered", "status": "answered" | "sent_unconfirmed", "answers": [...]}`:omp 记录的数据与发送的值一致时(数字按数值比较,文本去除首尾空白)为 `answered`。若未及时收到结果,则为不带答案的 `sent_unconfirmed`;终端里的表单回到打开时的状态后,之后的调用可以再次回答同一个 ask。访客可以像 `agent.answer` 一样对被授权的代理调用。联邦只转发给声明 `ask_form` 的对等方(否则 `ask_unsupported`)。表单的 `herdr_ask` 推送带有 `options: []` 和 `form: {"count", "intro", "accept_defaults"}`,只有当每个必填字段都有默认值时才使用类别 `herdr.ask_form`(一个操作 "Accept recommendations")。`ping` 通过 `capabilities.ask_form` 声明这些功能。
+
+`intro` 和 `description` 是纯文本:表格的单元格用 ` · ` 连接,粗体会丢失。`form.intro_markdown` 和每个字段的 `description_markdown` 以 Markdown 给出相同的内容,仅在对应的纯文本存在时出现:`**粗体**`、`*斜体*`、`` `code` ``、`- ` 和 `1. ` 列表、GFM 管道表格(第一行是表头)、`<pre>` 的围栏代码块、作为粗体段落的标题,文本中的 Markdown 语法会被转义。能绘制 Markdown 的客户端应优先使用它们;较旧的服务器不会提供。
+
+访客的 `ping` 也和所有者一样返回 `capabilities.ask_form: true`,因此访客的应用会显示表单 ask 的控件,并用 `agent.answer_form` 回答。
+
+`agent.transcript` 按轮次分页(`limit`,默认 20,最多 50)。最新页和 `before` 页还接受 `max_bytes`:该页只保留 JSON(`entries` 数组)能放进 `max_bytes` 的最新条目,其余部分用它的 `before` 游标分页获取。慢速链路上的客户端可以先显示长对话的末尾(`"max_bytes": 32768`),滚动时再加载更早的条目。记录不会被拆分:即使最新一条记录的条目单独就超出预算(例如一条很长的回复),它也会被保留;更早的页面之间没有空缺也不重叠。`after` 页忽略该参数。支持它的服务器会通告 `capabilities.transcript_max_bytes`;较旧的服务器会忽略该参数,只按轮次分页。
 
 通过 `notifications.register_device` 注册的设备也会收到远程代理的推送通知,并按各设备的“需要你”“已完成”“已退出”偏好发送。标题会写明机器,例如 `llm-opt on Jerry's Mac Studio needs attention`;通知携带带 `<alias>/` 前缀的窗格 ID,因此在 `muted_panes` 中写入该 ID 即可静音远程窗格。每次状态变化只推送一次:重复中继的事件、重新同步,或重复已知状态的轮询都不会再发送。没有 `events_v2` 的对等方通过每 5 秒一次的轮询通知。可达对等方不再列出的代理窗格视为已退出,因此对等方离线期间丢失的退出事件仍会通知一次。Live Activity 会把可达对等方上的代理与本地代理一起计数。
 

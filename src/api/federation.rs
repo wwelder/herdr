@@ -142,9 +142,9 @@ pub(crate) fn federation_method_policy(method_wire_name: &str) -> FederationMeth
         // Observe methods whose target can be owned by a remote peer.
         // `workspace.get`/`tab.get`/`tab.list` route an `<alias>/…` workspace or
         // tab id to its owning peer; a bare `tab.list` stays local.
-        "agent.get" | "agent.read" | "agent.transcript" | "agent.explain" | "agent.avatar.get"
-        | "pane.read" | "pane.history" | "pane.turns" | "pane.stream" | "workspace.get"
-        | "tab.list" | "tab.get" => (AllowedAt(Observe), true),
+        "agent.get" | "agent.read" | "agent.transcript" | "agent.topics.list" | "agent.explain"
+        | "agent.avatar.get" | "pane.read" | "pane.history" | "pane.turns" | "pane.stream"
+        | "workspace.get" | "tab.list" | "tab.get" => (AllowedAt(Observe), true),
         // Other read-only inspection stays local when called at the home.
         "ping"
         | "agent.list"
@@ -165,14 +165,32 @@ pub(crate) fn federation_method_policy(method_wire_name: &str) -> FederationMeth
         | "worktree.list"
         | "layout.export" => (AllowedAt(Observe), false),
         // Interact methods with an explicit remote-owned target.
-        "agent.prompt" | "agent.send_keys" | "pane.send_text" | "pane.send_keys" => {
-            (AllowedAt(Interact), true)
-        }
+        "agent.prompt"
+        | "agent.send_keys"
+        | "agent.topics.new"
+        | "agent.topics.send"
+        | "agent.topics.accept_suggestion"
+        | "agent.topics.dismiss_suggestion"
+        | "agent.topics.organise"
+        | "pane.send_text"
+        | "pane.send_bracketed_text"
+        | "pane.send_keys" => (AllowedAt(Interact), true),
         // Admin methods with an explicit remote-owned target.
-        "agent.focus" | "agent.rename" | "agent.avatar.set" | "agent.restart" | "agent.answer"
-        | "pane.send_input" | "pane.input.set" | "pane.rename" | "pane.set_pty_size" => {
-            (AllowedAt(Admin), true)
-        }
+        "agent.focus"
+        | "agent.rename"
+        | "agent.avatar.set"
+        | "agent.restart"
+        | "agent.answer"
+        | "agent.topics.close"
+        | "agent.topics.reopen"
+        | "agent.topics.rename"
+        | "agent.topics.set_enabled"
+        | "agent.answer_form"
+        | "agent.dismiss_ask"
+        | "pane.send_input"
+        | "pane.input.set"
+        | "pane.rename"
+        | "pane.set_pty_size" => (AllowedAt(Admin), true),
         // Admin methods whose payload has no remote ownership target.
         "agent.view.set" | "agent.view.clear" => (AllowedAt(Admin), false),
         // Updating the server is the owner's call alone: a peer, at any tier,
@@ -256,6 +274,30 @@ mod tests {
             "server.update_apply",
             "server.update_status",
         ] {
+            let policy = federation_method_policy(method);
+            assert_eq!(policy.access, FederationAccess::Denied, "{method}");
+            assert!(!policy.outbound_routable, "{method}");
+        }
+    }
+
+    #[test]
+    fn owner_access_methods_are_denied_to_every_peer() {
+        let names: Vec<&str> = crate::api::schema::Method::OPERATIONS
+            .iter()
+            .map(|operation| operation.name)
+            .filter(|name| name.starts_with("owner_access."))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "owner_access.info",
+                "owner_access.list",
+                "owner_access.add",
+                "owner_access.renew",
+                "owner_access.remove",
+            ]
+        );
+        for method in names {
             let policy = federation_method_policy(method);
             assert_eq!(policy.access, FederationAccess::Denied, "{method}");
             assert!(!policy.outbound_routable, "{method}");
@@ -376,6 +418,10 @@ mod tests {
         assert_eq!(avatar_set.access, AllowedAt(CapabilityTier::Admin));
         assert!(avatar_set.outbound_routable);
         // Default-deny for anything unlisted, including an unknown/new name.
+        assert_eq!(federation_access("prompt_log.list"), Denied);
+        assert_eq!(federation_access("prompt_log.mark_read"), Denied);
+        assert!(!federation_method_policy("prompt_log.list").outbound_routable);
+        assert!(!federation_method_policy("prompt_log.mark_read").outbound_routable);
         assert_eq!(federation_access("server.stop"), Denied);
         assert_eq!(federation_access("agent.start"), Denied);
         assert_eq!(federation_access("agent.transfer_session"), Denied);

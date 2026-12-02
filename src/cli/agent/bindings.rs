@@ -122,9 +122,22 @@ pub(crate) fn transcript_limit() -> Input<Option<u32>> {
     .help("Turns per page (default 20, at most 50)")
 }
 
+pub(crate) fn transcript_max_bytes() -> Input<Option<u32>> {
+    Input::value("max-bytes", "BYTES", |slot, value| {
+        *slot = Some(super::super::parse_u32_flag("--max-bytes", value)?);
+        Ok(())
+    })
+    .help("Keep only the newest entries whose JSON fits in BYTES; `before` pages the rest")
+}
+
 pub(crate) fn transcript_subagent() -> Input<Option<String>> {
     optional_text("subagent", "ID")
         .help("Page this subagent's own conversation (an id from a page's `subagents`)")
+}
+
+pub(crate) fn transcript_topic() -> Input<Option<String>> {
+    optional_text("topic", "ID")
+        .help("Page this topic's own conversation (a topic id from the agent's `topic_sessions`)")
 }
 
 pub(crate) fn keys() -> Input<Vec<String>> {
@@ -206,6 +219,22 @@ pub(crate) fn clear_name() -> Input<Option<String>> {
         *slot = None;
         Ok(())
     })
+}
+
+pub(crate) fn expect_name() -> Input<Option<String>> {
+    Input::value("expect-name", "NAME", |slot, value| {
+        *slot = Some(value.to_owned());
+        Ok(())
+    })
+    .help("Change the name only while it is still NAME; \"\" expects no name")
+}
+
+pub(crate) fn expect_inactive() -> Input<Option<bool>> {
+    Input::flag("expect-inactive", |slot, _| {
+        *slot = Some(true);
+        Ok(())
+    })
+    .help("Change the name only while no live agent runs in the pane")
 }
 
 pub(crate) fn wait_presence() -> Input<Option<crate::api::schema::AgentPromptWaitOptions>> {
@@ -433,12 +462,12 @@ pub(crate) fn command() -> Command {
             .override_usage("herdr agent read <TARGET> [OPTIONS]"))
         .subcommand(leaf("transcript", AgentTranscriptProjection::arguments(), "Read an omp agent's conversation as chat entries")
             .arg(json_no_op())
-            .override_usage("herdr agent transcript <TARGET> [--before CURSOR | --after CURSOR] [--limit TURNS] [--json]")
+            .override_usage("herdr agent transcript <TARGET> [--before CURSOR | --after CURSOR] [--limit TURNS] [--max-bytes BYTES] [--json]")
             .after_help("Without --before or --after, returns the newest page. Pass a page's `before` to page older turns, or its `after` to fetch what changed since."))
         .subcommand(leaf("send-keys", AgentSendKeysProjection::arguments(), "Send key presses to an agent")
             .after_help("Use esc as the canonical Escape key name; escape is also accepted."))
         .subcommand(leaf("rename", AgentRenameProjection::arguments(), "Rename an agent")
-            .override_usage("herdr agent rename <TARGET> <NAME>|--clear")
+            .override_usage("herdr agent rename <TARGET> <NAME>|--clear [--expect-name NAME] [--expect-inactive]")
             .group(ArgGroup::new("rename").args(["name", "clear"]).required(true)))
         .subcommand(leaf("archive", ArchiveProjection::arguments(), "Archive an agent, closing its pane and preserving its session")
             .arg(json_no_op())

@@ -5,8 +5,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::api::schema::{
-    AskQuestion, TranscriptAuthor, TranscriptNoteSource, TranscriptPlanItem,
-    TranscriptSubagentStatus, TranscriptTaskStatus, TranscriptTurnStatus,
+    AskForm, AskFormAnswer, AskFormStatus, AskQuestion, TopicSuggestionState, TranscriptAuthor,
+    TranscriptNoteSource, TranscriptPlanItem, TranscriptSubagentStatus, TranscriptTaskStatus,
+    TranscriptTurnStatus,
 };
 
 pub(super) const DETAIL_MAX_CHARS: usize = 300;
@@ -22,6 +23,56 @@ const GUEST_PROMPT_MARKER: &str = " (via HerdrUp): ";
 const DETAIL_KEYS: &[&str] = &[
     "command", "path", "file", "pattern", "url", "query", "target", "task",
 ];
+
+/// A `topic-suggestion` message: `details` is the suggestion.
+#[derive(Deserialize)]
+pub(super) struct SuggestionLine {
+    #[serde(default)]
+    pub(super) timestamp: Option<String>,
+    pub(super) details: SuggestionDetails,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct SuggestionDetails {
+    pub(super) id: String,
+    #[serde(default)]
+    pub(super) title: String,
+    #[serde(default)]
+    pub(super) reason: String,
+    #[serde(default)]
+    pub(super) message_ids: Vec<String>,
+    #[serde(default)]
+    pub(super) created_ms: Option<f64>,
+}
+
+/// A `topic-suggestion-state` entry: `data` is the suggestion's new state.
+#[derive(Deserialize)]
+pub(super) struct SuggestionStateLine {
+    pub(super) data: SuggestionStateData,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct SuggestionStateData {
+    pub(super) id: String,
+    pub(super) state: String,
+    #[serde(default)]
+    pub(super) topic_id: Option<String>,
+    #[serde(default)]
+    pub(super) by: Option<String>,
+}
+
+/// A state omp records for a suggestion; `None` for one this build does not
+/// know, which leaves the previous state standing.
+pub(super) fn suggestion_state(state: &str) -> Option<TopicSuggestionState> {
+    match state {
+        "open" => Some(TopicSuggestionState::Open),
+        "accepted" => Some(TopicSuggestionState::Accepted),
+        "dismissed" => Some(TopicSuggestionState::Dismissed),
+        _ => None,
+    }
+}
 
 #[derive(Deserialize)]
 pub(super) struct UserLine {
@@ -94,6 +145,8 @@ pub(super) struct ResultMessage {
     pub(super) timestamp: Option<u64>,
     #[serde(default)]
     pub(super) details: Option<Value>,
+    #[serde(default)]
+    pub(super) content: Value,
 }
 
 #[derive(Deserialize)]
@@ -328,6 +381,7 @@ pub(super) fn ask_questions(arguments: Option<&Value>) -> Vec<AskQuestion> {
             options,
             multi: question
                 .get("multi")
+                .or_else(|| question.get("is_multi_select"))
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             recommended: question
@@ -366,6 +420,90 @@ pub(super) fn ask_answer(details: Option<&Value>) -> Vec<String> {
         None => take(details),
     }
     answer
+}
+
+/// The answers of a form `ask` result (`details.answers`) and how it ended:
+/// timed out when `details.timedOut` is set; cancelled when the result is an
+/// error or carries no answers (omp throws on cancel, and a form without
+/// named controls records none).
+pub(super) fn form_result(
+    details: Option<&Value>,
+    failed: bool,
+) -> (Vec<AskFormAnswer>, AskFormStatus) {
+    let answers: Vec<AskFormAnswer> = details
+        .and_then(|details| details.get("answers"))
+        .and_then(Value::as_array)
+        .map(|answers| {
+            answers
+                .iter()
+                .filter_map(|answer| {
+                    let text =
+                        |key: &str| answer.get(key).and_then(Value::as_str).map(str::to_owned);
+                    Some(AskFormAnswer {
+                        name: text("name")?,
+                        question: text("question").unwrap_or_default(),
+                        answer: text("answer").unwrap_or_default(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let timed_out = details
+        .and_then(|details| details.get("timedOut"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let status = if failed || answers.is_empty() {
+        AskFormStatus::Cancelled
+    } else if timed_out {
+        AskFormStatus::TimedOut
+    } else {
+        AskFormStatus::Answered
+    };
+    (answers, status)
+}
+
+/// The form data a form `ask` result's text carries: omp writes
+/// `User answers:` (or, on a timeout, `No answer before the timeout; …`)
+/// and the submitted data as JSON on the following lines.
+pub(super) fn form_result_data(content: &Value) -> Option<serde_json::Map<String, Value>> {
+    let text = match content {
+        Value::String(text) => text.as_str(),
+        Value::Array(parts) => parts
+            .iter()
+            .find(|part| part.get("type").and_then(Value::as_str) == Some("text"))?
+            .get("text")?
+            .as_str()?,
+        _ => return None,
+    };
+    let (_, json) = text.split_once('\n')?;
+    match serde_json::from_str(json).ok()? {
+        Value::Object(data) => Some(data),
+        _ => None,
+    }
+}
+
+/// The compatibility `answer` lines of a form ask, `"<title>: <answer>"`
+/// per field (the form's title for the field, else omp's question). omp
+/// records one answer per named field in form order, so answers pair with
+/// the form's fields by position; a result that does not line up (another
+/// form, edited history) falls back to omp's question.
+pub(super) fn form_answer_lines(form: &AskForm, answers: &[AskFormAnswer]) -> Vec<String> {
+    let aligned = answers.len() == form.fields.len()
+        && answers
+            .iter()
+            .zip(&form.fields)
+            .all(|(answer, field)| answer.name == field.name);
+    answers
+        .iter()
+        .enumerate()
+        .map(|(index, answer)| {
+            let title = aligned
+                .then(|| form.fields[index].title.as_deref())
+                .flatten()
+                .unwrap_or(&answer.question);
+            format!("{title}: {}", answer.answer)
+        })
+        .collect()
 }
 
 /// Todo items from a `todo` result's `details.phases[].tasks[]`; abandoned
@@ -454,6 +592,198 @@ pub(super) fn note(line: &NoteLine) -> Option<Note> {
         from,
         body: truncate_chars(body.trim(), NOTE_BODY_MAX_CHARS),
     })
+}
+
+/// Who handed a topic a message, as omp's header line names them.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum RelaySender {
+    /// The agent's Inbox (`Inbox (\`<id>\`)` in an envelope, the topic's
+    /// parent in an `irc:incoming` note).
+    Inbox,
+    /// Another agent by its id: a topic, or an agent working for one.
+    Agent(String),
+}
+
+/// The labels omp puts before the sender of a message it hands a topic.
+const RELAY_LABELS: &[&str] = &[
+    "Asked by ",
+    "Reply from ",
+    "Progress from ",
+    "Broadcast by ",
+];
+
+/// A piece of a user turn omp delivered into a topic.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum TopicTurnPiece<T> {
+    /// A message the Inbox or another agent handed the topic, as `relay`
+    /// made it.
+    Relay(T),
+    /// The text around those: the owner's words, or an envelope `relay`
+    /// did not take.
+    Text(String),
+}
+
+/// A user turn omp delivered into a topic, split into the messages handed it
+/// and the text around them. omp joins the entries it queued for one turn
+/// with a blank line, each the owner's text or an envelope
+/// `<irc>\n<label> <sender>:\n\n<message>[\n<reply instructions>]\n</irc>`;
+/// every envelope `relay` takes (given its sender and the message alone) is
+/// a piece of its own. `None` when it takes none.
+pub(super) fn relays_into_topic<T>(
+    text: &str,
+    mut relay: impl FnMut(RelaySender, String) -> Option<T>,
+) -> Option<Vec<TopicTurnPiece<T>>> {
+    let mut pieces = Vec::new();
+    let mut text_from = 0;
+    let mut search_from = 0;
+    while let Some((start, end)) = next_envelope(text, search_from) {
+        search_from = end;
+        let Some(taken) =
+            relay_envelope(&text[start..end]).and_then(|(sender, message)| relay(sender, message))
+        else {
+            continue;
+        };
+        push_turn_text(&mut pieces, &text[text_from..start]);
+        pieces.push(TopicTurnPiece::Relay(taken));
+        text_from = end;
+    }
+    if pieces.is_empty() {
+        return None;
+    }
+    push_turn_text(&mut pieces, &text[text_from..]);
+    Some(pieces)
+}
+
+fn push_turn_text<T>(pieces: &mut Vec<TopicTurnPiece<T>>, text: &str) {
+    let text = text.trim();
+    if !text.is_empty() {
+        pieces.push(TopicTurnPiece::Text(text.to_owned()));
+    }
+}
+
+/// Where the first envelope at or after byte `from` of `text` starts and
+/// ends: `<irc>` opening a line, through the first `</irc>` line after it.
+/// omp escapes the tag in the messages it wraps, so none closes early.
+fn next_envelope(text: &str, mut from: usize) -> Option<(usize, usize)> {
+    const OPEN: &str = "<irc>\n";
+    const CLOSE: &str = "\n</irc>";
+    loop {
+        let start = from + text[from..].find(OPEN)?;
+        from = start + OPEN.len();
+        if start > 0 && !text[..start].ends_with('\n') {
+            continue;
+        }
+        let mut close_from = start + OPEN.len() - 1;
+        while let Some(close) = text[close_from..].find(CLOSE) {
+            let end = close_from + close + CLOSE.len();
+            if text[end..].is_empty() || text[end..].starts_with('\n') {
+                return Some((start, end));
+            }
+            close_from = end;
+        }
+        return None;
+    }
+}
+
+/// One envelope omp delivered into a topic, split into its sender and the
+/// message alone; any other text is not one.
+fn relay_envelope(text: &str) -> Option<(RelaySender, String)> {
+    let inner = text
+        .strip_prefix("<irc>\n")?
+        .trim_end()
+        .strip_suffix("</irc>")?;
+    let (header, body) = inner.split_once("\n\n")?;
+    let sender = RELAY_LABELS
+        .iter()
+        .find_map(|label| header.strip_prefix(label))?
+        .strip_suffix(':')?;
+    let sender = match sender
+        .strip_prefix("Inbox (`")
+        .and_then(|owner| owner.strip_suffix("`)"))
+    {
+        Some(owner) if plain_name(owner) => RelaySender::Inbox,
+        Some(_) => return None,
+        None => {
+            let name = sender.strip_prefix('`')?.strip_suffix('`')?;
+            if !plain_name(name) {
+                return None;
+            }
+            RelaySender::Agent(name.to_owned())
+        }
+    };
+    let mut body = body.trim_end();
+    while let Some(rest) = without_relay_instruction(body) {
+        body = rest.trim_end();
+    }
+    if sender == RelaySender::Inbox {
+        body = without_inbox_signature(body);
+    }
+    let body = body.trim();
+    (!body.is_empty()).then(|| (sender, body.to_owned()))
+}
+
+/// One line naming an agent: no backticks, no line breaks.
+fn plain_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains(['`', '\n'])
+}
+
+/// `text` without its last line when that line is exactly one of the
+/// instructions omp appends for the topic (where its answer goes; that it
+/// may not ask other topics).
+fn without_relay_instruction(text: &str) -> Option<&str> {
+    let (rest, last) = text.rsplit_once('\n')?;
+    let last = last.trim();
+    let instruction = last
+        == "Another agent started this turn, so in it you cannot ask other topics."
+        || is_answer_instruction(last);
+    instruction.then_some(rest)
+}
+
+/// omp's ``Your answer goes back to `<from>` when this turn ends; for an
+/// interim note write `agent://<from>?progress`.``, both names the same.
+fn is_answer_instruction(line: &str) -> bool {
+    line.strip_prefix("Your answer goes back to `")
+        .and_then(|rest| {
+            rest.split_once("` when this turn ends; for an interim note write `agent://")
+        })
+        .is_some_and(|(from, rest)| {
+            plain_name(from)
+                && rest
+                    .strip_prefix(from)
+                    .is_some_and(|rest| rest == "?progress`.")
+        })
+}
+
+/// The Inbox signs what it hands a topic `From <agent> (Inbox): `; the relay
+/// already says so.
+fn without_inbox_signature(body: &str) -> &str {
+    body.strip_prefix("From ")
+        .and_then(|rest| rest.split_once(" (Inbox):"))
+        .filter(|(name, _)| plain_name(name))
+        .map_or(body, |(_, message)| message.trim_start())
+}
+
+/// The `irc:incoming` note omp writes into a session for a message an agent
+/// sent it: who sent it and the message alone, from the note's details. omp
+/// marks a message from the session's parent `fromParent`; a topic's parent
+/// is its Inbox.
+pub(super) fn irc_incoming(line: &NoteLine) -> Option<(RelaySender, &str)> {
+    if line.custom_type.as_deref() != Some("irc:incoming") {
+        return None;
+    }
+    let details = line.details.as_ref()?;
+    let from = details
+        .get("from")?
+        .as_str()
+        .filter(|from| plain_name(from))?;
+    let mut message = details.get("message")?.as_str()?.trim();
+    let sender = if details.get("fromParent").and_then(Value::as_bool) == Some(true) {
+        message = without_inbox_signature(message);
+        RelaySender::Inbox
+    } else {
+        RelaySender::Agent(from.to_owned())
+    };
+    (!message.is_empty()).then_some((sender, message))
 }
 
 /// `<tag …>` or `</tag>` on a line of its own.

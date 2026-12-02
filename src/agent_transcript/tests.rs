@@ -9,8 +9,8 @@ use serde_json::{json, Value};
 
 use super::*;
 use crate::api::schema::{
-    AskQuestion, TranscriptAuthor, TranscriptNoteSource, TranscriptPlanItem, TranscriptStepStatus,
-    TranscriptSubagentStatus, TranscriptTaskStatus, TranscriptTurnStatus,
+    AskFormStatus, AskQuestion, TranscriptAuthor, TranscriptNoteSource, TranscriptPlanItem,
+    TranscriptStepStatus, TranscriptSubagentStatus, TranscriptTaskStatus, TranscriptTurnStatus,
 };
 
 const T0_MS: u64 = 1_792_749_600_000; // 2026-10-23T10:00:00Z
@@ -199,11 +199,32 @@ impl Fixture {
 
 fn request(before: Option<&str>, after: Option<&str>, limit: Option<u32>) -> PageRequest {
     PageRequest {
+        other_prompts: Vec::new(),
         before: before.map(str::to_owned),
         after: after.map(str::to_owned),
         limit,
+        max_bytes: None,
+        held_from: None,
         subagent: None,
+        topic: None,
+        relay_entries: false,
     }
+}
+
+fn budget_page(session: &Fixture, before: Option<&str>, max_bytes: u32) -> Page {
+    read_page(
+        &session.path,
+        &PageRequest {
+            before: before.map(str::to_owned),
+            max_bytes: Some(max_bytes),
+            ..PageRequest::default()
+        },
+    )
+    .unwrap()
+}
+
+fn entries_json_len(entries: &[TranscriptEntry]) -> usize {
+    serde_json::to_string(entries).unwrap().len()
 }
 
 fn read_err(path: &Path, before: Option<&str>, after: Option<&str>) -> &'static str {
@@ -217,6 +238,7 @@ fn kinds(entries: &[TranscriptEntry]) -> Vec<&'static str> {
         .iter()
         .map(|entry| match entry {
             TranscriptEntry::User { .. } => "user",
+            TranscriptEntry::Relay { .. } => "relay",
             TranscriptEntry::Reply { .. } => "reply",
             TranscriptEntry::Thinking { .. } => "thinking",
             TranscriptEntry::Step { .. } => "step",
@@ -225,6 +247,7 @@ fn kinds(entries: &[TranscriptEntry]) -> Vec<&'static str> {
             TranscriptEntry::Ask { .. } => "ask",
             TranscriptEntry::TurnEnd { .. } => "turn_end",
             TranscriptEntry::Summary { .. } => "summary",
+            TranscriptEntry::TopicSuggestion { .. } => "topic_suggestion",
         })
         .collect()
 }
@@ -287,6 +310,7 @@ fn a_turn_maps_to_user_thinking_reply_and_turn_end() {
         page.entries,
         vec![
             TranscriptEntry::User {
+                origin: None,
                 id: user,
                 ts_ms: session.ms(1),
                 text: "Fix the flaky test".into(),
@@ -656,6 +680,7 @@ fn current_model_tracks_selection_role_branch_and_clear() {
         Some(TranscriptModel {
             provider: "other".into(),
             id: "selected".into(),
+            harness: Some("omp".into()),
             thinking_level: None,
             thinking_auto: false,
         })
@@ -669,6 +694,80 @@ fn current_model_tracks_selection_role_branch_and_clear() {
     assert_eq!(session.newest().model.unwrap().id, "primary");
     session.push(json!({"type": "reset_boundary"}));
     assert_eq!(session.newest().model.unwrap().id, "primary");
+}
+
+#[test]
+fn current_model_maps_agy_cli_provider_to_agy_harness() {
+    // ModelChange path: OMP-spawned agy CLI subagents write `agy-cli/<model>`.
+    let mut session = Fixture::new("agy-cli-subagent-model");
+    let root =
+        session.push(json!({"type": "model_change", "model": "agy-cli/gemini-4-neon-medium"}));
+    session.push(json!({
+        "type": "custom",
+        "customType": "agy_session",
+        "data": {"conversationId": "conv-1"}
+    }));
+    session.user("Work");
+    assert_eq!(
+        session.newest().model,
+        Some(TranscriptModel {
+            provider: "agy-cli".into(),
+            id: "gemini-4-neon-medium".into(),
+            harness: Some("agy".into()),
+            thinking_level: None,
+            thinking_auto: false,
+        })
+    );
+
+    // Switching back to a regular OMP provider restores `omp` harness.
+    session.push(json!({"type": "model_change", "model": "anthropic/claude-opus-5-5"}));
+    assert_eq!(
+        session.newest().model,
+        Some(TranscriptModel {
+            provider: "anthropic".into(),
+            id: "claude-opus-5-5".into(),
+            harness: Some("omp".into()),
+            thinking_level: None,
+            thinking_auto: false,
+        })
+    );
+
+    // Rewinding to the `agy-cli` branch restores `agy` harness.
+    session.push_under(
+        json!({"type": "message", "message": {
+            "role": "user", "content": "Rewound to agy-cli branch"
+        }}),
+        Some(&root),
+    );
+    assert_eq!(
+        session.newest().model.unwrap().harness.as_deref(),
+        Some("agy")
+    );
+
+    // Assistant-message fallback path (without an explicit `model_change` entry).
+    let mut assistant_only = Fixture::new("agy-cli-assistant-only");
+    assistant_only.user("Work");
+    assistant_only.push(json!({
+        "type": "message",
+        "message": {
+            "role": "assistant",
+            "provider": "agy-cli",
+            "model": "gemini-4-neon-high",
+            "content": [{"type": "text", "text": "Done"}],
+            "stopReason": "stop",
+            "timestamp": 1700000001000_u64
+        }
+    }));
+    assert_eq!(
+        assistant_only.newest().model,
+        Some(TranscriptModel {
+            provider: "agy-cli".into(),
+            id: "gemini-4-neon-high".into(),
+            harness: Some("agy".into()),
+            thinking_level: None,
+            thinking_auto: false,
+        })
+    );
 }
 
 #[test]
@@ -744,6 +843,9 @@ fn an_ask_is_pending_until_its_result_records_the_answer() {
             recommended: Some(0),
         }],
         answerable: true,
+        form: None,
+        form_answerable: false,
+        dismissable: true,
     };
     let page = session.newest();
     assert_eq!(page.pending_ask, Some(pending.clone()));
@@ -1086,6 +1188,207 @@ fn a_turn_longer_than_the_page_budget_is_split_mid_turn() {
     assert_eq!(unique.len(), all.len(), "no entry appears on both pages");
 }
 
+/// A turn with a big reply (an omp turn can be 130 KB) and small turns
+/// around it: a newest page by bytes shows only what fits.
+fn session_with_a_big_turn(tag: &str) -> Fixture {
+    let mut session = numbered_session(tag, 3);
+    session.user("big question");
+    session.assistant(vec![text(&"x".repeat(40_000))], "stop");
+    for turn in 5..=6 {
+        session.user(&format!("question {turn}"));
+        session.assistant(vec![text(&format!("answer {turn}"))], "stop");
+    }
+    session
+}
+
+#[test]
+fn max_bytes_keeps_only_the_newest_entries_that_fit() {
+    let session = session_with_a_big_turn("max-bytes");
+    let whole = session.newest();
+    assert!(entries_json_len(&whole.entries) > 40_000);
+
+    let page = budget_page(&session, None, 2_000);
+    assert!(
+        entries_json_len(&page.entries) <= 2_000,
+        "{:?}",
+        page.entries
+    );
+    assert_eq!(user_texts(&page.entries), vec!["question 5", "question 6"]);
+    assert_eq!(kinds(&page.entries).last(), Some(&"turn_end"));
+
+    // The older pages, by bytes too, walk back without gaps or overlap; the
+    // big reply comes alone, over budget, since a record is never split.
+    let mut all = page.entries.clone();
+    let mut before = page.before.clone();
+    let mut pages = 1;
+    while let Some(cursor) = before {
+        let older = budget_page(&session, Some(&cursor), 2_000);
+        assert!(!older.entries.is_empty());
+        let mut joined = older.entries.clone();
+        joined.extend(all);
+        all = joined;
+        before = older.before;
+        pages += 1;
+    }
+    assert!(pages >= 3, "{pages}");
+    assert_eq!(all, session.page(None, None, Some(50)).entries);
+}
+
+#[test]
+fn max_bytes_keeps_one_record_even_when_it_alone_is_over() {
+    let mut session = numbered_session("max-bytes-one", 1);
+    session.user("big question");
+    session.assistant(vec![text(&"x".repeat(10_000))], "stop");
+    let page = budget_page(&session, None, 100);
+    assert_eq!(kinds(&page.entries), vec!["reply", "turn_end"]);
+    assert!(page.before.is_some());
+}
+
+#[test]
+fn max_bytes_is_ignored_on_after_pages_and_large_budgets_change_nothing() {
+    let session = session_with_a_big_turn("max-bytes-after");
+    let whole = session.newest();
+    assert_eq!(budget_page(&session, None, 1_000_000), whole);
+
+    let page = budget_page(&session, None, 2_000);
+    let after = read_page(
+        &session.path,
+        &PageRequest {
+            after: Some(page.after.clone()),
+            max_bytes: Some(1),
+            ..PageRequest::default()
+        },
+    )
+    .unwrap();
+    assert!(after.entries.is_empty());
+    assert_eq!(after.after, page.after);
+}
+
+/// Walks a session back by `max_bytes` pages, oldest entry first.
+fn walk_budget_pages(session: &Fixture, max_bytes: u32, others: &[OtherPrompt]) -> Vec<Page> {
+    let mut pages = Vec::new();
+    let mut before = None;
+    loop {
+        let page = read_page(
+            &session.path,
+            &PageRequest {
+                before,
+                max_bytes: Some(max_bytes),
+                other_prompts: others.to_vec(),
+                ..PageRequest::default()
+            },
+        )
+        .unwrap();
+        before = page.before.clone();
+        pages.push(page);
+        if before.is_none() {
+            break;
+        }
+    }
+    pages.reverse();
+    pages
+}
+
+/// The budget covers the entries array as sent: origins marked, brackets and
+/// commas counted. Every record here renders one entry, so only a page of
+/// one entry may go over.
+#[test]
+fn max_bytes_budgets_the_final_array_with_origins_and_delimiters() {
+    let mut session = Fixture::new("max-bytes-final");
+    let first_at = session.ms(session.next + 1);
+    session.user("first automation prompt");
+    let second_at = session.ms(session.next + 1);
+    session.user("second automation prompt");
+    session.user("an owner prompt");
+    let others = vec![
+        OtherPrompt::new("first automation prompt", first_at),
+        OtherPrompt::new("second automation prompt", second_at),
+    ];
+    for prompts in [Vec::new(), others] {
+        for max_bytes in 2..400 {
+            for page in walk_budget_pages(&session, max_bytes, &prompts) {
+                let len = entries_json_len(&page.entries);
+                assert!(
+                    len <= max_bytes as usize || page.entries.len() == 1,
+                    "{len} bytes over a budget of {max_bytes}: {:?}",
+                    page.entries
+                );
+            }
+        }
+    }
+}
+
+fn todo_update(session: &mut Fixture, call_id: &str, status: &str, padding: usize) {
+    session.assistant(vec![call(call_id, "todo", None, json!({}))], "toolUse");
+    session.result(
+        call_id,
+        "todo",
+        false,
+        json!({"phases": [{"name": "p", "tasks": [
+            {"content": "a", "status": status},
+            {"content": "x".repeat(padding), "status": "pending"},
+        ]}]}),
+    );
+}
+
+/// A turn's plan keeps one place across byte pages: walking back gives the
+/// unbudgeted sequence, every entry once.
+#[test]
+fn max_bytes_pages_keep_each_plan_in_one_place() {
+    let mut session = Fixture::new("max-bytes-plan");
+    session.user("plan it");
+    todo_update(&mut session, "t1", "in_progress", 0);
+    session.assistant(vec![text(&"r".repeat(1_000))], "toolUse");
+    todo_update(&mut session, "t2", "completed", 0);
+    let whole = session.newest().entries;
+
+    let walked: Vec<TranscriptEntry> = walk_budget_pages(&session, 300, &[])
+        .into_iter()
+        .flat_map(|page| page.entries)
+        .collect();
+    let walked_ids = ids(&walked);
+    let unique: HashSet<_> = walked_ids.iter().collect();
+    assert_eq!(unique.len(), walked_ids.len(), "{walked_ids:?}");
+    assert_eq!(walked, whole);
+}
+
+/// Sizing renders each record once: a page over many todo updates of a big
+/// plan renders no record twice, not a re-render per trimmed record.
+#[test]
+fn max_bytes_sizes_a_long_plan_turn_in_one_pass() {
+    let mut session = Fixture::new("max-bytes-many-todos");
+    session.user("long plan");
+    let updates = 50;
+    for update in 0..updates {
+        todo_update(&mut session, &format!("t{update}"), "in_progress", 2_000);
+    }
+    let records = 1 + 2 * updates;
+    RECORD_RENDERS.with(|renders| renders.set(0));
+    let page = budget_page(&session, None, 300);
+    let renders = RECORD_RENDERS.with(|renders| renders.get());
+    assert!(!page.entries.is_empty());
+    assert!(
+        renders <= records,
+        "{renders} record renders for a session of {records} records"
+    );
+}
+
+/// An empty active branch gives an empty page under a budget too: a
+/// zero-byte file, a header-only session, and a session just after a reset.
+#[test]
+fn max_bytes_on_an_empty_branch_is_an_empty_page() {
+    let empty = Fixture::new("max-bytes-zero-byte");
+    std::fs::write(&empty.path, "").unwrap();
+    let header_only = Fixture::new("max-bytes-header-only");
+    let mut reset = Fixture::new("max-bytes-after-reset");
+    reset.user("before the reset");
+    reset.push(json!({"type": "reset_boundary"}));
+    for session in [&empty, &header_only, &reset] {
+        let page = budget_page(session, None, 300);
+        assert!(page.entries.is_empty(), "{:?}", page.entries);
+    }
+}
+
 #[test]
 fn after_returns_appended_entries_and_resends_changed_ones() {
     let mut session = Fixture::new("after");
@@ -1218,14 +1521,83 @@ fn foreign_garbled_or_rewritten_cursors_expire() {
 }
 
 #[test]
-fn a_missing_file_is_unavailable() {
-    let session = Fixture::new("missing");
+fn a_fresh_session_is_an_empty_page_whose_cursor_returns_the_first_turn() {
+    // omp reports the session file before its first turn creates it (#399).
+    let mut session = Fixture::new("fresh");
+    let header = std::fs::read_to_string(&session.path).unwrap();
     std::fs::remove_file(&session.path).unwrap();
+
+    let fresh = session.newest();
+    assert!(fresh.entries.is_empty());
+    assert_eq!(fresh.session_id, "sess-1", "the id in omp's file name");
+    assert_eq!(fresh.before, None);
+    assert_eq!(fresh.pending_ask, None);
+    assert_eq!(fresh.working, None);
+    // Nothing can be pending without a file; askers already treat this as no ask.
+    assert!(pending_ask(&session.path).is_err());
+    let idle = session.page(None, Some(&fresh.after), None);
+    assert!(idle.entries.is_empty());
+    assert_eq!(
+        idle.after, fresh.after,
+        "polling a fresh session keeps its place"
+    );
+    assert_eq!(
+        read_err(&session.path, Some(&fresh.after), None),
+        "cursor_expired"
+    );
+
+    // omp creates the file, header first.
+    std::fs::write(&session.path, "").unwrap();
+    let created = session.page(None, Some(&fresh.after), None);
+    assert!(created.entries.is_empty());
+    assert_eq!(created.after, fresh.after);
+    session.raw(&header);
+    let headed = session.page(None, Some(&fresh.after), None);
+    assert!(headed.entries.is_empty());
+    assert_eq!(
+        headed.after, fresh.after,
+        "the header names the same session"
+    );
+
+    session.user("first");
+    session.assistant(vec![text("hello")], "stop");
+    let first = session.page(None, Some(&fresh.after), None);
+    assert_eq!(kinds(&first.entries), vec!["user", "reply", "turn_end"]);
+    assert_eq!(user_texts(&first.entries), vec!["first"]);
+    assert_eq!(first.session_id, "sess-1");
+    assert_eq!(pending_ask(&session.path).unwrap(), None);
+    assert_eq!(
+        session.newest().entries,
+        first.entries,
+        "the newest page agrees"
+    );
+}
+
+#[test]
+fn a_session_file_that_cannot_be_read_is_unavailable() {
+    // Its directory is gone: not a session omp is about to start.
+    let session = Fixture::new("missing-dir");
+    std::fs::remove_dir_all(session.path.parent().unwrap()).unwrap();
     assert_eq!(
         read_err(&session.path, None, None),
         "transcript_unavailable"
     );
     assert!(pending_ask(&session.path).is_err());
+
+    // Something other than a file is at the path.
+    let session = Fixture::new("not-a-file");
+    std::fs::remove_file(&session.path).unwrap();
+    std::fs::create_dir(&session.path).unwrap();
+    assert_eq!(
+        read_err(&session.path, None, None),
+        "transcript_unavailable"
+    );
+    assert!(pending_ask(&session.path).is_err());
+
+    // The directory is a file.
+    let session = Fixture::new("parent-is-a-file");
+    let below = session.path.join("2026-10-23T10-00-00-000Z_sess-2.jsonl");
+    assert_eq!(read_err(&below, None, None), "transcript_unavailable");
 }
 
 #[test]
@@ -1548,6 +1920,7 @@ fn current_model_carries_the_newest_thinking_level() {
     let plain = serde_json::to_value(TranscriptModel {
         provider: "p".into(),
         id: "m".into(),
+        harness: None,
         thinking_level: None,
         thinking_auto: false,
     })
@@ -1882,6 +2255,888 @@ fn a_subagent_reports_its_own_files_newest_intent_and_end() {
 }
 
 #[test]
+fn wait_tool_results_settle_subagents_without_child_files() {
+    let mut session = Fixture::new("subagents-wait");
+    session.user("Fix issues");
+    session.assistant(
+        vec![
+            call(
+                "t1",
+                "task",
+                None,
+                json!({"name": "Done", "agent": "task", "task": "Complete me"}),
+            ),
+            call("w0", "wait", None, json!({"timeout": 5})),
+            call("w1", "wait", None, json!({"timeout": 60})),
+        ],
+        "toolUse",
+    );
+    session.result(
+        "t1",
+        "task",
+        false,
+        spawn_details(&[
+            ("Done", "Complete me", None),
+            ("Boom", "Fail me", None),
+            ("Cancel", "Cancel me", None),
+            ("StillGoing", "Keep running", None),
+        ]),
+    );
+    // Polling tick (`status: "running"`) and non-task (`type: "bash"`) jobs must
+    // leave every task subagent running.
+    session.result(
+        "w0",
+        "wait",
+        false,
+        json!({
+            "jobs": [
+                {"id": "Done", "type": "task", "status": "running", "durationMs": 1_000},
+                {"id": "Boom", "type": "bash", "status": "completed", "durationMs": 500}
+            ]
+        }),
+    );
+    assert_eq!(
+        subagent_states(&session.newest()),
+        vec![
+            ("Done".into(), TranscriptSubagentStatus::Running),
+            ("Boom".into(), TranscriptSubagentStatus::Running),
+            ("Cancel".into(), TranscriptSubagentStatus::Running),
+            ("StillGoing".into(), TranscriptSubagentStatus::Running),
+        ]
+    );
+
+    // Terminal `wait` toolResult settles `Done`, `Boom`, and `Cancel` (whose wait
+    // job id collided as `Cancel-2` with `agentUrlId: "Cancel"`) even though
+    // none of them has a child `.jsonl` file on disk.
+    let settled_at = T0_MS + 99_500;
+    session.result(
+        "w1",
+        "wait",
+        false,
+        json!({
+            "jobs": [
+                {
+                    "id": "Done",
+                    "type": "task",
+                    "status": "completed",
+                    "durationMs": 12_345,
+                    "settledAtMs": settled_at,
+                    "resultText": "Example prose quoting <task-result id=\"Done\" status=\"failed\"> should not override completed"
+                },
+                {
+                    "id": "Boom",
+                    "type": "task",
+                    "status": "failed",
+                    "durationMs": 4_200,
+                    "errorText": "<task-result id=\"Boom\" agent=\"task\" status=\"failed (exit 1)\"></task-result>"
+                },
+                {
+                    "id": "Cancel-2",
+                    "type": "task",
+                    "status": "failed",
+                    "durationMs": 2_100,
+                    "agentUrlId": "Cancel",
+                    "errorText": "<task-result id=\"Cancel\" agent=\"task\" status=\"cancelled\"></task-result>"
+                },
+                {
+                    "id": "StillGoing",
+                    "type": "task",
+                    "status": "running",
+                    "durationMs": 15_000
+                }
+            ]
+        }),
+    );
+    let wait_ts = session.ms(session.next);
+    let page = session.newest();
+    let list = page.subagents.as_ref().unwrap();
+    let find = |id: &str| list.iter().find(|s| s.id == id).unwrap();
+
+    assert_eq!(find("StillGoing").status, TranscriptSubagentStatus::Running);
+    assert_eq!(find("Done").status, TranscriptSubagentStatus::Completed);
+    assert_eq!(find("Done").finished_ms, Some(settled_at));
+    assert_eq!(find("Done").duration_ms, Some(12_345));
+    assert!(!find("Done").has_transcript);
+
+    assert_eq!(find("Boom").status, TranscriptSubagentStatus::Failed);
+    assert_eq!(find("Boom").finished_ms, Some(wait_ts));
+    assert_eq!(find("Boom").duration_ms, Some(4_200));
+
+    assert_eq!(find("Cancel").status, TranscriptSubagentStatus::Aborted);
+    assert_eq!(find("Cancel").finished_ms, Some(wait_ts));
+    assert_eq!(find("Cancel").duration_ms, Some(2_100));
+
+    // A later user turn drops the three settled subagents and keeps only `StillGoing`,
+    // then a subsequent `wait` settles `StillGoing` and leaves `subagents == None`.
+    session.user("Next turn");
+    assert_eq!(
+        subagent_states(&session.newest()),
+        vec![("StillGoing".into(), TranscriptSubagentStatus::Running)]
+    );
+    session.assistant(vec![call("w2", "wait", None, json!({}))], "toolUse");
+    session.result(
+        "w2",
+        "wait",
+        false,
+        json!({
+            "jobs": [
+                {"id": "StillGoing", "type": "task", "status": "completed", "durationMs": 25_000}
+            ]
+        }),
+    );
+    assert_eq!(session.newest().subagents, None);
+
+    // Re-spawning a previously settled ID puts it back in Running until settled again.
+    session.assistant(
+        vec![call(
+            "t2",
+            "task",
+            None,
+            json!({"name": "Done", "agent": "task", "task": "Second run"}),
+        )],
+        "toolUse",
+    );
+    session.result(
+        "t2",
+        "task",
+        false,
+        spawn_details(&[("Done", "Second run", None)]),
+    );
+    assert_eq!(
+        subagent_states(&session.newest()),
+        vec![("Done".into(), TranscriptSubagentStatus::Running)]
+    );
+}
+
+fn nested_json_array(depth: usize) -> String {
+    let mut out = String::with_capacity(depth * 2 + 1);
+    for _ in 0..depth {
+        out.push('[');
+    }
+    out.push('0');
+    for _ in 0..depth {
+        out.push(']');
+    }
+    out
+}
+
+#[test]
+fn wait_settlement_skips_deeply_nested_opaque_payloads_and_isolates_malformed_rows() {
+    let mut session = Fixture::new("subagents-wait-lightweight");
+    session.user("Run background work");
+    session.assistant(
+        vec![
+            call("t1", "task", None, json!({"name": "Deep"})),
+            call("w1", "wait", None, json!({"timeout": 60})),
+        ],
+        "toolUse",
+    );
+    session.result(
+        "t1",
+        "task",
+        false,
+        spawn_details(&[
+            ("Deep", "Deeply nested payload", None),
+            ("Sibling", "Valid sibling next to malformed rows", None),
+        ]),
+    );
+
+    // Write a raw JSONL wait toolResult carrying a 135-level nested JSON array
+    // in `details.structured.data`, another in a job's `structured.data`, and
+    // incomplete/malformed sibling rows alongside valid task rows.
+    let deep = nested_json_array(135);
+    let parent_id = session.last.clone().unwrap();
+    session.next += 1;
+    let id = format!("e{}", session.next);
+    let ts_ms = session.ms(session.next);
+    let ts_iso = format!("2026-10-23T10:01:{:02}.000Z", session.next % 60);
+    let raw_line = format!(
+        r#"{{"type":"message","id":"{id}","parentId":"{parent_id}","timestamp":"{ts_iso}","message":{{"role":"toolResult","toolCallId":"w1","toolName":"wait","isError":false,"timestamp":{ts_ms},"content":{deep},"details":{{"structured":{{"data":{deep}}},"jobs":[null,42,{{"type":"bash","status":"completed"}},{{"id":123,"type":"task","status":"completed"}},{{"id":"Deep","type":"task","status":"completed","durationMs":1234,"structured":{{"data":{deep}}}}},{{"id":"BrokenSibling","type":999,"status":["bad"]}},{{"id":"Sibling","type":"task","status":"failed","durationMs":"not-a-number","errorText":"<task-result id=\"Sibling\" status=\"cancelled\"></task-result>"}}]}}}}}}"#
+    );
+    {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&session.path)
+            .unwrap();
+        writeln!(file, "{raw_line}").unwrap();
+    }
+    session.last = Some(id);
+
+    let page = session.newest();
+    let list = page.subagents.as_ref().unwrap();
+    let find = |name: &str| list.iter().find(|s| s.id == name).unwrap();
+    assert_eq!(find("Deep").status, TranscriptSubagentStatus::Completed);
+    assert_eq!(find("Deep").duration_ms, Some(1234));
+    assert_eq!(find("Sibling").status, TranscriptSubagentStatus::Aborted);
+}
+
+#[test]
+fn wait_settlement_matches_agent_url_id_over_job_id_and_falls_back_only_when_absent() {
+    let mut session = Fixture::new("subagents-wait-agent-url-id");
+    session.user("Collide ids");
+    session.assistant(
+        vec![
+            call("t1", "task", None, json!({"name": "bg_1"})),
+            call("w1", "wait", None, json!({})),
+            call("w2", "wait", None, json!({})),
+            call("w3", "wait", None, json!({})),
+        ],
+        "toolUse",
+    );
+    session.result(
+        "t1",
+        "task",
+        false,
+        spawn_details(&[
+            ("bg_1", "Real bg_1", None),
+            ("bg_1-2", "Unrelated bg_1-2", None),
+            ("bg_2", "Fallback bg_2", None),
+            ("bg_3-2", "Unrelated bg_3-2", None),
+        ]),
+    );
+
+    // Wrong-match & missing-match case: OMP produced `id: "bg_1-2", agentUrlId: "bg_1"`.
+    // Must settle `bg_1` and leave unrelated `bg_1-2` Running.
+    session.result(
+        "w1",
+        "wait",
+        false,
+        json!({
+            "jobs": [{
+                "id": "bg_1-2",
+                "agentUrlId": "bg_1",
+                "type": "task",
+                "status": "completed",
+                "durationMs": 500
+            }]
+        }),
+    );
+    assert_eq!(
+        subagent_states(&session.newest()),
+        vec![
+            ("bg_1-2".into(), TranscriptSubagentStatus::Running),
+            ("bg_2".into(), TranscriptSubagentStatus::Running),
+            ("bg_3-2".into(), TranscriptSubagentStatus::Running),
+            ("bg_1".into(), TranscriptSubagentStatus::Completed),
+        ]
+    );
+
+    // Absent-target with `agentUrlId` present: `bg_3` was never spawned, `bg_3-2` is
+    // running. Because `agentUrlId` is present, must NOT fall back to `id: "bg_3-2"`.
+    session.result(
+        "w2",
+        "wait",
+        false,
+        json!({
+            "jobs": [{
+                "id": "bg_3-2",
+                "agentUrlId": "bg_3",
+                "type": "task",
+                "status": "completed",
+                "durationMs": 600
+            }]
+        }),
+    );
+    let page = session.newest();
+    let list = page.subagents.as_ref().unwrap();
+    assert_eq!(
+        list.iter().find(|s| s.id == "bg_3-2").unwrap().status,
+        TranscriptSubagentStatus::Running,
+        "must not fall back to job.id when agentUrlId is present"
+    );
+
+    // Fallback when `agentUrlId` is absent: matches `job.id`.
+    session.result(
+        "w3",
+        "wait",
+        false,
+        json!({
+            "jobs": [{
+                "id": "bg_2",
+                "type": "task",
+                "status": "completed",
+                "durationMs": 700
+            }]
+        }),
+    );
+    let page = session.newest();
+    let list = page.subagents.as_ref().unwrap();
+    assert_eq!(
+        list.iter().find(|s| s.id == "bg_2").unwrap().status,
+        TranscriptSubagentStatus::Completed
+    );
+    assert_eq!(
+        list.iter().find(|s| s.id == "bg_1-2").unwrap().status,
+        TranscriptSubagentStatus::Running
+    );
+}
+
+#[test]
+fn wait_settlement_present_invalid_agent_url_id_never_falls_back_to_job_id() {
+    let mut session = Fixture::new("subagents-wait-invalid-agent-url-id");
+    session.user("Invalid agentUrlId must not settle colliding job.id");
+    session.assistant(
+        vec![
+            call("t1", "task", None, json!({"name": "bg_1"})),
+            call("w1", "wait", None, json!({})),
+        ],
+        "toolUse",
+    );
+    session.result(
+        "t1",
+        "task",
+        false,
+        spawn_details(&[
+            ("bg_1-2", "Unrelated live bg_1-2", None),
+            ("bg_2-2", "Unrelated live bg_2-2", None),
+            ("bg_3-2", "Unrelated live bg_3-2", None),
+            ("bg_4-2", "Unrelated live bg_4-2", None),
+            ("bg_5-2", "Unrelated live bg_5-2", None),
+            ("bg_6-2", "Unrelated live bg_6-2", None),
+        ]),
+    );
+
+    session.result(
+        "w1",
+        "wait",
+        false,
+        json!({
+            "jobs": [
+                {"id": "bg_1-2", "agentUrlId": 123, "type": "task", "status": "completed"},
+                {"id": "bg_2-2", "agentUrlId": null, "type": "task", "status": "completed"},
+                {"id": "bg_3-2", "agentUrlId": true, "type": "task", "status": "completed"},
+                {"id": "bg_4-2", "agentUrlId": {}, "type": "task", "status": "completed"},
+                {"id": "bg_5-2", "agentUrlId": [], "type": "task", "status": "completed"},
+                {"id": "bg_6-2", "agentUrlId": "", "type": "task", "status": "completed"}
+            ]
+        }),
+    );
+
+    let page = session.newest();
+    let list = page.subagents.as_ref().unwrap();
+    for id in ["bg_1-2", "bg_2-2", "bg_3-2", "bg_4-2", "bg_5-2", "bg_6-2"] {
+        assert_eq!(
+            list.iter().find(|s| s.id == id).unwrap().status,
+            TranscriptSubagentStatus::Running,
+            "present invalid agentUrlId must not fall back to job.id for {id}"
+        );
+    }
+    let mut idx = super::index::SessionIndex::new(&session.path);
+    let _ = idx.refresh().unwrap();
+    assert!(
+        idx.records
+            .iter()
+            .all(|rec| rec.kind != super::index::Kind::WaitResult),
+        "wait result with only invalid agentUrlId rows must not be classified as Kind::WaitResult"
+    );
+}
+
+#[test]
+fn wait_settlement_survives_1e400_in_malformed_siblings_and_structured_data() {
+    let mut session = Fixture::new("subagents-wait-1e400");
+    session.user("Survive out-of-range f64 numbers");
+    session.assistant(
+        vec![
+            call("t1", "task", None, json!({"name": "Good"})),
+            call("w1", "wait", None, json!({})),
+        ],
+        "toolUse",
+    );
+    session.result(
+        "t1",
+        "task",
+        false,
+        spawn_details(&[
+            ("Good", "Valid completed sibling", None),
+            ("KeepRunning", "Must stay running", None),
+        ]),
+    );
+
+    let parent_id = session.last.clone().unwrap();
+    session.next += 1;
+    let id = format!("e{}", session.next);
+    let ts_ms = session.ms(session.next);
+    let ts_iso = format!("2026-10-23T10:01:{:02}.000Z", session.next % 60);
+    let raw_line = format!(
+        r#"{{"type":"message","id":"{id}","parentId":"{parent_id}","timestamp":"{ts_iso}","message":{{"role":"toolResult","toolCallId":"w1","toolName":"wait","isError":false,"timestamp":{ts_ms},"content":[1e400],"details":{{"structured":{{"data":[1e400,-1e400]}},"jobs":[{{"id":"KeepRunning","type":"task","status":1e400}},{{"id":1e400,"type":"task","status":"completed"}},{{"id":"KeepRunning","agentUrlId":1e400,"type":"task","status":"completed"}},{{"id":"Good","type":"task","status":"completed","elapsedMs":1e400,"durationMs":1e400,"settledAtMs":1e400,"structured":{{"data":1e400}}}}]}}}}}}"#
+    );
+    {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&session.path)
+            .unwrap();
+        writeln!(file, "{raw_line}").unwrap();
+    }
+    session.last = Some(id);
+
+    let mut idx = super::index::SessionIndex::new(&session.path);
+    let _ = idx.refresh().unwrap();
+    assert!(
+        idx.records
+            .iter()
+            .any(|rec| rec.kind == super::index::Kind::WaitResult),
+        "valid sibling must still classify line as Kind::WaitResult despite 1e400"
+    );
+
+    let page = session.newest();
+    let list = page.subagents.as_ref().unwrap();
+    assert_eq!(
+        list.iter().find(|s| s.id == "Good").unwrap().status,
+        TranscriptSubagentStatus::Completed
+    );
+    assert_eq!(
+        list.iter().find(|s| s.id == "KeepRunning").unwrap().status,
+        TranscriptSubagentStatus::Running
+    );
+}
+
+#[test]
+fn wait_settlement_survives_lone_surrogate_in_either_row_order() {
+    for (order_label, sibling_first) in [
+        ("surrogate-before-valid", false),
+        ("valid-before-surrogate", true),
+    ] {
+        let mut session = Fixture::new(&format!("subagents-wait-surrogate-{order_label}"));
+        session.user("Survive escaped lone UTF-16 surrogates from JSON.stringify");
+        session.assistant(
+            vec![
+                call("t1", "task", None, json!({"name": "Good"})),
+                call("w1", "wait", None, json!({})),
+            ],
+            "toolUse",
+        );
+        session.result(
+            "t1",
+            "task",
+            false,
+            spawn_details(&[
+                ("Good", "Valid completed sibling", None),
+                ("KeepRunning", "Must stay running", None),
+            ]),
+        );
+
+        let valid_row = r#"{"id":"Good","type":"task","status":"completed","durationMs":250}"#;
+        let surrogate_rows = [
+            // Escaped lone surrogate in resultText, errorText, status, and unknown key
+            r#"{"id":"KeepRunning","type":"task","status":"\ud800","resultText":"prefix \ud800 suffix","errorText":"\udfff","\ud800":"ignored"}"#,
+            // Escaped lone surrogate in agentUrlId must stay invalid and NEVER fall back to job.id
+            r#"{"id":"KeepRunning","agentUrlId":"\ud800","type":"task","status":"completed","resultText":"\ud800"}"#,
+            // Escaped lone surrogate in id
+            r#"{"id":"\ud800","type":"task","status":"completed"}"#,
+        ]
+        .join(",");
+        let jobs_json = if sibling_first {
+            format!("{valid_row},{surrogate_rows}")
+        } else {
+            format!("{surrogate_rows},{valid_row}")
+        };
+
+        let parent_id = session.last.clone().unwrap();
+        session.next += 1;
+        let id = format!("e{}", session.next);
+        let ts_ms = session.ms(session.next);
+        let ts_iso = format!("2026-10-23T10:01:{:02}.000Z", session.next % 60);
+        let raw_line = format!(
+            r#"{{"type":"message","id":"{id}","parentId":"{parent_id}","timestamp":"{ts_iso}","message":{{"role":"toolResult","toolCallId":"w1","toolName":"wait","isError":false,"timestamp":{ts_ms},"content":[],"details":{{"jobs":[{jobs_json}]}}}}}}"#
+        );
+        {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&session.path)
+                .unwrap();
+            writeln!(file, "{raw_line}").unwrap();
+        }
+        session.last = Some(id);
+
+        let mut idx = super::index::SessionIndex::new(&session.path);
+        let _ = idx.refresh().unwrap();
+        assert!(
+            idx.records
+                .iter()
+                .any(|rec| rec.kind == super::index::Kind::WaitResult),
+            "{order_label}: valid sibling must classify line as Kind::WaitResult"
+        );
+
+        let page = session.newest();
+        let list = page.subagents.as_ref().unwrap();
+        assert_eq!(
+            list.iter().find(|s| s.id == "Good").unwrap().status,
+            TranscriptSubagentStatus::Completed,
+            "{order_label}: valid sibling must still settle"
+        );
+        assert_eq!(
+            list.iter().find(|s| s.id == "KeepRunning").unwrap().status,
+            TranscriptSubagentStatus::Running,
+            "{order_label}: lone surrogate agentUrlId/status must never settle KeepRunning"
+        );
+    }
+}
+
+#[test]
+fn wait_settlement_lightweight_decode_property_fuzz_300_seeded_cases() {
+    struct SplitMix64(u64);
+    impl SplitMix64 {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn pick(&mut self, bound: usize) -> usize {
+            (self.next() as usize) % bound
+        }
+    }
+
+    let start = std::time::Instant::now();
+    let mut rng = SplitMix64(0x0054_7548_2026_u64);
+    const BASES: &[&str] = &["bg_1", "bg_2", "bg_3"];
+
+    for case in 0..300 {
+        let mut session = Fixture::new(&format!("wait-decode-fuzz-{case}"));
+        session.user("Fuzz wait settlement");
+        let mut spawned_ids: Vec<(&str, &str, Option<&str>)> = Vec::new();
+        let mut expected: std::collections::HashMap<String, TranscriptSubagentStatus> =
+            std::collections::HashMap::new();
+        for &base in BASES {
+            spawned_ids.push((base, "work", None));
+            expected.insert(base.to_owned(), TranscriptSubagentStatus::Running);
+            if rng.pick(2) == 0 {
+                let suffixed: &'static str = match base {
+                    "bg_1" => "bg_1-2",
+                    "bg_2" => "bg_2-2",
+                    _ => "bg_3-2",
+                };
+                spawned_ids.push((suffixed, "unrelated", None));
+                expected.insert(suffixed.to_owned(), TranscriptSubagentStatus::Running);
+            }
+        }
+        session.assistant(
+            vec![
+                call("t1", "task", None, json!({"name": "batch"})),
+                call("w1", "wait", None, json!({})),
+            ],
+            "toolUse",
+        );
+        session.result("t1", "task", false, spawn_details(&spawned_ids));
+
+        let mut job_fragments = Vec::new();
+        let mut expected_has_terminal_task = false;
+        let row_count = 1 + rng.pick(8);
+        for _ in 0..row_count {
+            match rng.pick(6) {
+                // Malformed non-object, 1e400 field, lone surrogate, or incomplete row
+                0 => {
+                    let bad = match rng.pick(11) {
+                        0 => "null",
+                        1 => "123",
+                        2 => r#""stray""#,
+                        3 => "[]",
+                        4 => r#"{"type":"bash","status":"completed"}"#,
+                        5 => r#"{"id":42,"type":true,"status":null}"#,
+                        6 => r#"{"id":"bg_1","type":"task","status":1e400}"#,
+                        7 => r#"{"id":1e400,"type":"task","status":"completed"}"#,
+                        8 => {
+                            r#"{"id":"bg_1","type":"task","status":"\ud800","resultText":"bad \ud800"}"#
+                        }
+                        9 => r#"{"\ud800":1,"id":"\udfff","type":"task","status":"completed"}"#,
+                        _ => "1e400",
+                    };
+                    job_fragments.push(bad.to_owned());
+                }
+                // Valid task row with colliding `id` and `agentUrlId` + optional deep opaque payload + 1e400
+                1 | 2 => {
+                    let base = BASES[rng.pick(BASES.len())];
+                    let job_id = format!("{base}-2");
+                    let use_url_id = rng.pick(3) != 0;
+                    let (raw_status, want) = match rng.pick(3) {
+                        0 => ("completed", TranscriptSubagentStatus::Completed),
+                        1 => ("failed", TranscriptSubagentStatus::Failed),
+                        _ => ("cancelled", TranscriptSubagentStatus::Aborted),
+                    };
+                    let depth = if rng.pick(3) == 0 {
+                        130 + rng.pick(25)
+                    } else {
+                        rng.pick(8)
+                    };
+                    let opaque = nested_json_array(depth);
+                    let url_field = if use_url_id {
+                        format!(r#","agentUrlId":"{base}""#)
+                    } else {
+                        String::new()
+                    };
+                    let extra_huge = if rng.pick(3) == 0 {
+                        r#","elapsedMs":1e400"#
+                    } else {
+                        ""
+                    };
+                    job_fragments.push(format!(
+                        r#"{{"id":"{job_id}"{url_field},"type":"task","status":"{raw_status}","durationMs":100{extra_huge},"structured":{{"data":{opaque}}}}}"#
+                    ));
+                    expected_has_terminal_task = true;
+                    let target = if use_url_id { base } else { job_id.as_str() };
+                    if let Some(status) = expected.get_mut(target) {
+                        if *status == TranscriptSubagentStatus::Running {
+                            *status = want;
+                        }
+                    }
+                }
+                // Running task row or bash row — must not settle
+                3 => {
+                    let base = BASES[rng.pick(BASES.len())];
+                    if rng.pick(2) == 0 {
+                        job_fragments.push(format!(
+                            r#"{{"id":"{base}","type":"task","status":"running"}}"#
+                        ));
+                    } else {
+                        job_fragments.push(format!(
+                            r#"{{"id":"{base}","type":"bash","status":"completed"}}"#
+                        ));
+                    }
+                }
+                // Present non-string / empty / lone-surrogate agentUrlId colliding with live `bg_1-2` — must never fall back
+                4 => {
+                    let invalid_url = match rng.pick(7) {
+                        0 => "123",
+                        1 => "null",
+                        2 => "true",
+                        3 => "{}",
+                        4 => "1e400",
+                        5 => r#""\ud800""#,
+                        _ => r#""""#,
+                    };
+                    job_fragments.push(format!(
+                        r#"{{"id":"bg_1-2","agentUrlId":{invalid_url},"type":"task","status":"completed"}}"#
+                    ));
+                }
+                // Unknown string agentUrlId colliding with live `bg_1-2` — valid terminal task row (so index classifies), must never fall back
+                _ => {
+                    expected_has_terminal_task = true;
+                    job_fragments.push(
+                        r#"{"id":"bg_1-2","agentUrlId":"bg_missing","type":"task","status":"completed"}"#
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+
+        let top_depth = if rng.pick(3) == 0 { 132 } else { 2 };
+        let top_opaque = nested_json_array(top_depth);
+        let top_huge = if rng.pick(2) == 0 { "1e400" } else { "0" };
+        let parent_id = session.last.clone().unwrap();
+        session.next += 1;
+        let id = format!("e{}", session.next);
+        let ts_ms = session.ms(session.next);
+        let ts_iso = format!("2026-10-23T10:02:{:02}.000Z", session.next % 60);
+        let jobs_json = job_fragments.join(",");
+        let raw_line = format!(
+            r#"{{"type":"message","id":"{id}","parentId":"{parent_id}","timestamp":"{ts_iso}","message":{{"role":"toolResult","toolCallId":"w1","toolName":"wait","isError":false,"timestamp":{ts_ms},"content":{top_opaque},"details":{{"structured":{{"data":{top_opaque},"huge":{top_huge}}},"jobs":[{jobs_json}]}}}}}}"#
+        );
+        {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&session.path)
+                .unwrap();
+            writeln!(file, "{raw_line}").unwrap();
+        }
+        session.last = Some(id);
+
+        // Assert index classification agrees 100% with settlement extraction!
+        let mut idx = super::index::SessionIndex::new(&session.path);
+        let _ = idx.refresh().unwrap();
+        let indexed_as_wait = idx
+            .records
+            .iter()
+            .any(|rec| rec.kind == super::index::Kind::WaitResult);
+        assert_eq!(
+            indexed_as_wait, expected_has_terminal_task,
+            "case {case} index/settlement classification mismatch: {raw_line}"
+        );
+
+        let actual: std::collections::HashMap<String, TranscriptSubagentStatus> = session
+            .newest()
+            .subagents
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| (s.id, s.status))
+            .collect();
+        assert_eq!(actual, expected, "case {case} mismatch: {raw_line}");
+    }
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(15),
+        "300 seeded cases exceeded bounded runtime: {:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn subagents_state_machine_property_fuzz_250_seeded_sessions() {
+    struct SplitMix64(u64);
+    impl SplitMix64 {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+        fn pick(&mut self, bound: usize) -> usize {
+            (self.next() as usize) % bound
+        }
+    }
+
+    const IDS: &[&str] = &["Alpha", "Beta", "Gamma", "Delta"];
+    let mut rng = SplitMix64(0x5EED_2026_u64);
+
+    for case in 0..250 {
+        let mut session = Fixture::new(&format!("subagents-fuzz-{case}"));
+        let mut expected: std::collections::HashMap<String, (TranscriptSubagentStatus, usize)> =
+            std::collections::HashMap::new();
+        let mut turn = 0usize;
+        let mut call_seq = 0usize;
+        let steps = 4 + rng.pick(16);
+
+        session.user("Start");
+        for _ in 0..steps {
+            let id = IDS[rng.pick(IDS.len())];
+            match rng.pick(8) {
+                // Background spawn
+                0 | 1 => {
+                    call_seq += 1;
+                    let cid = format!("c{call_seq}");
+                    session.assistant(
+                        vec![call(&cid, "task", None, json!({"name": id}))],
+                        "toolUse",
+                    );
+                    session.result(&cid, "task", false, spawn_details(&[(id, "work", None)]));
+                    expected.insert(id.to_owned(), (TranscriptSubagentStatus::Running, turn));
+                }
+                // `wait` polling tick (`running`) — must not settle anything
+                2 => {
+                    call_seq += 1;
+                    let cid = format!("c{call_seq}");
+                    session.assistant(vec![call(&cid, "wait", None, json!({}))], "toolUse");
+                    session.result(
+                        &cid,
+                        "wait",
+                        false,
+                        json!({"jobs": [{"id": id, "type": "task", "status": "running", "durationMs": 500}]}),
+                    );
+                }
+                // `wait` terminal settlement (completed / failed / cancelled)
+                3 | 4 => {
+                    call_seq += 1;
+                    let cid = format!("c{call_seq}");
+                    let (raw_status, error_text, want) = match rng.pick(3) {
+                        0 => (
+                            "completed",
+                            Value::Null,
+                            TranscriptSubagentStatus::Completed,
+                        ),
+                        1 => (
+                            "failed",
+                            json!(format!(
+                                "<task-result id=\"{id}\" status=\"failed\"></task-result>"
+                            )),
+                            TranscriptSubagentStatus::Failed,
+                        ),
+                        _ => (
+                            "failed",
+                            json!(format!(
+                                "<task-result id=\"{id}\" status=\"cancelled\"></task-result>"
+                            )),
+                            TranscriptSubagentStatus::Aborted,
+                        ),
+                    };
+                    session.assistant(vec![call(&cid, "wait", None, json!({}))], "toolUse");
+                    session.result(
+                        &cid,
+                        "wait",
+                        false,
+                        json!({"jobs": [{
+                            "id": id,
+                            "type": "task",
+                            "status": raw_status,
+                            "durationMs": 1_234,
+                            "errorText": error_text
+                        }]}),
+                    );
+                    if let Some((st, _)) = expected.get_mut(id) {
+                        if *st == TranscriptSubagentStatus::Running {
+                            *st = want;
+                        }
+                    }
+                }
+                // `async-result` settlement
+                5 => {
+                    let (raw, want) = if rng.pick(2) == 0 {
+                        ("completed", TranscriptSubagentStatus::Completed)
+                    } else {
+                        ("failed", TranscriptSubagentStatus::Failed)
+                    };
+                    session.push(json!({
+                        "type": "custom_message",
+                        "customType": "async-result",
+                        "content": format!("<task-result id=\"{id}\" agent=\"task\" status=\"{raw}\"></task-result>"),
+                        "details": {"jobs": [{"jobId": id, "type": "task", "durationMs": 999}]}
+                    }));
+                    if let Some((st, _)) = expected.get_mut(id) {
+                        if *st == TranscriptSubagentStatus::Running {
+                            *st = want;
+                        }
+                    }
+                }
+                // New user turn
+                6 => {
+                    turn += 1;
+                    session.user(&format!("Turn {turn}"));
+                }
+                // `/clear` reset boundary
+                _ => {
+                    session.push(json!({"type": "reset_boundary"}));
+                    expected.clear();
+                    turn += 1;
+                }
+            }
+        }
+
+        let page = session.newest();
+        let actual: std::collections::HashMap<String, TranscriptSubagentStatus> = page
+            .subagents
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| {
+                if s.status != TranscriptSubagentStatus::Running {
+                    assert!(
+                        s.finished_ms.is_some(),
+                        "case {case}: settled {} lacks finished_ms",
+                        s.id
+                    );
+                    assert!(
+                        s.duration_ms.is_some(),
+                        "case {case}: settled {} lacks duration_ms",
+                        s.id
+                    );
+                }
+                (s.id, s.status)
+            })
+            .collect();
+        let want: std::collections::HashMap<String, TranscriptSubagentStatus> = expected
+            .into_iter()
+            .filter(|(_, (st, spawned_turn))| {
+                *st == TranscriptSubagentStatus::Running || *spawned_turn == turn
+            })
+            .map(|(id, (st, _))| (id, st))
+            .collect();
+        assert_eq!(actual, want, "case {case}: state mismatch");
+    }
+}
+
+#[test]
 fn the_subagent_param_pages_only_a_real_child_of_the_session() {
     let mut session = Fixture::new("subagents-page");
     session.user("Review it");
@@ -1962,4 +3217,774 @@ fn task_step_details_and_results_name_the_subagents() {
         assert_eq!(status(&text), expected, "{envelope}");
     }
     assert_eq!(status("Background job Rev has completed."), None);
+}
+
+fn user_origins(page: &Page) -> Vec<(String, Option<crate::terminal::TurnOrigin>)> {
+    page.entries
+        .iter()
+        .filter_map(|entry| match entry {
+            TranscriptEntry::User { text, origin, .. } => Some((text.clone(), *origin)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn brokered_non_owner_prompts_mark_their_user_turns_in_order() {
+    use crate::terminal::TurnOrigin;
+
+    let mut session = Fixture::new("origin");
+    // Typed by the owner before herdr brokered anything with the same text.
+    session.user("review PR 12");
+    session.assistant(vec![text("ok")], "stop");
+    for _ in 0..6 {
+        session.push(json!({"type": "model_change", "model": "m"}));
+    }
+    let brokered_at = session.ms(session.next + 1);
+    session.user("review PR 12");
+    session.assistant(vec![text("done")], "stop");
+    session.user("check the logs");
+    session.assistant(vec![text("clean")], "stop");
+    session.user("review PR 12");
+    let prompts = vec![OtherPrompt::new("review PR 12\r\n", brokered_at)];
+
+    let page = read_page(
+        &session.path,
+        &PageRequest {
+            other_prompts: prompts.clone(),
+            ..PageRequest::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        user_origins(&page),
+        vec![
+            ("review PR 12".into(), None),
+            ("review PR 12".into(), Some(TurnOrigin::Other)),
+            ("check the logs".into(), None),
+            ("review PR 12".into(), None),
+        ]
+    );
+    let wire = serde_json::to_value(&page.entries).unwrap();
+    let users: Vec<_> = wire
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["kind"] == "user")
+        .collect();
+    assert_eq!(users[1]["origin"], "other");
+    assert!(users[0].get("origin").is_none(), "owner turns omit origin");
+
+    // A page that starts after the match still marks it the same way.
+    let older = read_page(
+        &session.path,
+        &PageRequest {
+            limit: Some(1),
+            other_prompts: prompts,
+            ..PageRequest::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(user_origins(&older), vec![("review PR 12".into(), None)]);
+}
+
+#[test]
+fn without_remembered_prompts_no_user_turn_is_marked() {
+    let mut session = Fixture::new("origin-none");
+    session.user("gitmoot review PR 12");
+    let page = session.newest();
+    assert_eq!(
+        user_origins(&page),
+        vec![("gitmoot review PR 12".into(), None)]
+    );
+}
+
+#[test]
+fn every_user_entry_marked_after_it_was_sent_is_resent_on_the_next_after_page() {
+    use crate::terminal::TurnOrigin;
+
+    // Two automation prompts; the client first read both entries before
+    // either was confirmed delivered.
+    let mut session = Fixture::new("origin-late");
+    let first_at = session.ms(session.next + 1);
+    session.user("first automation");
+    session.assistant(vec![text("ok")], "stop");
+    let second_at = session.ms(session.next + 1);
+    session.user("second automation");
+    let request = |after: Option<&str>, prompts: Vec<OtherPrompt>| PageRequest {
+        after: after.map(str::to_owned),
+        other_prompts: prompts,
+        ..PageRequest::default()
+    };
+    let first = read_page(&session.path, &request(None, Vec::new())).unwrap();
+    assert_eq!(
+        user_origins(&first),
+        vec![
+            ("first automation".into(), None),
+            ("second automation".into(), None)
+        ]
+    );
+
+    // Both are confirmed; the next `after` page re-sends both, same ids.
+    let delivered = vec![
+        OtherPrompt::new("first automation", first_at),
+        OtherPrompt::new("second automation", second_at),
+    ];
+    session.assistant(vec![text("on it")], "stop");
+    let next = read_page(
+        &session.path,
+        &request(Some(&first.after), delivered.clone()),
+    )
+    .unwrap();
+    assert_eq!(
+        user_origins(&next),
+        vec![
+            ("first automation".into(), Some(TurnOrigin::Other)),
+            ("second automation".into(), Some(TurnOrigin::Other))
+        ]
+    );
+    let ids = |page: &Page| -> Vec<String> {
+        page.entries
+            .iter()
+            .filter_map(|entry| match entry {
+                TranscriptEntry::User { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(ids(&next), ids(&first));
+
+    // Nothing changed since: they are not sent again.
+    let again = read_page(&session.path, &request(Some(&next.after), delivered)).unwrap();
+    assert!(user_origins(&again).is_empty(), "{:?}", again.entries);
+}
+
+/// An `after` page lists the entries it re-sent from before the cursor (the
+/// late-marked prompt and the step whose status changed), and nothing that
+/// was appended since, whatever its origin or clock.
+#[test]
+fn an_after_page_lists_its_resent_entries() {
+    let mut session = Fixture::new("resent");
+    let automation_at = session.ms(session.next + 1);
+    let automation = session.user("automation");
+    let message = session.assistant(
+        vec![call("c1", "bash", Some("Building"), json!({}))],
+        "toolUse",
+    );
+    let request =
+        |before: Option<&str>, after: Option<&str>, prompts: Vec<OtherPrompt>| PageRequest {
+            before: before.map(str::to_owned),
+            after: after.map(str::to_owned),
+            other_prompts: prompts,
+            ..PageRequest::default()
+        };
+    let first = read_page(&session.path, &request(None, None, Vec::new())).unwrap();
+    assert_eq!(first.resent, None, "newest pages omit it");
+
+    session.result("c1", "bash", false, json!({}));
+    let reply = session.assistant(vec![text("built")], "stop");
+    let guest = session.user("guest prompt");
+    let delivered = vec![OtherPrompt::new("automation\r\n", automation_at)];
+    let next = read_page(
+        &session.path,
+        &request(None, Some(&first.after), delivered.clone()),
+    )
+    .unwrap();
+    let step = format!("{message}:c1");
+    assert_eq!(next.resent, Some(vec![automation.clone(), step.clone()]));
+    assert_eq!(
+        &ids(&next.entries)[..2],
+        &[automation, step],
+        "re-sent entries come first"
+    );
+    let all = ids(&next.entries);
+    assert!(all.contains(&guest), "{all:?}");
+    assert!(all.iter().any(|id| id.starts_with(&reply)), "{all:?}");
+
+    let tail = read_page(
+        &session.path,
+        &PageRequest {
+            limit: Some(1),
+            ..request(None, None, delivered.clone())
+        },
+    )
+    .unwrap();
+    let older = read_page(
+        &session.path,
+        &request(Some(tail.before.as_deref().unwrap()), None, delivered),
+    )
+    .unwrap();
+    assert_eq!(older.resent, None, "before pages omit it");
+}
+
+/// A step whose status changed is re-sent by itself and listed.
+#[test]
+fn a_changed_step_is_listed_as_resent() {
+    let mut session = Fixture::new("resent-step");
+    session.user("go");
+    let message = session.assistant(
+        vec![call("c1", "bash", Some("Building"), json!({}))],
+        "toolUse",
+    );
+    let first = session.newest();
+    session.result("c1", "bash", false, json!({}));
+    let update = session.page(None, Some(&first.after), None);
+    assert_eq!(update.resent, Some(vec![format!("{message}:c1")]));
+}
+
+/// An `after` page that re-sent nothing says so with an empty list.
+#[test]
+fn an_after_page_with_only_new_entries_has_an_empty_resent() {
+    let mut session = Fixture::new("resent-none");
+    session.user("go");
+    session.assistant(vec![text("ok")], "stop");
+    let first = session.newest();
+    let idle = session.page(None, Some(&first.after), None);
+    assert_eq!(idle.resent, Some(Vec::new()));
+    session.user("again");
+    session.assistant(vec![text("done")], "stop");
+    let next = session.page(None, Some(&first.after), None);
+    assert!(!next.entries.is_empty());
+    assert_eq!(next.resent, Some(Vec::new()));
+}
+
+/// A long-running agent shared with a guest: the client loaded only the
+/// newest turn. When the guest's next prompt is delivered, the fingerprint
+/// changes; the `after` page must not re-send the guest's older prompts from
+/// history the client never loaded, or the client appends them after its
+/// newest turn as prompts without replies.
+#[test]
+fn an_after_page_resends_marked_entries_only_from_the_clients_window() {
+    use crate::terminal::TurnOrigin;
+
+    let mut session = Fixture::new("origin-floor");
+    let old_at = session.ms(session.next + 1);
+    session.user("guest: old question");
+    session.assistant(vec![text("old answer")], "stop");
+    let held_at = session.ms(session.next + 1);
+    session.user("guest: held question");
+    session.assistant(vec![text("held answer")], "stop");
+    let request =
+        |after: Option<&str>, limit: Option<u32>, prompts: Vec<OtherPrompt>| PageRequest {
+            after: after.map(str::to_owned),
+            limit,
+            other_prompts: prompts,
+            ..PageRequest::default()
+        };
+    let served = vec![OtherPrompt::new("guest: old question", old_at)];
+    let first = read_page(&session.path, &request(None, Some(1), served)).unwrap();
+    assert_eq!(
+        user_origins(&first),
+        vec![("guest: held question".into(), None)]
+    );
+
+    let new_at = session.ms(session.next + 1);
+    session.user("guest: new question");
+    session.assistant(vec![text("new answer")], "stop");
+    let delivered = vec![
+        OtherPrompt::new("guest: old question", old_at),
+        OtherPrompt::new("guest: held question", held_at),
+        OtherPrompt::new("guest: new question", new_at),
+    ];
+    let next = read_page(
+        &session.path,
+        &request(Some(&first.after), None, delivered.clone()),
+    )
+    .unwrap();
+    assert_eq!(
+        user_origins(&next),
+        vec![
+            ("guest: held question".into(), Some(TurnOrigin::Other)),
+            ("guest: new question".into(), Some(TurnOrigin::Other)),
+        ]
+    );
+
+    // The floor stays with the window the next `after` page extends.
+    let last_at = session.ms(session.next + 1);
+    session.user("guest: last question");
+    let mut all = delivered;
+    all.push(OtherPrompt::new("guest: last question", last_at));
+    let later = read_page(&session.path, &request(Some(&next.after), None, all)).unwrap();
+    assert_eq!(
+        user_origins(&later),
+        vec![
+            ("guest: held question".into(), Some(TurnOrigin::Other)),
+            ("guest: new question".into(), Some(TurnOrigin::Other)),
+            ("guest: last question".into(), Some(TurnOrigin::Other)),
+        ]
+    );
+}
+
+/// The client read the newest turn, then scrolled in the older one while
+/// both prompts were still unconfirmed. Once both are delivered, its next
+/// `after` poll (on the newest page's cursor, saying it holds the session
+/// from its start) gets both entries back marked, not only the newest.
+#[test]
+fn scrolled_history_receives_late_origin_updates() {
+    use crate::terminal::TurnOrigin;
+
+    let mut session = Fixture::new("origin-scrolled");
+    let first_at = session.ms(session.next + 1);
+    session.user("guest: first question");
+    session.assistant(vec![text("first answer")], "stop");
+    let second_at = session.ms(session.next + 1);
+    session.user("guest: second question");
+    session.assistant(vec![text("second answer")], "stop");
+    let newest = read_page(
+        &session.path,
+        &PageRequest {
+            limit: Some(1),
+            ..PageRequest::default()
+        },
+    )
+    .unwrap();
+    let older = read_page(
+        &session.path,
+        &PageRequest {
+            before: newest.before.clone(),
+            limit: Some(1),
+            ..PageRequest::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        user_origins(&older),
+        vec![("guest: first question".into(), None)]
+    );
+    assert_eq!(older.before, None, "the client now holds the whole session");
+
+    let delivered = vec![
+        OtherPrompt::new("guest: first question", first_at),
+        OtherPrompt::new("guest: second question", second_at),
+    ];
+    let next = read_page(
+        &session.path,
+        &PageRequest {
+            after: Some(newest.after.clone()),
+            held_from: Some(older.before.clone().unwrap_or_default()),
+            other_prompts: delivered,
+            ..PageRequest::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        user_origins(&next),
+        vec![
+            ("guest: first question".into(), Some(TurnOrigin::Other)),
+            ("guest: second question".into(), Some(TurnOrigin::Other)),
+        ]
+    );
+}
+
+/// #434: the client scrolled in guest 2's older turn while its prompt was
+/// unconfirmed, but its next `after` poll left before the scroll landed and
+/// still said it held only the newest page. That poll consumed the changed
+/// fingerprint. The poll after it, saying it holds the whole session with the
+/// same prompts, must still bring the newly held entry's late mark, once.
+#[test]
+fn a_widened_floor_replays_late_origins_of_newly_held_history() {
+    use crate::terminal::TurnOrigin;
+
+    let mut session = Fixture::new("origin-widened");
+    let older_at = session.ms(session.next + 1);
+    session.user("guest 2: older question");
+    session.assistant(vec![text("older answer")], "stop");
+    let newer_at = session.ms(session.next + 1);
+    session.user("guest: newer question");
+    session.assistant(vec![text("newer answer")], "stop");
+    let newest = read_page(
+        &session.path,
+        &PageRequest {
+            limit: Some(1),
+            ..PageRequest::default()
+        },
+    )
+    .unwrap();
+    let older = read_page(
+        &session.path,
+        &PageRequest {
+            before: newest.before.clone(),
+            limit: Some(1),
+            ..PageRequest::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        user_origins(&older),
+        vec![("guest 2: older question".into(), None)]
+    );
+    assert_eq!(older.before, None);
+
+    let delivered = vec![
+        OtherPrompt::new("guest 2: older question", older_at),
+        OtherPrompt::new("guest: newer question", newer_at),
+    ];
+    let poll = |after: &str, held_from: Option<String>| {
+        read_page(
+            &session.path,
+            &PageRequest {
+                after: Some(after.to_owned()),
+                held_from,
+                other_prompts: delivered.clone(),
+                ..PageRequest::default()
+            },
+        )
+        .unwrap()
+    };
+    // In flight before the older page landed: the newest page's window only.
+    let first = poll(&newest.after, newest.before.clone());
+    assert_eq!(
+        user_origins(&first),
+        vec![("guest: newer question".into(), Some(TurnOrigin::Other))]
+    );
+    // Same prompts, wider window: the newly held entry gets its mark.
+    let widened = poll(&first.after, Some(String::new()));
+    assert_eq!(
+        user_origins(&widened),
+        vec![("guest 2: older question".into(), Some(TurnOrigin::Other))]
+    );
+    // Nothing more once the window and the prompts are both as served.
+    let settled = poll(&widened.after, Some(String::new()));
+    assert!(user_origins(&settled).is_empty(), "{:?}", settled.entries);
+}
+
+#[test]
+fn an_after_page_does_not_resend_an_unmarked_user_entry() {
+    let mut session = Fixture::new("origin-unmarked");
+    session.user("continue");
+    let first = session.newest();
+    session.assistant(vec![text("on it")], "stop");
+    // Delivered, but for different text: the user entry is not re-sent.
+    let prompts = vec![OtherPrompt::new("something else", session.ms(1))];
+    let next = read_page(
+        &session.path,
+        &PageRequest {
+            after: Some(first.after.clone()),
+            other_prompts: prompts,
+            ..PageRequest::default()
+        },
+    )
+    .unwrap();
+    assert!(user_origins(&next).is_empty(), "{:?}", next.entries);
+}
+
+const FORM_HTML: &str = r#"<form><p>Two picks.</p><fieldset><legend>Database</legend>
+<label><input type="radio" name="db" value="pg" checked> Postgres</label>
+<label><input type="radio" name="db" value="my"> MySQL</label></fieldset>
+<label>Notes <input name="notes"></label></form>"#;
+
+fn form_session(tag: &str) -> Fixture {
+    let mut session = Fixture::new(tag);
+    session.user("pick");
+    session.assistant(
+        vec![call(
+            "f1",
+            "ask",
+            Some("Asking"),
+            json!({"html": FORM_HTML}),
+        )],
+        "toolUse",
+    );
+    session
+}
+
+fn form_entry(page: &Page) -> &TranscriptEntry {
+    page.entries
+        .iter()
+        .find(|entry| matches!(entry, TranscriptEntry::Ask { .. }))
+        .expect("ask entry")
+}
+
+#[test]
+fn a_pending_form_ask_carries_the_form_and_compat_questions() {
+    let session = form_session("form-pending");
+    let pending = pending_ask(&session.path).unwrap().expect("pending");
+    assert!(
+        !pending.answerable,
+        "the old selector path never drives forms"
+    );
+    assert!(pending.form_answerable);
+    let form = pending.form.as_ref().unwrap();
+    assert_eq!(form.intro.as_deref(), Some("Two picks."));
+    assert_eq!(form.fields.len(), 2);
+    assert_eq!(
+        pending.questions.len(),
+        1,
+        "one compat question per choice field"
+    );
+    assert_eq!(pending.questions[0].question, "Database");
+    assert_eq!(pending.questions[0].recommended, Some(0));
+    let page = session.newest();
+    let TranscriptEntry::Ask {
+        form,
+        answer,
+        form_status,
+        ..
+    } = form_entry(&page)
+    else {
+        unreachable!()
+    };
+    assert!(form.is_some() && answer.is_none() && form_status.is_none());
+}
+
+#[test]
+fn form_results_map_to_answered_timed_out_and_cancelled() {
+    let answers = json!([
+        {"name": "db", "question": "Database", "answer": "MySQL"},
+        {"name": "notes", "question": "Notes", "answer": "fast"},
+    ]);
+    for (tag, details, is_error, status) in [
+        (
+            "form-answered",
+            json!({"answers": answers}),
+            false,
+            AskFormStatus::Answered,
+        ),
+        (
+            "form-timeout",
+            json!({"answers": answers, "timedOut": true}),
+            false,
+            AskFormStatus::TimedOut,
+        ),
+        (
+            "form-error",
+            json!({"answers": answers}),
+            true,
+            AskFormStatus::Cancelled,
+        ),
+        ("form-empty", json!({}), false, AskFormStatus::Cancelled),
+    ] {
+        let mut session = form_session(tag);
+        session.result("f1", "ask", is_error, details);
+        assert_eq!(pending_ask(&session.path).unwrap(), None);
+        let page = session.newest();
+        let TranscriptEntry::Ask {
+            answer,
+            form_answer,
+            form_status,
+            ..
+        } = form_entry(&page)
+        else {
+            unreachable!()
+        };
+        assert_eq!(*form_status, Some(status), "{tag}");
+        if status == AskFormStatus::Cancelled && tag == "form-empty" {
+            assert_eq!(*answer, None, "empty details are no answer, not Some([])");
+            assert_eq!(form_answer.as_deref(), Some(&[][..]));
+        } else {
+            assert_eq!(
+                answer.as_deref(),
+                Some(&["Database: MySQL".to_string(), "Notes: fast".to_string()][..]),
+                "{tag}"
+            );
+            assert_eq!(form_answer.as_ref().unwrap()[0].answer, "MySQL");
+        }
+    }
+    let mut session = form_session("form-result");
+    session.result("f1", "ask", false, json!({"answers": answers}));
+    assert_eq!(
+        form_ask_outcome(&session.path, "f1")
+            .unwrap()
+            .unwrap()
+            .answers
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn a_cancelled_questions_ask_has_no_answer() {
+    let mut session = Fixture::new("questions-cancel");
+    session.user("q");
+    session.assistant(
+        vec![ask_call(
+            "a",
+            json!([{"question": "Pick", "options": ["A"]}]),
+        )],
+        "toolUse",
+    );
+    session.result("a", "ask", true, json!({}));
+    let page = session.newest();
+    // Before ask forms, empty details became `answer: Some([])`, which apps
+    // drew as an empty "You chose".
+    let (answer, status) = page
+        .entries
+        .iter()
+        .find_map(|entry| match entry {
+            TranscriptEntry::Ask {
+                answer,
+                form_status,
+                ..
+            } => Some((answer.clone(), *form_status)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(answer, None, "{:?}", page.entries);
+    // omp's Esc (or `agent.dismiss_ask`) reads cancelled, as for a form.
+    assert_eq!(status, Some(AskFormStatus::Cancelled));
+}
+
+#[test]
+fn an_answered_questions_ask_has_no_form_status() {
+    let mut session = Fixture::new("questions-answered");
+    session.user("q");
+    session.assistant(
+        vec![ask_call(
+            "a",
+            json!([{"question": "Pick", "options": ["A"]}]),
+        )],
+        "toolUse",
+    );
+    session.result("a", "ask", false, json!({"selectedOptions": ["A"]}));
+    let page = session.newest();
+    let status = page.entries.iter().find_map(|entry| match entry {
+        TranscriptEntry::Ask { form_status, .. } => Some(*form_status),
+        _ => None,
+    });
+    assert_eq!(status, Some(None), "{:?}", page.entries);
+}
+
+fn suggest(session: &mut Fixture, id: &str, message_ids: &[&str]) -> String {
+    session.note(
+        "topic-suggestion",
+        "Suggested topic: Release notes",
+        true,
+        json!({"id": id, "title": "Release notes", "reason": "a separate subject",
+            "messageIds": message_ids, "createdMs": T0_MS + 42}),
+    )
+}
+
+fn suggestion_state(session: &mut Fixture, data: Value) -> String {
+    session.push(json!({"type": "custom", "customType": "topic-suggestion-state", "data": data}))
+}
+
+fn the_suggestion(entries: &[TranscriptEntry], id: &str) -> Option<TranscriptEntry> {
+    entries
+        .iter()
+        .find(|entry| matches!(entry, TranscriptEntry::TopicSuggestion { id: found, .. } if found == id))
+        .cloned()
+}
+
+#[test]
+fn a_topic_suggestion_shows_its_newest_state_and_is_resent_when_it_changes() {
+    let mut session = Fixture::new("suggestion");
+    let asked = session.user("draft the release notes");
+    let answered = session.assistant(vec![text("drafting")], "stop");
+    let note = suggest(&mut session, "sg_1", &[&asked, &answered]);
+
+    let open = session.newest();
+    assert_eq!(
+        kinds(&open.entries),
+        ["user", "reply", "turn_end", "topic_suggestion"]
+    );
+    assert!(
+        !ids(&open.entries).contains(&note),
+        "keyed by suggestion id"
+    );
+    assert_eq!(
+        the_suggestion(&open.entries, "sg_1"),
+        Some(TranscriptEntry::TopicSuggestion {
+            id: "sg_1".into(),
+            ts_ms: T0_MS + 42,
+            title: "Release notes".into(),
+            reason: "a separate subject".into(),
+            message_ids: vec![asked.clone(), answered.clone()],
+            message_count: 2,
+            state: TopicSuggestionState::Open,
+            topic_id: None,
+            by: None,
+        })
+    );
+    assert_eq!(
+        serde_json::to_value(the_suggestion(&open.entries, "sg_1").unwrap()).unwrap(),
+        json!({"kind": "topic_suggestion", "id": "sg_1", "ts_ms": T0_MS + 42,
+            "title": "Release notes", "reason": "a separate subject",
+            "message_ids": [asked, answered], "message_count": 2, "state": "open"})
+    );
+
+    // Dismissed by a guest: hidden itself, it re-sends the suggestion.
+    suggestion_state(
+        &mut session,
+        json!({"id": "sg_1", "state": "dismissed", "by": "Ana (via HerdrUp)", "atMs": 1}),
+    );
+    // Another suggestion's state changes nothing here.
+    suggestion_state(
+        &mut session,
+        json!({"id": "sg_other", "state": "accepted", "topicId": "X", "by": "owner"}),
+    );
+    let dismissed = session.page(None, Some(&open.after), None);
+    assert_eq!(dismissed.resent, Some(vec!["sg_1".to_owned()]));
+    assert_eq!(kinds(&dismissed.entries), ["topic_suggestion"]);
+    let Some(TranscriptEntry::TopicSuggestion {
+        state,
+        topic_id,
+        by,
+        ..
+    }) = the_suggestion(&dismissed.entries, "sg_1")
+    else {
+        panic!("{:?}", dismissed.entries);
+    };
+    assert_eq!(state, TopicSuggestionState::Dismissed);
+    assert_eq!(topic_id, None);
+    assert_eq!(by.as_deref(), Some("Ana (via HerdrUp)"));
+    assert_eq!(
+        the_suggestion(&session.newest().entries, "sg_1"),
+        the_suggestion(&dismissed.entries, "sg_1"),
+        "a newest page shows the same state"
+    );
+
+    // The owner changed their mind: the newest state wins.
+    suggestion_state(
+        &mut session,
+        json!({"id": "sg_1", "state": "accepted", "topicId": "T1", "by": "owner", "atMs": 2}),
+    );
+    let later = session.user("thanks");
+    let accepted = session.page(None, Some(&dismissed.after), None);
+    assert_eq!(accepted.resent, Some(vec!["sg_1".to_owned()]));
+    assert_eq!(ids(&accepted.entries), ["sg_1".to_owned(), later]);
+    let Some(TranscriptEntry::TopicSuggestion {
+        state,
+        topic_id,
+        by,
+        ..
+    }) = the_suggestion(&accepted.entries, "sg_1")
+    else {
+        panic!("{:?}", accepted.entries);
+    };
+    assert_eq!(state, TopicSuggestionState::Accepted);
+    assert_eq!(topic_id.as_deref(), Some("T1"));
+    assert_eq!(by.as_deref(), Some("owner"));
+
+    // Nothing changed since: nothing is re-sent.
+    let quiet = session.page(None, Some(&accepted.after), None);
+    assert_eq!(quiet.resent, Some(Vec::new()));
+    assert!(quiet.entries.is_empty(), "{:?}", quiet.entries);
+}
+
+#[test]
+fn a_suggestion_before_the_clients_window_is_not_resent() {
+    let mut session = Fixture::new("suggestion-floor");
+    suggest(&mut session, "sg_old", &[]);
+    session.user("one");
+    session.assistant(vec![text("a")], "stop");
+    session.user("two");
+    session.assistant(vec![text("b")], "stop");
+    // The client holds only the newest turn.
+    let held = session.page(None, None, Some(1));
+    assert!(the_suggestion(&held.entries, "sg_old").is_none());
+    suggestion_state(
+        &mut session,
+        json!({"id": "sg_old", "state": "dismissed", "by": "owner"}),
+    );
+    let next = session.page(None, Some(&held.after), None);
+    assert_eq!(next.resent, Some(Vec::new()));
+    assert!(next.entries.is_empty(), "{:?}", next.entries);
+    // The older page brings it in its newest state.
+    let older = session.page(held.before.as_deref(), None, None);
+    let Some(TranscriptEntry::TopicSuggestion { state, .. }) =
+        the_suggestion(&older.entries, "sg_old")
+    else {
+        panic!("{:?}", older.entries);
+    };
+    assert_eq!(state, TopicSuggestionState::Dismissed);
 }

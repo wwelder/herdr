@@ -1441,6 +1441,12 @@
           "type": "integer",
           "default": "100",
           "description": "Milliseconds between automatic agent restores after a server restart. The first agent starts without this delay; 0 disables spacing. Does not delay manual launches or explicit terminal attaches. Restart the server to apply."
+        },
+        {
+          "key": "session.restore_missing_dir_timeout_ms",
+          "type": "integer",
+          "default": "300000",
+          "description": "Milliseconds a restored agent keeps re-checking a saved directory that is missing at restore, such as a mount that is not up yet, before failing the pane. Checks back off from 1 second to 30 seconds; the agent starts as soon as the directory appears, and other panes restore without waiting. Unarchive waits the same way. 0 fails at once."
         }
       ]
     },
@@ -1535,8 +1541,20 @@
         {
           "key": "guest.relay_url",
           "type": "string",
-          "default": "\"https://guest.herdrup.themartian.app\"",
+          "default": "\"https://guest.herdrup.app\"",
           "description": "Base URL of the HerdrUp guest relay. Invites created with `herdr guest invite` carry it, and the daemon keeps a relay connection open only while at least one active guest or unexpired invite exists. The relay pipes end-to-end encrypted (Noise IK) traffic and cannot read it. Unix only."
+        },
+        {
+          "key": "guest.accounts",
+          "type": "boolean",
+          "default": "true",
+          "description": "Let a guest bind a share to their HerdrUp account (\"Add to my account\") so they can use it from each of their devices. Invites then advertise it, and an account-bound guest proves every connection with a 10-minute statement from `guest.account_issuer`, whose public keys the daemon fetches and caches in the guest directory only when such a guest connects. Every device a guest adds is audited and notified. Set false to stop offering it and to suspend account-bound shares; plain shares are unaffected either way. Unix only."
+        },
+        {
+          "key": "guest.account_issuer",
+          "type": "string",
+          "default": "\"https://accounts.herdrup.app\"",
+          "description": "The HerdrUp account service whose device statements this host trusts for account-bound shares (see `guest.accounts`). Unix only."
         }
       ]
     },
@@ -1627,7 +1645,7 @@
         {
           "key": "push.relay_url",
           "type": "string",
-          "default": "\"https://push.herdrup.themartian.app\"",
+          "default": "\"https://push.herdrup.app\"",
           "description": "Base URL of the HerdrUp push relay used by relay mode, and by auto mode when no APNs key is configured."
         },
         {
@@ -1665,6 +1683,76 @@
           "type": "boolean",
           "default": "false",
           "description": "Deliver through the APNs sandbox host instead of production."
+        }
+      ]
+    },
+    {
+      "id": "fence",
+      "title": "Pane fence",
+      "keys": [
+        {
+          "key": "fence.enabled",
+          "type": "boolean",
+          "default": "false",
+          "description": "Linux only. Start every new pane process inside the pane fence: a private mount namespace in which the deny list is read-only, sockets that run work outside the fence are masked, block devices are `nodev`, a Landlock domain isolates the pane from other processes, and capabilities such as `CAP_SYS_ADMIN`, `CAP_SYS_MODULE` and `CAP_SYS_PTRACE` are removed from every set including the bounding set. Applies to panes started after the change (`herdr server reload-config`); running panes keep the fence they started with. If the fence cannot be set up the pane shows the error and its command does not start. On other platforms `true` logs a warning and panes start unfenced."
+        },
+        {
+          "key": "fence.deny",
+          "type": "array of strings",
+          "default": "built-in list",
+          "description": "Paths that are read-only inside fenced panes, recursively. Absolute or starting with `~/`; a `*` inside a path component matches siblings when the pane starts (for example `/var/lib/sandboxd*`). Missing paths are skipped, never created. Setting the key replaces the built-in list (OS directories such as `/usr`, `/etc` and `/boot`, package and service state, `/sys`, `~/.local/bin`, `~/.config/herdr`, `~/.config/systemd`, `~/.ssh`, and gitmoot's config, credentials, runtimes, plugins, scripts, review checkouts and database backups under `~/.gitmoot`). Herdr's own config directory is always denied. Unix sockets on a denied path can still be connected to."
+        },
+        {
+          "key": "fence.allow",
+          "type": "array of strings",
+          "default": "[]",
+          "description": "Paths that stay writable inside a denied parent. Each entry must lie below a `fence.deny` entry, otherwise the whole `[fence]` section is rejected. The allowed path is a mount point inside the pane, so the path itself cannot be deleted or renamed from the pane; files inside it can."
+        },
+        {
+          "key": "fence.mask_sockets",
+          "type": "array of strings",
+          "default": "built-in list",
+          "description": "Unix sockets hidden from fenced panes, so `connect()` fails. Setting the key replaces the built-in list: the systemd private socket, system and user D-Bus, user systemd managers, Docker, containerd, Podman and snapd."
+        },
+        {
+          "key": "fence.pin",
+          "type": "array of strings",
+          "default": "built-in list",
+          "description": "Paths that stay writable inside fenced panes but cannot be deleted or renamed there: each is bound onto itself. Same path syntax as `fence.deny`. Setting the key replaces the built-in list (`~/.gitmoot` and `~/.gitmoot/gitmoot.db`). Do not pin files that their program deletes and recreates, such as SQLite `-wal` and `-shm` files."
+        },
+        {
+          "key": "fence.scope",
+          "type": "enum",
+          "default": "\"all\"",
+          "description": "Which panes `fence.enabled` fences. `all`: every pane, except agents listed in `fence.agents` with `profile = \"unfenced\"`. `agents`: only agents listed in `fence.agents` with the default profile; every other pane, including panes those agents create, starts unfenced and a fenced agent cannot create panes.",
+          "values": [
+            "all",
+            "agents"
+          ]
+        },
+        {
+          "key": "fence.agents",
+          "type": "table",
+          "default": "{}",
+          "description": "Per-agent entries, `[fence.agents.<name>]`, keyed by the name an agent was started with (`herdr agent start <NAME>`). Each entry needs a non-empty `reason` and may set `profile` to `\"default\"` (the `[fence]` settings) or `\"unfenced\"`. The entry follows the agent through `agent restart`, `agent archive`/`unarchive` and session restore; renaming the agent does not change it. `agent start` restarts the pane's shell first when the shell is not under the agent's fence."
+        }
+      ]
+    },
+    {
+      "id": "topics",
+      "title": "Topics",
+      "keys": [
+        {
+          "key": "topics.omp_binary",
+          "type": "path",
+          "default": "unset",
+          "description": "Absolute path to a topics-enabled omp build. While it is set and executable, the server advertises `agent_topics_switch` and the owner can turn topics on or off per omp agent with `agent.topics.set_enabled`: the agent restarts on this binary (or back on the stock `omp`), resuming the same session and keeping its name. The choice is saved with the agent, so later restarts, restores and unarchives keep it. Reloads apply to the next switch or relaunch."
+        },
+        {
+          "key": "topics.omp_config",
+          "type": "path",
+          "default": "unset",
+          "description": "Optional absolute path to a config file passed to the topics build as `--config <path>` whenever an agent is launched on it."
         }
       ]
     }

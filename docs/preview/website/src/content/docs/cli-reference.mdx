@@ -124,7 +124,7 @@ compinit
 
 ```bash
 herdr server
-herdr server stop
+herdr server stop [--force]
 herdr server reload-config
 herdr server agent-manifests [--json]
 herdr server update-agent-manifests [--json]
@@ -133,6 +133,8 @@ herdr server reload-agent-manifests
 
 `herdr server` runs the headless server explicitly. Use it for supervised or service-style setups. `reload-config` applies reloadable settings without restarting panes. `agent-manifests` shows the active agent detection manifest sources, cached remote versions, and last remote update results. `update-agent-manifests` fetches remote manifest updates immediately, reloads them into the running server, and prints the updated manifest status; pass `--json` for the raw status response. `reload-agent-manifests` reloads agent detection manifests into the running server after local override edits.
 The `submit-verify` column (and `submission_verification_supported` in `--json`) reports whether each active manifest declares `[composer]`. It does not guarantee that a particular pane is observable at runtime.
+
+Inside a Herdr pane, `server stop` refuses to stop the server that hosts that pane and names the socket it would have stopped and how it chose it (`--session`, an inherited `HERDR_SOCKET_PATH`, `HERDR_SESSION`, or the default). A pane inherits `HERDR_SOCKET_PATH` from its server, so a plain `herdr server stop` in a pane targets the pane's own server. Pass `--force` to stop it anyway. Stopping a different server from a pane, and any stop outside a pane, work as before.
 
 ## Notifications
 
@@ -169,26 +171,67 @@ Share one named, running agent with one outside person, who uses it from the Her
 herdr guest invite <agent> --name <name> [--owner-name NAME] [--machine-label LABEL] [--ttl SECS] [--share-gram]
 herdr guest list                                  # guests, invites and relay link state (no secrets or keys)
 herdr guest share-gram <guest-id> on|off          # share the agent's Gram with an accepted guest, or stop
+herdr guest relabel <label> [--guest ID | --invite ID] # rename this machine for existing guests and pending invites (revision: now, in unix ms)
 herdr guest revoke <guest-or-invite-id>           # closes the guest's live sessions immediately
+herdr guest revoke --person <person>              # every share of one person, from `guest list`
+herdr guest remove-device <guest-id> <fingerprint> # drop one device of an account-bound share
 herdr guest log [<guest-id>] [--limit N]          # activity, newest first
 ```
 
-Every command accepts `--machine ALIAS` to run on that saved SSH machine. The agent must have a name and a stable harness session. An invite works once, expires after 24 hours by default, and is bound to one guest name and that agent. The guest can prompt the agent, labeled `<name> (via HerdrUp): `, attach files to it, and watch its terminal, including up to 1,000 lines of its scrollback. While watching, the guest can also resize the terminal. Everyone watching it, including you, sees that size until the guest stops watching; the guest's app renews the size while it is open, and a size that is not renewed lapses within a minute. The guest cannot type into the terminal or reach any other pane. Access pauses while the agent is not the pane's foreground process, and comes back when an agent with the same name and kind runs in that terminal again, for example after a restart. Renaming the agent with `herdr agent rename` keeps its guests and pending invites on it under the new name, also when you name it again after `--clear`; another agent that later takes the old name gets nothing. While the agent has no name, access pauses and the guest sees it under its last name. Activity is written to `guest/audit.jsonl` in the config directory, not sent as notifications. Watching the agent, reading its scrollback, resizing its terminal and reading the shared Gram are not recorded.
+Every command accepts `--machine ALIAS` to run on that saved SSH machine. The agent must have a name and a stable harness session. An invite works once, expires after 24 hours by default, and is bound to one guest name and that agent. Its web link is short (`<relay>/i/<34 characters>`): the invite is stored encrypted (AES-128-GCM) on the relay and deleted from the relay when the invite is accepted or revoked. The key is in the link, so the relay sees it when the link is opened through it; treat the link as you would the long one. When the relay cannot store it, the invite falls back to the long link, which carries the invite itself. The guest can prompt the agent, labeled `<name> (via HerdrUp): `, attach files to it, and watch its terminal, including up to 1,000 lines of its scrollback. While watching, the guest can also resize the terminal. Everyone watching it, including you, sees that size until the guest stops watching; the guest's app renews the size while it is open, and a size that is not renewed lapses within a minute. The guest answers the agent's questions as you can: an omp ask through its answer buttons, and plan approvals, permission prompts and other menus with menu keys only (arrows, Enter, Tab, Escape, Space, 1 to 9, `y`, `n`), accepted only while the agent waits on a menu (`blocked`, or a confirm or select prompt, never a free-text one). So a guest can approve a plan or let the agent run a command it asked permission for; share an agent only with someone you trust with that. A choosing key (Enter, Escape, 1 to 9, `y`, `n`) must be the last key of its batch, and after one the guest's keys are refused until the agent's state has changed and a menu is up again. Otherwise the guest cannot type into the terminal, and it never reaches any other pane. Access pauses while the agent is not the pane's foreground process, and comes back when an agent with the same name and kind runs in that terminal again, for example after a restart. Renaming the agent with `herdr agent rename` keeps its guests and pending invites on it under the new name, also when you name it again after `--clear`; another agent that later takes the old name gets nothing. While the agent has no name, access pauses and the guest sees it under its last name. If the agent's terminal is gone and you start the agent again in another terminal on the same harness session, for example with `herdr agent start` resuming it, its guests and pending invites follow it there, also across server restarts; the guest's earlier Gram stays visible. They stay put when no terminal or more than one holds that session, or when the agent there is of another kind, and a revoked guest stays revoked. Activity, including each answer and menu key the guest sends, is written to `guest/audit.jsonl` in the config directory, not sent as notifications. Watching the agent, reading its scrollback, resizing its terminal and reading the shared Gram are not recorded.
 
 With `--share-gram`, or `herdr guest share-gram <guest-id> on` for a guest who already accepted, the guest also gets a Gram tab for the agent. It shows every Gram the agent sends you from its own terminal from the moment the guest accepted, with its files, plus the guest's own posts to the agent. It never shows your posts to the agent, older Grams, other agents' Grams, or Grams that only carry the agent's name, such as ones sent from another pane or relayed from another machine. The guest keeps separate read marks and cannot claim, delete or mark your messages read. Sharing is off by default and takes effect at once, even for a guest who is connected. `herdr guest list` shows it per guest and invite, and file opens are audited. Any guest can also register their phone for the agent's push notifications: needs you, finished and died, plus its new Grams while sharing is on. These notifications go through the same direct APNs or HerdrUp push relay path as yours, and a revoke deletes the guest's registrations.
 
-While at least one guest or unexpired invite exists, the server keeps one outbound TLS WebSocket to the relay, reconnecting with backoff from 2 to 60 seconds, and closes it once no guests or invites remain. It is the only TLS connection Herdr opens in-process; update checks and push delivery run `curl` instead. `herdr guest list` shows its state (`off`, `connecting`, `up` or `retrying`) and last error. Only the default session connects: every session on a machine shares one guest store and so one relay identity, and the relay keeps one connection per machine. A named session (`herdr --session NAME`) shows the link as `off` and refuses `herdr guest invite` with `unsupported`; share agents from the default session.
+While at least one guest or unexpired invite exists, the server keeps one outbound TLS WebSocket to the relay, reconnecting with backoff from 2 to 60 seconds, and closes it once no guests or invites remain. It, the short-invite requests to the same relay (store on `herdr guest invite`, delete on accept or revoke, each bounded to 5 seconds) and the account service key fetch below are the only TLS connections Herdr opens in-process; update checks and push delivery run `curl` instead. The relay stores invites only for a machine that has connected, so `herdr guest invite` first waits up to 5 seconds for the connection to be `up`. `herdr guest list` shows its state (`off`, `connecting`, `up` or `retrying`) and last error. Only the default session connects: every session on a machine shares one guest store and so one relay identity, and the relay keeps one connection per machine. A named session (`herdr --session NAME`) shows the link as `off` and refuses `herdr guest invite` with `unsupported`; share agents from the default session.
+
+With `[guest] accounts` on (the default), an invite also offers "Add to my account": a guest signed in to HerdrUp can bind the share to their account and then use it from each of their devices. Every connection to such a share carries a 10-minute statement from the HerdrUp account service (`[guest] account_issuer`) saying which account the device belongs to; the server checks it with the service's public keys, which it fetches (at most once per 5 minutes, cached for an hour in the guest directory) only when such a guest connects, and ends the session when the statement runs out unless the app sends a newer one. A device the person adds is recorded in `herdr guest log` and announced to your devices by push. `herdr guest list` groups shares by `person`; `herdr guest revoke --person` revokes all of one person's shares, and `herdr guest remove-device` drops one of their devices for good. If the service cannot be reached, devices already on a share keep working for up to 7 days, but no new device is added until the keys are refreshed. Guests who choose "Only this device", and shares from before this feature, work exactly as before; `accounts = false` stops offering account binding and suspends account-bound shares.
+
+A guest's app can keep one encrypted session for its calls instead of reconnecting for each one, so polling and file transfers stay under the relay's limit on new connections. Each request on it is checked on its own; the session ends when the guest is revoked or the agent stops running, and after 60 seconds without a request.
+
+Your own browsers can be allowed on this machine through the same relay with owner grants. HerdrUp runs these for you when you approve a browser from a trusted device, one SSH call per machine:
+
+```bash
+herdr owner-access info                           # this machine's relay id (host_id), public key (node_pub), relay and link state
+herdr owner-access list                           # the browsers allowed here, removed and expired ones too until they are deleted
+herdr owner-access add --device-pub KEY --device-name NAME --scope chat|terminal --ttl SECS --statement JWS --approved-by NAME
+herdr owner-access renew <grant-id> --ttl SECS [--scope chat|terminal]
+herdr owner-access remove <grant-id> | --device-pub KEY | --fingerprint FINGERPRINT
+```
+
+A grant names one browser key (unpadded base64url; padding is refused) and lasts 1 hour to 30 days: any other `--ttl` is refused, never shortened. `--statement` is the approving device's own HerdrUp account statement for this machine (its `aud` is `host_id` from `info`); the server checks its signature, issuer, machine and time, then binds the grant to that account, also with `[guest] accounts` off. `terminal` access is a shell on this machine; `chat` reaches agents only. Adding a key that already has a grant replaces it. At most 10 grants may be live at once. `renew` sets the expiry to `--ttl` from now and also revives an expired grant that was not removed. `remove` of an unknown grant succeeds with nothing removed, so it is safe to repeat. Removed and expired grants are deleted 30 days later. While a grant is live the relay link stays up, as for a guest, and it goes down 24 hours after the last grant expires or is removed. `herdr guest log` records each add, renew and remove. These commands work only on this machine (no `--machine`).
+
+A granted browser connects through the relay like a guest's app, with its own HerdrUp account statement on every connection: the grant and the account must both hold, so removing the browser from your HerdrUp devices ends its access within about 11 minutes, and `herdr owner-access remove` ends it at once. `chat` access reads and prompts local agents, answers their questions and menus, watches agent panes and uses your Gram; `terminal` access also lists, watches and types into every local pane. Nothing else is reachable: no guests or owner grants, no server, plugin, worktree or account methods, and nothing on other machines. Each grant holds at most 8 connections at once, and its connections are recorded in `herdr guest log` (`owner_connected`, and `owner_denied` for refused requests). Only agents in the default session are reachable.
+
+## Pairing
+
+```bash
+herdr pair [--lan] [--ttl <seconds>] [--port <port>] [--open] [--qr-file <path>]
+herdr pair --list
+herdr pair --revoke <fingerprint|label>
+```
+
+`herdr pair` shows a QR for the HerdrUp app to scan. It carries a single-use token (valid for `--ttl`, 300 seconds by default) and public facts about this machine, never a key: the app makes its own keypair and sends only the public half, which `herdr pair` adds to `~/.ssh/authorized_keys`.
+
+Under the QR it prints an app link for pairing HerdrUp desktop on this same computer, which can't scan its own screen:
+
+```text
+  Or open   herdrup://pair#eyJ2IjoxLCJob3N0Ijoi…   (this computer)
+```
+
+The part after `#` is the exact JSON the QR encodes, base64url without padding, so the link carries the same single-use token and nothing more. On a terminal the link is an OSC 8 hyperlink, so one click opens it; the full URL is always printed as plain text too, for copying when the terminal doesn't support OSC 8 or the output isn't a terminal.
+
+`herdr pair --list` prints the device keys pairing added (the `herdr-pair` lines of `~/.ssh/authorized_keys`), one `SHA256:…` fingerprint and label per line. `herdr pair --revoke` removes one by its fingerprint or its exact label; a label shared by several keys is refused and the matching keys are listed, so revoke one by fingerprint. Other lines of the file are never listed or removed, and the file is rewritten atomically with mode 0600.
 
 ## Sessions
 
 ```bash
 herdr session list [--json]
 herdr session attach <name>
-herdr session stop <name> [--json]
+herdr session stop <name> [--json] [--force]
 herdr session delete <name> [--json]
 ```
 
-Use `default` as the session name when you need to stop the default session explicitly.
+Use `default` as the session name when you need to stop the default session explicitly. Like `server stop`, `session stop` run inside a pane refuses to stop the session that hosts that pane unless you pass `--force`.
 
 ## Workspaces
 
@@ -385,7 +428,7 @@ herdr agent get <target>
 herdr agent read <target> [--source visible|recent|recent-unwrapped|detection] [--lines N] [--format text|ansi] [--ansi]
 herdr agent send-keys <target> <key> [key ...]
 herdr agent prompt <target> <text> [--wait] [--until STATUS]... [--timeout MS]
-herdr agent rename <target> <name>|--clear
+herdr agent rename <target> <name>|--clear [--expect-name NAME] [--expect-inactive]
 herdr agent avatar set <target> --mascot <id>|--image <file>|--clear
 herdr agent avatar get <target> <sha256> -o <file>
 herdr agent focus <target>

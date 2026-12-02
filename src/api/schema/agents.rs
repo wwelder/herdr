@@ -36,6 +36,8 @@ cli_params! {
     pub struct AgentSendKeysParams => AgentSendKeysProjection {
         pub target: String => Field::new(String::new()).input(bindings::target()),
         pub keys: Vec<String> => Field::new(Vec::new()).input(bindings::keys()),
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub input_source: Option<super::InputSource> => Field::new(None::<super::InputSource>),
     }
 }
 
@@ -74,6 +76,26 @@ cli_params! {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub name: Option<String> => Field::new(None)
             .input(bindings::rename_name()).input(bindings::clear_name()),
+        /// Apply only while the agent's current name is this one; `""` expects
+        /// no name. Otherwise answers `agent_name_changed` and changes nothing.
+        /// Enforced only by servers whose `ping` advertises
+        /// `capabilities.rename_preconditions`; older ones ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub expected_name: Option<String> => Field::new(None).input(bindings::expect_name()),
+        /// Apply only while no live agent runs in the pane, such as one restored
+        /// without resuming its agent. Otherwise answers `agent_active`.
+        /// Enforced only by servers whose `ping` advertises
+        /// `capabilities.rename_preconditions`; older ones ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub expect_inactive: Option<bool> => Field::new(None).input(bindings::expect_inactive()),
+    }
+}
+
+impl AgentRenameParams {
+    /// Whether the rename carries a precondition, which only a server
+    /// advertising `rename_preconditions` enforces.
+    pub fn has_preconditions(&self) -> bool {
+        self.expected_name.is_some() || self.expect_inactive == Some(true)
     }
 }
 
@@ -460,6 +482,14 @@ cli_params! {
         pub text: String => Field::new(String::new()).input(bindings::text_position("text", "TEXT", 1).verbatim()),
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub wait: Option<AgentPromptWaitOptions> => Field::new(None).input(bindings::wait_presence()),
+        /// `app` when a HerdrUp client sends for the owner (owner connection
+        /// only); absent for scripts, the CLI and other agents.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub input_source: Option<super::InputSource> => Field::new(None::<super::InputSource>),
+        /// Server-only guest attribution attached by `guest_gate`; never on the wire.
+        #[serde(skip)]
+        #[schemars(skip)]
+        pub(crate) guest_prompt: Option<super::GuestPromptContext> => Field::new(None::<super::GuestPromptContext>),
     }
 }
 
@@ -490,6 +520,47 @@ pub enum AgentAnswerStatus {
     /// Enter went to the highlighted option, but no matching answer reached
     /// the session file in time.
     SentUnconfirmed,
+}
+
+/// `agent.answer_form` — answer an omp agent's pending HTML form `ask` by
+/// driving its terminal form, then confirm the answers from the tool result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AgentAnswerFormParams {
+    /// Agent name or pane id, resolved like `agent.read`.
+    pub target: String,
+    /// The pending ask's tool call id, from `agent.transcript`'s `pending_ask`.
+    pub ask_id: String,
+    /// Answers by field name. A field left out keeps its default (its checked
+    /// or selected options, or its prefilled text); `{}` accepts every
+    /// recommendation.
+    #[serde(default)]
+    pub values: std::collections::BTreeMap<String, AskFormValue>,
+}
+
+/// `agent.dismiss_ask` — close an omp agent's pending `ask` (plain or HTML
+/// form) as cancelled, as Esc in the terminal does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AgentDismissAskParams {
+    /// Agent name or pane id, resolved like `agent.read`.
+    pub target: String,
+    /// The pending ask's tool call id, from `agent.transcript`'s `pending_ask`.
+    /// Refused unless it is still the agent's current pending ask.
+    pub ask_id: String,
+}
+
+/// One field's answer in `agent.answer_form`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct AskFormValue {
+    /// Choice fields: the chosen option values (a radio group or single
+    /// select takes at most one; none when answering with `other`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Vec<String>>,
+    /// Choice fields with `other`: the free text typed into Other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other: Option<String>,
+    /// Text fields: the whole answer, replacing any prefilled text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
 }
 
 // `parked_work` holds arbitrary JSON (`serde_json::Value`), which is `PartialEq`
@@ -600,6 +671,14 @@ pub struct AgentInfo {
     /// local agent or a reachable peer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_known_status: Option<AgentStatus>,
+    /// Federation, coordinator `agent.list` only: whether `gram.post` may name
+    /// this agent in `to`, that is whether this daemon's Gram relay policy
+    /// allows the agent's machine. Read from the live policy per response, so it
+    /// follows `server.reload_config`. A post also needs the peer `reachable`.
+    /// `None` for a local agent, which a post can always name. Servers that set
+    /// it advertise `capabilities.gram_reachable`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gram_reachable: Option<bool>,
     /// Present only for archived agents (issue #173). Its presence is the
     /// load-bearing signal that this agent is archived; absent means active, so
     /// older clients that ignore the field see a normal (active) agent list.
@@ -626,6 +705,12 @@ pub struct AgentInfo {
     /// re-registered.
     #[serde(default, skip_serializing_if = "super::is_false")]
     pub account_unresolved: bool,
+    /// Why this agent's pane could not be brought back after a restore, such as a saved
+    /// directory that no longer exists or a shell that failed to start. The same value as
+    /// `restore_error` on the pane's `PaneInfo`. While it is set and nothing runs in the
+    /// pane, `agent_status` is `unknown`, and prompts and process queries fail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_error: Option<String>,
     /// Present while an agent session is being moved between Claude Code and
     /// Codex, and retained with the final completed/rolled-back outcome until a
     /// later transfer replaces it.
@@ -640,6 +725,22 @@ pub struct AgentInfo {
         deserialize_with = "lenient_avatar"
     )]
     pub avatar: Option<AgentAvatar>,
+    /// An omp agent's topic transcripts in its current session, read from the
+    /// session file on disk; listed whether or not the agent can be reached
+    /// (`agent.list`, `agent.get` on servers advertising `agent_topics`).
+    /// External consumer: workspace-janitor protects every `path` here plus
+    /// `agent_session.value` from cleanup; tell it before changing either shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_sessions: Option<Vec<super::topics::AgentTopicSession>>,
+    /// An omp agent runs with topics: the owner switched it onto the topics
+    /// build (`agent.topics.set_enabled`), or it offers a topics control right
+    /// now. Absent for other agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topics_enabled: Option<bool>,
+    /// A `when_idle` Topics switch waits for this busy omp agent's next idle
+    /// transition (`agent.topics.set_enabled`). Absent when none is pending.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub topics_switch_pending: bool,
 }
 
 fn lenient_avatar<'de, D>(deserializer: D) -> Result<Option<AgentAvatar>, D::Error>

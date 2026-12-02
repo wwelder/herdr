@@ -1,72 +1,55 @@
 //! Guest principal gate: an explicit allowlist bound to one agent grant.
-//! Everything else answers `guest_forbidden`. Prompts are labeled, the
-//! terminal takes no input (a guest may watch it, read its scrollback and,
-//! while watching, resize it for everyone viewing), and streams close with
-//! `guest_paused` when the agent leaves the foreground or `guest_revoked` on
-//! revoke. With `share_gram` the guest also reads the agent's Grams (see
-//! `crate::guest::gram`), and any guest may register a phone for the agent's
-//! push notifications (see `crate::guest::push`).
+//! Everything else answers `guest_forbidden`. Prompts are labeled, and a guest
+//! answers the agent's questions as the owner can: `agent.answer` for an ask,
+//! `agent.answer_form` for an omp form ask, `agent.dismiss_ask` to cancel
+//! either, and menu keys (arrows, Enter, Tab,
+//! Escape, Space, 1-9, y, n) through `pane.send_keys` only while the agent
+//! awaits menu input; a choosing key ends its batch, and no more keys are
+//! taken until a new menu is seen. The terminal
+//! takes no other input: no text, no other keys, nothing while the agent is not
+//! awaiting a menu, so a guest can never type into a shell. A guest may watch
+//! the terminal, read its scrollback and, while watching, resize it for
+//! everyone viewing. Streams close with `guest_paused` when the agent leaves
+//! the foreground or `guest_revoked` on revoke. With `share_gram` the guest
+//! also reads the agent's Grams (see `crate::guest::gram`), and any guest may
+//! register a phone for the agent's push notifications (see
+//! `crate::guest::push`).
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::{
-    dispatch_to_app_with_timeout, error_response_json, finish_wait_response, handle_request,
-    pane_output_stream, prompt_agent, write_text_line_allow_disconnect, ApiRequestSender,
-    ConnectionPrincipal, EventHub,
+    answer_agent, answer_agent_form, dismiss_agent_ask, dispatch_to_app_with_timeout,
+    error_response_json, finish_wait_response, handle_request, pane_output_stream, prompt_agent,
+    write_text_line_allow_disconnect, ApiRequestSender, ConnectionPrincipal, EventHub,
 };
 use crate::api::schema::{
     AgentInfo, AgentTranscriptParams, ErrorResponse, GramGetFileChunkParams, GramGetFileParams,
     GramPostParams, GramRelayCall, GramRelayParams, GramRelayPostParams, GramUploadChunkParams,
-    GramUploadDiscardParams, GuestAgentProbeParams, GuestAuditEvent, GuestAuditFile,
-    GuestGrantInfo, Method, PaneHistoryParams, PanePtyLeaseReleaseParams, PaneReadParams,
-    PaneSetPtySizeParams, PendingAsk, ReadIntent, ReadSource, Request, ResponseResult,
-    SuccessResponse, TranscriptEntry,
+    GramUploadDiscardParams, GuestAuditEvent, GuestAuditFile, GuestGrantInfo, Method,
+    PaneHistoryParams, PanePtyLeaseReleaseParams, PaneReadParams, PaneSetPtySizeParams, ReadIntent,
+    ReadSource, Request, ResponseResult, SuccessResponse, TranscriptEntry,
 };
 use crate::api::transport::ApiStream;
 use crate::guest::GuestPrincipal;
 use crate::persist::gram::GramItem;
 
+use super::remote_gate::{
+    audit_due, clamp_resize, menu_batch, next_request, probe_target, send_menu_keys, Probe,
+    PROBE_TIMEOUT, WATCH_INTERVAL,
+};
+
 /// Prompt text cap, before the label is prefixed.
 const PROMPT_MAX_BYTES: usize = 32 * 1024;
-/// How often a guest stream re-checks revocation and the live-agent check.
-pub(super) const WATCH_INTERVAL: Duration = Duration::from_millis(250);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a guest connection waits for its next request after answering
+/// one. The relay caps a guest's connects per minute, so the app keeps one
+/// connection for its polling and calls instead of reconnecting per request.
+const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Most scrollback lines one guest `agent.read` returns.
 const READ_MAX_LINES: u32 = 1000;
-/// A guest's reads and resizes are audited at most once per interval: the app
-/// reads the scrollback again on every stream reseed and reconnect, and
-/// resizes on every rotation or layout change.
-const AUDIT_INTERVAL: Duration = Duration::from_secs(60);
-/// Bounds of a guest's terminal size and width-lease TTL. The TTL is the
-/// backstop when the guest vanishes without closing its stream.
-const RESIZE_COLS: std::ops::RangeInclusive<u16> = 20..=500;
-const RESIZE_ROWS: std::ops::RangeInclusive<u16> = 5..=300;
-const RESIZE_TTL_MS: std::ops::RangeInclusive<u64> = 1_000..=60_000;
-const RESIZE_DEFAULT_TTL_MS: u64 = 30_000;
-
-/// When each throttled event was last audited, per key (a guest id, or a
-/// guest id and Gram id for file opens).
-static AUDITED: Mutex<Vec<(GuestAuditEvent, String, Instant)>> = Mutex::new(Vec::new());
-
-/// Whether `event` for `key` should be audited now; records it if so.
-fn audit_due(event: GuestAuditEvent, key: &str) -> bool {
-    let now = Instant::now();
-    let mut audited = AUDITED
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    audited.retain(|(_, _, at)| now.duration_since(*at) < AUDIT_INTERVAL);
-    if audited
-        .iter()
-        .any(|(seen, seen_key, _)| *seen == event && seen_key == key)
-    {
-        return false;
-    }
-    audited.push((event, key.to_string(), now));
-    true
-}
 
 /// The viewer a guest's width lease and stream are tied to, whatever viewer
 /// id the guest sent, so its stream closing drops its lease.
@@ -89,50 +72,16 @@ fn release_lease(api_tx: &ApiRequestSender, guest_id: &str) {
     );
 }
 
-#[derive(Clone)]
-struct GuestContext {
-    api_tx: ApiRequestSender,
-    event_hub: EventHub,
-    running: Arc<AtomicBool>,
-}
-
-static CONTEXT: Mutex<Option<GuestContext>> = Mutex::new(None);
-
-/// Called once the API server is up, so `serve` can run guest connections.
-pub(super) fn install_context(
-    api_tx: ApiRequestSender,
-    event_hub: EventHub,
-    running: Arc<AtomicBool>,
-) {
-    *CONTEXT
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(GuestContext {
-        api_tx,
-        event_hub,
-        running,
-    });
-}
-
 /// Run one guest API connection. The stream closes when this returns.
 pub(crate) fn serve_guest_stream(
     principal: GuestPrincipal,
     stream: std::os::unix::net::UnixStream,
 ) {
-    let context = CONTEXT
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
-    let Some(context) = context else {
+    let Some((api_tx, event_hub, running)) = super::remote_gate::context() else {
         tracing::warn!("guest connection before the API server started; closing");
         return;
     };
-    if let Err(err) = serve_guest_with(
-        &context.api_tx,
-        &context.event_hub,
-        &context.running,
-        principal,
-        stream,
-    ) {
+    if let Err(err) = serve_guest_with(&api_tx, &event_hub, &running, principal, stream) {
         tracing::debug!(err = %err, "guest connection ended with an error");
     }
 }
@@ -160,54 +109,6 @@ fn serve_guest_with(
         // Guests cannot register SSH agents for the server.
         None,
     )
-}
-
-/// What the app reports for one pane: its public id, the agent in it (if
-/// any), and the `agent.prompt` live-agent check.
-pub(super) struct Probe {
-    pub pane_id: String,
-    pub agent: Option<AgentInfo>,
-    pub running: bool,
-    /// The terminal's picture, agent or not.
-    pub avatar: Option<crate::api::schema::AgentAvatar>,
-}
-
-/// Probe by terminal id (any pane) or by agent target (agent panes only).
-/// Errors return the app's error line.
-pub(super) fn probe_target(
-    api_tx: &ApiRequestSender,
-    terminal_id: Option<&str>,
-    target: Option<&str>,
-) -> Result<Probe, String> {
-    let response = dispatch_to_app_with_timeout(
-        Request {
-            id: "guest:probe".into(),
-            method: Method::GuestAgentProbe(GuestAgentProbeParams {
-                terminal_id: terminal_id.map(str::to_string),
-                target: target.map(str::to_string),
-            }),
-        },
-        api_tx,
-        Some(PROBE_TIMEOUT),
-    );
-    match serde_json::from_str::<SuccessResponse>(&response) {
-        Ok(SuccessResponse {
-            result:
-                ResponseResult::GuestAgentProbed {
-                    pane_id,
-                    agent,
-                    running,
-                    avatar,
-                },
-            ..
-        }) => Ok(Probe {
-            pane_id,
-            agent,
-            running,
-            avatar,
-        }),
-        _ => Err(response),
-    }
 }
 
 /// The grant is the agent with this name and kind in this terminal, local,
@@ -313,6 +214,10 @@ struct GuestAgentView<'a> {
     display_agent: Option<&'a str>,
     agent_status: crate::api::schema::AgentStatus,
     guest_running: bool,
+    /// The agent waits on a prompt; with `blocked`, when a guest may send
+    /// menu keys.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    input_pending: bool,
     /// The owner's chosen picture; guests always see it.
     #[serde(skip_serializing_if = "Option::is_none")]
     avatar: Option<&'a crate::api::schema::AgentAvatar>,
@@ -327,6 +232,7 @@ fn guest_view(agent: &AgentInfo, running: bool) -> serde_json::Value {
         display_agent: agent.display_agent.as_deref(),
         agent_status: agent.agent_status,
         guest_running: running,
+        input_pending: agent.input_pending,
         avatar: agent.avatar.as_ref(),
     })
     .unwrap_or_default()
@@ -347,6 +253,7 @@ fn paused_view(
         display_agent: None,
         agent_status: crate::api::schema::AgentStatus::Unknown,
         guest_running: false,
+        input_pending: false,
         avatar,
     })
     .unwrap_or_default()
@@ -363,10 +270,11 @@ fn state_view(guest: &GuestPrincipal, state: &GrantState) -> Option<serde_json::
     }
 }
 
-/// Revoked in this process (live registry) or in the store, which another
-/// daemon sharing it may have written.
+/// Revoked (or this device removed) in this process (live registry) or in the
+/// store, which another daemon sharing it may have written.
 fn is_revoked(guest: &GuestPrincipal, live: &crate::guest::LiveSession) -> bool {
-    live.revoked() || crate::guest::store::is_revoked(&guest.dir, &guest.guest_id)
+    live.revoked()
+        || crate::guest::store::is_revoked(&guest.dir, &guest.guest_id, &guest.fingerprint)
 }
 
 fn guest_error(id: &str, code: &str) -> String {
@@ -411,13 +319,58 @@ fn project_pong(result: ResponseResult) -> Option<serde_json::Value> {
     else {
         return None;
     };
-    // Only what this gate itself serves; the owner's capability set stays private.
+    // Only what this gate itself serves; the owner's capability set stays
+    // private. `ask_form`: a guest answers form asks with `agent.answer_form`;
+    // `ask_dismiss`: it cancels a pending ask with `agent.dismiss_ask`.
     Some(serde_json::json!({
         "type": "pong",
         "version": version,
         "protocol": protocol,
-        "capabilities": {"agent_transcript": true, "agent_avatar": true},
+        "capabilities": {"agent_transcript": true, "agent_avatar": true, "gram_thumbnails": true, "ask_form": true, "ask_dismiss": true, "agent_topics": true, "agent_transcript_topic": true, "agent_topic_suggestions": true, "transcript_relay_entries": true, "transcript_agy": true},
     }))
+}
+
+/// A guest's `agent.topics.*` reply: the agent's topics or the outcome of
+/// one command, as the owner sees them.
+fn project_topics(result: ResponseResult) -> Option<serde_json::Value> {
+    match result {
+        ResponseResult::AgentTopics { .. }
+        | ResponseResult::AgentTopicCreated { .. }
+        | ResponseResult::AgentTopicSent { .. }
+        | ResponseResult::AgentTopicUpdated { .. }
+        | ResponseResult::AgentTopicSuggestionAccepted { .. }
+        | ResponseResult::AgentTopicSuggestionDismissed { .. }
+        | ResponseResult::AgentTopicsOrganiseStarted { .. } => serde_json::to_value(result).ok(),
+        _ => None,
+    }
+}
+
+/// The target of a guest's `agent.topics.*` request and, when it carries one,
+/// the message it sends to a topic.
+fn topics_fields(method: &mut Method) -> Option<(&mut String, Option<&mut String>)> {
+    match method {
+        Method::AgentTopicsList(params) => Some((&mut params.target, None)),
+        Method::AgentTopicsNew(params) => Some((&mut params.target, Some(&mut params.message))),
+        Method::AgentTopicsSend(params) => Some((&mut params.target, Some(&mut params.message))),
+        Method::AgentTopicsClose(params) | Method::AgentTopicsReopen(params) => {
+            Some((&mut params.target, None))
+        }
+        Method::AgentTopicsRename(params) => Some((&mut params.target, None)),
+        Method::AgentTopicsAcceptSuggestion(params) => Some((&mut params.target, None)),
+        Method::AgentTopicsDismissSuggestion(params) => Some((&mut params.target, None)),
+        Method::AgentTopicsOrganise(params) => Some((&mut params.target, None)),
+        _ => None,
+    }
+}
+
+/// Where a guest's suggestion request names who acts (`by` on omp's side).
+fn topics_actor(method: &mut Method) -> Option<&mut Option<String>> {
+    match method {
+        Method::AgentTopicsAcceptSuggestion(params) => Some(&mut params.acting_guest),
+        Method::AgentTopicsDismissSuggestion(params) => Some(&mut params.acting_guest),
+        Method::AgentTopicsOrganise(params) => Some(&mut params.acting_guest),
+        _ => None,
+    }
 }
 
 fn project_avatar_image(result: ResponseResult) -> Option<serde_json::Value> {
@@ -443,6 +396,31 @@ fn project_prompted(result: ResponseResult) -> Option<serde_json::Value> {
 
 fn project_ok(result: ResponseResult) -> Option<serde_json::Value> {
     matches!(result, ResponseResult::Ok {}).then(|| serde_json::json!({"type": "ok"}))
+}
+
+fn project_answer(result: ResponseResult) -> Option<serde_json::Value> {
+    let ResponseResult::AgentAnswer { status } = result else {
+        return None;
+    };
+    Some(serde_json::json!({"type": "agent_answer", "status": serde_json::to_value(status).ok()?}))
+}
+
+fn project_answer_form(result: ResponseResult) -> Option<serde_json::Value> {
+    let ResponseResult::AskFormAnswered { status, answers } = result else {
+        return None;
+    };
+    Some(serde_json::json!({
+        "type": "ask_form_answered",
+        "status": serde_json::to_value(status).ok()?,
+        "answers": serde_json::to_value(answers).ok()?,
+    }))
+}
+
+fn project_dismissed(result: ResponseResult) -> Option<serde_json::Value> {
+    let ResponseResult::AskDismissed { dismissed } = result else {
+        return None;
+    };
+    Some(serde_json::json!({"type": "ask_dismissed", "dismissed": dismissed}))
 }
 
 /// The rendered scrollback and the fields the app decodes; the workspace,
@@ -485,8 +463,11 @@ fn project_history(result: ResponseResult) -> Option<serde_json::Value> {
 }
 
 /// The granted agent's conversation without the owner's private parts: no
-/// notes (the owner's fleet traffic), no step details (commands and paths),
-/// no subagent assignments, and asks only the owner may answer.
+/// notes (the owner's fleet traffic), no step details (commands and paths) and
+/// no subagent assignments. A pending ask keeps its `answerable` and
+/// `dismissable`: the guest answers or dismisses it as the owner would (the
+/// gate serves only the granted agent's transcript, the one agent where it
+/// may call `agent.answer*` and `agent.dismiss_ask`).
 fn project_transcript(result: ResponseResult) -> Option<serde_json::Value> {
     let ResponseResult::AgentTranscript {
         agent,
@@ -501,6 +482,8 @@ fn project_transcript(result: ResponseResult) -> Option<serde_json::Value> {
         plan,
         recap: _,
         subagents,
+        resent,
+        relay_entries,
     } = result
     else {
         return None;
@@ -509,6 +492,11 @@ fn project_transcript(result: ResponseResult) -> Option<serde_json::Value> {
         .into_iter()
         .filter_map(|entry| match entry {
             TranscriptEntry::Note { .. } => None,
+            // What a topic sends the Inbox was a note, the owner's only.
+            TranscriptEntry::Relay {
+                direction: crate::api::schema::TranscriptRelayDirection::ToInbox,
+                ..
+            } => None,
             TranscriptEntry::Step {
                 id,
                 ts_ms,
@@ -537,9 +525,12 @@ fn project_transcript(result: ResponseResult) -> Option<serde_json::Value> {
             other => Some(other),
         })
         .collect();
-    let pending_ask = pending_ask.map(|ask| PendingAsk {
-        answerable: false,
-        ..ask
+    // Only the re-sent entries the guest sees.
+    let resent = resent.map(|resent| {
+        resent
+            .into_iter()
+            .filter(|id| entries.iter().any(|entry| entry.id() == id))
+            .collect::<Vec<_>>()
     });
     let plan = plan.map(|mut items| {
         for item in &mut items {
@@ -572,6 +563,12 @@ fn project_transcript(result: ResponseResult) -> Option<serde_json::Value> {
     });
     if let Some(subagents) = subagents {
         projected["subagents"] = serde_json::to_value(subagents).ok()?;
+    }
+    if let Some(resent) = resent {
+        projected["resent"] = serde_json::to_value(resent).ok()?;
+    }
+    if relay_entries {
+        projected["relay_entries"] = serde_json::Value::Bool(true);
     }
     Some(projected)
 }
@@ -625,28 +622,94 @@ fn project_gram_sent(result: ResponseResult) -> Option<serde_json::Value> {
     Some(serde_json::json!({"type": "gram_sent", "message": view}))
 }
 
-pub(super) fn serve_request(
+/// Serves a guest connection's requests in turn, starting with `request`
+/// (advertised to guests as `features.multi_request`). Each request passes
+/// the full gate: revocation, the allowlist, the grant and its audit. The
+/// grant and its rename history are read from the store again for every
+/// request, as a new connection's admission reads them, so a session follows
+/// an owner rename; the authenticated guest and its device stay the admitted
+/// ones. The
+/// guest sends its next request only after the previous reply; bytes that
+/// arrive while a request waits on the agent read as the guest leaving, as
+/// they always have. A `guest_forbidden` reply leaves the session open. It
+/// ends when a request takes the connection over (`pane.stream`) or answers
+/// `guest_paused` or `guest_revoked`, on a line that is not a request, when
+/// the guest is revoked while idle, or after [`SESSION_IDLE_TIMEOUT`] without
+/// a request.
+pub(super) fn serve_session(
     mut stream: ApiStream,
-    request: Request,
+    mut request: Request,
     guest: &GuestPrincipal,
     api_tx: &ApiRequestSender,
     event_hub: &EventHub,
     running: &Arc<AtomicBool>,
 ) -> std::io::Result<()> {
+    let live = guest.register_live();
+    loop {
+        // Revoked or removed in the store: the same refusal `serve_request`
+        // gives, before anything reads the stale grant.
+        let Some(current) = guest.current() else {
+            return write_text_line_allow_disconnect(
+                &mut stream,
+                &guest_error(&request.id, "guest_revoked"),
+            );
+        };
+        let ends = Cell::new(false);
+        serve_request(
+            &mut stream,
+            request,
+            &current,
+            &live,
+            api_tx,
+            event_hub,
+            running,
+            &ends,
+        )?;
+        if ends.get() {
+            return Ok(());
+        }
+        let Some(next) = next_request(&mut stream, &live, running, SESSION_IDLE_TIMEOUT)? else {
+            return Ok(());
+        };
+        request = next;
+    }
+}
+
+/// Answers one guest request. Sets `ends` when the session must not read
+/// another request after it: the request took the connection over
+/// (`pane.stream`), or was refused as paused or revoked. A forbidden request
+/// is refused on its own; the session goes on.
+#[allow(clippy::too_many_arguments)]
+fn serve_request(
+    stream: &mut ApiStream,
+    mut request: Request,
+    guest: &GuestPrincipal,
+    live: &crate::guest::LiveSession,
+    api_tx: &ApiRequestSender,
+    event_hub: &EventHub,
+    running: &Arc<AtomicBool>,
+    ends: &Cell<bool>,
+) -> std::io::Result<()> {
+    // A guest never acts for the owner, whatever it claims.
+    request.method.clear_input_source();
     let id = request.id.clone();
     let method = crate::api::api_method_name(&request.method);
-    let live = crate::guest::register_live(&guest.guest_id);
-    if is_revoked(guest, &live) {
-        return write_text_line_allow_disconnect(&mut stream, &guest_error(&id, "guest_revoked"));
-    }
     let forbidden = |stream: &mut ApiStream| {
         guest.audit(GuestAuditEvent::Denied, Some(method), None, None);
         write_text_line_allow_disconnect(stream, &guest_error(&id, "guest_forbidden"))
     };
     let paused = |stream: &mut ApiStream| {
+        ends.set(true);
         guest.audit(GuestAuditEvent::Paused, Some(method), None, None);
         write_text_line_allow_disconnect(stream, &guest_error(&id, "guest_paused"))
     };
+    let revoked = |stream: &mut ApiStream| {
+        ends.set(true);
+        write_text_line_allow_disconnect(stream, &guest_error(&id, "guest_revoked"))
+    };
+    if is_revoked(guest, live) {
+        return revoked(stream);
+    }
     match request.method {
         Method::Ping(params) => {
             let response = handle_request(
@@ -660,35 +723,32 @@ pub(super) fn serve_request(
                 None,
                 None,
             );
-            write_text_line_allow_disconnect(
-                &mut stream,
-                &guest_reply(&id, &response, project_pong),
-            )
+            write_text_line_allow_disconnect(stream, &guest_reply(&id, &response, project_pong))
         }
         Method::AgentList(_) => {
             let state = grant_state(guest, api_tx);
             let agents: Vec<_> = state_view(guest, &state).into_iter().collect();
             let result = serde_json::json!({"type": "agent_list", "agents": agents});
-            write_text_line_allow_disconnect(&mut stream, &success_value(&id, result))
+            write_text_line_allow_disconnect(stream, &success_value(&id, result))
         }
         Method::AgentGet(target) => {
             let state = grant_state(guest, api_tx);
             if !names_grant(&target.target, guest, state.pane_id()) {
-                return forbidden(&mut stream);
+                return forbidden(stream);
             }
             let Some(agent) = state_view(guest, &state) else {
-                return paused(&mut stream);
+                return paused(stream);
             };
             let result = serde_json::json!({"type": "agent_info", "agent": agent});
-            write_text_line_allow_disconnect(&mut stream, &success_value(&id, result))
+            write_text_line_allow_disconnect(stream, &success_value(&id, result))
         }
         Method::AgentAvatarGet(params) => {
             let state = grant_state(guest, api_tx);
             if !names_grant(&params.target, guest, state.pane_id()) {
-                return forbidden(&mut stream);
+                return forbidden(stream);
             }
             if state.pane_id().is_none() {
-                return paused(&mut stream);
+                return paused(stream);
             }
             // Only the granted terminal's current image: the app refuses any
             // hash that terminal does not carry.
@@ -701,7 +761,7 @@ pub(super) fn serve_request(
             };
             let response = dispatch_to_app_with_timeout(request, api_tx, None);
             write_text_line_allow_disconnect(
-                &mut stream,
+                stream,
                 &guest_reply(&id, &response, project_avatar_image),
             )
         }
@@ -710,10 +770,10 @@ pub(super) fn serve_request(
             if !names_grant(&params.target, guest, state.pane_id())
                 || !matches!(params.source, ReadSource::Recent | ReadSource::Visible)
             {
-                return forbidden(&mut stream);
+                return forbidden(stream);
             }
             let GrantState::Live(agent) = state else {
-                return paused(&mut stream);
+                return paused(stream);
             };
             // A passive pane read of the grant: the snapshot only, never the
             // idle alternate-screen capture that scrolls the agent's TUI.
@@ -729,18 +789,15 @@ pub(super) fn serve_request(
                 }),
             };
             let response = dispatch_to_app_with_timeout(request, api_tx, None);
-            write_text_line_allow_disconnect(
-                &mut stream,
-                &guest_reply(&id, &response, project_read),
-            )
+            write_text_line_allow_disconnect(stream, &guest_reply(&id, &response, project_read))
         }
         Method::PaneHistory(params) => {
             let state = grant_state(guest, api_tx);
             if !names_grant(&params.pane_id, guest, state.pane_id()) {
-                return forbidden(&mut stream);
+                return forbidden(stream);
             }
             let GrantState::Live(agent) = state else {
-                return paused(&mut stream);
+                return paused(stream);
             };
             // Read-only scrollback of the grant, like `agent.read`: the cursor
             // only resolves against the granted pane it was issued for.
@@ -752,10 +809,68 @@ pub(super) fn serve_request(
                 }),
             };
             let response = dispatch_to_app_with_timeout(request, api_tx, None);
-            write_text_line_allow_disconnect(
-                &mut stream,
-                &guest_reply(&id, &response, project_history),
-            )
+            write_text_line_allow_disconnect(stream, &guest_reply(&id, &response, project_history))
+        }
+        // The granted agent's topics; a topic's chat is `agent.transcript` with
+        // `topic`. Guests have no event stream (`events.*` stays owner-only),
+        // so a guest polls `agent.topics.list` instead of receiving
+        // `agent.topics.changed`.
+        // Owner decision (2026-11-19, #474): a guest gets the same topic
+        // access as the owner, close/reopen/rename included, not read-only.
+        // Owner decision (2026-11-22): a guest who may send to the agent may
+        // also accept and dismiss its topic suggestions and run Organise;
+        // omp records them as `by` the guest's name (`post_from`).
+        mut topics @ (Method::AgentTopicsList(_)
+        | Method::AgentTopicsNew(_)
+        | Method::AgentTopicsSend(_)
+        | Method::AgentTopicsClose(_)
+        | Method::AgentTopicsReopen(_)
+        | Method::AgentTopicsRename(_)
+        | Method::AgentTopicsAcceptSuggestion(_)
+        | Method::AgentTopicsDismissSuggestion(_)
+        | Method::AgentTopicsOrganise(_)) => {
+            let Some((target, message)) = topics_fields(&mut topics) else {
+                return forbidden(stream);
+            };
+            if message
+                .as_ref()
+                .is_some_and(|message| message.len() > PROMPT_MAX_BYTES)
+            {
+                return write_text_line_allow_disconnect(
+                    stream,
+                    &error_response_json(
+                        id,
+                        "invalid_params",
+                        "guest messages are limited to 32 KiB".into(),
+                    ),
+                );
+            }
+            let state = grant_state(guest, api_tx);
+            if !names_grant(target.as_str(), guest, state.pane_id()) {
+                return forbidden(stream);
+            }
+            let GrantState::Live(agent) = state else {
+                return paused(stream);
+            };
+            if let Some(message) = message {
+                guest.audit(
+                    GuestAuditEvent::Prompt,
+                    Some(method),
+                    Some(message.clone()),
+                    None,
+                );
+                *message = format!("{}{}", guest.label(), message);
+            }
+            *target = agent.pane_id;
+            if let Some(actor) = topics_actor(&mut topics) {
+                *actor = Some(guest.post_from());
+            }
+            let request = Request {
+                id: id.clone(),
+                method: topics,
+            };
+            let response = dispatch_to_app_with_timeout(request, api_tx, None);
+            write_text_line_allow_disconnect(stream, &guest_reply(&id, &response, project_topics))
         }
         Method::AgentTranscript(params) => {
             let state = grant_state(guest, api_tx);
@@ -763,10 +878,10 @@ pub(super) fn serve_request(
             // would have to strip every part of it), so asking for one is
             // refused like any target outside the grant.
             if params.subagent.is_some() || !names_grant(&params.target, guest, state.pane_id()) {
-                return forbidden(&mut stream);
+                return forbidden(stream);
             }
             let GrantState::Live(agent) = state else {
-                return paused(&mut stream);
+                return paused(stream);
             };
             // The granted agent's own session file; cursors only resolve
             // against the file they were issued for.
@@ -779,7 +894,7 @@ pub(super) fn serve_request(
             };
             let response = dispatch_to_app_with_timeout(request, api_tx, None);
             write_text_line_allow_disconnect(
-                &mut stream,
+                stream,
                 &guest_reply(&id, &response, project_transcript),
             )
         }
@@ -787,51 +902,43 @@ pub(super) fn serve_request(
             let state = grant_state(guest, api_tx);
             let target = params.pane_id.as_deref().unwrap_or_default();
             if !names_grant(target, guest, state.pane_id()) {
-                return forbidden(&mut stream);
+                return forbidden(stream);
             }
             let GrantState::Live(agent) = state else {
-                return paused(&mut stream);
+                return paused(stream);
             };
             // Only while one of the guest's streams watches the grant: the lease
             // then ends with the guest's last stream, and a revoke closes those.
+            let (cols, rows, ttl_ms) = clamp_resize(params.cols, params.rows, params.ttl_ms);
             let request = Request {
                 id: id.clone(),
                 method: Method::PaneSetPtySize(PaneSetPtySizeParams {
                     pane_id: Some(agent.pane_id),
-                    cols: params.cols.clamp(*RESIZE_COLS.start(), *RESIZE_COLS.end()),
-                    rows: params.rows.clamp(*RESIZE_ROWS.start(), *RESIZE_ROWS.end()),
+                    cols,
+                    rows,
                     viewer_id: Some(guest_viewer_id(&guest.guest_id)),
-                    ttl_ms: Some(
-                        params
-                            .ttl_ms
-                            .unwrap_or(RESIZE_DEFAULT_TTL_MS)
-                            .clamp(*RESIZE_TTL_MS.start(), *RESIZE_TTL_MS.end()),
-                    ),
+                    ttl_ms: Some(ttl_ms),
                     require_stream: true,
                     ..params
                 }),
             };
             let response = dispatch_to_app_with_timeout(request, api_tx, None);
             // Revoked while the resize was in flight: take its lease back now.
-            if is_revoked(guest, &live) {
+            if is_revoked(guest, live) {
                 release_lease(api_tx, &guest.guest_id);
-                return write_text_line_allow_disconnect(
-                    &mut stream,
-                    &guest_error(&id, "guest_revoked"),
-                );
+                return revoked(stream);
             }
-            write_text_line_allow_disconnect(
-                &mut stream,
-                &guest_reply(&id, &response, project_pty_size),
-            )
+            write_text_line_allow_disconnect(stream, &guest_reply(&id, &response, project_pty_size))
         }
         Method::PaneStream(mut params) => {
+            // The stream takes the connection over until it ends.
+            ends.set(true);
             let state = grant_state(guest, api_tx);
             if !names_grant(&params.pane_id, guest, state.pane_id()) {
-                return forbidden(&mut stream);
+                return forbidden(stream);
             }
             let GrantState::Live(agent) = state else {
-                return paused(&mut stream);
+                return paused(stream);
             };
             // The guest's own viewer, so this stream closing (paused, revoked or
             // gone) drops the width lease its `pane.set_pty_size` took.
@@ -845,10 +952,17 @@ pub(super) fn serve_request(
                 if store_due {
                     last_store_check = Instant::now();
                 }
-                if live.revoked() || (store_due && is_revoked(guest, &live)) {
+                if live.revoked() || (store_due && is_revoked(guest, live)) {
                     return Some(guest_error(&id, "guest_revoked"));
                 }
                 if closed || !grant_state(guest, api_tx).is_live() {
+                    // A revoke reaches the store before the live flag (one
+                    // from another process never trips it). A renamed grant
+                    // is read from the store, which a revoked guest leaves:
+                    // report the revoke, not a pause.
+                    if is_revoked(guest, live) {
+                        return Some(guest_error(&id, "guest_revoked"));
+                    }
                     guest.audit(GuestAuditEvent::Paused, Some(method), None, None);
                     return Some(guest_error(&id, "guest_paused"));
                 }
@@ -866,7 +980,7 @@ pub(super) fn serve_request(
         Method::AgentPrompt(mut params) => {
             if params.text.len() > PROMPT_MAX_BYTES {
                 return write_text_line_allow_disconnect(
-                    &mut stream,
+                    stream,
                     &error_response_json(
                         id,
                         "invalid_params",
@@ -876,35 +990,126 @@ pub(super) fn serve_request(
             }
             let state = grant_state(guest, api_tx);
             if !names_grant(&params.target, guest, state.pane_id()) {
-                return forbidden(&mut stream);
+                return forbidden(stream);
             }
             let GrantState::Live(agent) = state else {
-                return paused(&mut stream);
+                return paused(stream);
+            };
+            let raw_text = params.text.clone();
+            guest.audit(
+                GuestAuditEvent::Prompt,
+                Some(method),
+                Some(raw_text.clone()),
+                None,
+            );
+            params.target = agent.pane_id;
+            params.text = format!("{}{}", guest.label(), raw_text);
+            params.guest_prompt = Some(crate::api::schema::GuestPromptContext {
+                id: guest.guest_id.clone(),
+                name: guest.name.clone(),
+                raw_text,
+            });
+            let response = prompt_agent(id.clone(), params, stream, api_tx, event_hub, running)?
+                .map(|response| guest_reply(&id, &response, project_prompted));
+            finish_wait_response(stream, response, &id, method, false)
+        }
+        Method::AgentAnswer(mut params) => {
+            let state = grant_state(guest, api_tx);
+            if !names_grant(&params.target, guest, state.pane_id()) {
+                return forbidden(stream);
+            }
+            let GrantState::Live(agent) = state else {
+                return paused(stream);
+            };
+            // The chosen option is what the guest said, like a prompt's text.
+            guest.audit(
+                GuestAuditEvent::Prompt,
+                Some(method),
+                Some(params.option.clone()),
+                None,
+            );
+            params.target = agent.pane_id;
+            let response = answer_agent(id.clone(), params, api_tx);
+            let reply = guest_reply(&id, &response, project_answer);
+            finish_wait_response(stream, Some(reply), &id, method, false)
+        }
+        Method::AgentAnswerForm(mut params) => {
+            let state = grant_state(guest, api_tx);
+            if !names_grant(&params.target, guest, state.pane_id()) {
+                return forbidden(stream);
+            }
+            let GrantState::Live(agent) = state else {
+                return paused(stream);
+            };
+            // The answers are what the guest said, like a prompt's text.
+            guest.audit(
+                GuestAuditEvent::Prompt,
+                Some(method),
+                serde_json::to_string(&params.values).ok(),
+                None,
+            );
+            params.target = agent.pane_id;
+            let response = answer_agent_form(id.clone(), params, api_tx);
+            let reply = guest_reply(&id, &response, project_answer_form);
+            finish_wait_response(stream, Some(reply), &id, method, false)
+        }
+        // A guest may dismiss exactly where it may answer: the granted agent.
+        Method::AgentDismissAsk(mut params) => {
+            let state = grant_state(guest, api_tx);
+            if !names_grant(&params.target, guest, state.pane_id()) {
+                return forbidden(stream);
+            }
+            let GrantState::Live(agent) = state else {
+                return paused(stream);
             };
             guest.audit(
                 GuestAuditEvent::Prompt,
                 Some(method),
-                Some(params.text.clone()),
+                Some(format!("dismiss {}", params.ask_id)),
                 None,
             );
             params.target = agent.pane_id;
-            params.text = format!("{}{}", guest.label(), params.text);
-            let response =
-                prompt_agent(id.clone(), params, &mut stream, api_tx, event_hub, running)?
-                    .map(|response| guest_reply(&id, &response, project_prompted));
-            finish_wait_response(&mut stream, response, &id, method, false)
+            let response = dismiss_agent_ask(id.clone(), params, api_tx);
+            let reply = guest_reply(&id, &response, project_dismissed);
+            finish_wait_response(stream, Some(reply), &id, method, false)
+        }
+        Method::PaneSendKeys(params) => {
+            // Menu keys only, and only while the agent awaits a menu: a guest
+            // must never be able to type into a shell.
+            let Some(keys) = menu_batch(&params.keys) else {
+                return forbidden(stream);
+            };
+            let state = grant_state(guest, api_tx);
+            if !names_grant(&params.pane_id, guest, state.pane_id()) {
+                return forbidden(stream);
+            }
+            let GrantState::Live(agent) = state else {
+                return paused(stream);
+            };
+            let sent = send_menu_keys(api_tx, &guest.dir, &agent, keys, &id, None, |keys| {
+                guest.audit(
+                    GuestAuditEvent::Prompt,
+                    Some(method),
+                    Some(keys.join(" ")),
+                    None,
+                );
+            });
+            let Some(response) = sent else {
+                return forbidden(stream);
+            };
+            write_text_line_allow_disconnect(stream, &guest_reply(&id, &response, project_ok))
         }
         Method::GramUploadChunk(params) => {
             // The file limits are enforced by the store; this bounds the decode.
             let max_encoded = crate::persist::gram_files::MAX_CHUNK_BYTES.div_ceil(3) * 4;
             if params.data_base64.len() > max_encoded {
                 return write_text_line_allow_disconnect(
-                    &mut stream,
+                    stream,
                     &error_response_json(id, "invalid_params", "upload chunk is too large".into()),
                 );
             }
             if !grant_state(guest, api_tx).is_live() {
-                return paused(&mut stream);
+                return paused(stream);
             }
             let request = Request {
                 id: id.clone(),
@@ -917,7 +1122,7 @@ pub(super) fn serve_request(
             // the agent reads its Gram, so its upload is staged there too.
             let response = crate::api::reverse::forward_relay(&request)
                 .unwrap_or_else(|| dispatch_to_app_with_timeout(request, api_tx, None));
-            write_text_line_allow_disconnect(&mut stream, &guest_reply(&id, &response, project_ok))
+            write_text_line_allow_disconnect(stream, &guest_reply(&id, &response, project_ok))
         }
         Method::GramUploadDiscard(params) => {
             // No live-agent check: dropping one's own staged bytes only frees
@@ -934,13 +1139,13 @@ pub(super) fn serve_request(
             let response = crate::api::reverse::forward_relay(&request)
                 .unwrap_or_else(|| dispatch_to_app_with_timeout(request, api_tx, None));
             write_text_line_allow_disconnect(
-                &mut stream,
+                stream,
                 &guest_reply(&id, &response, project_upload_discarded),
             )
         }
         Method::GramPost(params) => {
             let GrantState::Live(agent) = grant_state(guest, api_tx) else {
-                return paused(&mut stream);
+                return paused(stream);
             };
             // A client from before a rename may still address the agent by a
             // name it had; the post always goes to the agent's name now.
@@ -948,7 +1153,7 @@ pub(super) fn serve_request(
                 let names_agent = agent.name.as_deref() == Some(to)
                     || guest.former_names.iter().any(|former| former.name == to);
                 if !names_agent {
-                    return forbidden(&mut stream);
+                    return forbidden(stream);
                 }
             }
             let text = params.text.clone();
@@ -992,7 +1197,7 @@ pub(super) fn serve_request(
             };
             audit_post(guest, method, text, &response);
             write_text_line_allow_disconnect(
-                &mut stream,
+                stream,
                 &guest_reply(&id, &response, project_gram_sent),
             )
         }
@@ -1015,13 +1220,13 @@ pub(super) fn serve_request(
                 ),
                 Err(message) => error_response_json(id, "invalid_params", message.into()),
             };
-            write_text_line_allow_disconnect(&mut stream, &reply)
+            write_text_line_allow_disconnect(stream, &reply)
         }
         Method::GramMarkRead(params) if guest.shares_gram() => {
             let ids: Vec<String> = params.targets().map(str::to_string).collect();
             if ids.is_empty() {
                 return write_text_line_allow_disconnect(
-                    &mut stream,
+                    stream,
                     &error_response_json(id, "invalid_params", "pass id or ids".into()),
                 );
             }
@@ -1032,41 +1237,43 @@ pub(super) fn serve_request(
                 .map(|item| item.id.as_str())
                 .collect();
             if !ids.iter().all(|id| visible.contains(id.as_str())) {
-                return forbidden(&mut stream);
+                return forbidden(stream);
             }
             let reply =
                 match crate::guest::gram::mark_read(&guest.dir, &guest.guest_id, &ids, &visible) {
                     Ok(()) => success_value(&id, serde_json::json!({"type": "ok"})),
                     Err(err) => error_response_json(id, "guest_store_failed", err.to_string()),
                 };
-            write_text_line_allow_disconnect(&mut stream, &reply)
+            write_text_line_allow_disconnect(stream, &reply)
         }
         Method::GramGetFile(params) if guest.shares_gram() => {
             let Some(item) = may_fetch(guest, method, &params.id) else {
-                return forbidden(&mut stream);
+                return forbidden(stream);
             };
-            if let Some(reply) = mirrored_file(guest, &id, &item, None) {
-                return write_text_line_allow_disconnect(&mut stream, &reply);
+            if let Some(thumbnail) = params.thumbnail {
+                if let Some(reply) = mirrored_thumbnail(guest, &id, &item, thumbnail.max_px) {
+                    return write_text_line_allow_disconnect(stream, &reply);
+                }
+            } else if let Some(reply) = mirrored_file(guest, &id, &item, None) {
+                return write_text_line_allow_disconnect(stream, &reply);
             }
             let request = Request {
                 id: id.clone(),
                 method: Method::GramGetFile(GramGetFileParams {
                     id: params.id,
                     caller_pane_id: None,
+                    thumbnail: params.thumbnail,
                 }),
             };
             let response = dispatch_to_app_with_timeout(request, api_tx, None);
-            write_text_line_allow_disconnect(
-                &mut stream,
-                &guest_reply(&id, &response, project_file),
-            )
+            write_text_line_allow_disconnect(stream, &guest_reply(&id, &response, project_file))
         }
         Method::GramGetFileChunk(params) if guest.shares_gram() => {
             let Some(item) = may_fetch(guest, method, &params.id) else {
-                return forbidden(&mut stream);
+                return forbidden(stream);
             };
             if let Some(reply) = mirrored_file(guest, &id, &item, Some(params.offset)) {
-                return write_text_line_allow_disconnect(&mut stream, &reply);
+                return write_text_line_allow_disconnect(stream, &reply);
             }
             let request = Request {
                 id: id.clone(),
@@ -1076,10 +1283,7 @@ pub(super) fn serve_request(
                 }),
             };
             let response = dispatch_to_app_with_timeout(request, api_tx, None);
-            write_text_line_allow_disconnect(
-                &mut stream,
-                &guest_reply(&id, &response, project_file),
-            )
+            write_text_line_allow_disconnect(stream, &guest_reply(&id, &response, project_file))
         }
         Method::NotificationsRegisterDevice(params) => {
             let reply = match crate::app::registered_device(params) {
@@ -1097,16 +1301,13 @@ pub(super) fn serve_request(
             };
             // Revoked while registering: the revoke already removed this
             // guest's devices, so remove the one that landed after it.
-            if is_revoked(guest, &live) {
+            if is_revoked(guest, live) {
                 if let Err(err) = crate::guest::push::remove_guest(&guest.dir, &guest.guest_id) {
                     tracing::warn!(err = %err, "guest push devices removal failed");
                 }
-                return write_text_line_allow_disconnect(
-                    &mut stream,
-                    &guest_error(&id, "guest_revoked"),
-                );
+                return revoked(stream);
             }
-            write_text_line_allow_disconnect(&mut stream, &reply)
+            write_text_line_allow_disconnect(stream, &reply)
         }
         Method::NotificationsUnregisterDevice(params) => {
             let reply = match crate::guest::push::unregister(
@@ -1117,15 +1318,15 @@ pub(super) fn serve_request(
                 Ok(_) => success_value(&id, serde_json::json!({"type": "ok"})),
                 Err(err) => error_response_json(id, "device_registry_save_failed", err.to_string()),
             };
-            write_text_line_allow_disconnect(&mut stream, &reply)
+            write_text_line_allow_disconnect(stream, &reply)
         }
-        _ => forbidden(&mut stream),
+        _ => forbidden(stream),
     }
 }
 
 /// Message `message_id` when it is in the guest's shared Gram. The first
 /// fetch of its file, at whatever offset, is audited as the guest opening it;
-/// further fetches of the same file within [`AUDIT_INTERVAL`] are not.
+/// further fetches of the same file within a minute are not.
 fn may_fetch(guest: &GuestPrincipal, method: &str, message_id: &str) -> Option<GramItem> {
     let item = crate::guest::gram::items(guest)
         .into_iter()
@@ -1210,13 +1411,65 @@ fn mirrored_file(
     Some(success_value(id, serde_json::to_value(result).ok()?))
 }
 
+/// [`mirrored_file`] for `gram.get_file {thumbnail}`: the preview of a guest
+/// copy's image. Rendered on this connection's thread and not cached, since
+/// the mirror prunes its copies on its own schedule.
+fn mirrored_thumbnail(
+    guest: &GuestPrincipal,
+    id: &str,
+    item: &GramItem,
+    max_px: u32,
+) -> Option<String> {
+    let mirrored = crate::guest::mirror::get(&guest.dir, &item.id)?;
+    let Some(file) = mirrored.file else {
+        return Some(error_response_json(
+            id.to_string(),
+            "no_file",
+            "that message has no attached file".into(),
+        ));
+    };
+    let load = || crate::guest::mirror::read_file(&guest.dir, &item.id, 0, file.size);
+    match crate::gram_thumbnail::file_thumbnail(&file, max_px, load, false) {
+        Ok(result) => Some(success_value(id, serde_json::to_value(result).ok()?)),
+        Err(error) => Some(error_response_json(
+            id.to_string(),
+            &error.code,
+            error.message,
+        )),
+    }
+}
+
+/// On a Gram-relay remote, sends a Gram request to the coordinator, answers
+/// it on `stream` and keeps this machine's guest copies in step with it
+/// ([`before_relayed_gram`], [`after_relayed_gram`]). `None` when this daemon
+/// keeps its own Gram: the caller answers locally. The owner's own clients
+/// and owner browsers both relay through here, so the two cannot drift.
+pub(super) fn relay_gram(
+    stream: &mut ApiStream,
+    request: &Request,
+    api_tx: &ApiRequestSender,
+) -> Option<std::io::Result<()>> {
+    let sent_from = before_relayed_gram(request, api_tx);
+    let response = crate::api::reverse::forward_local(request)?;
+    let written = write_text_line_allow_disconnect(stream, &response);
+    // The coordinator keeps the Gram; the guests of the sending agent on this
+    // machine get their own copy.
+    after_relayed_gram(request, &response, api_tx, sent_from);
+    Some(written)
+}
+
 /// On a Gram-relay remote, after the coordinator accepted a local agent's
 /// `gram.send`, keep a guest copy of it when a sharing guest's grant names
 /// the sending pane's agent, and notify those guests. The owner's copy and
 /// the owner's notifications stay with the coordinator.
 ///
 /// A relayed `gram.delete` that the coordinator accepted drops the copy too.
-pub(super) fn after_relayed_gram(request: &Request, response: &str, api_tx: &ApiRequestSender) {
+fn after_relayed_gram(
+    request: &Request,
+    response: &str,
+    api_tx: &ApiRequestSender,
+    sent_from: Option<RelaySender>,
+) {
     // No guest was ever invited here: leave the guest directory alone.
     let dir = crate::guest::store::guest_dir();
     if !dir.join("guests.json").exists() {
@@ -1256,9 +1509,23 @@ pub(super) fn after_relayed_gram(request: &Request, response: &str, api_tx: &Api
     let Some(local) = agent.name else {
         return;
     };
+    // The session this machine saw the pane run before the coordinator
+    // accepted the Gram, and still runs now; otherwise none (see
+    // `GramSender::session`). The coordinator's clock decides nothing here.
+    let session = sent_from
+        .filter(|before| before.terminal_id == agent.terminal_id)
+        .and_then(|before| before.session)
+        .filter(|before| agent.agent_session.as_ref() == Some(before));
+    crate::guest::note_sending_session(
+        &agent.terminal_id,
+        Some(&local),
+        agent.agent.as_deref(),
+        session.as_ref(),
+    );
     let sender = crate::persist::gram::GramSender {
         terminal_id: agent.terminal_id,
         agent: agent.agent,
+        session,
     };
     if let Some(item) = mirror_relayed(&dir, response, pane, &local, Some(sender)) {
         let cfg = crate::config::Config::load().config.push;
@@ -1268,6 +1535,35 @@ pub(super) fn after_relayed_gram(request: &Request, response: &str, api_tx: &Api
             vec![crate::app::gram_push_notification(&item, None, false)],
         );
     }
+}
+
+/// The terminal and harness session behind a relayed `gram.send`'s pane
+/// before it leaves this machine.
+pub(super) struct RelaySender {
+    terminal_id: String,
+    session: Option<crate::api::schema::AgentSessionInfo>,
+}
+
+/// Witness the sending pane's terminal and session before a `gram.send` is
+/// relayed to the coordinator, when guests are kept here; see
+/// [`after_relayed_gram`].
+fn before_relayed_gram(request: &Request, api_tx: &ApiRequestSender) -> Option<RelaySender> {
+    let Method::GramSend(params) = &request.method else {
+        return None;
+    };
+    let pane = params.caller_pane_id.as_deref()?;
+    if crate::api::gram_relay::policy().remote_socket().is_none()
+        || !crate::guest::store::guest_dir()
+            .join("guests.json")
+            .exists()
+    {
+        return None;
+    }
+    let agent = probe_target(api_tx, None, Some(pane)).ok()?.agent?;
+    Some(RelaySender {
+        terminal_id: agent.terminal_id,
+        session: agent.agent_session,
+    })
 }
 
 /// Most pages of the agent's coordinator Gram one check reads.
@@ -1569,6 +1865,7 @@ fn mirror_relayed(
         source_key: None,
         cwd: None,
         prompt: None,
+        relayed_from: None,
     };
     let guests = crate::guest::store::load_store(dir).ok()?.guests;
     // Witnessed for any guest the Gram is meant for, sharing or not, so a
@@ -1632,9 +1929,9 @@ fn pull_relayed_file(message_id: &str, size: u64, pane: &str) -> Option<Vec<u8>>
 /// File bytes and the metadata the owner's reply carries.
 fn project_file(result: ResponseResult) -> Option<serde_json::Value> {
     match result {
-        ResponseResult::GramFileContent { .. } | ResponseResult::GramFileChunk { .. } => {
-            serde_json::to_value(result).ok()
-        }
+        ResponseResult::GramFileContent { .. }
+        | ResponseResult::GramFileChunk { .. }
+        | ResponseResult::GramFileThumbnail { .. } => serde_json::to_value(result).ok(),
         _ => None,
     }
 }
@@ -1670,7 +1967,7 @@ fn audit_post(guest: &GuestPrincipal, method: &str, text: String, response: &str
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::io::{BufRead as _, BufReader, Write as _};
     use std::os::unix::net::UnixStream;
@@ -1689,144 +1986,9 @@ mod tests {
     use crate::guest::store::{now_ms, RevokeTarget};
     use crate::guest::{admit_in, Admission};
 
-    type Control = Box<dyn FnOnce(&mut App) + Send>;
-    type PtyView = ((u16, u16), Vec<(String, u16, u16, Duration)>);
-
-    /// A real `App` on its own thread with two named agents: the granted
-    /// `llm-opt` and `other-agent` on another pane.
-    struct Harness {
-        api_tx: ApiRequestSender,
-        event_hub: EventHub,
-        running: Arc<AtomicBool>,
-        control: std_mpsc::Sender<Control>,
-        pty: std_mpsc::Receiver<(usize, bytes::Bytes)>,
-        pane_ids: Vec<String>,
-        dir: TempDir,
-        /// Runs once on the app thread just before it applies the next
-        /// `pane.set_pty_size`.
-        before_resize: Arc<Mutex<Option<Control>>>,
-        thread: Option<JoinHandle<()>>,
-    }
-
-    impl Drop for Harness {
-        fn drop(&mut self) {
-            self.running.store(false, Ordering::Release);
-            if let Some(thread) = self.thread.take() {
-                let _ = thread.join();
-            }
-        }
-    }
-
-    fn start(tag: &str) -> Harness {
-        let (api_tx, mut api_rx) = tokio::sync::mpsc::unbounded_channel::<ApiRequestMessage>();
-        let (control_tx, control_rx) = std_mpsc::channel::<Control>();
-        let (pty_tx, pty_rx) = std_mpsc::channel();
-        let (ids_tx, ids_rx) = std_mpsc::channel();
-        let running = Arc::new(AtomicBool::new(true));
-        let app_running = Arc::clone(&running);
-        let before_resize: Arc<Mutex<Option<Control>>> = Arc::default();
-        let app_before_resize = Arc::clone(&before_resize);
-        let thread = std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
-                .enable_all()
-                .build()
-                .unwrap();
-            let _guard = runtime.enter();
-            let (_unused, app_rx) = tokio::sync::mpsc::unbounded_channel();
-            let mut app = App::new(
-                &crate::config::Config::default(),
-                crate::app::AppPolicy::TEST,
-                None,
-                app_rx,
-                EventHub::default(),
-            );
-            app.state.workspaces = vec![
-                crate::workspace::Workspace::test_new("agent"),
-                crate::workspace::Workspace::test_new("other"),
-            ];
-            app.state.ensure_test_terminals();
-            app.state.active = Some(0);
-            let mut ptys = Vec::new();
-            let mut ids = Vec::new();
-            for (ws_idx, name) in [(0, "llm-opt"), (1, "other-agent")] {
-                let pane = app.state.workspaces[ws_idx].tabs[0].root_pane;
-                let terminal_id = app.state.workspaces[ws_idx].tabs[0].panes[&pane]
-                    .attached_terminal_id
-                    .clone();
-                let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
-                terminal.set_agent_name(name.into());
-                terminal.set_detected_state(
-                    Some(crate::detect::Agent::Pi),
-                    crate::detect::AgentState::Idle,
-                );
-                terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
-                    source: "herdr".into(),
-                    agent: "pi".into(),
-                    session_ref: crate::agent_resume::AgentSessionRef::id(format!(
-                        "session-{ws_idx}"
-                    ))
-                    .unwrap(),
-                });
-                let (runtime, rx) =
-                    crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
-                        80,
-                        24,
-                        1024 * 1024,
-                        &[],
-                        4,
-                    );
-                app.state.insert_test_runtime(pane, runtime);
-                ptys.push(rx);
-                ids.push(app.public_pane_id(ws_idx, pane).unwrap());
-            }
-            ids_tx.send(ids).unwrap();
-            while app_running.load(Ordering::Acquire) {
-                while let Ok(control) = control_rx.try_recv() {
-                    control(&mut app);
-                }
-                for (index, rx) in ptys.iter_mut().enumerate() {
-                    while let Ok(bytes) = rx.try_recv() {
-                        let _ = pty_tx.send((index, bytes));
-                    }
-                }
-                match api_rx.try_recv() {
-                    Ok(message) if matches!(message.request.method, Method::AgentPrompt(_)) => {
-                        app.handle_deferred_agent_api_request(message.request, message.respond_to);
-                    }
-                    Ok(message) if matches!(message.request.method, Method::AgentTranscript(_)) => {
-                        app.handle_deferred_transcript_request(message.request, message.respond_to);
-                    }
-                    Ok(message) => {
-                        if matches!(message.request.method, Method::PaneSetPtySize(_)) {
-                            let hook = app_before_resize
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                .take();
-                            if let Some(hook) = hook {
-                                hook(&mut app);
-                            }
-                        }
-                        let response = app.handle_api_request(message.request);
-                        let _ = message.respond_to.send(response);
-                    }
-                    Err(_) => std::thread::sleep(Duration::from_millis(2)),
-                }
-            }
-        });
-        let pane_ids = ids_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-        Harness {
-            api_tx,
-            event_hub: EventHub::default(),
-            running,
-            control: control_tx,
-            pty: pty_rx,
-            pane_ids,
-            dir: TempDir::new(tag),
-            before_resize,
-            thread: Some(thread),
-        }
-    }
+    use super::super::remote_gate::test_app::{
+        ask, hang_up_after_reply, read_reply, start, Harness, PtyView,
+    };
 
     impl Harness {
         /// An invite to agent `index`, created through the store.
@@ -1859,6 +2021,7 @@ mod tests {
                 grant,
                 "Jerry",
                 "Jerry's Mac Studio",
+                0,
                 3600,
                 share_gram,
                 now_ms(),
@@ -1878,7 +2041,11 @@ mod tests {
         }
 
         /// Accept a new invite for agent `index` with Gram sharing on or off.
-        fn admit_with(&self, index: usize, share_gram: bool) -> GuestPrincipal {
+        pub(in crate::api::server) fn admit_with(
+            &self,
+            index: usize,
+            share_gram: bool,
+        ) -> GuestPrincipal {
             let invite = self.invite_with(index, "plotarmordev", share_gram);
             let hello = json!({"v": 1, "invite_id": invite.record.invite_id, "secret": invite.secret, "device": "iPhone"});
             match admit_in(self.dir.0.clone(), [4; 32], &hello) {
@@ -1909,49 +2076,24 @@ mod tests {
             (BufReader::new(client), handle)
         }
 
-        /// One request; every response line until the server closes.
+        /// One request; every response line until the server closes. The
+        /// connection would serve another request, so after the reply the
+        /// client hangs up, as a guest that has nothing more to ask.
         fn call(&self, guest: &GuestPrincipal, request: Value) -> Vec<Value> {
-            let (reader, handle) = self.open(guest, request);
-            let lines = reader
-                .lines()
-                .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
-                .collect();
+            let (mut reader, handle) = self.open(guest, request);
+            let mut lines = Vec::new();
+            if let Some(first) = read_reply(&mut reader) {
+                lines.push(first);
+            }
+            hang_up_after_reply(reader.get_ref());
+            lines.extend(
+                reader
+                    .lines()
+                    .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap()),
+            );
             handle.join().unwrap();
             lines
         }
-
-        fn pty_text(&self, index: usize, wait: Duration) -> String {
-            let deadline = Instant::now() + wait;
-            let mut text = Vec::new();
-            while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-                match self.pty.recv_timeout(left) {
-                    Ok((pane, bytes)) if pane == index => text.extend_from_slice(&bytes),
-                    Ok(_) => {}
-                    Err(_) => break,
-                }
-            }
-            String::from_utf8_lossy(&text).into_owned()
-        }
-
-        /// Change the granted terminal's agent on the app thread.
-        fn with_granted_terminal(
-            &self,
-            change: impl FnOnce(&mut crate::terminal::TerminalState) + Send + 'static,
-        ) {
-            let (done_tx, done_rx) = std_mpsc::channel();
-            self.control
-                .send(Box::new(move |app: &mut App| {
-                    let pane = app.state.workspaces[0].tabs[0].root_pane;
-                    let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane]
-                        .attached_terminal_id
-                        .clone();
-                    change(app.state.terminals.get_mut(&terminal_id).unwrap());
-                    let _ = done_tx.send(());
-                }))
-                .unwrap();
-            done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        }
-
         /// The agent comes back in the same terminal under a new session.
         fn agent_restarts(&self, kind: crate::detect::Agent, name: &str, session: &str) {
             let (name, session) = (name.to_string(), session.to_string());
@@ -1980,22 +2122,6 @@ mod tests {
                 }))
                 .unwrap();
             done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        }
-
-        fn agent_exits(&self) {
-            self.control
-                .send(Box::new(|app: &mut App| {
-                    let pane = app.state.workspaces[0].tabs[0].root_pane;
-                    let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane]
-                        .attached_terminal_id
-                        .clone();
-                    app.state
-                        .terminals
-                        .get_mut(&terminal_id)
-                        .unwrap()
-                        .set_detected_state(None, crate::detect::AgentState::Idle);
-                }))
-                .unwrap();
         }
 
         /// Agent `index`'s PTY size as (cols, rows) and the width leases on
@@ -2058,6 +2184,11 @@ mod tests {
         "guest_running",
     ];
 
+    /// The server closes the connection: no further reply line.
+    fn assert_closed(reader: &mut BufReader<UnixStream>) {
+        assert_eq!(read_reply(reader), None, "the session ended");
+    }
+
     fn code(lines: &[Value]) -> &str {
         lines
             .last()
@@ -2086,6 +2217,28 @@ mod tests {
         assert_eq!(audit[0].event, GuestAuditEvent::Prompt);
         assert_eq!(audit[0].text.as_deref(), Some("Jerry: x"));
         assert_eq!(audit.last().unwrap().event, GuestAuditEvent::Accepted);
+    }
+
+    #[test]
+    fn a_guest_cannot_switch_topics_on_or_off_even_on_its_granted_agent() {
+        let harness = start("topics-switch");
+        let guest = harness.admit();
+        for target in [guest.grant.terminal_id.clone(), harness.pane_ids[0].clone()] {
+            for enabled in [true, false] {
+                // A `when_idle` switch schedules a restart: as owner-only as an immediate one.
+                for when_idle in [false, true] {
+                    let params = crate::api::schema::AgentTopicsSetEnabledParams {
+                        target: target.clone(),
+                        enabled,
+                        when_idle,
+                    };
+                    let request = json!({"id": "x", "method": "agent.topics.set_enabled",
+                        "params": params});
+                    let lines = harness.call(&guest, request.clone());
+                    assert_eq!(code(&lines), "guest_forbidden", "{request} -> {lines:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -2152,6 +2305,40 @@ mod tests {
         assert_eq!(code(&lines), "guest_forbidden", "{request} -> {lines:?}");
     }
 
+    /// #377: `agent.rename` stays owner-only. Its preconditions cannot probe an
+    /// agent's name: a right guess, a wrong one and `expect_inactive` all
+    /// answer the same `guest_forbidden`, and the name stays.
+    #[test]
+    fn guests_cannot_rename_or_probe_names_with_rename_preconditions() {
+        let harness = start("denied");
+        let guest = harness.admit();
+        let mut replies = Vec::new();
+        for target in [harness.pane_ids[0].as_str(), harness.pane_ids[1].as_str()] {
+            for params in [
+                json!({"target": target, "name": "mine", "expected_name": "llm-opt"}),
+                json!({"target": target, "name": "mine", "expected_name": "other-agent"}),
+                json!({"target": target, "expected_name": "wrong-guess"}),
+                json!({"target": target, "expected_name": "", "expect_inactive": true}),
+            ] {
+                let request = json!({"id": "x", "method": "agent.rename", "params": params});
+                let lines = harness.call(&guest, request.clone());
+                assert_eq!(code(&lines), "guest_forbidden", "{request} -> {lines:?}");
+                replies.push(lines);
+            }
+        }
+        assert!(
+            replies.windows(2).all(|pair| pair[0] == pair[1]),
+            "{replies:?}"
+        );
+        for (index, name) in ["llm-opt", "other-agent"].into_iter().enumerate() {
+            let agent = owner(
+                &harness,
+                json!({"id": "g", "method": "agent.get", "params": {"target": harness.pane_ids[index]}}),
+            );
+            assert_eq!(agent["result"]["agent"]["name"], name, "{agent}");
+        }
+    }
+
     #[test]
     fn guests_cannot_type_resize_or_reach_gram_listing_files_or_guest_rpcs() {
         let harness = start("denied");
@@ -2161,8 +2348,9 @@ mod tests {
         for request in [
             json!({"id": "d", "method": "agent.forget", "params": {"target": terminal}}),
             json!({"id": "d", "method": "agent.send_keys", "params": {"target": terminal, "keys": ["enter"]}}),
-            json!({"id": "d", "method": "agent.answer", "params": {"target": terminal, "ask_id": "call_1", "option": "Yes"}}),
             json!({"id": "d", "method": "pane.send_text", "params": {"pane_id": pane, "text": "rm -rf /"}}),
+            json!({"id": "d", "method": "pane.send_bracketed_text", "params": {"pane_id": pane, "text": "rm -rf /"}}),
+            // The agent is idle, not awaiting a menu.
             json!({"id": "d", "method": "pane.send_keys", "params": {"pane_id": pane, "keys": ["enter"]}}),
             json!({"id": "d", "method": "pane.send_input", "params": {"pane_id": pane, "text": "x"}}),
             json!({"id": "d", "method": "pane.resize", "params": {"pane_id": pane, "direction": "right"}}),
@@ -2173,6 +2361,17 @@ mod tests {
             json!({"id": "d", "method": "guest.invite.create", "params": {"target": terminal, "name": "friend", "owner_name": "Jerry", "machine_label": "Mac"}}),
             json!({"id": "d", "method": "guest.revoke", "params": {"guest_id": guest.guest_id}}),
             json!({"id": "d", "method": "guest.audit", "params": {}}),
+            json!({"id": "d", "method": "guest.update", "params": {"machine_label": "Hacked"}}),
+            json!({"id": "d", "method": "prompt_log.list", "params": {"include_guests": true}}),
+            json!({"id": "d", "method": "prompt_log.mark_read", "params": {"all": true}}),
+            json!({"id": "d", "method": "owner_access.info", "params": {}}),
+            json!({"id": "d", "method": "owner_access.list", "params": {}}),
+            json!({"id": "d", "method": "owner_access.add", "params": {"device_pub": "QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI", "device_name": "Chrome", "ttl_secs": 3600, "account_statement": "a.b.c", "approved_by": "Mac"}}),
+            json!({"id": "d", "method": "owner_access.renew", "params": {"grant_id": "g", "ttl_secs": 3600}}),
+            json!({"id": "d", "method": "owner_access.remove", "params": {"grant_id": "g"}}),
+            json!({"id": "d", "method": "pair.add_key", "params": {"public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDYBEgq6QqJ3tTOxBY+efdRE3BnChf8Bpq2SozDhVhUF", "label": "guest"}}),
+            json!({"id": "d", "method": "pair.keys.list", "params": {}}),
+            json!({"id": "d", "method": "pair.keys.remove", "params": {"fingerprint": "SHA256:vL7GMFHkifrUqP8D1g/8YJGKWxWjkvRaHfKjeLXytuc"}}),
             json!({"id": "d", "method": "server.stop", "params": {}}),
         ] {
             let lines = harness.call(&guest, request.clone());
@@ -2181,8 +2380,624 @@ mod tests {
         assert!(harness.pty_text(0, Duration::from_millis(200)).is_empty());
         assert!(!crate::guest::store::is_revoked(
             &guest.dir,
-            &guest.guest_id
+            &guest.guest_id,
+            &guest.fingerprint
         ));
+    }
+
+    /// The granted agent waits on a menu (`blocked`).
+    fn block_granted_agent(harness: &Harness) {
+        harness.with_granted_terminal(|terminal| {
+            terminal.set_detected_state(
+                Some(crate::detect::Agent::Pi),
+                crate::detect::AgentState::Blocked,
+            );
+        });
+    }
+
+    /// Detection saw the agent change state (`state_change_seq` is now `seq`)
+    /// and a menu is up again.
+    fn new_menu_observed(harness: &Harness, seq: u64) {
+        harness.with_granted_terminal(move |terminal| {
+            terminal.last_agent_state_change_seq = Some(seq);
+        });
+    }
+
+    fn send_keys(pane: &str, keys: Value) -> Value {
+        json!({"id": "k", "method": "pane.send_keys", "params": {"pane_id": pane, "keys": keys}})
+    }
+
+    #[test]
+    fn menu_keys_reach_the_granted_pane_only_while_the_agent_awaits_a_menu() {
+        let harness = start("menu-keys");
+        let guest = harness.admit();
+        let pane = harness.pane_ids[0].clone();
+
+        let idle = harness.call(&guest, send_keys(&pane, json!(["Enter"])));
+        assert_eq!(code(&idle), "guest_forbidden", "{idle:?}");
+        assert!(harness.pty_text(0, Duration::from_millis(200)).is_empty());
+
+        block_granted_agent(&harness);
+        let listed = harness.call(
+            &guest,
+            json!({"id": "l", "method": "agent.list", "params": {}}),
+        );
+        assert_eq!(listed[0]["result"]["agents"][0]["agent_status"], "blocked");
+        let targets = [pane.as_str(), guest.grant.terminal_id.as_str(), "llm-opt"];
+        for (seq, target) in (1..).zip(targets) {
+            let lines = harness.call(&guest, send_keys(target, json!(["Down", "Enter"])));
+            assert_eq!(lines[0]["result"], json!({"type": "ok"}), "{lines:?}");
+            let written = harness.pty_text(0, Duration::from_millis(300));
+            assert!(written.ends_with('\r'), "{written:?}");
+            assert!(
+                written.contains("[B") || written.contains("OB"),
+                "{written:?}"
+            );
+            new_menu_observed(&harness, seq);
+        }
+        // Navigation alone does not commit: the next batch needs no new menu.
+        let lines = harness.call(&guest, send_keys(&pane, json!(["Tab"])));
+        assert_eq!(lines[0]["result"], json!({"type": "ok"}), "{lines:?}");
+        assert_eq!(harness.pty_text(0, Duration::from_millis(300)), "\t");
+        let lines = harness.call(&guest, send_keys(&pane, json!(["enter"])));
+        assert_eq!(lines[0]["result"], json!({"type": "ok"}), "{lines:?}");
+        assert_eq!(harness.pty_text(0, Duration::from_millis(300)), "\r");
+
+        let audit = crate::guest::audit::read(&guest.dir, Some(&guest.guest_id), None, 10).unwrap();
+        assert_eq!(audit[0].event, GuestAuditEvent::Prompt);
+        assert_eq!(audit[0].method.as_deref(), Some("pane.send_keys"));
+        assert_eq!(audit[0].text.as_deref(), Some("enter"));
+    }
+
+    /// A committing key may close the menu, so it must end the batch, and
+    /// nothing more is accepted until detection has seen a new menu.
+    #[test]
+    fn no_guest_key_lands_after_a_menu_choice_until_a_new_menu_is_seen() {
+        let harness = start("menu-commit");
+        let guest = harness.admit();
+        let pane = harness.pane_ids[0].clone();
+        block_granted_agent(&harness);
+
+        for keys in [
+            json!(["Escape", "Up", "Enter"]),
+            json!(["Enter", "Down"]),
+            json!(["y", "n"]),
+            json!(["1", "Enter"]),
+            json!(["Down", "Escape", "Enter"]),
+        ] {
+            let lines = harness.call(&guest, send_keys(&pane, keys.clone()));
+            assert_eq!(code(&lines), "guest_forbidden", "{keys} -> {lines:?}");
+        }
+        assert!(
+            harness.pty_text(0, Duration::from_millis(200)).is_empty(),
+            "a refused batch writes nothing"
+        );
+
+        let lines = harness.call(&guest, send_keys(&pane, json!(["Enter"])));
+        assert_eq!(lines[0]["result"], json!({"type": "ok"}), "{lines:?}");
+        assert_eq!(harness.pty_text(0, Duration::from_millis(300)), "\r");
+        for keys in [json!(["Enter"]), json!(["Down"])] {
+            let lines = harness.call(&guest, send_keys(&pane, keys.clone()));
+            assert_eq!(code(&lines), "guest_forbidden", "{keys} -> {lines:?}");
+        }
+        assert!(harness.pty_text(0, Duration::from_millis(200)).is_empty());
+
+        // A new state with the menu gone still refuses.
+        harness.with_granted_terminal(|terminal| {
+            terminal.set_detected_state(
+                Some(crate::detect::Agent::Pi),
+                crate::detect::AgentState::Working,
+            );
+            terminal.last_agent_state_change_seq = Some(1);
+        });
+        let lines = harness.call(&guest, send_keys(&pane, json!(["Enter"])));
+        assert_eq!(code(&lines), "guest_forbidden", "{lines:?}");
+
+        block_granted_agent(&harness);
+        new_menu_observed(&harness, 2);
+        let lines = harness.call(&guest, send_keys(&pane, json!(["Enter"])));
+        assert_eq!(lines[0]["result"], json!({"type": "ok"}), "{lines:?}");
+        assert_eq!(harness.pty_text(0, Duration::from_millis(300)), "\r");
+    }
+
+    #[test]
+    fn a_free_text_prompt_takes_no_guest_keys() {
+        let harness = start("menu-keys-free-text");
+        let guest = harness.admit();
+        let pane = harness.pane_ids[0].clone();
+        harness.with_granted_terminal(|terminal| {
+            terminal.set_input_prompt_kind(Some(crate::detect::InputPromptKind::FreeText));
+        });
+        let lines = harness.call(&guest, send_keys(&pane, json!(["y"])));
+        assert_eq!(code(&lines), "guest_forbidden", "{lines:?}");
+        // Not even while the agent also shows as blocked.
+        block_granted_agent(&harness);
+        let lines = harness.call(&guest, send_keys(&pane, json!(["Enter"])));
+        assert_eq!(code(&lines), "guest_forbidden", "{lines:?}");
+        assert!(harness.pty_text(0, Duration::from_millis(200)).is_empty());
+    }
+
+    #[test]
+    fn a_waiting_input_prompt_also_takes_menu_keys() {
+        let harness = start("menu-keys-pending");
+        let guest = harness.admit();
+        harness.with_granted_terminal(|terminal| {
+            terminal.set_input_prompt_kind(Some(crate::detect::InputPromptKind::Select));
+        });
+        let listed = harness.call(
+            &guest,
+            json!({"id": "l", "method": "agent.list", "params": {}}),
+        );
+        assert_eq!(listed[0]["result"]["agents"][0]["input_pending"], true);
+        let lines = harness.call(&guest, send_keys(&harness.pane_ids[0], json!(["1"])));
+        assert_eq!(lines[0]["result"], json!({"type": "ok"}), "{lines:?}");
+        assert_eq!(harness.pty_text(0, Duration::from_millis(300)), "1");
+    }
+
+    #[test]
+    fn guests_cannot_type_text_or_combos_even_at_a_menu() {
+        let harness = start("menu-keys-denied");
+        let guest = harness.admit();
+        block_granted_agent(&harness);
+        let pane = harness.pane_ids[0].clone();
+        for keys in [
+            json!(["a"]),
+            json!(["Y"]),
+            json!(["0"]),
+            json!(["ctrl+c"]),
+            json!(["C-c"]),
+            json!(["shift+tab"]),
+            json!(["alt+enter"]),
+            json!(["Enter", "x"]),
+            json!(["Enter", "rm -rf /"]),
+            json!(["Enter\n"]),
+            json!(["backspace"]),
+            json!(["Space+y"]),
+            json!([]),
+            json!(vec!["Down"; 33]),
+        ] {
+            let lines = harness.call(&guest, send_keys(&pane, keys.clone()));
+            assert_eq!(code(&lines), "guest_forbidden", "{keys} -> {lines:?}");
+        }
+        for request in [
+            send_keys(&harness.pane_ids[1], json!(["Enter"])),
+            send_keys("other-agent", json!(["Enter"])),
+            json!({"id": "d", "method": "pane.send_text", "params": {"pane_id": pane, "text": "y"}}),
+            json!({"id": "d", "method": "pane.send_bracketed_text", "params": {"pane_id": pane, "text": "y"}}),
+            json!({"id": "d", "method": "agent.send_keys", "params": {"target": pane, "keys": ["Enter"]}}),
+        ] {
+            let lines = harness.call(&guest, request.clone());
+            assert_eq!(code(&lines), "guest_forbidden", "{request} -> {lines:?}");
+        }
+        assert!(harness.pty_text(0, Duration::from_millis(200)).is_empty());
+        assert!(harness.pty_text(1, Duration::from_millis(50)).is_empty());
+    }
+
+    #[test]
+    fn guest_menu_keys_are_exactly_the_allowed_set() {
+        for (key, canonical) in [
+            ("Up", "up"),
+            ("DOWN", "down"),
+            ("left", "left"),
+            ("Right", "right"),
+            ("Enter", "enter"),
+            ("Tab", "tab"),
+            ("Escape", "escape"),
+            ("Space", "space"),
+            ("1", "1"),
+            ("9", "9"),
+            ("y", "y"),
+            ("n", "n"),
+        ] {
+            assert_eq!(
+                super::super::remote_gate::menu_key(key),
+                Some(canonical),
+                "{key}"
+            );
+        }
+        for key in [
+            "", " ", "0", "Y", "N", "a", "esc", "return", "ctrl+c", "C-c", "enter ", "shift+up",
+            "backtab", "f1", "\r", "\u{1b}", "10",
+        ] {
+            assert_eq!(super::super::remote_gate::menu_key(key), None, "{key:?}");
+        }
+    }
+
+    #[test]
+    fn a_guest_answers_the_granted_agents_ask_but_no_other_agents() {
+        let harness = start("answer");
+        let _sessions = omp_sessions(&harness);
+        let guest = harness.admit();
+        let answer = |target: &str| json!({"id": "a", "method": "agent.answer", "params": {"target": target, "ask_id": "ask-1", "option": "Yes"}});
+        for target in [
+            harness.pane_ids[1].as_str(),
+            "other-agent",
+            "studio/llm-opt",
+        ] {
+            let lines = harness.call(&guest, answer(target));
+            assert_eq!(code(&lines), "guest_forbidden", "{target} -> {lines:?}");
+        }
+        // Past the gate, `agent.answer` runs as for the owner against the
+        // granted pane: this agent is no omp ask selector, so the app refuses.
+        let lines = harness.call(&guest, answer("llm-opt"));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["id"], "a");
+        assert_eq!(code(&lines), "ask_unsupported", "{lines:?}");
+        let audit = crate::guest::audit::read(&guest.dir, Some(&guest.guest_id), None, 10).unwrap();
+        assert_eq!(audit[0].event, GuestAuditEvent::Prompt);
+        assert_eq!(audit[0].method.as_deref(), Some("agent.answer"));
+        assert_eq!(audit[0].text.as_deref(), Some("Yes"));
+        assert!(harness.pty_text(1, Duration::from_millis(50)).is_empty());
+    }
+
+    /// `agent.answer_form` passes the gate under `agent.answer`'s rules: only
+    /// the granted agent, audited with the guest's values.
+    #[test]
+    fn a_guest_answers_the_granted_agents_form_but_no_other_agents() {
+        let harness = start("answer-form");
+        let _sessions = omp_sessions(&harness);
+        let guest = harness.admit();
+        let answer = |target: &str| json!({"id": "f", "method": "agent.answer_form", "params": {"target": target, "ask_id": "ask-1", "values": {"db": {"options": ["pg"]}}}});
+        for target in [
+            harness.pane_ids[1].as_str(),
+            "other-agent",
+            "studio/llm-opt",
+        ] {
+            let lines = harness.call(&guest, answer(target));
+            assert_eq!(code(&lines), "guest_forbidden", "{target} -> {lines:?}");
+        }
+        // Past the gate it runs as for the owner: this agent has no pending
+        // form ask, so the driver refuses before touching the pane.
+        let lines = harness.call(&guest, answer("llm-opt"));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["id"], "f");
+        assert!(
+            matches!(code(&lines), "ask_unsupported" | "ask_not_pending"),
+            "{lines:?}"
+        );
+        let audit = crate::guest::audit::read(&guest.dir, Some(&guest.guest_id), None, 10).unwrap();
+        assert_eq!(audit[0].event, GuestAuditEvent::Prompt);
+        assert_eq!(audit[0].method.as_deref(), Some("agent.answer_form"));
+        assert_eq!(
+            audit[0].text.as_deref(),
+            Some(r#"{"db":{"options":["pg"]}}"#)
+        );
+        assert!(harness.pty_text(1, Duration::from_millis(50)).is_empty());
+    }
+
+    /// `agent.dismiss_ask` passes the gate under `agent.answer_form`'s rules:
+    /// only the granted agent, audited; past it, no pending ask means no Esc.
+    #[test]
+    fn a_guest_dismisses_only_the_granted_agents_ask() {
+        let harness = start("dismiss");
+        let _sessions = omp_sessions(&harness);
+        let guest = harness.admit();
+        let dismiss = |target: &str| json!({"id": "d", "method": "agent.dismiss_ask", "params": {"target": target, "ask_id": "ask-1"}});
+        for target in [
+            harness.pane_ids[1].as_str(),
+            "other-agent",
+            "studio/llm-opt",
+        ] {
+            let lines = harness.call(&guest, dismiss(target));
+            assert_eq!(code(&lines), "guest_forbidden", "{target} -> {lines:?}");
+            // Nor does it see an ask it could dismiss there: no transcript,
+            // so no `pending_ask.dismissable`.
+            let lines = harness.call(
+                &guest,
+                json!({"id": "t", "method": "agent.transcript", "params": {"target": target}}),
+            );
+            assert_eq!(code(&lines), "guest_forbidden", "{target} -> {lines:?}");
+        }
+        let lines = harness.call(&guest, dismiss("llm-opt"));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["id"], "d");
+        assert!(
+            matches!(code(&lines), "ask_unsupported" | "ask_not_pending"),
+            "{lines:?}"
+        );
+        let audit = crate::guest::audit::read(&guest.dir, Some(&guest.guest_id), None, 10).unwrap();
+        assert_eq!(audit[0].method.as_deref(), Some("agent.dismiss_ask"));
+        assert!(harness.pty_text(1, Duration::from_millis(50)).is_empty());
+    }
+
+    /// The shape of the form guest nike was asked on 16 Nov (herdr#455):
+    /// three single-select fieldsets, each with omp's Other row.
+    const THREE_FIELD_FORM: &str = r#"<form><fieldset><legend>Automatic no</legend>
+<label><input type="radio" name="auto_reject" value="yes" checked> Reject automatically</label>
+<label><input type="radio" name="auto_reject" value="no"> Leave them waiting</label></fieldset>
+<fieldset><legend>Moratorium laws</legend>
+<label><input type="radio" name="moratorium" value="sardinia_only" checked> Only Sardinia</label>
+<label><input type="radio" name="moratorium" value="all_found"> Every regional law</label></fieldset>
+<fieldset><legend>Crops</legend>
+<label><input type="radio" name="crop" value="trim" checked> Only the confirmed crops</label>
+<label><input type="radio" name="crop" value="all_or_nothing"> Nothing until all are confirmed</label></fieldset></form>"#;
+
+    /// `(name, legend, [(value, label); 2])` of [`THREE_FIELD_FORM`].
+    type FormField = (
+        &'static str,
+        &'static str,
+        [(&'static str, &'static str); 2],
+    );
+    const THREE_FIELDS: [FormField; 3] = [
+        (
+            "auto_reject",
+            "Automatic no",
+            [
+                ("yes", "Reject automatically"),
+                ("no", "Leave them waiting"),
+            ],
+        ),
+        (
+            "moratorium",
+            "Moratorium laws",
+            [
+                ("sardinia_only", "Only Sardinia"),
+                ("all_found", "Every regional law"),
+            ],
+        ),
+        (
+            "crop",
+            "Crops",
+            [
+                ("trim", "Only the confirmed crops"),
+                ("all_or_nothing", "Nothing until all are confirmed"),
+            ],
+        ),
+    ];
+    /// The Submit stop: each field has two options and Other before it.
+    const SUBMIT_STOP: usize = 9;
+
+    /// omp's terminal form for [`THREE_FIELD_FORM`] in the granted pane, as
+    /// omp 18.20's html-form dialog behaves: ↑/↓ move one stop, Tab goes to
+    /// the next field, Space picks, Enter picks and moves to the next field,
+    /// Enter on Submit writes the ask's result and closes the dialog.
+    struct OmpForm {
+        session: crate::agent_transcript::tests::Fixture,
+        ask_id: &'static str,
+        focus: usize,
+        picks: [usize; 3],
+        submitted: bool,
+    }
+
+    impl OmpForm {
+        fn screen(&self) -> String {
+            if self.submitted {
+                return "agent: applying the three decisions\n".to_owned();
+            }
+            let cursor = |stop: usize| if self.focus == stop { "❯ " } else { "  " };
+            let mut screen = String::from("agent: three decisions\n╭─ Ask ─╮\n");
+            for (field, (_, legend, options)) in THREE_FIELDS.iter().enumerate() {
+                screen.push_str(&format!(" {legend}\n"));
+                for (option, (_, label)) in options.iter().enumerate() {
+                    let marker = if self.picks[field] == option {
+                        "◉"
+                    } else {
+                        "○"
+                    };
+                    let stop = field * 3 + option;
+                    screen.push_str(&format!("│ {}{marker} {label}\n", cursor(stop)));
+                }
+                let other = cursor(field * 3 + 2);
+                screen.push_str(&format!("│ {other}○ Other: type your own\n"));
+            }
+            screen.push_str(&format!("│ {}Submit\n╰───────╯\n", cursor(SUBMIT_STOP)));
+            screen
+        }
+
+        fn press(&mut self, key: &str) {
+            if self.submitted {
+                return;
+            }
+            let next_field = (self.focus / 3 + 1) * 3;
+            match key {
+                "up" => self.focus = self.focus.saturating_sub(1),
+                "down" => self.focus = (self.focus + 1).min(SUBMIT_STOP),
+                "tab" => self.focus = next_field.min(SUBMIT_STOP),
+                "space" if self.focus < SUBMIT_STOP && self.focus % 3 < 2 => {
+                    self.picks[self.focus / 3] = self.focus % 3;
+                }
+                "enter" if self.focus == SUBMIT_STOP => self.submit(),
+                "enter" => {
+                    if self.focus % 3 < 2 {
+                        self.picks[self.focus / 3] = self.focus % 3;
+                    }
+                    self.focus = next_field;
+                }
+                _ => {}
+            }
+        }
+
+        fn submit(&mut self) {
+            self.submitted = true;
+            let mut data = serde_json::Map::new();
+            let mut answers = Vec::new();
+            for (field, (name, legend, options)) in THREE_FIELDS.iter().enumerate() {
+                let (value, label) = options[self.picks[field]];
+                data.insert((*name).to_owned(), json!(value));
+                answers.push(json!({"name": name, "question": legend, "answer": label}));
+            }
+            let data = Value::Object(data);
+            self.session.push(json!({"type": "message", "message": {
+                "role": "toolResult", "toolCallId": self.ask_id, "toolName": "ask", "isError": false,
+                "content": [{"type": "text", "text": format!("User answers:\n{data:#}")}],
+                "details": {"answers": answers}, "timestamp": 1_792_000_000_000_u64,
+            }}));
+        }
+
+        /// Draw the form (or what replaced it) on the granted pane.
+        fn render(&self, app: &mut App) {
+            let workspace = &app.state.workspaces[0];
+            let pane = workspace.tabs[0].root_pane;
+            let screen = self.screen().replace('\n', "\r\n");
+            workspace.test_runtimes[&pane]
+                .test_process_pty_bytes(format!("\x1b[H\x1b[2J{screen}").as_bytes());
+        }
+    }
+
+    /// The keys a terminal write carries, in `pane.send_keys` names.
+    fn written_keys(mut bytes: &[u8]) -> Vec<&'static str> {
+        let mut keys = Vec::new();
+        while let Some(&first) = bytes.first() {
+            let (key, len) = match bytes {
+                [0x1b, b'[' | b'O', b'A', ..] => ("up", 3),
+                [0x1b, b'[' | b'O', b'B', ..] => ("down", 3),
+                _ => match first {
+                    b'\r' => ("enter", 1),
+                    b'\t' => ("tab", 1),
+                    b' ' => ("space", 1),
+                    0x05 => ("ctrl+e", 1),
+                    0x15 => ("ctrl+u", 1),
+                    _ => ("other", 1),
+                },
+            };
+            keys.push(key);
+            bytes = &bytes[len..];
+        }
+        keys
+    }
+
+    /// The granted agent is omp, blocked on [`THREE_FIELD_FORM`] (ask
+    /// `ask_id`), with the form drawn in its pane and answering its keys.
+    /// Call before admitting the guest, so the grant names an omp agent.
+    fn omp_form_on_screen(harness: &Harness, ask_id: &'static str) -> Arc<Mutex<OmpForm>> {
+        use crate::agent_transcript::tests::{call, Fixture};
+        let mut session = Fixture::new("guest-gate-form");
+        session.user("Nicola needs to decide three things");
+        session.assistant(
+            vec![call(
+                ask_id,
+                "ask",
+                Some("Asking three data decisions"),
+                json!({"html": THREE_FIELD_FORM}),
+            )],
+            "toolUse",
+        );
+        let path = session.path.to_string_lossy().into_owned();
+        harness.with_granted_terminal(move |terminal| {
+            terminal.set_detected_state(
+                Some(crate::detect::Agent::Omp),
+                crate::detect::AgentState::Blocked,
+            );
+            // A new agent kind drops the name: the grant names the agent.
+            terminal.set_agent_name("llm-opt".into());
+            terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                source: "herdr".into(),
+                agent: "omp".into(),
+                session_ref: crate::agent_resume::AgentSessionRef::path(path).unwrap(),
+            });
+        });
+        let form = Arc::new(Mutex::new(OmpForm {
+            session,
+            ask_id,
+            focus: 0,
+            picks: [0; 3],
+            submitted: false,
+        }));
+        let hook_form = Arc::clone(&form);
+        *harness.pty_hook.lock().unwrap() = Some(Box::new(move |app, index, bytes| {
+            let mut form = hook_form.lock().unwrap();
+            if index != 0 {
+                return;
+            }
+            for key in written_keys(bytes) {
+                form.press(key);
+            }
+            form.render(app);
+        }));
+        redraw(harness, &form);
+        form
+    }
+
+    fn redraw(harness: &Harness, form: &Arc<Mutex<OmpForm>>) {
+        let form = Arc::clone(form);
+        let (done_tx, done_rx) = std_mpsc::channel();
+        harness
+            .control
+            .send(Box::new(move |app: &mut App| {
+                form.lock().unwrap().render(app);
+                let _ = done_tx.send(());
+            }))
+            .unwrap();
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    /// A guest's app learns from the gate's ping that form asks are
+    /// answerable, sees the three-field form as answerable in the
+    /// transcript, and answers it with `agent.answer_form`, which drives
+    /// omp's dialog field by field (herdr#455).
+    #[test]
+    fn a_guest_answers_a_three_field_form_ask() {
+        let harness = start("answer-three-fields");
+        let form = omp_form_on_screen(&harness, "ask-three-fields");
+        let guest = harness.admit();
+
+        let pong = harness.call(&guest, json!({"id": "p", "method": "ping", "params": {}}));
+        assert_eq!(
+            pong[0]["result"]["capabilities"]["ask_form"], true,
+            "the guest's app shows the form's controls only when ask_form is advertised: {pong:?}"
+        );
+        let page = harness.call(&guest, transcript("llm-opt"));
+        let pending = &page[0]["result"]["pending_ask"];
+        assert_eq!(pending["id"], "ask-three-fields", "{page:?}");
+        assert_eq!(pending["form_answerable"], true, "{pending:?}");
+        assert_eq!(pending["form"]["fields"].as_array().map(Vec::len), Some(3));
+
+        let lines = harness.call(
+            &guest,
+            json!({"id": "f", "method": "agent.answer_form", "params": {
+                "target": "llm-opt", "ask_id": "ask-three-fields", "values": {
+                    "auto_reject": {"options": ["no"]},
+                    "moratorium": {"options": ["all_found"]},
+                    "crop": {"options": ["trim"]},
+                },
+            }}),
+        );
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let result = &lines[0]["result"];
+        assert_eq!(result["type"], "ask_form_answered", "{lines:?}");
+        assert_eq!(result["status"], "answered", "{lines:?}");
+        assert_eq!(
+            result["answers"][1],
+            json!({"name": "moratorium", "question": "Moratorium laws", "answer": "Every regional law"})
+        );
+        let form = form.lock().unwrap();
+        assert!(form.submitted);
+        assert_eq!(form.picks, [1, 1, 0]);
+    }
+
+    /// Guard: inside omp's form a guest's keys keep the commit-seq rule.
+    /// Enter picks an option and moves to the next field while omp stays
+    /// blocked in the same ask, so detection sees no new state, and the
+    /// gate cannot tell the form took that Enter: the next batch is refused
+    /// and reaches nothing (as guest nike's did on 16 Nov). The guest answers
+    /// the form in the chat instead, through `agent.answer_form`
+    /// (`a_guest_answers_a_three_field_form_ask`).
+    #[test]
+    fn guest_keys_after_a_choice_in_an_omp_form_wait_for_a_new_state() {
+        let harness = start("menu-keys-omp-form");
+        let form = omp_form_on_screen(&harness, "ask-form-keys");
+        let guest = harness.admit();
+        let pane = harness.pane_ids[0].clone();
+
+        let lines = harness.call(&guest, send_keys(&pane, json!(["enter"])));
+        assert_eq!(lines[0]["result"], json!({"type": "ok"}), "{lines:?}");
+        assert_eq!(harness.pty_text(0, Duration::from_millis(300)), "\r");
+        assert_eq!(form.lock().unwrap().focus, 3, "on the second field");
+
+        for keys in [json!(["down"]), json!(["enter"])] {
+            let lines = harness.call(&guest, send_keys(&pane, keys.clone()));
+            assert_eq!(code(&lines), "guest_forbidden", "{keys} -> {lines:?}");
+        }
+        assert!(harness.pty_text(0, Duration::from_millis(200)).is_empty());
+        assert_eq!(
+            form.lock().unwrap().focus,
+            3,
+            "the refused keys reached nothing"
+        );
+
+        new_menu_observed(&harness, 1);
+        let lines = harness.call(&guest, send_keys(&pane, json!(["down"])));
+        assert_eq!(lines[0]["result"], json!({"type": "ok"}), "{lines:?}");
     }
 
     /// Folders and stars are the owner's: a guest can neither read nor change
@@ -2361,6 +3176,243 @@ mod tests {
         assert!(harness.pty_text(0, Duration::from_millis(200)).is_empty());
     }
 
+    #[test]
+    fn a_guests_prompt_is_never_the_owners_even_when_it_claims_the_app() {
+        let harness = start("guest-origin");
+        let guest = harness.admit();
+        let lines = harness.call(
+            &guest,
+            json!({"id": "p", "method": "agent.prompt", "params": {"target": "llm-opt", "text": "hi", "input_source": "app"}}),
+        );
+        assert_eq!(code(&lines), "<success>", "{lines:?}");
+        assert_eq!(
+            harness.granted_turn_origin(),
+            (Some(crate::terminal::TurnOrigin::Other), 1)
+        );
+    }
+
+    #[test]
+    fn a_guest_reaches_the_granted_agents_topics_only() {
+        let harness = start("topics");
+        let guest = harness.admit();
+        // Granted: the request passes the gate and the app answers for the
+        // agent (which offers no control socket here).
+        let lines = harness.call(
+            &guest,
+            json!({"id": "l", "method": "agent.topics.list", "params": {"target": "llm-opt"}}),
+        );
+        let granted = code(&lines);
+        assert!(
+            granted.starts_with("topics_"),
+            "the gate let the request through: {lines:?}"
+        );
+        // Any other agent's topics stay closed.
+        let lines = harness.call(
+            &guest,
+            json!({"id": "s", "method": "agent.topics.send", "params": {"target": "someone-else", "topic_id": "T", "message": "hi"}}),
+        );
+        assert_eq!(code(&lines), "guest_forbidden");
+    }
+
+    #[test]
+    fn a_guest_acts_on_the_granted_agents_topic_suggestions_under_their_name() {
+        use crate::agent_topics::control::tests::FakeControl;
+        let fake = FakeControl::start("g-suggest", |frame| {
+            match frame["type"].as_str().unwrap_or_default() {
+                "topics_accept_suggestion" if frame["suggestionId"] == "sg_big" => json!({
+                    "success": false,
+                    "error": "The picked messages do not fit the topic's model.",
+                    "code": "seed_too_large"}),
+                "topics_accept_suggestion" => {
+                    json!({"success": true, "data": {"topicId": "T1", "alreadyAccepted": false}})
+                }
+                "topics_dismiss_suggestion" => {
+                    json!({"success": true, "data": {"alreadyDismissed": true}})
+                }
+                "topics_organise" => json!({"success": true, "data": {"queued": true}}),
+                _ => json!({"success": false, "error": "Unknown command."}),
+            }
+        });
+        let harness = start("topic-suggestions");
+        // The granted agent is an omp that offered its topics, before the
+        // invite records its kind.
+        let endpoint = fake.endpoint(std::process::id());
+        let (ready_tx, ready) = std_mpsc::channel();
+        harness
+            .control
+            .send(Box::new(move |app: &mut App| {
+                let pane = app.state.workspaces[0].tabs[0].root_pane;
+                let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane]
+                    .attached_terminal_id
+                    .clone();
+                let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+                terminal.set_detected_state(
+                    Some(crate::detect::Agent::Omp),
+                    crate::detect::AgentState::Idle,
+                );
+                terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                    source: "herdr:omp".into(),
+                    agent: "omp".into(),
+                    session_ref: crate::agent_resume::AgentSessionRef::id("session-omp").unwrap(),
+                });
+                terminal.set_agent_name("llm-opt".into());
+                app.agent_controls.inspected_pid_for_test = Some(Some(std::process::id()));
+                app.agent_controls.register(terminal_id, endpoint);
+                let _ = ready_tx.send(());
+            }))
+            .unwrap();
+        ready.recv_timeout(Duration::from_secs(10)).unwrap();
+        let guest = harness.admit();
+        let by = format!("{} (via HerdrUp)", guest.name);
+        let sent = |kind: &str| loop {
+            let frame = fake
+                .frames
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the agent got the command");
+            if frame["type"] == kind {
+                return frame;
+            }
+        };
+
+        // The wire cannot name who acts: the gate does.
+        let pane = harness.pane_ids[0].clone();
+        let lines = harness.call(
+            &guest,
+            json!({"id": "a", "method": "agent.topics.accept_suggestion", "params": {
+                "target": pane, "suggestion_id": "sg_1",
+                "acting_guest": "owner", "by": "owner"}}),
+        );
+        let result = &lines[0]["result"];
+        assert_eq!(
+            result["type"], "agent_topic_suggestion_accepted",
+            "{lines:?}"
+        );
+        assert_eq!(result["pane_id"], pane.as_str(), "{lines:?}");
+        assert_eq!(result["suggestion_id"], "sg_1", "{lines:?}");
+        assert_eq!(result["topic_id"], "T1", "{lines:?}");
+        assert_eq!(result["already_accepted"], false, "{lines:?}");
+        let frame = sent("topics_accept_suggestion");
+        assert_eq!(frame["suggestionId"], "sg_1");
+        assert!(
+            frame.get("messageIds").is_none(),
+            "the agent picks the messages"
+        );
+        assert_eq!(frame["by"], by);
+
+        // The agent's refusal reaches the guest with its own code.
+        let lines = harness.call(
+            &guest,
+            json!({"id": "s", "method": "agent.topics.accept_suggestion", "params": {
+                "target": pane, "suggestion_id": "sg_big"}}),
+        );
+        assert_eq!(code(&lines), "seed_too_large", "{lines:?}");
+        assert_eq!(
+            lines[0]["error"]["message"], "The picked messages do not fit the topic's model.",
+            "{lines:?}"
+        );
+        assert_eq!(sent("topics_accept_suggestion")["by"], by);
+
+        let lines = harness.call(
+            &guest,
+            json!({"id": "d", "method": "agent.topics.dismiss_suggestion", "params": {
+                "target": pane, "suggestion_id": "sg_2"}}),
+        );
+        assert_eq!(lines[0]["result"]["already_dismissed"], true, "{lines:?}");
+        assert_eq!(sent("topics_dismiss_suggestion")["by"], by);
+
+        let lines = harness.call(
+            &guest,
+            json!({"id": "o", "method": "agent.topics.organise", "params": {"target": pane}}),
+        );
+        assert_eq!(
+            lines[0]["result"]["type"], "agent_topics_organise_started",
+            "{lines:?}"
+        );
+        assert_eq!(lines[0]["result"]["queued"], true, "{lines:?}");
+        assert_eq!(sent("topics_organise")["by"], by);
+
+        // Any other agent's suggestions stay closed.
+        for request in [
+            json!({"id": "x", "method": "agent.topics.accept_suggestion", "params": {"target": "other-agent", "suggestion_id": "sg_1"}}),
+            json!({"id": "x", "method": "agent.topics.dismiss_suggestion", "params": {"target": "other-agent", "suggestion_id": "sg_1"}}),
+            json!({"id": "x", "method": "agent.topics.organise", "params": {"target": "other-agent"}}),
+        ] {
+            let lines = harness.call(&guest, request);
+            assert_eq!(code(&lines), "guest_forbidden", "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_guest_sees_topic_suggestions_in_the_transcript() {
+        use crate::api::schema::TopicSuggestionState;
+        let suggestion = TranscriptEntry::TopicSuggestion {
+            id: "sg_1".into(),
+            ts_ms: 1,
+            title: "Release notes".into(),
+            reason: "a separate subject".into(),
+            message_ids: vec!["m1".into()],
+            message_count: 1,
+            state: TopicSuggestionState::Dismissed,
+            topic_id: None,
+            by: Some("Ana (via HerdrUp)".into()),
+        };
+        let projected = project_transcript(ResponseResult::AgentTranscript {
+            agent: "a".into(),
+            pane_id: "p".into(),
+            session_id: "s".into(),
+            entries: vec![suggestion.clone()],
+            before: None,
+            after: "cursor".into(),
+            pending_ask: None,
+            working: None,
+            model: None,
+            plan: None,
+            recap: None,
+            subagents: None,
+            resent: Some(vec!["sg_1".into()]),
+            relay_entries: true,
+        })
+        .unwrap();
+        assert_eq!(projected["entries"], json!([suggestion]));
+        assert_eq!(projected["resent"], json!(["sg_1"]));
+        assert_eq!(projected["relay_entries"], true);
+    }
+
+    #[test]
+    fn a_guest_sees_relays_into_a_topic_but_not_into_the_inbox() {
+        use crate::api::schema::TranscriptRelayDirection;
+        let relay = |id: &str, direction| TranscriptEntry::Relay {
+            id: id.into(),
+            ts_ms: 1,
+            from: "Alpha work".into(),
+            topic_id: Some("Alpha".into()),
+            direction,
+            text: "The check passed.".into(),
+        };
+        let to_topic = relay("r1", TranscriptRelayDirection::ToTopic);
+        let projected = project_transcript(ResponseResult::AgentTranscript {
+            agent: "a".into(),
+            pane_id: "p".into(),
+            session_id: "s".into(),
+            entries: vec![
+                to_topic.clone(),
+                relay("r2", TranscriptRelayDirection::ToInbox),
+            ],
+            before: None,
+            after: "cursor".into(),
+            pending_ask: None,
+            working: None,
+            model: None,
+            plan: None,
+            recap: None,
+            subagents: None,
+            resent: None,
+            relay_entries: true,
+        })
+        .unwrap();
+        assert_eq!(projected["entries"], json!([to_topic]));
+    }
+
     /// Open the granted stream and read up to its `stream_started` ack.
     fn open_stream(
         harness: &Harness,
@@ -2432,6 +3484,213 @@ mod tests {
         handle.join().unwrap();
         let ping = harness.call(&guest, json!({"id": "p", "method": "ping", "params": {}}));
         assert_eq!(code(&ping), "guest_revoked");
+    }
+
+    fn ping(id: &str) -> Value {
+        json!({"id": id, "method": "ping", "params": {}})
+    }
+
+    /// Opens a guest connection with a ping and reads its reply.
+    fn open_session(
+        harness: &Harness,
+        guest: &GuestPrincipal,
+    ) -> (BufReader<UnixStream>, JoinHandle<()>) {
+        let (mut reader, handle) = harness.open(guest, ping("open"));
+        let pong = read_reply(&mut reader).unwrap();
+        assert_eq!(pong["id"], "open", "{pong}");
+        assert!(pong.get("error").is_none(), "{pong}");
+        (reader, handle)
+    }
+
+    /// The guest hangs up; the server ends the session. The session is still
+    /// open here, so a failed shutdown is a real failure.
+    fn hang_up(mut reader: BufReader<UnixStream>, handle: JoinHandle<()>) {
+        reader
+            .get_ref()
+            .shutdown(std::net::Shutdown::Write)
+            .unwrap();
+        assert_closed(&mut reader);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn one_connection_answers_requests_in_turn() {
+        let harness = start("session");
+        let guest = harness.admit();
+        let (mut reader, handle) = open_session(&harness, &guest);
+        let list = ask(
+            &mut reader,
+            json!({"id": "2", "method": "agent.list", "params": {}}),
+        );
+        assert_eq!(list["id"], "2");
+        assert_eq!(list["result"]["type"], "agent_list", "{list}");
+        let get = ask(
+            &mut reader,
+            json!({"id": "3", "method": "agent.get", "params": {"target": "llm-opt"}}),
+        );
+        assert_eq!(get["result"]["agent"]["name"], "llm-opt", "{get}");
+        // A request that waits on the agent leaves the session usable.
+        let prompt = ask(
+            &mut reader,
+            json!({"id": "4", "method": "agent.prompt", "params": {"target": "llm-opt", "text": "ship it"}}),
+        );
+        assert_eq!(prompt["result"]["type"], "agent_prompted", "{prompt}");
+        let pong = ask(&mut reader, ping("5"));
+        assert_eq!(pong["id"], "5");
+        assert!(pong.get("error").is_none(), "{pong}");
+        hang_up(reader, handle);
+        assert!(harness
+            .pty_text(0, Duration::from_secs(2))
+            .contains("ship it"));
+    }
+
+    #[test]
+    fn a_forbidden_request_mid_session_is_refused_and_the_session_goes_on() {
+        let harness = start("session-forbidden");
+        let guest = harness.admit();
+        let (mut reader, handle) = open_session(&harness, &guest);
+        let owner_only = ask(
+            &mut reader,
+            json!({"id": "2", "method": "workspace.list", "params": {}}),
+        );
+        assert_eq!(owner_only["id"], "2");
+        assert_eq!(
+            owner_only["error"]["code"], "guest_forbidden",
+            "{owner_only}"
+        );
+        let other_agent = ask(
+            &mut reader,
+            json!({"id": "3", "method": "agent.get", "params": {"target": "other-agent"}}),
+        );
+        assert_eq!(
+            other_agent["error"]["code"], "guest_forbidden",
+            "{other_agent}"
+        );
+        let get = ask(
+            &mut reader,
+            json!({"id": "4", "method": "agent.get", "params": {"target": "llm-opt"}}),
+        );
+        assert_eq!(get["result"]["agent"]["name"], "llm-opt", "{get}");
+        hang_up(reader, handle);
+        let audit = crate::guest::audit::read(&guest.dir, Some(&guest.guest_id), None, 10).unwrap();
+        let denied = audit
+            .iter()
+            .filter(|entry| entry.event == GuestAuditEvent::Denied)
+            .count();
+        assert_eq!(denied, 2, "each refusal is audited: {audit:?}");
+    }
+
+    #[test]
+    fn a_line_that_is_not_a_request_ends_the_session() {
+        let harness = start("session-invalid");
+        let guest = harness.admit();
+        let (mut reader, handle) = open_session(&harness, &guest);
+        writeln!(reader.get_mut(), "not a request").unwrap();
+        let reply = read_reply(&mut reader).unwrap();
+        assert_eq!(reply["error"]["code"], "invalid_request", "{reply}");
+        assert_closed(&mut reader);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_paused_reply_ends_the_session() {
+        let harness = start("session-paused");
+        let guest = harness.admit();
+        let (mut reader, handle) = open_session(&harness, &guest);
+        harness.agent_exits();
+        let paused = ask(
+            &mut reader,
+            json!({"id": "2", "method": "agent.prompt", "params": {"target": "llm-opt", "text": "x"}}),
+        );
+        assert_eq!(paused["error"]["code"], "guest_paused", "{paused}");
+        assert_closed(&mut reader);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn revoke_between_requests_ends_the_idle_session() {
+        let harness = start("session-revoke");
+        let guest = harness.admit();
+        let (mut reader, handle) = open_session(&harness, &guest);
+        let revoked_at = Instant::now();
+        let closed =
+            crate::guest::revoke_at(harness.dir.0.clone(), RevokeTarget::Guest(&guest.guest_id))
+                .unwrap();
+        assert_eq!(closed, Some(1), "the idle session is live");
+        assert_closed(&mut reader);
+        assert!(
+            revoked_at.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            revoked_at.elapsed()
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_revoke_by_another_daemon_refuses_the_next_request_and_ends_the_session() {
+        let harness = start("session-store-revoke");
+        let guest = harness.admit();
+        let (mut reader, handle) = open_session(&harness, &guest);
+        // Only the shared store changes: this process's live flag stays clear.
+        crate::guest::store::revoke_in(
+            &harness.dir.0,
+            RevokeTarget::Guest(&guest.guest_id),
+            crate::guest::store::now_ms(),
+        )
+        .unwrap();
+        let refused = ask(&mut reader, ping("2"));
+        assert_eq!(refused["error"]["code"], "guest_revoked", "{refused}");
+        assert_closed(&mut reader);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn a_stream_mid_session_takes_the_connection_over() {
+        let harness = start("session-stream");
+        let guest = harness.admit();
+        let (mut reader, handle) = open_session(&harness, &guest);
+        let started = ask(
+            &mut reader,
+            json!({"id": "s", "method": "pane.stream", "params": {"pane_id": "llm-opt", "viewer_id": "v"}}),
+        );
+        assert_eq!(started["result"]["type"], "stream_started", "{started}");
+        harness.agent_exits();
+        // The stream's end is the session's end: EOF follows its error line.
+        assert_eq!(stream_end(&mut reader)["error"]["code"], "guest_paused");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn an_idle_session_ends_after_the_idle_timeout() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let mut stream = ApiStream::Local(crate::ipc::LocalStream::from(
+            interprocess::os::unix::uds_local_socket::Stream::from(server),
+        ));
+        let live = crate::guest::register_live("idle-guest");
+        let running = AtomicBool::new(true);
+        let idle = Duration::from_millis(300);
+
+        let waited = Instant::now();
+        let next = next_request(&mut stream, &live, &running, idle).unwrap();
+        assert!(next.is_none(), "no request within the idle timeout");
+        assert!(
+            (idle..Duration::from_secs(2)).contains(&waited.elapsed()),
+            "{:?}",
+            waited.elapsed()
+        );
+
+        // A request inside the window is read, however late in it.
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            writeln!(client, "{}", ping("late")).unwrap();
+            client
+        });
+        let next = next_request(&mut stream, &live, &running, idle).unwrap();
+        assert_eq!(next.map(|request| request.id).as_deref(), Some("late"));
+        drop(writer.join().unwrap());
+        assert!(next_request(&mut stream, &live, &running, idle)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -2672,7 +3931,11 @@ mod tests {
                     before: None,
                     after: None,
                     limit: None,
+                    max_bytes: None,
+                    held_from: None,
                     subagent: None,
+                    topic: None,
+                    relay_entries: false,
                 }),
             },
             &harness.api_tx,
@@ -2716,7 +3979,15 @@ mod tests {
             assert!(!lines[0].to_string().contains("--secret-flag"));
             assert!(!lines[0].to_string().contains("deploy keys"));
             assert_eq!(result["pending_ask"]["id"], "ask-1");
-            assert_eq!(result["pending_ask"]["answerable"], false);
+            assert_eq!(
+                result["pending_ask"]["answerable"], true,
+                "the guest answers it too"
+            );
+            assert_eq!(
+                result["pending_ask"]["dismissable"], true,
+                "the guest may dismiss where it may answer"
+            );
+            assert!(result.get("resent").is_none(), "newest pages omit it");
             // The cursor works for the guest's next poll.
             let after = result["after"].as_str().unwrap();
             let poll = harness.call(
@@ -2724,7 +3995,58 @@ mod tests {
                 json!({"id": "t", "method": "agent.transcript", "params": {"target": target, "after": after}}),
             );
             assert_eq!(poll[0]["result"]["entries"], json!([]), "{poll:?}");
+            assert_eq!(poll[0]["result"]["resent"], json!([]), "{poll:?}");
         }
+    }
+
+    #[test]
+    fn guest_transcript_lists_only_the_visible_resent_entries() {
+        use crate::api::schema::{TranscriptAuthor, TranscriptNoteSource};
+        let user = |id: &str| TranscriptEntry::User {
+            id: id.into(),
+            ts_ms: 1,
+            text: "prompt".into(),
+            author: TranscriptAuthor::Owner,
+            author_name: None,
+            origin: None,
+        };
+        let note = TranscriptEntry::Note {
+            id: "note".into(),
+            ts_ms: 1,
+            source: TranscriptNoteSource::Gitmoot,
+            title: "inbox".into(),
+            from: None,
+            body: "owner only".into(),
+        };
+        let page = |resent: Option<Vec<String>>| ResponseResult::AgentTranscript {
+            agent: "a".into(),
+            pane_id: "p".into(),
+            session_id: "s".into(),
+            entries: vec![user("old"), note.clone(), user("new")],
+            before: None,
+            after: "cursor".into(),
+            pending_ask: None,
+            working: None,
+            model: None,
+            plan: None,
+            recap: None,
+            subagents: None,
+            resent,
+            relay_entries: false,
+        };
+        let projected = project_transcript(page(Some(vec!["old".into(), "note".into()]))).unwrap();
+        assert_eq!(projected["resent"], json!(["old"]));
+        let ids: Vec<&str> = projected["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["old", "new"]);
+        let projected = project_transcript(page(Some(Vec::new()))).unwrap();
+        assert_eq!(projected["resent"], json!([]));
+        let projected = project_transcript(page(None)).unwrap();
+        assert!(projected.get("resent").is_none());
     }
 
     #[test]
@@ -3110,9 +4432,14 @@ mod tests {
         assert_eq!(harness.pty(0), ((80, 24), Vec::new()));
         let release = harness.call(
             &guest,
-            set_pty_size("llm-opt", 80, 24, json!({"lock": false})),
+            set_pty_size("llm-opt", 120, 40, json!({"lock": false})),
         );
         assert_eq!(code(&release), "<success>", "{release:?}");
+        assert_eq!(
+            harness.pty(0),
+            ((80, 24), Vec::new()),
+            "guest lock:false with no lease or stream must not perform a parting resize"
+        );
 
         let (reader, handle) = open_stream(&harness, &guest);
         assert_eq!(code(&harness.call(&guest, resize.clone())), "<success>");
@@ -3248,14 +4575,14 @@ mod tests {
     }
 
     /// Points the Gram store at a scratch config dir for one test.
-    struct ConfigHome {
+    pub(in crate::api::server) struct ConfigHome {
         previous: Option<std::ffi::OsString>,
         dir: std::path::PathBuf,
         _lock: std::sync::MutexGuard<'static, ()>,
     }
 
     impl ConfigHome {
-        fn new(tag: &str) -> Self {
+        pub(in crate::api::server) fn new(tag: &str) -> Self {
             let lock = crate::config::test_config_env_lock()
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -3301,7 +4628,7 @@ mod tests {
         );
         assert_eq!(
             pong[0]["result"]["capabilities"],
-            json!({"agent_transcript": true, "agent_avatar": true}),
+            json!({"agent_transcript": true, "agent_avatar": true, "gram_thumbnails": true, "ask_form": true, "ask_dismiss": true, "agent_topics": true, "agent_transcript_topic": true, "agent_topic_suggestions": true, "transcript_relay_entries": true, "transcript_agy": true}),
             "only what the gate serves"
         );
 
@@ -3526,7 +4853,18 @@ mod tests {
         }
 
         fn admit(&self, device_pub: [u8; 32], hello: &Value) -> LinkAdmission<GuestPrincipal> {
-            admit_in(self.dir.clone(), device_pub, hello).into()
+            match admit_in(self.dir.clone(), device_pub, hello) {
+                Admission::Admitted {
+                    principal,
+                    reply,
+                    account,
+                } => LinkAdmission::Admitted {
+                    principal,
+                    reply,
+                    account,
+                },
+                Admission::Refused(code) => LinkAdmission::Refused(code),
+            }
         }
 
         fn serve(&self, principal: GuestPrincipal, stream: UnixStream) {
@@ -3539,11 +4877,56 @@ mod tests {
             );
         }
 
+        fn refresh_account(
+            &self,
+            session: &crate::guest::AccountSession,
+            jws: &str,
+        ) -> Result<u64, &'static str> {
+            crate::guest::refresh_account_in(
+                &self.dir,
+                &crate::guest::account::Env::PRODUCTION,
+                session,
+                jws,
+            )
+        }
+
         fn set_link_status(&self, _: LinkState, _: Option<String>) {}
 
         fn subscribe_changes(&self) -> std_mpsc::Receiver<()> {
             crate::guest::subscribe_changes()
         }
+    }
+
+    #[test]
+    fn a_guest_prompt_claiming_the_app_source_is_not_the_owners() {
+        let harness = start("guest-input-source");
+        let guest = harness.admit();
+        let prompt = json!({"id": "p1", "method": "agent.prompt", "params": {
+            "target": "llm-opt", "text": "ship it", "input_source": "app"
+        }});
+        let reply = harness.call(&guest, prompt);
+        assert_eq!(reply[0]["result"]["type"], "agent_prompted", "{reply:?}");
+        let (tx, rx) = std_mpsc::channel();
+        harness
+            .control
+            .send(Box::new(move |app: &mut App| {
+                let pane = app.state.workspaces[0].tabs[0].root_pane;
+                let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane]
+                    .attached_terminal_id
+                    .clone();
+                let terminal = &app.state.terminals[&terminal_id];
+                let _ = tx.send((
+                    terminal.turn_origin,
+                    terminal.other_prompts.delivered().len(),
+                ));
+            }))
+            .unwrap();
+        let (origin, other_prompts) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(origin, Some(crate::terminal::TurnOrigin::Other));
+        assert_eq!(
+            other_prompts, 1,
+            "a guest prompt is remembered as not the owner's"
+        );
     }
 
     #[test]
@@ -3576,16 +4959,24 @@ mod tests {
         assert_eq!(reply["ok"], true, "{reply}");
         assert_eq!(reply["name"], "plotarmordev");
         assert_eq!(reply["agent"]["name"], "llm-opt");
+        assert_eq!(reply["features"]["multi_request"], true, "{reply}");
         let guest_id = reply["guest_id"].as_str().unwrap().to_owned();
 
-        // One request line in, the response line out, then CLOSE.
+        // Requests in turn on the one session, each answered on it, until the
+        // guest leaves.
         let mut guest = guest.unwrap();
         let prompt = json!({"id": "p1", "method": "agent.prompt", "params": {"target": "llm-opt", "text": "ship it"}});
         guest.send(&mut relay, &format!("{prompt}\n"));
         let (line, _) = guest.recv_line(&mut relay);
         let response: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(response["result"]["type"], "agent_prompted", "{response}");
-        assert_eq!(relay.closed(41), "");
+        let get = json!({"id": "g1", "method": "agent.get", "params": {"target": "llm-opt"}});
+        guest.send(&mut relay, &format!("{get}\n"));
+        let (line, _) = guest.recv_line(&mut relay);
+        let response: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["id"], "g1", "{response}");
+        assert_eq!(response["result"]["agent"]["name"], "llm-opt", "{response}");
+        relay.close_session(41);
         let written = harness.pty_text(0, Duration::from_secs(2));
         assert!(
             written.contains("plotarmordev (via HerdrUp): ship it"),
@@ -3737,6 +5128,7 @@ mod tests {
             source_key: None,
             cwd: None,
             prompt: None,
+            relayed_from: None,
         })
         .unwrap();
         send_gram(&harness, "llm-opt", "the granted agent");
@@ -3849,7 +5241,9 @@ mod tests {
     fn readmit(harness: &Harness, guest: &GuestPrincipal) -> (GuestPrincipal, Value) {
         let hello = json!({"v": 1, "guest_id": guest.guest_id});
         match admit_in(harness.dir.0.clone(), [4; 32], &hello) {
-            Admission::Admitted { principal, reply } => (principal, reply),
+            Admission::Admitted {
+                principal, reply, ..
+            } => (principal, reply),
             Admission::Refused(error) => panic!("refused: {error}"),
         }
     }
@@ -3923,6 +5317,45 @@ mod tests {
         let stored = crate::guest::store::active_grant(&harness.dir.0, &guest.guest_id).unwrap();
         assert_eq!(stored.terminal_id, terminal_id);
         assert_eq!(stored.agent_name.as_deref(), Some("llm-back"));
+    }
+
+    /// The agent left its pane but the pane still holds its session. An owner
+    /// rename there carries the guest's grant along; a clear forgets the
+    /// pane's claim and grants nothing, to this pane or to whoever takes the
+    /// name.
+    #[test]
+    fn a_guest_follows_a_rename_of_the_pane_its_agent_left() {
+        let _config = ConfigHome::new("rename-inactive");
+        let harness = start_renaming("rename-inactive");
+        let admitted = harness.admit();
+        let terminal_id = admitted.grant.terminal_id.clone();
+        harness.agent_exits();
+
+        rename(&harness, 0, "llm-parked");
+        let (guest, reply) = readmit(&harness, &admitted);
+        assert_eq!(reply["agent"]["name"], "llm-parked", "{reply}");
+        let lines = harness.call(&guest, prompt_request(&terminal_id, "nobody home"));
+        assert_eq!(code(&lines), "guest_paused", "{lines:?}");
+
+        clear_name(&harness, 0);
+        rename(&harness, 1, "llm-parked");
+        let (guest, reply) = readmit(&harness, &admitted);
+        assert_eq!(reply["agent"]["name"], "llm-parked", "{reply}");
+        let lines = harness.call(&guest, prompt_request(&harness.pane_ids[1], "impostor"));
+        assert_eq!(code(&lines), "guest_forbidden", "{lines:?}");
+        assert!(harness.pty_text(1, Duration::from_millis(200)).is_empty());
+        let again = owner(
+            &harness,
+            json!({"id": "r", "method": "agent.rename", "params": {"target": harness.pane_ids[0], "name": "llm-back"}}),
+        );
+        assert_eq!(again["error"]["code"], "agent_not_found", "{again}");
+        let stored = crate::guest::store::load_store(&harness.dir.0).unwrap();
+        assert_eq!(stored.guests.len(), 1, "no grant was made");
+        assert_eq!(stored.guests[0].grant.terminal_id, terminal_id);
+        assert_eq!(
+            stored.guests[0].grant.agent_name.as_deref(),
+            Some("llm-parked")
+        );
     }
 
     #[test]
@@ -4002,19 +5435,56 @@ mod tests {
         assert_eq!(agent["name"], "llm-renamed", "{list:?}");
     }
 
+    /// The next stream line that is not a heartbeat.
+    fn next_past_pings(reader: &mut BufReader<UnixStream>) -> Value {
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0, "the stream ended");
+            let value: Value = serde_json::from_str(&line).unwrap();
+            if value["frame"] != "ping" {
+                return value;
+            }
+        }
+    }
+
     #[test]
     fn a_guests_live_stream_runs_on_across_a_rename() {
         let _config = ConfigHome::new("rename-stream");
         let harness = start_renaming("rename-stream");
         let guest = harness.admit();
-        let (mut reader, handle) = open_stream(&harness, &guest);
+        let (mut reader, handle) = open_stream_past_seed(&harness, &guest);
         rename(&harness, 0, "llm-renamed");
-        // A stream that lost the grant pauses within a second.
-        std::thread::sleep(Duration::from_millis(1500));
+        // Every frame asks the watch first: output written after the rename
+        // reaches the guest only while the stream still holds the grant.
+        write_output(&harness);
+        let frame = next_past_pings(&mut reader);
+        assert_eq!(frame["frame"], "data", "{frame}");
         crate::guest::revoke_at(harness.dir.0.clone(), RevokeTarget::Guest(&guest.guest_id))
             .unwrap();
         let end = stream_end(&mut reader);
         assert_eq!(end["error"]["code"], "guest_revoked", "{end}");
+        handle.join().unwrap();
+    }
+
+    /// #359: a revoke reaches the store before it trips the live flag. In
+    /// between, a renamed grant's stream finds no stored grant: it must close
+    /// as revoked, not paused.
+    #[test]
+    fn a_renamed_grants_stream_closes_as_revoked_once_the_store_says_so() {
+        let _config = ConfigHome::new("rename-revoke");
+        let harness = start_renaming("rename-revoke");
+        let guest = harness.admit();
+        let (mut reader, handle) = open_stream_past_seed(&harness, &guest);
+        rename(&harness, 0, "llm-renamed");
+        crate::guest::store::revoke_in(
+            &harness.dir.0,
+            RevokeTarget::Guest(&guest.guest_id),
+            now_ms(),
+        )
+        .unwrap()
+        .expect("an active guest");
+        write_output(&harness);
+        assert_eq!(next_is_close(&mut reader)["error"]["code"], "guest_revoked");
         handle.join().unwrap();
     }
 
@@ -4095,6 +5565,95 @@ mod tests {
         assert_eq!(agents[0]["name"], "llm-renamed");
     }
 
+    /// A session open across an owner rename serves the agent under its new
+    /// name as a new connection would: the grant is read for every request.
+    #[test]
+    fn an_open_session_follows_an_owner_rename() {
+        let _config = ConfigHome::new("rename-session");
+        let harness = start_renaming("rename-session");
+        let tick = || std::thread::sleep(Duration::from_millis(5));
+        let guest = harness.admit_with(0, true);
+        let (mut reader, handle) = open_session(&harness, &guest);
+        let post = |reader: &mut BufReader<UnixStream>, params: Value| {
+            let sent = ask(
+                reader,
+                json!({"id": "p", "method": "gram.post", "params": params}),
+            );
+            assert!(sent.get("error").is_none(), "{sent}");
+            tick();
+        };
+        post(&mut reader, json!({"text": "guest before"}));
+        rename(&harness, 0, "llm-renamed");
+        tick();
+
+        let granted = Some(harness.pane_ids[0].clone());
+        send_gram_as(&harness, granted.clone(), "llm-renamed", "agent after");
+        tick();
+        let upload = "up-after.txt";
+        let staged = owner(
+            &harness,
+            json!({"id": "u", "method": "gram.upload_chunk", "params": {"upload_id": upload, "offset": 0, "data_base64": "aGVsbG8="}}),
+        );
+        assert_eq!(staged["result"]["type"], "ok", "{staged}");
+        let file = sent_id(&owner(
+            &harness,
+            json!({"id": "s", "method": "gram.send", "params": {"text": "a file", "from": "llm-renamed", "caller_pane_id": granted, "file": {"upload_id": upload, "name": "after.txt", "mime": "text/plain"}}}),
+        ));
+        tick();
+        post(&mut reader, json!({"text": "guest after"}));
+        post(
+            &mut reader,
+            json!({"text": "guest by new name", "to": "llm-renamed"}),
+        );
+        // The former name still reaches the agent, as it does after a reconnect.
+        post(
+            &mut reader,
+            json!({"text": "guest by old name", "to": "llm-opt"}),
+        );
+
+        let list = ask(
+            &mut reader,
+            json!({"id": "l", "method": "gram.list", "params": {}}),
+        );
+        assert_eq!(
+            texts(&list["result"]),
+            [
+                "guest by old name",
+                "guest by new name",
+                "guest after",
+                "a file",
+                "agent after",
+                "guest before"
+            ],
+            "{list}"
+        );
+        let fetched = ask(
+            &mut reader,
+            json!({"id": "f", "method": "gram.get_file", "params": {"id": file}}),
+        );
+        assert_eq!(fetched["result"]["data_base64"], "aGVsbG8=", "{fetched}");
+        let get = ask(
+            &mut reader,
+            json!({"id": "g", "method": "agent.get", "params": {"target": "llm-renamed"}}),
+        );
+        assert_eq!(get["result"]["agent"]["name"], "llm-renamed", "{get}");
+        let prompted = ask(
+            &mut reader,
+            prompt_request("llm-renamed", "after the rename"),
+        );
+        assert_eq!(prompted["result"]["type"], "agent_prompted", "{prompted}");
+        // The old name no longer names the grant, as on a new connection.
+        let old = ask(
+            &mut reader,
+            json!({"id": "o", "method": "agent.get", "params": {"target": "llm-opt"}}),
+        );
+        assert_eq!(old["error"]["code"], "guest_forbidden", "{old}");
+        hang_up(reader, handle);
+        assert!(harness
+            .pty_text(0, Duration::from_secs(2))
+            .contains("plotarmordev (via HerdrUp): after the rename"));
+    }
+
     #[test]
     fn an_invite_accepted_after_a_rename_binds_the_terminal_under_the_new_name() {
         let _config = ConfigHome::new("rename-invite");
@@ -4103,7 +5662,9 @@ mod tests {
         rename(&harness, 0, "llm-renamed");
         let hello = json!({"v": 1, "invite_id": invite.record.invite_id, "secret": invite.secret, "device": "iPad"});
         let (guest, reply) = match admit_in(harness.dir.0.clone(), [5; 32], &hello) {
-            Admission::Admitted { principal, reply } => (principal, reply),
+            Admission::Admitted {
+                principal, reply, ..
+            } => (principal, reply),
             Admission::Refused(error) => panic!("refused: {error}"),
         };
         assert_eq!(guest.grant.terminal_id, invite.record.grant.terminal_id);
@@ -4531,6 +6092,7 @@ mod tests {
                     ask_id: "call_1".into(),
                     question: "Ship it?".into(),
                     options: vec!["Yes".into(), "No".into()],
+                    form: None,
                 });
                 alert
             })
@@ -4569,6 +6131,8 @@ mod tests {
         posts: Vec<Value>,
         /// Relayed `gram.list` calls answered.
         lists: usize,
+        /// Added to this coordinator's clock for the Grams it stores.
+        skew_ms: i64,
     }
 
     /// A coordinator behind the production gateway (`serve_one`) that answers
@@ -4576,8 +6140,10 @@ mod tests {
     /// `other-agent` as a real coordinator does, qualified with the relay
     /// alias (`mac-studio/llm-opt`): the name its federation roster gives them
     /// and so the name its Gram stores. It serves files 3 bytes per chunk.
-    struct Coordinator {
+    pub(in crate::api::server) struct Coordinator {
         state: Arc<Mutex<CoordinatorState>>,
+        /// The roster name of each remote pane.
+        names: Arc<Mutex<HashMap<String, &'static str>>>,
         _socket: RelaySocket,
     }
 
@@ -4634,12 +6200,15 @@ mod tests {
             socket.enable();
 
             let state: Arc<Mutex<CoordinatorState>> = Arc::default();
-            let names: HashMap<String, &str> = [
-                (harness.pane_ids[0].clone(), "mac-studio/llm-opt"),
-                (harness.pane_ids[1].clone(), "mac-studio/other-agent"),
-            ]
-            .into_iter()
-            .collect();
+            let names: Arc<Mutex<HashMap<String, &'static str>>> = Arc::new(Mutex::new(
+                [
+                    (harness.pane_ids[0].clone(), "mac-studio/llm-opt"),
+                    (harness.pane_ids[1].clone(), "mac-studio/other-agent"),
+                ]
+                .into_iter()
+                .collect(),
+            ));
+            let roster = Arc::clone(&names);
             let handled = Arc::clone(&state);
             std::thread::spawn(move || {
                 let b64 = base64::engine::general_purpose::STANDARD;
@@ -4651,6 +6220,7 @@ mod tests {
                     assert_eq!(relay.peer_alias, "mac-studio");
                     let mut state = handled.lock().unwrap();
                     let caller = |pane: &Option<String>| {
+                        let names = roster.lock().unwrap();
                         pane.as_deref().and_then(|pane| names.get(pane).copied())
                     };
                     let file_record =
@@ -4694,7 +6264,8 @@ mod tests {
                             let mut stored = json!({
                                 "id": format!("relay-{}", state.messages.len()),
                                 "direction": "agent_to_owner", "from": from, "text": send.text,
-                                "created_unix_ms": now_ms(), "read_by_owner": false,
+                                "created_unix_ms": now_ms().saturating_add_signed(state.skew_ms),
+                                "read_by_owner": false,
                             });
                             if !file.is_null() {
                                 stored["file"] = file;
@@ -4797,8 +6368,19 @@ mod tests {
             });
             Self {
                 state,
+                names,
                 _socket: socket,
             }
+        }
+
+        /// Stores this coordinator's Grams `skew_ms` off the remote's clock.
+        fn skew(&self, skew_ms: i64) {
+            self.state.lock().unwrap().skew_ms = skew_ms;
+        }
+
+        /// The roster now names the remote's `pane` as `name`.
+        fn names(&self, pane: &str, name: &'static str) {
+            self.names.lock().unwrap().insert(pane.to_string(), name);
         }
     }
 
@@ -4842,7 +6424,7 @@ mod tests {
     /// One request on this machine's own API, as a local client (`herdr` in
     /// an agent's pane) sends it. Runs on the calling thread, so a push
     /// capture installed there sees what it dispatches.
-    fn local_call(harness: &Harness, request: Value) -> Value {
+    pub(in crate::api::server) fn local_call(harness: &Harness, request: Value) -> Value {
         let (mut client, server) = UnixStream::pair().unwrap();
         writeln!(client, "{request}").unwrap();
         client.shutdown(std::net::Shutdown::Write).unwrap();
@@ -4867,7 +6449,7 @@ mod tests {
     }
 
     /// A harness whose guest store is this daemon's real one.
-    fn relay_remote(tag: &str) -> (ConfigHome, Harness, Coordinator) {
+    pub(in crate::api::server) fn relay_remote(tag: &str) -> (ConfigHome, Harness, Coordinator) {
         let config = ConfigHome::new(tag);
         let mut harness = start(tag);
         harness.dir = TempDir(crate::guest::store::guest_dir());
@@ -5004,6 +6586,15 @@ mod tests {
             json!({"id": "f", "method": "gram.get_file", "params": {"id": id}}),
         );
         assert_eq!(whole[0]["result"]["data_base64"], "aGVsbG8=", "{whole:?}");
+        // A text file has no preview: the guest is told to fetch the file.
+        let preview = harness.call(
+            &guest,
+            json!({"id": "t", "method": "gram.get_file", "params": {"id": id, "thumbnail": {"max_px": 64}}}),
+        );
+        assert_eq!(
+            preview[0]["error"]["code"], "thumbnail_unavailable",
+            "{preview:?}"
+        );
     }
 
     #[test]
@@ -5034,7 +6625,7 @@ mod tests {
         assert!(coordinator.state.lock().unwrap().uploads.is_empty());
     }
 
-    fn copy_ids(guest: &GuestPrincipal) -> Vec<String> {
+    pub(in crate::api::server) fn copy_ids(guest: &GuestPrincipal) -> Vec<String> {
         crate::guest::mirror::load(&guest.dir)
             .unwrap()
             .into_iter()
@@ -5042,7 +6633,11 @@ mod tests {
             .collect()
     }
 
-    fn agent_sends(harness: &Harness, pane: usize, text: &str) -> String {
+    pub(in crate::api::server) fn agent_sends(
+        harness: &Harness,
+        pane: usize,
+        text: &str,
+    ) -> String {
         let sent = local_call(
             harness,
             json!({"id": "s", "method": "gram.send", "params": {"text": text, "caller_pane_id": harness.pane_ids[pane]}}),
@@ -5247,4 +6842,7 @@ mod tests {
         assert!(message.get("file").is_none(), "{message}");
         assert_eq!(message["expired_file"]["name"], "report.txt", "{message}");
     }
+
+    mod menu_keys;
+    mod recreate;
 }

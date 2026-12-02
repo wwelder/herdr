@@ -321,39 +321,88 @@ fn status_from(state: &UpdateState, running: bool) -> Option<UpdateAttempt> {
     Some(attempt)
 }
 
+/// Server start: a `restart_later` attempt whose build is now the one running
+/// has finished, so record it as `updated`. Without this the record would
+/// report a pending restart forever. Errors are logged, never fatal.
 #[cfg(unix)]
-pub(crate) fn process_alive(pid: u32) -> bool {
-    let Ok(pid) = libc::pid_t::try_from(pid) else {
+pub(crate) fn settle_restart_later_on_start() {
+    let running = super::verify::RunningBuild::current();
+    if let Err(err) = settle_restart_later(
+        &UpdateDirs::current(),
+        running.build_id.as_deref(),
+        running.commit.as_deref(),
+    ) {
+        tracing::warn!("could not settle the pending update record: {err}");
+    }
+}
+
+/// Rewrite a `DownloadedRestartRequired` attempt as `Updated` when its build
+/// is the one running: the running build id matches, or, for a build without
+/// an embedded id (manual artifact builds), the running commit matches the
+/// record build id's 12-char sha suffix. A record for any other build (the
+/// install was replaced, or rolled back) is left alone, and so is everything
+/// while an attempt holds the lock. Returns whether the record changed.
+#[cfg(unix)]
+fn settle_restart_later(
+    dirs: &UpdateDirs,
+    running_build_id: Option<&str>,
+    running_commit: Option<&str>,
+) -> io::Result<bool> {
+    if running_build_id.is_none() && running_commit.is_none() {
+        return Ok(false);
+    }
+    let pending = |state: &UpdateState| {
+        state.attempt.as_ref().is_some_and(|record| {
+            record.public.outcome == Some(UpdateOutcome::DownloadedRestartRequired)
+                && is_running_build(&record.public.build_id, running_build_id, running_commit)
+        })
+    };
+    // Cheap check first: most starts have nothing to settle and must not
+    // create the updates dir or lock file.
+    if !pending(&dirs.load()) {
+        return Ok(false);
+    }
+    let Some(_lock) = dirs.acquire_lock()? else {
+        return Ok(false);
+    };
+    let mut changed = false;
+    dirs.update(|state| {
+        if !pending(state) {
+            return;
+        }
+        if let Some(record) = state.attempt.as_mut() {
+            record.public.outcome = Some(UpdateOutcome::Updated);
+            record.public.message = Some(format!(
+                "build {} took over when herdr restarted",
+                record.public.build_id
+            ));
+            changed = true;
+        }
+    })?;
+    Ok(changed)
+}
+
+/// Whether `record_build_id` (`<date>-<12-char sha>`) names the running build.
+/// The embedded build id decides when there is one. Without it the running
+/// commit's first 12 chars must equal the id's whole 12-char sha suffix. A
+/// shorter commit (build.rs's `git rev-parse --short` fallback) never matches:
+/// its prefix can name another build, so the record stays pending.
+#[cfg(unix)]
+fn is_running_build(
+    record_build_id: &str,
+    running_build_id: Option<&str>,
+    running_commit: Option<&str>,
+) -> bool {
+    if let Some(running_build_id) = running_build_id {
+        return record_build_id == running_build_id;
+    }
+    let Some(commit) = running_commit.and_then(|commit| commit.get(..12)) else {
         return false;
     };
-    // SAFETY: signal 0 only checks that the process exists.
-    let exists = unsafe { libc::kill(pid, 0) } == 0
-        || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
-    exists && !is_zombie(pid)
-}
-
-#[cfg(target_os = "linux")]
-fn is_zombie(pid: libc::pid_t) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .ok()
-        .and_then(|stat| {
-            let rest = stat.get(stat.rfind(')')? + 2..)?;
-            rest.chars().next()
-        })
-        .is_some_and(|state| state == 'Z')
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-fn is_zombie(pid: libc::pid_t) -> bool {
-    std::process::Command::new("ps")
-        .args(["-o", "stat=", "-p", &pid.to_string()])
-        .output()
-        .ok()
-        .is_some_and(|output| {
-            String::from_utf8_lossy(&output.stdout)
-                .trim()
-                .starts_with('Z')
-        })
+    record_build_id
+        .rsplit_once('-')
+        .is_some_and(|(_, sha)| sha == commit)
+        && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// The on-disk binary an update replaces. After a live switch the server runs
@@ -379,9 +428,20 @@ fn without_deleted_suffix(exe: PathBuf) -> PathBuf {
     }
 }
 
+/// Whether `exe` lies under `dirs.root()`. The OS reports a process's own
+/// executable with directory symlinks resolved (`/proc/self/exe` on Linux),
+/// so a config dir reached through a symlink only matches canonicalized.
+fn runs_from_updates(exe: &Path, dirs: &UpdateDirs) -> bool {
+    exe.starts_with(dirs.root())
+        || dirs
+            .root()
+            .canonicalize()
+            .is_ok_and(|root| exe.starts_with(root))
+}
+
 fn install_path_for(exe: PathBuf, dirs: &UpdateDirs) -> io::Result<PathBuf> {
     let exe = without_deleted_suffix(exe);
-    if !exe.starts_with(dirs.root()) {
+    if !runs_from_updates(&exe, dirs) {
         return Ok(exe);
     }
     dirs.load()
@@ -396,6 +456,24 @@ fn install_path_for(exe: PathBuf, dirs: &UpdateDirs) -> io::Result<PathBuf> {
                 ),
             )
         })
+}
+
+/// The executable to hand to children that can outlive this server. A
+/// server that a live switch started runs from `updates/<build_id>/herdr`,
+/// which a later update removes; the install path outlives every update, so
+/// children get it whenever it exists. Any other path is returned unchanged.
+pub(crate) fn exe_for_children(exe: PathBuf) -> PathBuf {
+    exe_for_children_in(exe, &UpdateDirs::current())
+}
+
+fn exe_for_children_in(exe: PathBuf, dirs: &UpdateDirs) -> PathBuf {
+    if !runs_from_updates(&exe, dirs) {
+        return exe;
+    }
+    match install_path_for(exe.clone(), dirs) {
+        Ok(install) if install.is_file() => install,
+        _ => exe,
+    }
 }
 
 #[cfg(test)]
@@ -480,6 +558,109 @@ mod tests {
         };
         let done = status_from(&finished, false).unwrap();
         assert_eq!(done.outcome, Some(UpdateOutcome::Updated));
+    }
+
+    #[cfg(unix)]
+    fn pending_restart(dirs: &UpdateDirs) -> UpdateState {
+        let mut attempt = record(Some(UpdateOutcome::DownloadedRestartRequired));
+        attempt.public.restart_later = true;
+        let state = UpdateState {
+            attempt: Some(attempt),
+            rolled_back: Vec::new(),
+        };
+        dirs.store(&state).unwrap();
+        state
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_restart_later_attempt_settles_once_its_build_is_running() {
+        let dirs = temp_dirs("settle-running");
+        pending_restart(&dirs);
+        assert!(settle_restart_later(&dirs, Some("2026-10-28-0123456789ab"), None).unwrap());
+        let status = status_from(&dirs.load(), false).unwrap();
+        assert_eq!(status.outcome, Some(UpdateOutcome::Updated));
+        assert!(status.message.unwrap().contains("took over"));
+        let _ = std::fs::remove_dir_all(dirs.root().parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_restart_later_attempt_for_another_build_stays_pending() {
+        let dirs = temp_dirs("settle-other");
+        let state = pending_restart(&dirs);
+        for (build_id, commit) in [
+            (Some("2026-10-27-8a02b834abcd"), None),
+            // An embedded id decides even when the commit would match.
+            (Some("2026-10-27-8a02b834abcd"), Some(RECORD_COMMIT)),
+            (None, None),
+            // A build without an embedded id, from a different commit.
+            (None, Some("8a02b834abcdef0123456789abcdef0123456789")),
+            (None, Some("012345")),
+        ] {
+            assert!(!settle_restart_later(&dirs, build_id, commit).unwrap());
+            assert_eq!(dirs.load(), state);
+        }
+        let _ = std::fs::remove_dir_all(dirs.root().parent().unwrap());
+    }
+
+    /// The full commit of the record's build `2026-10-28-0123456789ab`.
+    #[cfg(unix)]
+    const RECORD_COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    #[cfg(unix)]
+    #[test]
+    fn a_restart_later_attempt_settles_on_its_commit_without_a_build_id() {
+        let dirs = temp_dirs("settle-commit");
+        pending_restart(&dirs);
+        assert!(settle_restart_later(&dirs, None, Some(RECORD_COMMIT)).unwrap());
+        assert_eq!(
+            dirs.load().attempt.unwrap().public.outcome,
+            Some(UpdateOutcome::Updated)
+        );
+        // A commit of exactly the id's 12 chars settles too.
+        pending_restart(&dirs);
+        assert!(settle_restart_later(&dirs, None, Some("0123456789ab")).unwrap());
+        let status = status_from(&dirs.load(), false).unwrap();
+        assert_eq!(status.outcome, Some(UpdateOutcome::Updated));
+        assert!(status.message.unwrap().contains("2026-10-28-0123456789ab"));
+        let _ = std::fs::remove_dir_all(dirs.root().parent().unwrap());
+    }
+
+    /// A git `--short` commit (build.rs's fallback) cannot tell apart builds
+    /// that share its prefix: `7c5e760` names both real commits below, so the
+    /// record stays pending.
+    #[cfg(unix)]
+    #[test]
+    fn a_short_commit_leaves_a_restart_later_attempt_pending() {
+        let dirs = temp_dirs("settle-short");
+        let mut attempt = record(Some(UpdateOutcome::DownloadedRestartRequired));
+        attempt.public.restart_later = true;
+        attempt.public.build_id = "2026-11-17-7c5e760fd2b2".into();
+        let state = UpdateState {
+            attempt: Some(attempt),
+            rolled_back: Vec::new(),
+        };
+        dirs.store(&state).unwrap();
+        for commit in ["7c5e760", "7c5e760684c7bfda7c21153a4e246aaa179af15f"] {
+            assert!(!settle_restart_later(&dirs, None, Some(commit)).unwrap());
+            assert_eq!(dirs.load(), state);
+        }
+        let _ = std::fs::remove_dir_all(dirs.root().parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_held_lock_leaves_a_restart_later_attempt_alone() {
+        let dirs = temp_dirs("settle-locked");
+        let state = pending_restart(&dirs);
+        let holder = hold_in_child(dirs.acquire_lock().unwrap().unwrap());
+        let settled = settle_restart_later(&dirs, Some("2026-10-28-0123456789ab"), None).unwrap();
+        let after = dirs.load();
+        kill(holder);
+        assert!(!settled);
+        assert_eq!(after, state);
+        let _ = std::fs::remove_dir_all(dirs.root().parent().unwrap());
     }
 
     /// Hand `lock` to a child process the way the server hands it to the
@@ -684,5 +865,81 @@ mod tests {
         .unwrap();
         assert_eq!(install_path_for(running, &dirs).unwrap(), installed);
         let _ = std::fs::remove_dir_all(dirs.root().parent().unwrap());
+    }
+
+    #[test]
+    fn children_get_the_install_path_while_it_exists() {
+        let dirs = temp_dirs("children");
+        let install = dirs.root().parent().unwrap().join("bin").join(BINARY_NAME);
+        let running = dirs.build_dir("2026-10-28-0123456789ab").join(BINARY_NAME);
+        let deleted = PathBuf::from(format!("{} (deleted)", running.display()));
+        let elsewhere = PathBuf::from("/opt/herdr/bin/herdr (deleted)");
+        // Outside `updates/` the path is untouched, as before.
+        assert_eq!(exe_for_children_in(elsewhere.clone(), &dirs), elsewhere);
+        // Without a recorded install the running path is all there is.
+        assert_eq!(exe_for_children_in(running.clone(), &dirs), running);
+
+        let mut attempt = record(Some(UpdateOutcome::Updated));
+        attempt.install_path = install.clone();
+        dirs.store(&UpdateState {
+            attempt: Some(attempt),
+            rolled_back: Vec::new(),
+        })
+        .unwrap();
+        // A recorded install that is gone is no better than the build dir.
+        assert_eq!(exe_for_children_in(running.clone(), &dirs), running);
+
+        std::fs::create_dir_all(install.parent().unwrap()).unwrap();
+        std::fs::write(&install, b"herdr").unwrap();
+        assert_eq!(exe_for_children_in(running, &dirs), install);
+        assert_eq!(exe_for_children_in(deleted, &dirs), install);
+        assert_eq!(
+            exe_for_children_in(dirs.previous_exe(), &dirs),
+            install,
+            "the rollback copy is replaced by every update too"
+        );
+        let _ = std::fs::remove_dir_all(dirs.root().parent().unwrap());
+    }
+
+    /// The server's own path comes back with directory symlinks resolved, so
+    /// a config dir reached through a symlink must still count as `updates/`.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_config_dir_still_maps_to_the_install_path() {
+        let real = temp_dirs("symlink-real");
+        let real_config = real.root().parent().unwrap().to_path_buf();
+        let link_config = std::env::temp_dir().join(format!(
+            "herdr-update-state-symlink-link-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&link_config);
+        std::fs::create_dir_all(real.root()).unwrap();
+        std::os::unix::fs::symlink(&real_config, &link_config).unwrap();
+        let dirs = UpdateDirs::at(link_config.join(UPDATES_DIR));
+
+        let install = real_config.join("bin").join(BINARY_NAME);
+        std::fs::create_dir_all(install.parent().unwrap()).unwrap();
+        std::fs::write(&install, b"herdr").unwrap();
+        let mut attempt = record(Some(UpdateOutcome::Updated));
+        attempt.install_path = install.clone();
+        dirs.store(&UpdateState {
+            attempt: Some(attempt),
+            rolled_back: Vec::new(),
+        })
+        .unwrap();
+
+        // What `current_exe()` reports: the build dir, symlinks resolved.
+        let running = real
+            .root()
+            .canonicalize()
+            .unwrap()
+            .join("2026-10-28-0123456789ab")
+            .join(BINARY_NAME);
+        assert!(!running.starts_with(dirs.root()));
+        assert_eq!(install_path_for(running.clone(), &dirs).unwrap(), install);
+        assert_eq!(exe_for_children_in(running, &dirs), install);
+
+        let _ = std::fs::remove_file(&link_config);
+        let _ = std::fs::remove_dir_all(&real_config);
     }
 }

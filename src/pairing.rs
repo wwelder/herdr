@@ -282,7 +282,22 @@ impl PairingPayload {
         // programming error, not a runtime condition, so it is not surfaced as an error.
         serde_json::to_string(self).unwrap_or_default()
     }
+
+    /// The same-computer pairing link: `herdrup://pair#` followed by the exact JSON the QR
+    /// encodes, base64url without padding. The QR cannot be scanned by the computer that
+    /// shows it, so the desktop app opens this link instead. It carries the same
+    /// single-use token as the QR and nothing more.
+    pub fn app_link(&self) -> String {
+        use base64::Engine as _;
+        format!(
+            "{PAIRING_APP_LINK_PREFIX}{}",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(self.to_json())
+        )
+    }
 }
+
+/// Prefix of [`PairingPayload::app_link`]; herdrup-desktop matches it as `AppLinkPrefix`.
+pub const PAIRING_APP_LINK_PREFIX: &str = "herdrup://pair#";
 
 /// Render a QR to a terminal using half-block characters, two module rows per text line.
 ///
@@ -417,34 +432,298 @@ pub fn qr_cells(data: &str) -> Result<Vec<Vec<QrCell>>, String> {
 /// and terminal output has no natural margin at all.
 const QUIET_MODULES: i32 = 4;
 
+/// The host keys sshd uses when its config names none, in the order pairing prefers them.
+const DEFAULT_HOST_KEY_NAMES: [&str; 2] = ["ssh_host_ed25519_key", "ssh_host_rsa_key"];
+
+/// Key types the fingerprint step may pin, most preferred first. Anything else
+/// `ssh-keygen -lf` reports (OpenSSH 10's post-quantum `MLDSA44-ED25519` host keys, say)
+/// is skipped: it is not a key the app would be offered for a pin.
+const PINNABLE_HOST_KEY_TYPES: [&str; 3] = ["ED25519", "RSA", "ECDSA"];
+
+/// Why no host-key fingerprint could be read: every file tried, and what stopped it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostKeyLookupFailure {
+    pub tried: Vec<(PathBuf, String)>,
+}
+
+impl fmt::Display for HostKeyLookupFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.tried.is_empty() {
+            return f.write_str("no sshd config directory is known (PROGRAMDATA is not set)");
+        }
+        f.write_str("tried ")?;
+        for (index, (path, why)) in self.tried.iter().enumerate() {
+            if index > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{} ({why})", path.display())?;
+        }
+        Ok(())
+    }
+}
+
+/// A `.pub` file to fingerprint, or the file (key or `sshd_config`) that cannot yield one
+/// and why.
+type HostKeyCandidate = Result<PathBuf, (PathBuf, String)>;
+
 /// This machine's SSH host-key fingerprint, as `ssh-keygen -lf` prints it.
 ///
 /// Read from the host key sshd actually serves, so the app pins the same key it will be
-/// offered. Returns `None` when no ed25519 host key is readable — pairing then has to fall
-/// back to trust-on-first-use, and the caller says so out loud rather than pretending.
-pub fn ssh_host_key_fingerprint() -> Option<String> {
-    for path in [
-        "/etc/ssh/ssh_host_ed25519_key.pub",
-        "/etc/ssh/ssh_host_rsa_key.pub",
-    ] {
-        if !Path::new(path).exists() {
-            continue;
-        }
-        let out = std::process::Command::new("ssh-keygen")
-            .args(["-lf", path])
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            continue;
-        }
-        let text = String::from_utf8(out.stdout).ok()?;
-        if let Some(fp) = text.split_whitespace().nth(1) {
-            if fp.starts_with("SHA256:") {
-                return Some(fp.to_string());
+/// offered. Fails when no ed25519, RSA or ECDSA host key is readable; the failure lists
+/// every file tried, so the caller can say where it looked rather than pretending.
+pub fn ssh_host_key_fingerprint() -> Result<String, HostKeyLookupFailure> {
+    let candidates = match sshd_config_dir() {
+        Some(dir) => ssh_host_key_candidates(&dir, configured_host_keys(&dir)),
+        None => Vec::new(),
+    };
+    best_host_key_fingerprint(candidates)
+}
+
+/// The fingerprint of the most preferred pinnable key among `candidates`.
+fn best_host_key_fingerprint(
+    candidates: Vec<HostKeyCandidate>,
+) -> Result<String, HostKeyLookupFailure> {
+    let mut tried = Vec::new();
+    let mut best: Option<(usize, String)> = None;
+    for candidate in candidates {
+        let path = match candidate {
+            Ok(path) => path,
+            Err(failure) => {
+                tried.push(failure);
+                continue;
             }
+        };
+        match read_host_key_fingerprint(&path) {
+            Ok((0, fingerprint)) => return Ok(fingerprint),
+            Ok((rank, fingerprint)) => {
+                if best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank) {
+                    best = Some((rank, fingerprint));
+                }
+            }
+            Err(why) => tried.push((path, why)),
         }
     }
-    None
+    best.map(|(_, fingerprint)| fingerprint)
+        .ok_or(HostKeyLookupFailure { tried })
+}
+
+/// One `.pub` file's fingerprint and its rank in [`PINNABLE_HOST_KEY_TYPES`].
+fn read_host_key_fingerprint(path: &Path) -> Result<(usize, String), String> {
+    if !path.exists() {
+        return Err("not found".into());
+    }
+    let out = std::process::Command::new("ssh-keygen")
+        .arg("-lf")
+        .arg(path)
+        .output()
+        .map_err(|err| format!("could not run ssh-keygen: {err}"))?;
+    if !out.status.success() {
+        return Err("ssh-keygen -lf could not read it".into());
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_ssh_keygen_fingerprint(&text)
+}
+
+/// Parse `ssh-keygen -lf` output: `256 SHA256:... comment (ED25519)`.
+fn parse_ssh_keygen_fingerprint(text: &str) -> Result<(usize, String), String> {
+    let mut fields = text.split_whitespace();
+    let fingerprint = fields
+        .nth(1)
+        .filter(|fp| fp.starts_with("SHA256:"))
+        .ok_or("ssh-keygen printed no SHA256 fingerprint")?;
+    let key_type = fields
+        .last()
+        .and_then(|last| last.strip_prefix('('))
+        .and_then(|last| last.strip_suffix(')'))
+        .unwrap_or("");
+    let rank = PINNABLE_HOST_KEY_TYPES
+        .iter()
+        .position(|pinnable| *pinnable == key_type)
+        .ok_or_else(|| format!("unsupported key type {key_type:?}"))?;
+    Ok((rank, fingerprint.to_string()))
+}
+
+/// Where sshd keeps its host keys and `sshd_config`.
+#[cfg(not(windows))]
+fn sshd_config_dir() -> Option<PathBuf> {
+    Some(PathBuf::from("/etc/ssh"))
+}
+
+/// Where sshd keeps its host keys and `sshd_config`: Win32-OpenSSH uses
+/// `%ProgramData%\ssh`. `/etc/ssh` would resolve against the current drive's root.
+#[cfg(windows)]
+fn sshd_config_dir() -> Option<PathBuf> {
+    std::env::var_os("PROGRAMDATA")
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| PathBuf::from(dir).join("ssh"))
+}
+
+/// The host keys `sshd_config` names. Unix keeps probing the default names only.
+#[cfg(not(windows))]
+fn configured_host_keys(_sshd_dir: &Path) -> Vec<HostKeyCandidate> {
+    Vec::new()
+}
+
+/// The host keys `%ProgramData%\ssh\sshd_config` names with `HostKey`. A missing config
+/// names none; an unreadable one is a failure, since the keys it may name are unknown.
+#[cfg(windows)]
+fn configured_host_keys(sshd_dir: &Path) -> Vec<HostKeyCandidate> {
+    let config_path = sshd_dir.join("sshd_config");
+    let config = match std::fs::read_to_string(&config_path) {
+        Ok(config) => config,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Vec::new(),
+        Err(err) => return vec![Err((config_path, format!("could not be read: {err}")))],
+    };
+    let program_data = sshd_dir.parent().unwrap_or(sshd_dir);
+    sshd_config_host_keys(&config, &config_path, program_data)
+}
+
+/// The `.pub` files to fingerprint, in order. When sshd_config has any `HostKey` directive
+/// sshd serves only those keys, so they are the only candidates even when none of them is
+/// usable; the default names in `sshd_dir` apply only when it has none.
+fn ssh_host_key_candidates(
+    sshd_dir: &Path,
+    configured: Vec<HostKeyCandidate>,
+) -> Vec<HostKeyCandidate> {
+    if !configured.is_empty() {
+        return configured;
+    }
+    DEFAULT_HOST_KEY_NAMES
+        .iter()
+        .map(|name| Ok(sshd_dir.join(format!("{name}.pub"))))
+        .collect()
+}
+
+/// One candidate per `HostKey` directive in a Win32-OpenSSH `sshd_config`, read the way
+/// sshd reads it: the key's `.pub` file, or why sshd would reject the directive.
+///
+/// Win32-OpenSSH writes paths as `__PROGRAMDATA__/ssh/ssh_host_rsa_key`, expanded here
+/// against `program_data`. Relative paths fail: sshd resolves them against its own
+/// working directory, which this process cannot know.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn sshd_config_host_keys(
+    config: &str,
+    config_path: &Path,
+    program_data: &Path,
+) -> Vec<HostKeyCandidate> {
+    let mut keys = Vec::new();
+    for (index, line) in config.lines().enumerate() {
+        let line = line.trim_end_matches([' ', '\t', '\r', '\n', '\x0c']);
+        let Some((keyword, rest)) = sshd_config_keyword(line) else {
+            continue;
+        };
+        if !keyword.eq_ignore_ascii_case("HostKey") {
+            continue;
+        }
+        let rejected = |why: &str| {
+            Err((
+                config_path.to_path_buf(),
+                format!("line {}: HostKey {why}", index + 1),
+            ))
+        };
+        keys.push(match sshd_config_arguments(rest).as_deref() {
+            Ok([value]) if !value.is_empty() => host_key_public_path(value, program_data),
+            Ok([] | [_]) => rejected("names no file"),
+            Ok(_) => rejected("has extra arguments"),
+            Err(why) => rejected(why),
+        });
+    }
+    keys
+}
+
+/// The `.pub` file for a `HostKey` path as sshd_config spells it.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn host_key_public_path(value: &str, program_data: &Path) -> HostKeyCandidate {
+    let key = match value.strip_prefix("__PROGRAMDATA__") {
+        Some(rest) => rest
+            .split(['/', '\\'])
+            .filter(|component| !component.is_empty())
+            .fold(program_data.to_path_buf(), |path, component| {
+                path.join(component)
+            }),
+        None => {
+            let key = PathBuf::from(value);
+            if !key.is_absolute() {
+                return Err((
+                    key,
+                    "relative HostKey path; sshd resolves it against its own working directory"
+                        .into(),
+                ));
+            }
+            key
+        }
+    };
+    let mut public = key.into_os_string();
+    public.push(".pub");
+    Ok(PathBuf::from(public))
+}
+
+/// An sshd_config line's keyword and the text after it, split like OpenSSH's `strdelim`:
+/// whitespace or one `=` (with optional whitespace around it) ends the keyword, and a
+/// double-quoted span is part of it. `None` when the keyword's quote never closes, a line
+/// sshd ignores.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn sshd_config_keyword(line: &str) -> Option<(String, &str)> {
+    const WHITESPACE: [char; 4] = [' ', '\t', '\r', '\n'];
+    let line = line.trim_start_matches(WHITESPACE);
+    let Some(at) = line.find(|c: char| WHITESPACE.contains(&c) || c == '"' || c == '=') else {
+        return Some((line.to_string(), ""));
+    };
+    let mut keyword = line[..at].to_string();
+    let delimiter = line.as_bytes()[at];
+    let rest = &line[at + 1..];
+    if delimiter == b'"' {
+        let close = rest.find('"')?;
+        keyword.push_str(&rest[..close]);
+        return Some((keyword, rest[close + 1..].trim_start_matches(WHITESPACE)));
+    }
+    let mut rest = rest.trim_start_matches(WHITESPACE);
+    if delimiter != b'=' {
+        if let Some(after) = rest.strip_prefix('=') {
+            rest = after.trim_start_matches(WHITESPACE);
+        }
+    }
+    Some((keyword, rest))
+}
+
+/// A directive's arguments, split like OpenSSH's `argv_split` with comments on: spaces and
+/// tabs separate, single or double quotes group, `\` escapes a quote, a backslash or an
+/// unquoted space (any other `\` is kept, so Windows paths survive), and a `#` that starts
+/// an argument begins a comment.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn sshd_config_arguments(text: &str) -> Result<Vec<String>, &'static str> {
+    let mut args = Vec::new();
+    let mut chars = text.chars().peekable();
+    loop {
+        while chars.next_if(|c| matches!(c, ' ' | '\t')).is_some() {}
+        if matches!(chars.peek(), None | Some('#')) {
+            return Ok(args);
+        }
+        let mut arg = String::new();
+        let mut quote = None;
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => match chars.peek().copied() {
+                    Some(next)
+                        if matches!(next, '\'' | '"' | '\\')
+                            || (quote.is_none() && next == ' ') =>
+                    {
+                        arg.push(next);
+                        chars.next();
+                    }
+                    _ => arg.push('\\'),
+                },
+                ' ' | '\t' if quote.is_none() => break,
+                '"' | '\'' if quote.is_none() => quote = Some(c),
+                c if quote == Some(c) => quote = None,
+                c => arg.push(c),
+            }
+        }
+        if quote.is_some() {
+            return Err("has unterminated quotes");
+        }
+        args.push(arg);
+    }
 }
 
 /// What the phone sends to redeem a pairing token.
@@ -670,19 +949,29 @@ pub fn serve_one_pairing(
     }
 }
 
+/// The home whose `~/.ssh/authorized_keys` pairing writes: `$HOME`, else `/root`.
+pub fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/root"))
+}
+
 pub fn authorized_keys_path(home: &Path) -> PathBuf {
     home.join(".ssh").join("authorized_keys")
 }
 
 /// The line we append, carrying the marker and a device label so it can be identified and
-/// revoked later.
+/// revoked later. Only the key type and material are kept from `public_key_line`: the
+/// client's own comment never reaches the file.
 pub fn marked_authorized_key(public_key_line: &str, device_label: &str) -> String {
-    let key = public_key_line.trim();
+    let mut fields = public_key_line.split_whitespace();
+    let kind = fields.next().unwrap_or_default();
+    let blob = fields.next().unwrap_or_default();
     let label = device_label.trim();
     if label.is_empty() {
-        format!("{key} {AUTHORIZED_KEYS_MARKER}")
+        format!("{kind} {blob} {AUTHORIZED_KEYS_MARKER}")
     } else {
-        format!("{key} {AUTHORIZED_KEYS_MARKER}:{label}")
+        format!("{kind} {blob} {AUTHORIZED_KEYS_MARKER}:{label}")
     }
 }
 
@@ -745,18 +1034,17 @@ pub fn append_authorized_key(path: &Path, line: &str) -> io::Result<bool> {
         }
     }
 
-    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    let existing = read_authorized_keys(path)?;
     // Compare on the key material, not the whole line: the comment carries a device label
-    // that can legitimately differ between pairings of the same key.
+    // that can legitimately differ between pairings of the same key, and a line with
+    // options (`from="…",restrict ssh-ed25519 …`) holds the material after them. Appending
+    // a second, unrestricted line for a key the user restricted would undo the restriction.
     let material = key_line.split_whitespace().nth(1).unwrap_or_default();
-    let already = existing
-        .lines()
-        .any(|l| l.split_whitespace().nth(1) == Some(material));
-    if already {
+    if key_lines(&existing).any(|key| key.blob == material.as_bytes()) {
         return Ok(false);
     }
 
-    let needs_newline = !existing.is_empty() && !existing.ends_with('\n');
+    let needs_newline = !existing.is_empty() && !existing.ends_with(b"\n");
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -775,9 +1063,460 @@ pub fn append_authorized_key(path: &Path, line: &str) -> io::Result<bool> {
     Ok(true)
 }
 
+/// Longest label `pair.add_key` accepts before sanitising.
+#[cfg(unix)]
+pub const MAX_PAIR_LABEL_CHARS: usize = 80;
+
+/// A key line in `authorized_keys` that carries the herdr-pair marker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairedKey {
+    /// OpenSSH form: `SHA256:` and the unpadded base64 of the key blob's SHA-256.
+    pub fingerprint: String,
+    /// The text after `herdr-pair:`; empty for a bare marker.
+    pub label: String,
+    /// Everything after the key material.
+    pub comment: String,
+}
+
+/// The outcome of [`add_paired_key`].
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddedPairedKey {
+    /// False when the key material was already in the file.
+    pub added: bool,
+    pub fingerprint: String,
+    /// The label as written, after sanitising.
+    pub label: String,
+}
+
+/// Why [`add_paired_key`] refused, with a stable error code.
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddPairedKeyError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+/// OpenSSH's SHA256 fingerprint of a base64 key blob, or `None` when it is not base64.
+pub fn key_fingerprint(blob_base64: &str) -> Option<String> {
+    use base64::Engine as _;
+    use sha2::{Digest as _, Sha256};
+    let blob = base64::engine::general_purpose::STANDARD
+        .decode(blob_base64)
+        .ok()?;
+    Some(format!(
+        "SHA256:{}",
+        base64::engine::general_purpose::STANDARD_NO_PAD.encode(Sha256::digest(blob))
+    ))
+}
+
+/// The key material and comment of one `authorized_keys` line, as bytes: the comment is
+/// the user's and need not be UTF-8.
+struct KeyLine<'a> {
+    blob: &'a [u8],
+    comment: &'a [u8],
+}
+
+fn is_key_type(token: &[u8]) -> bool {
+    token.starts_with(b"ssh-") || token.starts_with(b"ecdsa-") || token.starts_with(b"sk-")
+}
+
+/// sshd separates fields with spaces and tabs only.
+fn is_blank(byte: u8) -> bool {
+    byte == b' ' || byte == b'\t'
+}
+
+fn skip_blanks(text: &[u8]) -> &[u8] {
+    let start = text
+        .iter()
+        .position(|byte| !is_blank(*byte))
+        .unwrap_or(text.len());
+    &text[start..]
+}
+
+/// The first field of `text` (after leading blanks) and what follows it.
+fn split_token(text: &[u8]) -> Option<(&[u8], &[u8])> {
+    let text = skip_blanks(text);
+    if text.is_empty() {
+        return None;
+    }
+    let end = text
+        .iter()
+        .position(|byte| is_blank(*byte))
+        .unwrap_or(text.len());
+    Some(text.split_at(end))
+}
+
+/// OpenSSH's `sshkey_advance_past_options`: the options end at the first space or tab
+/// outside quotes; a backslash followed by `"` skips both, inside quotes or not. An
+/// unterminated quote makes the line unusable (`None`).
+fn after_options(line: &[u8]) -> Option<&[u8]> {
+    let mut quoted = false;
+    let mut at = 0;
+    while at < line.len() && (quoted || !is_blank(line[at])) {
+        if line[at] == b'\\' && line.get(at + 1) == Some(&b'"') {
+            at += 1;
+        } else if line[at] == b'"' {
+            quoted = !quoted;
+        }
+        at += 1;
+    }
+    if at >= line.len() && quoted {
+        return None;
+    }
+    Some(&line[at.min(line.len())..])
+}
+
+/// Parse one `authorized_keys` line as sshd reads it: the key at the start of the line,
+/// else after the options; key type, key material, comment. Blank lines, comments and
+/// anything unparseable give `None`.
+fn parse_key_line(line: &[u8]) -> Option<KeyLine<'_>> {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let line = skip_blanks(line);
+    if line.is_empty() || line[0] == b'#' {
+        return None;
+    }
+    let (first, _) = split_token(line)?;
+    let key = if is_key_type(first) {
+        line
+    } else {
+        after_options(line)?
+    };
+    let (kind, rest) = split_token(key)?;
+    if !is_key_type(kind) {
+        return None;
+    }
+    let (blob, comment) = split_token(rest)?;
+    Some(KeyLine {
+        blob,
+        comment: skip_blanks(comment).trim_ascii_end(),
+    })
+}
+
+/// The file's bytes; a missing file is empty.
+fn read_authorized_keys(path: &Path) -> io::Result<Vec<u8>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(bytes),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Every key line of the file, whatever the encoding of its comment.
+fn key_lines(bytes: &[u8]) -> impl Iterator<Item = KeyLine<'_>> {
+    bytes
+        .split_inclusive(|byte| *byte == b'\n')
+        .filter_map(parse_key_line)
+}
+
+/// A parsed key line, returned only when it carries the herdr-pair marker. A comment that
+/// is not UTF-8 is not one herdr wrote.
+fn paired_key(key: &KeyLine<'_>) -> Option<PairedKey> {
+    let fingerprint = key_fingerprint(std::str::from_utf8(key.blob).ok()?)?;
+    let tokens: Vec<&str> = std::str::from_utf8(key.comment)
+        .ok()?
+        .split_whitespace()
+        .collect();
+    let label_prefix = format!("{AUTHORIZED_KEYS_MARKER}:");
+    let marker = tokens
+        .iter()
+        .position(|token| *token == AUTHORIZED_KEYS_MARKER || token.starts_with(&label_prefix))?;
+    let mut label_words = vec![tokens[marker]
+        .strip_prefix(&label_prefix)
+        .unwrap_or_default()];
+    label_words.extend(&tokens[marker + 1..]);
+    Some(PairedKey {
+        fingerprint,
+        label: label_words.join(" ").trim().to_string(),
+        comment: tokens.join(" "),
+    })
+}
+
+/// Every herdr-pair line in `authorized_keys`, in file order. A missing file has none.
+pub fn list_paired_keys(path: &Path) -> io::Result<Vec<PairedKey>> {
+    let bytes = read_authorized_keys(path)?;
+    Ok(key_lines(&bytes)
+        .filter_map(|key| paired_key(&key))
+        .collect())
+}
+
+/// The label already stored for this key material: a herdr-pair line's label, else the
+/// comment of the user's own line holding it.
+#[cfg(unix)]
+fn stored_label(path: &Path, blob: &str) -> io::Result<Option<String>> {
+    let bytes = read_authorized_keys(path)?;
+    let lines: Vec<KeyLine<'_>> = key_lines(&bytes)
+        .filter(|key| key.blob == blob.as_bytes())
+        .collect();
+    Ok(lines
+        .iter()
+        .find_map(|key| paired_key(key).map(|paired| paired.label))
+        .or_else(|| {
+            lines
+                .first()
+                .map(|key| String::from_utf8_lossy(key.comment).into_owned())
+        }))
+}
+
+/// Why device keys are refused off Unix, for the API (`pair_unsupported`) and the CLI.
+pub const PAIR_KEYS_UNSUPPORTED: &str = "device keys are available on macOS and Linux only";
+
+/// Validate, sanitise and append one device key with the herdr-pair marker.
+///
+/// The label must be 1 to [`MAX_PAIR_LABEL_CHARS`] characters without control
+/// characters; it is then sanitised as `pair.redeem` does. Only the key type and material
+/// are written, never the client's own comment.
+#[cfg(unix)]
+pub fn add_paired_key(
+    path: &Path,
+    public_key: &str,
+    label: &str,
+) -> Result<AddedPairedKey, AddPairedKeyError> {
+    let refuse = |code: &'static str, message: String| AddPairedKeyError { code, message };
+    let length = label.chars().count();
+    if length == 0 || length > MAX_PAIR_LABEL_CHARS || label.chars().any(char::is_control) {
+        return Err(refuse(
+            "pair_label_invalid",
+            format!("label must be 1 to {MAX_PAIR_LABEL_CHARS} printable characters"),
+        ));
+    }
+    let key =
+        validate_public_key_line(public_key).map_err(|err| refuse("pair_key_invalid", err))?;
+    let blob = key.split_whitespace().nth(1).unwrap_or_default();
+    let fingerprint = key_fingerprint(blob).unwrap_or_default();
+    let label = sanitize_device_label(label);
+    let write_failed = |err: io::Error| {
+        refuse(
+            "pair_write_failed",
+            format!("could not write authorized_keys: {err}"),
+        )
+    };
+    let added =
+        append_authorized_key(path, &marked_authorized_key(key, &label)).map_err(write_failed)?;
+    // Nothing was written: reply with what the file holds, not the label asked for.
+    let label = if added {
+        label
+    } else {
+        stored_label(path, blob)
+            .map_err(|err| {
+                refuse(
+                    "pair_io_failed",
+                    format!("could not read authorized_keys: {err}"),
+                )
+            })?
+            .unwrap_or_default()
+    };
+    Ok(AddedPairedKey {
+        added,
+        fingerprint,
+        label,
+    })
+}
+
+/// Remove the herdr-pair lines with this fingerprint, returning them. Every other line,
+/// a user's own key with the same material included, is kept byte for byte. The file is
+/// replaced atomically (a 0600 temp file renamed over it), and not touched at all when
+/// nothing matches.
+pub fn remove_paired_keys(path: &Path, fingerprint: &str) -> io::Result<Vec<PairedKey>> {
+    let bytes = read_authorized_keys(path)?;
+    let mut removed = Vec::new();
+    let mut kept = Vec::with_capacity(bytes.len());
+    for raw in bytes.split_inclusive(|byte| *byte == b'\n') {
+        let ours = parse_key_line(raw)
+            .and_then(|key| paired_key(&key))
+            .filter(|key| key.fingerprint == fingerprint);
+        match ours {
+            Some(key) => removed.push(key),
+            None => kept.extend_from_slice(raw),
+        }
+    }
+    if !removed.is_empty() {
+        replace_file(path, &kept)?;
+    }
+    Ok(removed)
+}
+
+fn replace_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+    use std::io::Write as _;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    let temp = parent.join(format!(".{name}.herdr-{}-{nonce}", std::process::id()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let written = options.open(&temp).and_then(|mut file| {
+        file.write_all(contents)?;
+        file.sync_all()
+    });
+    let result = written.and_then(|()| std::fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_host_keys_live_under_programdata_not_the_drive_root() {
+        let program_data = std::env::var_os("PROGRAMDATA").expect("PROGRAMDATA is set");
+        assert_eq!(
+            sshd_config_dir(),
+            Some(PathBuf::from(program_data).join("ssh"))
+        );
+    }
+
+    #[test]
+    fn host_key_candidates_default_to_ed25519_then_rsa() {
+        let dir = Path::new("/etc/ssh");
+        assert_eq!(
+            ssh_host_key_candidates(dir, Vec::new()),
+            vec![
+                Ok(PathBuf::from("/etc/ssh/ssh_host_ed25519_key.pub")),
+                Ok(PathBuf::from("/etc/ssh/ssh_host_rsa_key.pub")),
+            ]
+        );
+    }
+
+    #[test]
+    fn configured_host_keys_replace_the_defaults_even_when_unusable() {
+        let program_data = Path::new(r"C:\ProgramData");
+        let configured = vec![
+            Ok(program_data.join("ssh").join("ssh_host_ecdsa_key.pub")),
+            Err((PathBuf::from("relative_key"), "relative".into())),
+        ];
+        assert_eq!(
+            ssh_host_key_candidates(&program_data.join("ssh"), configured.clone()),
+            configured
+        );
+        let unusable = vec![Err((PathBuf::from("relative_key"), "relative".into()))];
+        assert_eq!(
+            ssh_host_key_candidates(&program_data.join("ssh"), unusable.clone()),
+            unusable
+        );
+    }
+
+    /// Each line's expected reading was cross-checked against OpenSSH 9.6p1's own parser
+    /// (`sshd -T -f <config>`, with `__PROGRAMDATA__` spelled as an absolute path).
+    #[test]
+    fn windows_sshd_config_host_keys_follow_sshd_quoting_and_comments() {
+        let program_data = Path::new(r"C:\ProgramData");
+        let config_path = program_data.join("ssh").join("sshd_config");
+        let ssh = program_data.join("ssh");
+        let absolute = std::env::temp_dir().join("herdr_host_key");
+        let config = [
+            "#HostKey __PROGRAMDATA__/ssh/ssh_host_rsa_key",
+            "HostKey __PROGRAMDATA__/ssh/ssh_host_ed25519_key # active key",
+            "HostKey \"__PROGRAMDATA__/ssh/custom key\" # quoted, then a comment",
+            "HostKey \"__PROGRAMDATA__/ssh/quoted#hash\"",
+            "HostKey __PROGRAMDATA__/ssh/bare#hash",
+            "hostkey=__PROGRAMDATA__\\ssh\\ssh_host_ecdsa_key",
+            "HostKey = '__PROGRAMDATA__/ssh/single quoted'",
+            "HostKey __PROGRAMDATA__/ssh/escaped\\ space",
+            &format!("  HostKey\t\"{}\"\r", absolute.display()),
+            "HostKey relative_key",
+            "HostKey # nothing but a comment",
+            "HostKey \"__PROGRAMDATA__/ssh/unterminated",
+            "HostKey __PROGRAMDATA__/ssh/one __PROGRAMDATA__/ssh/two",
+            "Port 22",
+        ]
+        .join("\n");
+        let rejected = |line: usize, why: &str| {
+            Err((config_path.clone(), format!("line {line}: HostKey {why}")))
+        };
+        assert_eq!(
+            sshd_config_host_keys(&config, &config_path, program_data),
+            vec![
+                Ok(ssh.join("ssh_host_ed25519_key.pub")),
+                Ok(ssh.join("custom key.pub")),
+                Ok(ssh.join("quoted#hash.pub")),
+                Ok(ssh.join("bare#hash.pub")),
+                Ok(ssh.join("ssh_host_ecdsa_key.pub")),
+                Ok(ssh.join("single quoted.pub")),
+                Ok(ssh.join("escaped space.pub")),
+                Ok(PathBuf::from(format!("{}.pub", absolute.display()))),
+                Err((
+                    PathBuf::from("relative_key"),
+                    "relative HostKey path; sshd resolves it against its own working directory"
+                        .into()
+                )),
+                rejected(11, "names no file"),
+                rejected(12, "has unterminated quotes"),
+                rejected(13, "has extra arguments"),
+            ]
+        );
+    }
+
+    #[test]
+    fn windows_unusable_configured_host_keys_fail_instead_of_pinning_a_default() {
+        let program_data = std::env::temp_dir().join("herdr-no-such-programdata");
+        let ssh = program_data.join("ssh");
+        let config_path = ssh.join("sshd_config");
+        let config = "HostKey relative_key\nHostKey __PROGRAMDATA__/ssh/missing_key # gone\n";
+        let candidates = ssh_host_key_candidates(
+            &ssh,
+            sshd_config_host_keys(config, &config_path, &program_data),
+        );
+        assert_eq!(
+            best_host_key_fingerprint(candidates),
+            Err(HostKeyLookupFailure {
+                tried: vec![
+                    (
+                        PathBuf::from("relative_key"),
+                        "relative HostKey path; sshd resolves it against its own working directory"
+                            .into()
+                    ),
+                    (ssh.join("missing_key.pub"), "not found".into()),
+                ]
+            })
+        );
+    }
+
+    #[test]
+    fn ssh_keygen_output_yields_the_fingerprint_and_type_rank() {
+        assert_eq!(
+            parse_ssh_keygen_fingerprint("256 SHA256:abc root@box (ED25519)\n"),
+            Ok((0, "SHA256:abc".into()))
+        );
+        assert_eq!(
+            parse_ssh_keygen_fingerprint("3072 SHA256:def a comment with spaces (RSA)\n"),
+            Ok((1, "SHA256:def".into()))
+        );
+        assert!(parse_ssh_keygen_fingerprint("256 SHA256:ghi host (MLDSA44-ED25519)").is_err());
+        assert!(parse_ssh_keygen_fingerprint("256 MD5:aa:bb host (ED25519)").is_err());
+    }
+
+    #[test]
+    fn host_key_lookup_failure_names_every_path_tried() {
+        let failure = HostKeyLookupFailure {
+            tried: vec![
+                (PathBuf::from("/a.pub"), "not found".into()),
+                (
+                    PathBuf::from("/b.pub"),
+                    "ssh-keygen -lf could not read it".into(),
+                ),
+            ],
+        };
+        assert_eq!(
+            failure.to_string(),
+            "tried /a.pub (not found), /b.pub (ssh-keygen -lf could not read it)"
+        );
+    }
 
     #[test]
     fn a_token_is_random_and_not_reused() {
@@ -817,6 +1556,22 @@ mod tests {
             token: "tok".into(),
             fp: "SHA256:vL7GMFHkifrUqP8D1g/8YJGKWxWjkvRaHfKjeLXytuc".into(),
         }
+    }
+
+    #[test]
+    fn the_app_link_carries_the_exact_qr_json_unpadded() {
+        use base64::Engine as _;
+        let p = sample_payload();
+        let link = p.app_link();
+        let encoded = link
+            .strip_prefix("herdrup://pair#")
+            .expect("app link prefix");
+        assert!(!encoded.contains('='), "no padding: {link}");
+        assert!(!encoded.contains(['+', '/']), "base64url alphabet: {link}");
+        let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(encoded)
+            .expect("base64url");
+        assert_eq!(String::from_utf8(decoded).expect("utf-8"), p.to_json());
     }
 
     #[test]
@@ -1274,10 +2029,12 @@ mod tests {
             .expect("base64");
         assert_eq!(blob.len(), 51);
 
-        // And it survives the write path unchanged.
+        // Its key material survives the write path unchanged; its own comment does not.
         let marked = marked_authorized_key(ok, "iPhone");
-        assert!(marked.starts_with(from_swift));
-        assert!(marked.ends_with("herdr-pair:iPhone"));
+        assert_eq!(
+            marked,
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDYBEgq6QqJ3tTOxBY+efdRE3BnChf8Bpq2SozDhVhUF herdr-pair:iPhone"
+        );
     }
 
     #[test]
@@ -1692,5 +2449,264 @@ mod tests {
         assert_eq!(file_mode, 0o600);
         assert_eq!(dir_mode, 0o700);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn key_with(byte: u8) -> String {
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&11u32.to_be_bytes());
+        blob.extend_from_slice(b"ssh-ed25519");
+        blob.extend_from_slice(&32u32.to_be_bytes());
+        blob.extend_from_slice(&[byte; 32]);
+        use base64::Engine as _;
+        format!(
+            "ssh-ed25519 {}",
+            base64::engine::general_purpose::STANDARD.encode(&blob)
+        )
+    }
+
+    fn fingerprint_of(key: &str) -> String {
+        key_fingerprint(key.split_whitespace().nth(1).unwrap()).unwrap()
+    }
+
+    /// The fingerprint is OpenSSH's: this is what `ssh-keygen -lf` prints for the key the
+    /// iOS side generated (the same pinned line as above).
+    #[test]
+    fn fingerprints_match_ssh_keygen() {
+        assert_eq!(
+            key_fingerprint("AAAAC3NzaC1lZDI1NTE5AAAAIDYBEgq6QqJ3tTOxBY+efdRE3BnChf8Bpq2SozDhVhUF")
+                .as_deref(),
+            Some("SHA256:vL7GMFHkifrUqP8D1g/8YJGKWxWjkvRaHfKjeLXytuc")
+        );
+        assert_eq!(key_fingerprint("not base64!"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adding_a_key_writes_it_once_and_a_second_add_is_idempotent() {
+        let path = temp_keys("add-twice");
+        let key = key_with(9);
+        let first = add_paired_key(&path, &format!("{key} jerry@phone"), "Jerry's iPhone").unwrap();
+        assert_eq!(
+            first,
+            AddedPairedKey {
+                added: true,
+                fingerprint: fingerprint_of(&key),
+                label: "Jerry's iPhone".into(),
+            }
+        );
+        let second = add_paired_key(&path, &key, "Another name").unwrap();
+        assert!(!second.added);
+        assert_eq!(second.fingerprint, first.fingerprint);
+        let text = std::fs::read_to_string(&path).unwrap();
+        // The client's own comment never reaches the file.
+        assert_eq!(text, format!("{key} herdr-pair:Jerry's iPhone\n"));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adding_refuses_other_key_types_and_bad_labels_before_writing() {
+        let path = temp_keys("add-refused");
+        let rsa = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQC7 user@host";
+        assert_eq!(
+            add_paired_key(&path, rsa, "Mac").unwrap_err().code,
+            "pair_key_invalid"
+        );
+        let key = key_with(3);
+        for label in ["", "a\nb", "tab\there", &"x".repeat(81)] {
+            assert_eq!(
+                add_paired_key(&path, &key, label).unwrap_err().code,
+                "pair_label_invalid",
+                "{label:?}"
+            );
+        }
+        assert!(!path.exists(), "nothing was written");
+        // 80 characters is the longest accepted, and the label is sanitised as
+        // `pair.redeem` does: exotic characters dropped, length capped.
+        let added = add_paired_key(&path, &key, &format!("Mac<b>{}", "y".repeat(74))).unwrap();
+        assert!(added.added);
+        assert_eq!(
+            added.label,
+            sanitize_device_label(&format!("Mac<b>{}", "y".repeat(74)))
+        );
+        assert!(!added.label.contains('<'));
+        assert_eq!(added.label.chars().count(), 48);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn list_and_remove_touch_only_herdr_pair_lines() {
+        let path = temp_keys("list-remove");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mine = key_with(1);
+        let phone = key_with(2);
+        let tablet = key_with(4);
+        // The user's own line holds the same material as the phone's herdr-pair line.
+        let original = format!(
+            "# my keys\n{mine} me@laptop\n{phone} me@phone-by-hand\n{phone} old@comment herdr-pair:Jerry's iPhone\n{tablet} herdr-pair\n"
+        );
+        std::fs::write(&path, &original).unwrap();
+
+        let listed = list_paired_keys(&path).unwrap();
+        assert_eq!(
+            listed,
+            [
+                PairedKey {
+                    fingerprint: fingerprint_of(&phone),
+                    label: "Jerry's iPhone".into(),
+                    comment: "old@comment herdr-pair:Jerry's iPhone".into(),
+                },
+                PairedKey {
+                    fingerprint: fingerprint_of(&tablet),
+                    label: String::new(),
+                    comment: "herdr-pair".into(),
+                },
+            ]
+        );
+
+        // A user's own key is not removable here.
+        assert!(remove_paired_keys(&path, &fingerprint_of(&mine))
+            .unwrap()
+            .is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+
+        let removed = remove_paired_keys(&path, &fingerprint_of(&phone)).unwrap();
+        assert_eq!(removed, listed[..1]);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("# my keys\n{mine} me@laptop\n{phone} me@phone-by-hand\n{tablet} herdr-pair\n")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers, ["authorized_keys"], "no temp file left behind");
+        assert!(list_paired_keys(&path.with_file_name("missing"))
+            .unwrap()
+            .is_empty());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    /// A key the user restricted with options (`from=`, `command="…"`) is already present:
+    /// appending a bare line for it would let it log in unrestricted.
+    #[cfg(unix)]
+    #[test]
+    fn a_key_with_options_counts_as_present() {
+        let path = temp_keys("options");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let key = key_with(6);
+        let blob = key.split(' ').nth(1).unwrap();
+        let original = format!(
+            "from=\"10.0.0.1\",command=\"echo a b\",restrict ssh-ed25519 {blob} restricted phone\n"
+        );
+        std::fs::write(&path, &original).unwrap();
+
+        let added = add_paired_key(&path, &key, "iPhone").unwrap();
+        assert!(!added.added);
+        // Nothing was written, so the reply names what the file holds.
+        assert_eq!(added.label, "restricted phone");
+        assert!(!append_authorized_key(&path, &marked_authorized_key(&key, "iPhone")).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_repeated_add_replies_with_the_stored_label() {
+        let path = temp_keys("stored-label");
+        let key = key_with(7);
+        assert!(add_paired_key(&path, &key, "Old Name").unwrap().added);
+        let again = add_paired_key(&path, &key, "New Name").unwrap();
+        assert!(!again.added);
+        assert_eq!(again.label, "Old Name");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    /// A line that is not UTF-8 is someone else's: listing, adding and removing work
+    /// around it and keep it byte for byte.
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_lines_are_kept_byte_for_byte() {
+        let path = temp_keys("non-utf8");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let phone = key_with(8);
+        let mut original = b"# caf\xe9 \xff\xfe\n".to_vec();
+        original.extend_from_slice(format!("{phone} herdr-pair:iPhone\n").as_bytes());
+        original.extend_from_slice(b"ssh-rsa AAAA \xff own\n");
+        std::fs::write(&path, &original).unwrap();
+
+        let listed = list_paired_keys(&path).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].label, "iPhone");
+        assert!(!add_paired_key(&path, &phone, "iPhone").unwrap().added);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        let removed = remove_paired_keys(&path, &fingerprint_of(&phone)).unwrap();
+        assert_eq!(removed, listed);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"# caf\xe9 \xff\xfe\nssh-rsa AAAA \xff own\n"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    /// Write `options ssh-ed25519 <blob> comment` and try to append the same key; returns
+    /// whether it was appended, after checking the file is unchanged when it was not.
+    /// The presence check must read options exactly as OpenSSH's
+    /// `sshkey_advance_past_options` does and never decode the comment, so a key sshd
+    /// accepts with restrictions is never duplicated without them.
+    fn appends_beside(tag: &str, options: &[u8], comment: &[u8]) -> bool {
+        let key = key_with(10);
+        let blob = key.split(' ').nth(1).unwrap();
+        let contents = [options, b" ssh-ed25519 ", blob.as_bytes(), comment, b"\n"].concat();
+        let marked = marked_authorized_key(&key, "iPhone");
+        let path = temp_keys(tag);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &contents).unwrap();
+        let appended = append_authorized_key(&path, &marked).unwrap();
+        let expected = if appended {
+            [contents.as_slice(), marked.as_bytes(), b"\n"].concat()
+        } else {
+            contents
+        };
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+        appended
+    }
+
+    #[test]
+    fn a_restricted_key_with_a_non_utf8_comment_is_present() {
+        assert!(!appends_beside(
+            "sshd-latin1",
+            br#"from="10.0.0.1",restrict"#,
+            b" Jos\xE9"
+        ));
+    }
+
+    /// `\"` skips both characters, so `\\"` ends with an escaped quote and the next `"`
+    /// closes the string.
+    #[test]
+    fn a_backslash_quote_in_options_skips_both_characters() {
+        assert!(!appends_beside(
+            "sshd-escape",
+            br#"from="10.0.0.1",restrict,command="echo \\"x""#,
+            b""
+        ));
+    }
+
+    /// Here the quote never closes, so sshd rejects the line: the key is not present.
+    #[test]
+    fn a_line_with_an_unterminated_quote_does_not_hold_the_key() {
+        assert!(appends_beside(
+            "sshd-unterminated",
+            br#"command="echo \\""#,
+            b""
+        ));
     }
 }

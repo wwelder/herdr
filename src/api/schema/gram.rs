@@ -33,6 +33,17 @@ pub enum GramEventKind {
 /// identity as it stands, not a fixed token. An explicit `from` overrides
 /// attribution entirely. `text` is capped server-side (~8 KiB); send large
 /// content as a file, not a message.
+///
+/// Trust model: `caller_pane_id` is caller-supplied attribution on the local
+/// API, not per-process authentication (matching the existing flat local trust
+/// model where `from` is caller-supplied). Any local process with access to the
+/// local API socket can pass a granted agent's `caller_pane_id` (and `from`) to
+/// stamp the Gram's `sender` binding and make it guest-visible. On the
+/// coordinator side, relayed (`gram.relay`) sends cannot stamp `sender` because
+/// the relay path records `sender: None` on the coordinator's `GramItem`; on
+/// the sending daemon, however, a local caller-supplied `caller_pane_id` can
+/// still cause the sending daemon to record a local guest-visible mirror bound
+/// to that local pane.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct GramSendParams {
     pub text: String,
@@ -239,11 +250,27 @@ pub struct GramUploadStreamParams {
 /// bytes are inline base64 and can be as large as 100 MiB. For a remote relay,
 /// and for bounded new clients, use `gram.get_file_chunk` instead. Owner (no
 /// caller pane) may download any file; an agent may only download one it can see.
+///
+/// With `thumbnail`, the reply is instead a small JPEG preview of an image
+/// attachment (`gram_file_thumbnail`), `thumbnail_unavailable`, or `busy`
+/// while too many previews wait to render (retry shortly). Servers that do
+/// this advertise `capabilities.gram_thumbnails`; older ones ignore the field
+/// and return the whole file (`gram_file_content`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct GramGetFileParams {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller_pane_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail: Option<GramThumbnailParams>,
+}
+
+/// The preview `gram.get_file` returns for `thumbnail`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct GramThumbnailParams {
+    /// Longest edge of the preview in pixels, clamped to 16..=1024. An image
+    /// already that small keeps its size.
+    pub max_px: u32,
 }
 /// Bounded file read. A response contains at most 512 KiB of decoded bytes.
 /// `offset == size` returns an empty chunk; a deleted file returns `not_found`.

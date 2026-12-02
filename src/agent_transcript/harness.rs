@@ -22,7 +22,7 @@ use super::normalize::{
 use super::reply::{claude_prompt, claude_text};
 use super::{Page, PageRequest, TranscriptError, DEFAULT_TURNS, MAX_TURNS};
 use crate::api::schema::{
-    TranscriptEntry, TranscriptStepStatus, TranscriptTurnStatus, TranscriptWorking,
+    TranscriptEntry, TranscriptModel, TranscriptStepStatus, TranscriptTurnStatus, TranscriptWorking,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +99,8 @@ struct Session {
     read: u64,
     partial: Vec<u8>,
     records: Vec<Record>,
+    /// The newest model the session reports, for the page's `model` line.
+    model: Option<TranscriptModel>,
 }
 
 impl Session {
@@ -109,6 +111,7 @@ impl Session {
             read: 0,
             partial: Vec::new(),
             records: Vec::new(),
+            model: None,
         }
     }
 
@@ -138,6 +141,9 @@ impl Session {
             let Ok(value) = serde_json::from_slice::<Value>(line) else {
                 continue;
             };
+            if let Some(model) = model_of(self.harness, &value) {
+                self.model = Some(model);
+            }
             let record = match self.harness {
                 Harness::Claude => claude_record(&value),
                 Harness::Codex => codex_record(&value),
@@ -209,6 +215,7 @@ impl Session {
                         text,
                         author,
                         author_name,
+                        origin: None,
                     });
                 }
                 Piece::Reply { id, ts, text, last } => entries.push(TranscriptEntry::Reply {
@@ -331,8 +338,42 @@ pub(crate) fn read_page(
     }
     let session_id = session.session_id();
     let entries = session.entries();
+    let model = session.model.clone();
     drop(session);
-    page(&session_id, entries, request, limit)
+    let mut page = page(&session_id, entries, request, limit)?;
+    page.model = model;
+    Ok(page)
+}
+
+/// The model a record names: Claude's assistant `message.model`, Codex's
+/// `turn_context` (with its reasoning effort).
+fn model_of(harness: Harness, record: &Value) -> Option<TranscriptModel> {
+    let (provider, name, id, effort) = match harness {
+        Harness::Claude if record["type"] == "assistant" => (
+            "anthropic",
+            "claude",
+            str_of(&record["message"], "model")?,
+            None,
+        ),
+        Harness::Codex if record["type"] == "turn_context" => {
+            let payload = &record["payload"];
+            (
+                "openai",
+                "codex",
+                str_of(payload, "model")?,
+                str_of(payload, "effort"),
+            )
+        }
+        _ => return None,
+    };
+    // Claude writes `<synthetic>` on messages it made up itself (errors, interrupts).
+    (!id.is_empty() && !id.starts_with('<')).then(|| TranscriptModel {
+        provider: provider.to_owned(),
+        id: id.to_owned(),
+        harness: Some(name.to_owned()),
+        thinking_level: effort.map(str::to_owned),
+        thinking_auto: false,
+    })
 }
 
 fn page(
@@ -387,6 +428,9 @@ fn page(
         plan: None,
         recap: None,
         subagents: None,
+        // ponytail: Claude/Codex pages never re-send entries; the after page lists none.
+        resent: request.after.as_ref().map(|_| Vec::new()),
+        relay_entries: false,
     })
 }
 
@@ -443,17 +487,7 @@ fn id_at(entries: &[TranscriptEntry], at: usize) -> Option<&str> {
 }
 
 fn entry_id(entry: &TranscriptEntry) -> &str {
-    match entry {
-        TranscriptEntry::User { id, .. }
-        | TranscriptEntry::Reply { id, .. }
-        | TranscriptEntry::Thinking { id, .. }
-        | TranscriptEntry::Step { id, .. }
-        | TranscriptEntry::Note { id, .. }
-        | TranscriptEntry::Plan { id, .. }
-        | TranscriptEntry::Ask { id, .. }
-        | TranscriptEntry::TurnEnd { id, .. }
-        | TranscriptEntry::Summary { id, .. } => id,
-    }
+    entry.id()
 }
 
 /// `h`, the kind (`b`efore / `a`fter), the session, a position and the id
@@ -1079,6 +1113,51 @@ mod tests {
                 "reply Shipped. true",
                 "end Done",
             ]
+        );
+    }
+
+    #[test]
+    fn a_page_names_the_newest_model() {
+        let mut first = claude(
+            "a1",
+            None,
+            "assistant",
+            json!([{"type": "text", "text": "hi"}]),
+            Some("end_turn"),
+        );
+        first["message"]["model"] = json!("claude-opus-5-5");
+        let mut synthetic = claude(
+            "a2",
+            Some("a1"),
+            "assistant",
+            json!([{"type": "text", "text": "x"}]),
+            None,
+        );
+        synthetic["message"]["model"] = json!("<synthetic>");
+        let path = file("claude-model", &[first, synthetic]);
+        let model = read_page(&path, Harness::Claude, &PageRequest::default())
+            .unwrap()
+            .model
+            .unwrap();
+        assert_eq!(
+            (model.id.as_str(), model.harness.as_deref()),
+            ("claude-opus-5-5", Some("claude"))
+        );
+
+        let context = |model: &str| json!({"type": "turn_context", "payload": {"model": model, "effort": "xhigh"}});
+        let path = file("codex-model", &[context("gpt-a"), context("gpt-b")]);
+        let model = read_page(&path, Harness::Codex, &PageRequest::default())
+            .unwrap()
+            .model
+            .unwrap();
+        assert_eq!(
+            (
+                model.provider.as_str(),
+                model.id.as_str(),
+                model.harness.as_deref(),
+                model.thinking_level.as_deref()
+            ),
+            ("openai", "gpt-b", Some("codex"), Some("xhigh"))
         );
     }
 }

@@ -12,7 +12,7 @@ Herdr uses several state paths for different situations.
 | Detach and reattach | Yes | Yes | Yes, from the live terminal | Yes, because the process never stopped |
 | Server restart | No | Yes | Only with pane screen history | Only with native agent session restore |
 | Update without `--handoff` | Compatible servers keep running; restart-required servers may need stop/restart | Yes after restart | Only with pane screen history | Only with native agent session restore |
-| Update with `--handoff` | Best effort for supported running servers; refused outright under a service manager such as systemd | Yes | Yes, from the live terminal if handoff succeeds | Yes, because the process keeps running if handoff succeeds |
+| Update with `--handoff` | Best effort for supported running servers; under systemd only in a `Type=notify` unit | Yes | Yes, from the live terminal if handoff succeeds | Yes, because the process keeps running if handoff succeeds |
 
 ## Live persistence
 
@@ -33,6 +33,8 @@ If the Herdr server stops and starts again, the original pane processes are gone
 Snapshot restore does not preserve running shells, servers, tests, or arbitrary processes. Panes that cannot use a stronger restore path come back as new shells in their saved directories.
 
 If a saved directory is unavailable or the shell cannot start, the pane stays in the layout with an error instead of disappearing or moving to your home directory. Its saved directory and agent session reference remain intact. Fix the directory or shell configuration and restart the server to retry, or explicitly close the pane to remove it.
+
+An agent pane whose saved directory is missing at restore, such as a network mount that is not up yet after a reboot, waits for the directory instead of failing at once. Herdr re-checks it with backoff (1 second, doubling up to 30 seconds) for up to 5 minutes and starts the agent as soon as the directory appears; the other panes restore without waiting for it. If the directory never appears, the pane fails with the same error. Unarchiving an agent waits the same way: `herdr agent unarchive` returns an error naming the missing directory at once, and the pane, `agent.list` and status events show the final failure if it never appears. `herdr agent restart` refuses while the agent's directory is missing and leaves the agent running. Set `[session] restore_missing_dir_timeout_ms` to change the wait (`0` fails at once).
 
 When saving, Herdr prefers the live shell's directory where the operating system exposes it, and retains the last confirmed directory after the shell exits. Shell-reported directories remain the fallback on other platforms.
 
@@ -90,7 +92,7 @@ Native session restore requires these Herdr integration versions or newer:
 | Agent | Minimum Herdr integration version | Resume command |
 | --- | --- | --- |
 | Pi | `2` | `pi --session <path-or-id>` |
-| Antigravity CLI | `1` | `agy --conversation <id>` |
+| Antigravity CLI | `1` | `agy --conversation <id>`, with agy's launch flags from integration version `5` |
 | OMP | `3` | `omp --resume=<path-or-id>` |
 | Claude Code | `6` | `claude --resume <id>` |
 | Codex | `5` | `codex resume <id>` |
@@ -135,4 +137,4 @@ Plain `herdr update` installs the new client and keeps endpoint-generation-1 ser
 
 `herdr update --handoff` only applies to installs managed by Herdr's own updater. Homebrew, mise, and Nix installs are updated through their package managers, so `herdr update` is disabled there and cannot perform live handoff.
 
-Opting in does not guarantee a handoff. The running server refuses one when its own exit would destroy the replacement — notably when Herdr is the main process of a systemd unit, because a `Type=simple` unit deactivates when its main process exits and the default `KillMode=control-group` then kills the replacement and every pane with it. The refusal happens before anything is torn down, so the existing panes keep running and the request returns an error rather than a partial handoff. Update supervised installs by replacing the binary and restarting the service; see [Install Herdr](/docs/install/#update).
+Opting in does not guarantee a handoff. The running server refuses one when its own exit would destroy the replacement — notably when Herdr is the main process of a systemd unit that can't follow the replacement, because a `Type=simple` unit deactivates when its main process exits and the default `KillMode=control-group` then kills the replacement and every pane with it. The refusal happens before anything is torn down, so the existing panes keep running and the request returns an error rather than a partial handoff. A `Type=notify` unit follows the handoff: the old server makes the replacement the unit's main process before it exits. See [Run the server under systemd](/docs/install/#run-the-server-under-systemd) for the unit file and how to move an existing unit over.

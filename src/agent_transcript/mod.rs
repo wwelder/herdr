@@ -6,29 +6,47 @@
 //! chain of the newest entry, is shown. A per-file index (see `index`) keeps
 //! one small record per entry so a page reads only the lines it renders.
 
+pub(crate) mod agy;
+pub(crate) mod ask_form;
 pub(crate) mod harness;
 mod history;
 mod index;
 mod normalize;
+mod origin;
 pub(crate) mod reply;
 mod subagents;
 #[cfg(test)]
 pub(crate) mod tests;
+pub(crate) mod topics;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use base64::Engine as _;
 
-use crate::api::schema::PendingAsk;
+use crate::api::schema::{AskFormAnswer, PendingAsk};
 use crate::api::schema::{
-    TranscriptEntry, TranscriptModel, TranscriptPlanItem, TranscriptRecap, TranscriptStepStatus,
-    TranscriptSubagent, TranscriptTurnStatus, TranscriptWorking,
+    TopicSuggestionState, TranscriptEntry, TranscriptModel, TranscriptPlanItem, TranscriptRecap,
+    TranscriptRelayDirection, TranscriptStepStatus, TranscriptSubagent, TranscriptTurnStatus,
+    TranscriptWorking,
 };
 use index::{read_line, Kind, SessionIndex};
-use normalize::{AssistantLine, NoteLine, ResultLine, StampLine, UserLine, SUMMARY_TEXT};
+use normalize::{
+    AssistantLine, NoteLine, ResultLine, StampLine, SuggestionLine, SuggestionStateLine, UserLine,
+    SUMMARY_TEXT,
+};
+#[cfg(test)]
+pub(crate) use origin::PENDING_PROMPT_LIMIT;
+pub(crate) use origin::{OtherPrompt, OtherPromptLog, PromptOutcome, TooManyPendingPrompts};
+
+#[cfg(test)]
+thread_local! {
+    /// Records rendered on this thread, so tests can see sizing render each
+    /// record once.
+    pub(crate) static RECORD_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 pub(crate) const DEFAULT_TURNS: u32 = 20;
 pub(crate) const MAX_TURNS: u32 = 50;
@@ -43,8 +61,24 @@ pub(crate) struct PageRequest {
     pub(crate) before: Option<String>,
     pub(crate) after: Option<String>,
     pub(crate) limit: Option<u32>,
+    /// Byte budget for a newest or `before` page's entries (their JSON).
+    /// Ignored for `after` pages.
+    pub(crate) max_bytes: Option<u32>,
     /// Page this subagent's own session file instead of the agent's.
     pub(crate) subagent: Option<String>,
+    /// Page this topic's own session file instead of the agent's; with
+    /// `subagent`, that topic's subagent.
+    pub(crate) topic: Option<String>,
+    /// The pane's remembered non-owner prompts, oldest first; their user
+    /// turns are marked `origin: "other"`. Ignored for subagent and topic pages.
+    pub(crate) other_prompts: Vec<OtherPrompt>,
+    /// With `after`: the `before` cursor of the oldest page the client holds,
+    /// or `""` when it holds the session from its start. Origin marks that
+    /// changed are re-sent from there instead of from the cursor's floor.
+    pub(crate) held_from: Option<String>,
+    /// Show the handovers between the agent's Inbox and its topics as
+    /// `relay` entries; without it they stay `user`/`note` entries.
+    pub(crate) relay_entries: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -59,17 +93,25 @@ pub(crate) struct Page {
     pub(crate) plan: Option<Vec<TranscriptPlanItem>>,
     pub(crate) recap: Option<TranscriptRecap>,
     pub(crate) subagents: Option<Vec<TranscriptSubagent>>,
+    /// On an `after` page, the ids of the entries re-sent from before the
+    /// cursor, in page order; `None` on newest and `before` pages.
+    pub(crate) resent: Option<Vec<String>>,
+    /// The page shows Inbox↔topic handovers as `relay` entries.
+    pub(crate) relay_entries: bool,
 }
 
 #[derive(Debug)]
 pub(crate) enum TranscriptError {
-    /// The session file is missing or unreadable.
+    /// The session file is unreadable, or missing along with its directory
+    /// (a missing file in an existing directory is a new, empty session).
     Unavailable(std::io::Error),
     /// The cursor no longer names this file's active branch.
     CursorExpired,
     InvalidRequest(&'static str),
     /// No subagent of this session has that id.
     SubagentNotFound,
+    /// The session records no topic with that id.
+    TopicNotFound,
 }
 
 impl TranscriptError {
@@ -79,6 +121,7 @@ impl TranscriptError {
             Self::CursorExpired => "cursor_expired",
             Self::InvalidRequest(_) => "invalid_request",
             Self::SubagentNotFound => "subagent_not_found",
+            Self::TopicNotFound => "topic_not_found",
         }
     }
 
@@ -90,6 +133,7 @@ impl TranscriptError {
             }
             Self::InvalidRequest(message) => (*message).into(),
             Self::SubagentNotFound => "no subagent of this agent has that id".into(),
+            Self::TopicNotFound => "no topic of this agent has that id".into(),
         }
     }
 }
@@ -130,6 +174,15 @@ fn with_index<T>(
     path: &Path,
     read: impl FnOnce(&View<'_>) -> Result<T, TranscriptError>,
 ) -> Result<T, TranscriptError> {
+    with_index_relaying(path, Relays::None, read)
+}
+
+/// [`with_index`] for a page that shows the handovers `relays` recognises.
+fn with_index_relaying<T>(
+    path: &Path,
+    relays: Relays,
+    read: impl FnOnce(&View<'_>) -> Result<T, TranscriptError>,
+) -> Result<T, TranscriptError> {
     let index = cached_index(path);
     let mut index = index
         .lock()
@@ -146,12 +199,45 @@ fn with_index<T>(
         index: &index,
         branch: index.branch(),
         file: Mutex::new(file),
+        relays,
     };
     read(&view)
 }
 
-/// One page of `path`'s conversation, as the owner sees it, or of its
-/// subagent `request.subagent`'s own conversation.
+/// The handovers between an agent's Inbox and its topics a page shows as
+/// `relay` entries, with the titles of the session's topics by id.
+#[derive(Default)]
+enum Relays {
+    #[default]
+    None,
+    /// A topic's page: what the Inbox or another topic handed it.
+    IntoTopic(HashMap<String, String>),
+    /// The Inbox's page: what its topics sent it.
+    IntoInbox(HashMap<String, String>),
+}
+
+/// The titles of the topics `session` records, by id (the id when untitled);
+/// `None` when its topics cannot be read, so handovers cannot be told apart.
+fn topic_titles(session: &Path) -> Option<HashMap<String, String>> {
+    match topics::topic_sessions(session) {
+        Ok(sessions) => Some(
+            sessions
+                .into_iter()
+                .map(|topic| {
+                    let title = topic.title.unwrap_or_else(|| topic.topic_id.clone());
+                    (topic.topic_id, title)
+                })
+                .collect(),
+        ),
+        Err(error) => {
+            tracing::debug!(error = %error, "agent transcript: topics unreadable, no relay entries");
+            None
+        }
+    }
+}
+
+/// One page of `path`'s conversation, as the owner sees it, or of its topic
+/// `request.topic`'s, or of the subagent `request.subagent` of either.
 pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, TranscriptError> {
     if request.before.is_some() && request.after.is_some() {
         return Err(TranscriptError::InvalidRequest(
@@ -159,13 +245,39 @@ pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, Tran
         ));
     }
     let limit = request.limit.unwrap_or(DEFAULT_TURNS).clamp(1, MAX_TURNS) as usize;
+    let inbox = path;
+    let topic_path;
+    let (path, other_prompts) = match request.topic.as_deref() {
+        Some(id) => {
+            topic_path = topics::topic_session(path, id).ok_or(TranscriptError::TopicNotFound)?;
+            (topic_path.as_path(), &[][..])
+        }
+        None => (path, request.other_prompts.as_slice()),
+    };
     match request.subagent.as_deref() {
         Some(id) => {
             let child =
                 subagents::child_session(path, id).ok_or(TranscriptError::SubagentNotFound)?;
-            with_index(&child, |view| view.page(request, limit))
+            with_index(&child, |view| view.page(request, limit, &[]))
         }
-        None => with_index(path, |view| view.page(request, limit)),
+        None => {
+            // Without the session's topics no handover can be told apart:
+            // the page says so by its `relay_entries` staying false.
+            let titles = request.relay_entries.then(|| topic_titles(inbox)).flatten();
+            let relays = match (titles, &request.topic) {
+                (None, _) => Relays::None,
+                (Some(titles), Some(_)) => Relays::IntoTopic(titles),
+                (Some(titles), None) => Relays::IntoInbox(titles),
+            };
+            match with_index_relaying(path, relays, |view| {
+                view.page(request, limit, other_prompts)
+            }) {
+                Err(TranscriptError::Unavailable(error)) if not_written_yet(path, &error) => {
+                    unwritten_page(path, request)
+                }
+                read => read,
+            }
+        }
     }
 }
 
@@ -178,6 +290,120 @@ pub(crate) fn recap(session_path: &Path) -> std::io::Result<Option<TranscriptRec
     }
 }
 
+/// omp names a new session's file before its first turn creates it: the file
+/// is missing but the directory omp writes it to exists. A missing directory
+/// (or any other error) stays unreadable.
+fn not_written_yet(path: &Path, error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound && path.parent().is_some_and(Path::is_dir)
+}
+
+/// Marks the user entries of other people's prompts (`others`) as theirs.
+fn mark_other_origins(entries: &mut [TranscriptEntry], others: &[(usize, String)]) {
+    for entry in entries {
+        if let TranscriptEntry::User { id, origin, .. } = entry {
+            if others.iter().any(|(_, other)| other == id) {
+                *origin = Some(crate::terminal::TurnOrigin::Other);
+            }
+        }
+    }
+}
+
+/// A user entry for `text`, with its author.
+fn user_entry(id: String, ts_ms: u64, text: &str) -> TranscriptEntry {
+    let (author, author_name, text) = normalize::user_author(text);
+    TranscriptEntry::User {
+        id,
+        ts_ms,
+        text,
+        author,
+        author_name,
+        origin: None,
+    }
+}
+
+/// Who handed a topic a message as its `relay` entry names them (`from`,
+/// `topic_id`): the Inbox, or one of the session's topics (`titles`). `None`
+/// for any other agent.
+fn relay_sender(
+    titles: &HashMap<String, String>,
+    sender: normalize::RelaySender,
+) -> Option<(String, Option<String>)> {
+    match sender {
+        normalize::RelaySender::Inbox => Some(("Inbox".to_owned(), None)),
+        normalize::RelaySender::Agent(topic) => Some((titles.get(&topic)?.clone(), Some(topic))),
+    }
+}
+
+/// Length of `value` serialized as JSON, without building the string.
+pub(crate) fn json_len(value: &impl serde::Serialize) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    // Writing to a counter cannot fail; an entry always serializes.
+    let _ = serde_json::to_writer(&mut count, value);
+    count.0
+}
+
+/// The page of a session whose file omp has not written yet: an empty
+/// conversation whose `after` cursor is the one the file accepts once omp
+/// writes it, so the next poll returns the first turn.
+fn unwritten_page(path: &Path, request: &PageRequest) -> Result<Page, TranscriptError> {
+    let session_id = file_session_id(path).unwrap_or_default().to_owned();
+    // There are no records yet: only an `after` cursor that has seen none
+    // still names a position here.
+    let valid = match (&request.before, &request.after) {
+        (Some(_), _) => false,
+        (None, Some(token)) => matches!(
+            Cursor::decode(token, &session_id)?,
+            Cursor::After {
+                seen: 0,
+                tip: None,
+                ..
+            }
+        ),
+        (None, None) => true,
+    };
+    if !valid {
+        return Err(TranscriptError::CursorExpired);
+    }
+    let after = Cursor::After {
+        seen: 0,
+        tip: None,
+        origins: Some(origin::fingerprint(&request.other_prompts)),
+        floor: Some(0),
+    }
+    .encode(&session_id);
+    Ok(Page {
+        session_id,
+        entries: Vec::new(),
+        before: None,
+        after,
+        pending_ask: None,
+        working: None,
+        model: None,
+        plan: None,
+        recap: None,
+        subagents: None,
+        resent: request.after.as_ref().map(|_| Vec::new()),
+        relay_entries: false,
+    })
+}
+
+/// The session id in omp's file name (`<timestamp>_<id>.jsonl`), for a file
+/// whose `session` header is not written yet.
+fn file_session_id(path: &Path) -> Option<&str> {
+    let (_, id) = path.file_stem()?.to_str()?.split_once('_')?;
+    (!id.is_empty()).then_some(id)
+}
+
 /// The newest `ask` on the active branch still waiting for its answer.
 #[cfg_attr(
     not(test),
@@ -187,8 +413,63 @@ pub(crate) fn recap(session_path: &Path) -> std::io::Result<Option<TranscriptRec
     )
 )]
 pub(crate) fn pending_ask(session_path: &Path) -> std::io::Result<Option<PendingAsk>> {
-    match with_index(session_path, |view| Ok(view.live_state()?.0)) {
+    match with_index(session_path, |view| Ok(view.live_state()?.ask)) {
         Ok(ask) => Ok(ask),
+        Err(TranscriptError::Unavailable(error)) => Err(error),
+        Err(other) => Err(std::io::Error::other(other.message())),
+    }
+}
+
+/// The pending `ask` and, for a form ask, its form HTML
+/// (`agent.answer_form` drives the form from it).
+pub(crate) fn pending_ask_with_form(
+    session_path: &Path,
+) -> std::io::Result<Option<(PendingAsk, Option<String>)>> {
+    let read = with_index(session_path, |view| {
+        let state = view.live_state()?;
+        Ok(state.ask.map(|ask| (ask, state.form_html)))
+    });
+    match read {
+        Ok(ask) => Ok(ask),
+        Err(TranscriptError::Unavailable(error)) => Err(error),
+        Err(other) => Err(std::io::Error::other(other.message())),
+    }
+}
+
+/// A form `ask` call's recorded result.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct FormAskOutcome {
+    /// `details.answers`.
+    pub(crate) answers: Vec<AskFormAnswer>,
+    /// The submitted data from the result text, when it parses.
+    pub(crate) data: Option<serde_json::Map<String, serde_json::Value>>,
+    pub(crate) timed_out: bool,
+}
+
+/// The result recorded for the form `ask` call `ask_id`, once written;
+/// `None` while it is unanswered.
+pub(crate) fn form_ask_outcome(
+    session_path: &Path,
+    ask_id: &str,
+) -> std::io::Result<Option<FormAskOutcome>> {
+    let read = with_index(session_path, |view| {
+        let Some(result) = view.index.result_for(ask_id) else {
+            return Ok(None);
+        };
+        let failed = view.index.record(result).failed;
+        let line: ResultLine = view.parse(result)?.ok_or(TranscriptError::CursorExpired)?;
+        let details = line.message.details.as_ref();
+        let (answers, status) = normalize::form_result(details, failed);
+        Ok(Some(FormAskOutcome {
+            answers,
+            data: (!failed)
+                .then(|| normalize::form_result_data(&line.message.content))
+                .flatten(),
+            timed_out: status == crate::api::schema::AskFormStatus::TimedOut,
+        }))
+    });
+    match read {
+        Ok(outcome) => Ok(outcome),
         Err(TranscriptError::Unavailable(error)) => Err(error),
         Err(other) => Err(std::io::Error::other(other.message())),
     }
@@ -221,6 +502,30 @@ pub(crate) fn ask_result(
     }
 }
 
+/// Whether the `ask` call `ask_id` (plain or form) ended cancelled, once its
+/// result is written; `None` while it is unanswered. omp records a user's
+/// Esc as an error result; a result without any selection or form answer
+/// counts as cancelled too, as the apps show it.
+pub(crate) fn ask_cancelled(session_path: &Path, ask_id: &str) -> std::io::Result<Option<bool>> {
+    let read = with_index(session_path, |view| {
+        let Some(result) = view.index.result_for(ask_id) else {
+            return Ok(None);
+        };
+        let failed = view.index.record(result).failed;
+        let line: ResultLine = view.parse(result)?.ok_or(TranscriptError::CursorExpired)?;
+        let details = line.message.details.as_ref();
+        let (form_answers, _) = normalize::form_result(details, failed);
+        Ok(Some(
+            failed || (normalize::ask_answer(details).is_empty() && form_answers.is_empty()),
+        ))
+    });
+    match read {
+        Ok(cancelled) => Ok(cancelled),
+        Err(TranscriptError::Unavailable(error)) => Err(error),
+        Err(other) => Err(std::io::Error::other(other.message())),
+    }
+}
+
 /// Opaque cursors. `before` names the first record of a page. `after` holds
 /// the number of records seen and the newest active-branch record among them
 /// (`tip`), which must still be on the active branch: after a rewind the
@@ -234,6 +539,14 @@ enum Cursor {
     After {
         seen: u32,
         tip: Option<(u32, String)>,
+        /// [`origin::fingerprint`] of the non-owner prompts the page was
+        /// marked with; `None` in a cursor from before origins existed.
+        origins: Option<u64>,
+        /// The oldest record the client holds from the newest page it built
+        /// on: user entries before it are history it has not loaded, so a
+        /// changed fingerprint never re-sends them. `None` in a cursor from
+        /// before floors existed, which re-sends from the start.
+        floor: Option<u32>,
     },
 }
 
@@ -241,11 +554,25 @@ impl Cursor {
     fn encode(&self, session_id: &str) -> String {
         let raw = match self {
             Self::Before { record, id } => format!("1\nb\n{session_id}\n{record}\n{id}"),
-            Self::After { seen, tip: None } => format!("1\na\n{session_id}\n{seen}\n"),
             Self::After {
                 seen,
-                tip: Some((tip, id)),
-            } => format!("1\na\n{session_id}\n{seen}\n{tip} {id}"),
+                tip,
+                origins,
+                floor,
+            } => {
+                let tip = tip
+                    .as_ref()
+                    .map(|(tip, id)| format!("{tip} {id}"))
+                    .unwrap_or_default();
+                let origins = origins
+                    .map(|origins| format!("\n{origins:x}"))
+                    .unwrap_or_default();
+                let floor = floor
+                    .filter(|_| !origins.is_empty())
+                    .map(|floor| format!("\n{floor}"))
+                    .unwrap_or_default();
+                format!("1\na\n{session_id}\n{seen}\n{tip}{origins}{floor}")
+            }
         };
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
     }
@@ -277,16 +604,34 @@ impl Cursor {
                 record: number,
                 id: id.to_owned(),
             }),
-            "a" if id.is_empty() => Ok(Self::After {
-                seen: number,
-                tip: None,
-            }),
             "a" => {
-                let (tip, id) = id.split_once(' ').ok_or(TranscriptError::CursorExpired)?;
-                let tip = tip.parse().map_err(|_| TranscriptError::CursorExpired)?;
+                let (tip, origins, floor) = match id.split_once('\n') {
+                    Some((tip, rest)) => {
+                        let (origins, floor) = match rest.split_once('\n') {
+                            Some((origins, floor)) => (
+                                origins,
+                                Some(floor.parse().map_err(|_| TranscriptError::CursorExpired)?),
+                            ),
+                            None => (rest, None),
+                        };
+                        let origins = u64::from_str_radix(origins, 16)
+                            .map_err(|_| TranscriptError::CursorExpired)?;
+                        (tip, Some(origins), floor)
+                    }
+                    None => (id, None, None),
+                };
+                let tip = if tip.is_empty() {
+                    None
+                } else {
+                    let (tip, id) = tip.split_once(' ').ok_or(TranscriptError::CursorExpired)?;
+                    let tip = tip.parse().map_err(|_| TranscriptError::CursorExpired)?;
+                    Some((tip, id.to_owned()))
+                };
                 Ok(Self::After {
                     seen: number,
-                    tip: Some((tip, id.to_owned())),
+                    tip,
+                    origins,
+                    floor,
                 })
             }
             _ => Err(TranscriptError::CursorExpired),
@@ -299,11 +644,18 @@ struct View<'a> {
     /// Visible active branch: record indices, root first.
     branch: &'a [u32],
     file: Mutex<File>,
+    relays: Relays,
 }
 
 impl View<'_> {
+    /// The `session` header's id; until omp writes it, the id in the file
+    /// name, so cursors issued before the header still resolve after it.
     fn session_id(&self) -> &str {
-        self.index.session_id.as_deref().unwrap_or_default()
+        self.index
+            .session_id
+            .as_deref()
+            .or_else(|| file_session_id(self.index.path()))
+            .unwrap_or_default()
     }
 
     fn kind(&self, position: usize) -> Kind {
@@ -320,52 +672,185 @@ impl View<'_> {
         &self,
         record: u32,
     ) -> Result<Option<T>, TranscriptError> {
+        let line = self.read_record_bytes(record)?;
+        Ok(serde_json::from_slice(&line).ok())
+    }
+
+    /// Read one record's raw JSONL bytes (without trailing newline).
+    fn read_record_bytes(&self, record: u32) -> Result<Vec<u8>, TranscriptError> {
         let mut file = self
             .file
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let line = read_line(&mut file, self.index.record(record))?;
-        Ok(serde_json::from_slice(&line).ok())
+        Ok(read_line(&mut file, self.index.record(record))?)
     }
 
-    fn page(&self, request: &PageRequest, limit: usize) -> Result<Page, TranscriptError> {
-        let session_id = self.session_id().to_owned();
-        let (start, end, changed_since) = match (&request.before, &request.after) {
-            (Some(token), _) => {
-                let Cursor::Before { record, id } = Cursor::decode(token, &session_id)? else {
-                    return Err(TranscriptError::CursorExpired);
-                };
-                let end = self
-                    .valid_record(record, &id)
-                    .and_then(|record| self.position_of(record))
-                    .ok_or(TranscriptError::CursorExpired)?;
-                (self.page_start(end, limit), end, None)
+    /// Branch positions and ids of the user turns the remembered non-owner
+    /// prompts produced. Matching runs over the branch's user turns since the
+    /// oldest prompt, so every page sees the same marks whatever its window.
+    fn other_user_turns(
+        &self,
+        prompts: &[OtherPrompt],
+    ) -> Result<Vec<(usize, String)>, TranscriptError> {
+        let Some(earliest_ms) = origin::earliest_turn_ms(prompts) else {
+            return Ok(Vec::new());
+        };
+        let mut positions = Vec::new();
+        let mut turns = Vec::new();
+        for position in (0..self.branch.len()).rev() {
+            if self.kind(position) != Kind::User {
+                continue;
             }
-            (None, Some(token)) => {
-                let Cursor::After { seen, tip } = Cursor::decode(token, &session_id)? else {
-                    return Err(TranscriptError::CursorExpired);
-                };
-                if seen as usize > self.index.records.len() {
-                    return Err(TranscriptError::CursorExpired);
-                }
-                if let Some((tip, id)) = tip {
-                    self.valid_record(tip, &id)
+            let record = self.branch[position];
+            let Some(line) = self.parse::<UserLine>(record)? else {
+                continue;
+            };
+            let ts_ms = normalize::ts_ms(line.message.timestamp, line.timestamp.as_deref());
+            if ts_ms < earliest_ms {
+                break;
+            }
+            let text = normalize::content_text(&line.message.content);
+            if text.trim().is_empty() {
+                continue;
+            }
+            positions.push(position);
+            turns.push(origin::UserTurn {
+                id: self.index.record(record).id.to_string(),
+                ts_ms,
+                sha256: origin::text_digest(&text),
+            });
+        }
+        positions.reverse();
+        turns.reverse();
+        let matched = origin::matched_turns(prompts, &turns);
+        Ok(positions
+            .into_iter()
+            .zip(turns)
+            .filter(|(_, turn)| matched.contains(&turn.id))
+            .map(|(position, turn)| (position, turn.id))
+            .collect())
+    }
+
+    fn page(
+        &self,
+        request: &PageRequest,
+        limit: usize,
+        other_prompts: &[OtherPrompt],
+    ) -> Result<Page, TranscriptError> {
+        let session_id = self.session_id().to_owned();
+        let origins = origin::fingerprint(other_prompts);
+        let (start, end, changed_since, served_origins, served_floor, issued_floor) =
+            match (&request.before, &request.after) {
+                (Some(token), _) => {
+                    let Cursor::Before { record, id } = Cursor::decode(token, &session_id)? else {
+                        return Err(TranscriptError::CursorExpired);
+                    };
+                    let end = self
+                        .valid_record(record, &id)
                         .and_then(|record| self.position_of(record))
                         .ok_or(TranscriptError::CursorExpired)?;
+                    (self.page_start(end, limit), end, None, None, None, None)
                 }
-                let start = self.branch.partition_point(|&record| record < seen);
-                (start, self.budget_end(start), Some(seen))
+                (None, Some(token)) => {
+                    let Cursor::After {
+                        seen,
+                        tip,
+                        origins,
+                        floor,
+                    } = Cursor::decode(token, &session_id)?
+                    else {
+                        return Err(TranscriptError::CursorExpired);
+                    };
+                    if seen as usize > self.index.records.len() {
+                        return Err(TranscriptError::CursorExpired);
+                    }
+                    if let Some((tip, id)) = tip {
+                        self.valid_record(tip, &id)
+                            .and_then(|record| self.position_of(record))
+                            .ok_or(TranscriptError::CursorExpired)?;
+                    }
+                    let start = self.branch.partition_point(|&record| record < seen);
+                    let held = self.held_floor(request.held_from.as_deref(), &session_id, floor);
+                    (
+                        start,
+                        self.budget_end(start),
+                        Some(seen),
+                        origins,
+                        held,
+                        floor,
+                    )
+                }
+                (None, None) => {
+                    let end = self.branch.len();
+                    (self.page_start(end, limit), end, None, None, None, None)
+                }
+            };
+        let mut entries = Vec::new();
+        // The prompts this client was served with changed (a prompt was
+        // delivered, or one was forgotten): re-send, under the same ids, every
+        // user entry the client holds before its cursor that is now marked,
+        // since it may have gone out unmarked. Entries before its floor are
+        // history it has not loaded: an older page brings them marked, and a
+        // client that got them here would show them after its newest turn.
+        // With the same prompts, history the client newly says it holds
+        // (`held_from` below the floor its cursor was issued with) may have
+        // been loaded before a mark the cursor already carries: re-send the
+        // marked entries of that newly held range only.
+        let resend_origins = changed_since.is_some() && served_origins != Some(origins);
+        let floor_at = |floor: Option<u32>| {
+            self.branch
+                .partition_point(|&record| record < floor.unwrap_or(0))
+        };
+        let replay = if resend_origins {
+            Some(floor_at(served_floor)..start)
+        } else if changed_since.is_some() && served_floor < issued_floor {
+            Some(floor_at(served_floor)..floor_at(issued_floor).min(start))
+        } else {
+            None
+        };
+        let mut others = None;
+        if let Some(range) = replay {
+            let matched = self.other_user_turns(other_prompts)?;
+            for (position, _) in matched
+                .iter()
+                .filter(|(position, _)| range.contains(position))
+            {
+                self.render(*position, position + 1, &mut entries)?;
             }
-            (None, None) => {
-                let end = self.branch.len();
-                (self.page_start(end, limit), end, None)
+            others = Some(matched);
+        }
+        if let Some(seen) = changed_since {
+            self.resend_changed(seen, floor_at(served_floor), start, end, &mut entries)?;
+        }
+        // Everything rendered so far precedes the new range: it is re-sent.
+        let resent = changed_since.map(|_| {
+            entries
+                .iter()
+                .map(|entry| entry.id().to_owned())
+                .collect::<Vec<_>>()
+        });
+        let start = match request.max_bytes {
+            Some(max_bytes) if changed_since.is_none() => {
+                let matched = self.other_user_turns(other_prompts)?;
+                let start =
+                    self.render_within(start, end, max_bytes as usize, &matched, &mut entries)?;
+                others = Some(matched);
+                start
+            }
+            _ => {
+                self.render(start, end, &mut entries)?;
+                start
             }
         };
-        let mut entries = Vec::new();
-        if let Some(seen) = changed_since {
-            self.resend_changed(seen, start, &mut entries)?;
-        }
-        self.render(start, end, &mut entries)?;
+        let has_user = entries
+            .iter()
+            .any(|entry| matches!(entry, TranscriptEntry::User { .. }));
+        let others = match others {
+            Some(others) => others,
+            None if has_user => self.other_user_turns(other_prompts)?,
+            None => Vec::new(),
+        };
+        mark_other_origins(&mut entries, &others);
         let before = (changed_since.is_none() && start > 0).then(|| {
             let record = self.branch[start];
             Cursor::Before {
@@ -382,8 +867,29 @@ impl View<'_> {
         let tip = self.branch[..self.branch.partition_point(|&record| record < seen)]
             .last()
             .map(|&tip| (tip, self.index.record(tip).id.to_string()));
-        let after = Cursor::After { seen, tip }.encode(&session_id);
-        let (pending_ask, working) = self.live_state()?;
+        // A newest or older page starts the client's window; an `after` page
+        // keeps the window it extends.
+        let floor = match changed_since {
+            Some(_) => served_floor,
+            None => Some(
+                self.branch
+                    .get(start)
+                    .copied()
+                    .unwrap_or(self.index.records.len() as u32),
+            ),
+        };
+        let after = Cursor::After {
+            seen,
+            tip,
+            origins: Some(origins),
+            floor,
+        }
+        .encode(&session_id);
+        let LiveState {
+            ask: pending_ask,
+            working,
+            form_html: _,
+        } = self.live_state()?;
         Ok(Page {
             session_id,
             entries,
@@ -395,18 +901,22 @@ impl View<'_> {
             plan: self.current_plan()?,
             recap: self.current_recap()?,
             subagents: self.current_subagents()?,
+            resent,
+            relay_entries: !matches!(self.relays, Relays::None),
         })
     }
 
-    /// The selected model with the effort omp runs it at.
+    /// The selected model with the effort the harness runs it at.
     fn current_model(&self) -> Result<Option<TranscriptModel>, TranscriptError> {
         let Some((provider, id)) = self.selected_model()? else {
             return Ok(None);
         };
         let (thinking_level, thinking_auto) = self.thinking_level()?;
+        let harness = if provider == "agy-cli" { "agy" } else { "omp" };
         Ok(Some(TranscriptModel {
             provider,
             id,
+            harness: Some(harness.to_owned()),
             thinking_level,
             thinking_auto,
         }))
@@ -504,6 +1014,7 @@ impl View<'_> {
                     | Kind::Assistant
                     | Kind::ToolResult
                     | Kind::TaskResult
+                    | Kind::WaitResult
                     | Kind::TodoResult
                     | Kind::Compaction
                     | Kind::ResetBoundary
@@ -574,6 +1085,7 @@ impl View<'_> {
                                     | Kind::Assistant
                                     | Kind::ToolResult
                                     | Kind::TaskResult
+                                    | Kind::WaitResult
                                     | Kind::TodoResult
                                     | Kind::Compaction
                                     | Kind::ResetBoundary
@@ -596,6 +1108,7 @@ impl View<'_> {
                 | Kind::Assistant
                 | Kind::ToolResult
                 | Kind::TaskResult
+                | Kind::WaitResult
                 | Kind::TodoResult
                 | Kind::Compaction
                 | Kind::ResetBoundary => return Ok(None),
@@ -603,6 +1116,29 @@ impl View<'_> {
             }
         }
         Ok(None)
+    }
+
+    /// The floor an `after` page re-sends origin marks from: the cursor's,
+    /// lowered to the oldest history the client says it holds (`held_from`).
+    /// A legacy cursor without a floor already re-sends from the start; a
+    /// `held_from` this file did not issue is ignored.
+    fn held_floor(
+        &self,
+        held_from: Option<&str>,
+        session_id: &str,
+        floor: Option<u32>,
+    ) -> Option<u32> {
+        let held = match held_from {
+            None => return floor,
+            Some("") => 0,
+            Some(token) => match Cursor::decode(token, session_id) {
+                Ok(Cursor::Before { record, id }) if self.valid_record(record, &id).is_some() => {
+                    record
+                }
+                _ => return floor,
+            },
+        };
+        floor.map(|floor| floor.min(held))
     }
 
     fn valid_record(&self, record: u32, id: &str) -> Option<u32> {
@@ -696,8 +1232,140 @@ impl View<'_> {
         end: usize,
         entries: &mut Vec<TranscriptEntry>,
     ) -> Result<(), TranscriptError> {
+        self.render_records(start, end, entries, None)
+    }
+
+    /// Renders the newest records of `start..end` whose entries, as the final
+    /// JSON array (origins marked, brackets and commas counted), fit in
+    /// `max_bytes`, and returns where the kept records start. The newest record
+    /// that renders anything is kept even when it alone is over. Each turn's
+    /// plan belongs to the turn's first todo result wherever the page starts,
+    /// so pages walked with `before` never repeat or move it. One pass: each
+    /// record renders once.
+    fn render_within(
+        &self,
+        start: usize,
+        end: usize,
+        max_bytes: usize,
+        others: &[(usize, String)],
+        entries: &mut Vec<TranscriptEntry>,
+    ) -> Result<usize, TranscriptError> {
+        if start == end {
+            // An empty branch has no turn to resolve.
+            return Ok(start);
+        }
+        let mut owners = HashSet::new();
+        let mut turn_has_plan = false;
+        for position in self.turn_start(start)..end {
+            match self.kind(position) {
+                Kind::User => turn_has_plan = false,
+                Kind::TodoResult if !turn_has_plan => {
+                    turn_has_plan = true;
+                    owners.insert(position);
+                }
+                _ => {}
+            }
+        }
+        // The array's "[" and "]" and a comma before every entry but the
+        // first: one byte, plus each entry's length and one.
+        let mut total = 1;
+        let mut kept_any = false;
+        let mut kept = end;
+        let mut rendered: Vec<Vec<TranscriptEntry>> = Vec::new();
+        for position in (start..end).rev() {
+            let mut record = Vec::new();
+            self.render_records(position, position + 1, &mut record, Some(&owners))?;
+            mark_other_origins(&mut record, others);
+            let size: usize = record.iter().map(|entry| json_len(entry) + 1).sum();
+            if size > 0 && kept_any && total + size > max_bytes {
+                break;
+            }
+            total += size;
+            kept_any |= size > 0;
+            kept = position;
+            rendered.push(record);
+        }
+        entries.extend(rendered.into_iter().rev().flatten());
+        Ok(kept)
+    }
+
+    /// On a topic's page, a user turn with messages the Inbox or other topics
+    /// handed it: each such message a `relay` entry, the text around them
+    /// `user` entries. The turn's first entry keeps the record's id, the
+    /// `n`th later one is `<id>:<n>`. `None` when no message in it came from
+    /// either; it stays one `user` entry.
+    fn relays_into_topic(&self, id: &str, ts_ms: u64, text: &str) -> Option<Vec<TranscriptEntry>> {
+        let Relays::IntoTopic(titles) = &self.relays else {
+            return None;
+        };
+        let pieces = normalize::relays_into_topic(text, |sender, text| {
+            let (from, topic_id) = relay_sender(titles, sender)?;
+            Some((from, topic_id, text))
+        })?;
+        let entries = pieces.into_iter().enumerate().map(|(n, piece)| {
+            let id = match n {
+                0 => id.to_owned(),
+                n => format!("{id}:{n}"),
+            };
+            match piece {
+                normalize::TopicTurnPiece::Relay((from, topic_id, text)) => {
+                    TranscriptEntry::Relay {
+                        id,
+                        ts_ms,
+                        from,
+                        topic_id,
+                        direction: TranscriptRelayDirection::ToTopic,
+                        text,
+                    }
+                }
+                normalize::TopicTurnPiece::Text(text) => user_entry(id, ts_ms, &text),
+            }
+        });
+        Some(entries.collect())
+    }
+
+    /// An `irc:incoming` note as a `relay` entry: on a topic's page, a message
+    /// the Inbox or another topic sent it as plain IRC (omp's path for a
+    /// reply or progress while the topic works); on the Inbox's page, one of
+    /// its topics sent it. Other agents' messages stay notes.
+    fn relay_note(&self, id: &str, ts_ms: u64, line: &NoteLine) -> Option<TranscriptEntry> {
+        let (sender, text) = normalize::irc_incoming(line)?;
+        let (from, topic_id, direction) = match (&self.relays, sender) {
+            (Relays::None, _) => return None,
+            (Relays::IntoTopic(titles), sender) => {
+                let (from, topic_id) = relay_sender(titles, sender)?;
+                (from, topic_id, TranscriptRelayDirection::ToTopic)
+            }
+            (Relays::IntoInbox(_), normalize::RelaySender::Inbox) => return None,
+            (Relays::IntoInbox(titles), normalize::RelaySender::Agent(topic)) => (
+                titles.get(&topic)?.clone(),
+                Some(topic),
+                TranscriptRelayDirection::ToInbox,
+            ),
+        };
+        Some(TranscriptEntry::Relay {
+            id: id.to_owned(),
+            ts_ms,
+            from,
+            topic_id,
+            direction,
+            text: text.to_owned(),
+        })
+    }
+
+    /// Renders `start..end`. A turn's plan goes with the first todo result in
+    /// the range, or, given `plan_owners`, only with those records.
+    fn render_records(
+        &self,
+        start: usize,
+        end: usize,
+        entries: &mut Vec<TranscriptEntry>,
+        plan_owners: Option<&HashSet<usize>>,
+    ) -> Result<(), TranscriptError> {
         let mut planned = HashSet::new();
         for position in start..end {
+            #[cfg(test)]
+            RECORD_RENDERS.with(|renders| renders.set(renders.get() + 1));
             let record = self.branch[position];
             let id = &*self.index.record(record).id;
             match self.kind(position) {
@@ -707,32 +1375,35 @@ impl View<'_> {
                         if text.trim().is_empty() {
                             continue;
                         }
-                        let (author, author_name, text) = normalize::user_author(&text);
-                        entries.push(TranscriptEntry::User {
-                            id: id.to_owned(),
-                            ts_ms: normalize::ts_ms(
-                                line.message.timestamp,
-                                line.timestamp.as_deref(),
-                            ),
-                            text,
-                            author,
-                            author_name,
-                        });
+                        let ts_ms =
+                            normalize::ts_ms(line.message.timestamp, line.timestamp.as_deref());
+                        if let Some(relays) = self.relays_into_topic(id, ts_ms, &text) {
+                            entries.extend(relays);
+                            continue;
+                        }
+                        entries.push(user_entry(id.to_owned(), ts_ms, &text));
                     }
                 }
                 Kind::Assistant => self.render_assistant(position, None, entries)?,
                 Kind::TodoResult => {
                     let turn = self.turn_start(position);
-                    if planned.insert(turn) {
+                    let owns = match plan_owners {
+                        Some(owners) => owners.contains(&position),
+                        None => planned.insert(turn),
+                    };
+                    if owns {
                         entries.extend(self.plan(turn)?);
                     }
                 }
                 Kind::Note | Kind::AsyncResult => {
                     if let Some(line) = self.parse::<NoteLine>(record)? {
-                        if let Some(note) = normalize::note(&line) {
+                        let ts_ms = normalize::ts_ms(None, line.timestamp.as_deref());
+                        if let Some(relay) = self.relay_note(id, ts_ms, &line) {
+                            entries.push(relay);
+                        } else if let Some(note) = normalize::note(&line) {
                             entries.push(TranscriptEntry::Note {
                                 id: id.to_owned(),
-                                ts_ms: normalize::ts_ms(None, line.timestamp.as_deref()),
+                                ts_ms,
                                 source: note.source,
                                 title: note.title,
                                 from: note.from,
@@ -752,14 +1423,17 @@ impl View<'_> {
                         text: SUMMARY_TEXT.to_owned(),
                     });
                 }
+                Kind::Suggestion => entries.extend(self.suggestion_entry(record)?),
                 Kind::ToolResult
                 | Kind::TaskResult
+                | Kind::WaitResult
                 | Kind::ResetBoundary
                 | Kind::SessionExit
                 | Kind::Hidden
                 | Kind::ModelChange
                 | Kind::ThinkingLevelChange
-                | Kind::Recap => {}
+                | Kind::Recap
+                | Kind::SuggestionState => {}
             }
         }
         Ok(())
@@ -841,19 +1515,52 @@ impl View<'_> {
                 }
             }
             if tool == "ask" {
-                let answer = match result {
-                    Some(result) => Some(
-                        self.parse::<ResultLine>(result)?
-                            .map(|line| normalize::ask_answer(line.message.details.as_ref()))
-                            .unwrap_or_default(),
-                    ),
-                    None => None,
+                let form = ask_form::form_html(part.arguments.as_ref())
+                    .map(ask_form::parse)
+                    .map(|parsed| {
+                        let wire = parsed.to_wire();
+                        (parsed.compat_questions(&wire), wire)
+                    });
+                let (questions, form) = match form {
+                    Some((questions, wire)) => (questions, Some(wire)),
+                    None => (normalize::ask_questions(part.arguments.as_ref()), None),
+                };
+                let (answer, form_answer, form_status) = match result {
+                    Some(result) => {
+                        let failed = self.index.record(result).failed;
+                        let line = self.parse::<ResultLine>(result)?;
+                        let details = line.as_ref().and_then(|line| line.message.details.as_ref());
+                        match &form {
+                            Some(wire) => {
+                                let (answers, status) = normalize::form_result(details, failed);
+                                let lines = normalize::form_answer_lines(wire, &answers);
+                                (
+                                    (!lines.is_empty()).then_some(lines),
+                                    Some(answers),
+                                    Some(status),
+                                )
+                            }
+                            None => {
+                                // An ask with no selection (cancelled, failed) has no
+                                // answer; its `form_status` reads `cancelled` (omp's
+                                // Esc, or `agent.dismiss_ask`) as a form's does.
+                                let answer = normalize::ask_answer(details);
+                                let status = (failed || answer.is_empty())
+                                    .then_some(crate::api::schema::AskFormStatus::Cancelled);
+                                ((!answer.is_empty()).then_some(answer), None, status)
+                            }
+                        }
+                    }
+                    None => (None, None, None),
                 };
                 entries.push(TranscriptEntry::Ask {
                     id: call_id.to_owned(),
                     ts_ms,
-                    questions: normalize::ask_questions(part.arguments.as_ref()),
+                    questions,
                     answer,
+                    form,
+                    form_answer,
+                    form_status,
                 });
                 continue;
             }
@@ -918,12 +1625,16 @@ impl View<'_> {
 
     /// Entries emitted before the client's `after` cursor whose state moved
     /// since: the steps and asks of the newest earlier model message (its
-    /// results land after it). A changed plan needs nothing here: its new todo
-    /// result is in the range and re-renders the plan under the turn's id.
+    /// results land after it), and the topic suggestions from `floor` on
+    /// whose state the new range (`start..end`) changes. A changed plan needs
+    /// nothing here: its new todo result is in the range and re-renders the
+    /// plan under the turn's id.
     fn resend_changed(
         &self,
         seen: u32,
+        floor: usize,
         start: usize,
+        end: usize,
         entries: &mut Vec<TranscriptEntry>,
     ) -> Result<(), TranscriptError> {
         if let Some(position) = (0..start)
@@ -932,25 +1643,94 @@ impl View<'_> {
         {
             self.render_assistant(position, Some(seen), entries)?;
         }
+        let mut resent = HashSet::new();
+        for position in start..end {
+            if self.kind(position) != Kind::SuggestionState {
+                continue;
+            }
+            let Some(line) = self.parse::<SuggestionStateLine>(self.branch[position])? else {
+                continue;
+            };
+            // A suggestion in the new range renders there with its newest
+            // state; one before the client's floor comes with an older page.
+            let Some(suggestion) = self.index.suggestion(&line.data.id).filter(|&record| {
+                self.position_of(record)
+                    .is_some_and(|at| (floor..start).contains(&at))
+            }) else {
+                continue;
+            };
+            if resent.insert(suggestion) {
+                entries.extend(self.suggestion_entry(suggestion)?);
+            }
+        }
         Ok(())
     }
 
+    /// The `topic-suggestion` record `record` as its entry, in the newest
+    /// state the visible branch records for it.
+    fn suggestion_entry(&self, record: u32) -> Result<Option<TranscriptEntry>, TranscriptError> {
+        let Some(line) = self.parse::<SuggestionLine>(record)? else {
+            return Ok(None);
+        };
+        let details = line.details;
+        let mut state = TopicSuggestionState::Open;
+        let mut topic_id = None;
+        let mut by = None;
+        for &change in self.index.suggestion_states(&details.id).iter().rev() {
+            if self.position_of(change).is_none() {
+                continue;
+            }
+            let Some(change) = self.parse::<SuggestionStateLine>(change)? else {
+                continue;
+            };
+            let Some(newest) = normalize::suggestion_state(&change.data.state) else {
+                continue;
+            };
+            state = newest;
+            topic_id = change
+                .data
+                .topic_id
+                .filter(|id| state == TopicSuggestionState::Accepted && !id.is_empty());
+            by = change.data.by.filter(|by| !by.is_empty());
+            break;
+        }
+        let created_ms = details
+            .created_ms
+            .filter(|ms| ms.is_finite() && *ms > 0.0)
+            .map(|ms| ms as u64);
+        Ok(Some(TranscriptEntry::TopicSuggestion {
+            id: details.id,
+            ts_ms: normalize::ts_ms(created_ms, line.timestamp.as_deref()),
+            title: details.title,
+            reason: details.reason,
+            message_count: details.message_ids.len() as u64,
+            message_ids: details.message_ids,
+            state,
+            topic_id,
+            by,
+        }))
+    }
+
     /// The ask waiting for an answer and the step running now, both from the
-    /// newest model message (an exit after it cancels both).
-    fn live_state(
-        &self,
-    ) -> Result<(Option<PendingAsk>, Option<TranscriptWorking>), TranscriptError> {
+    /// newest model message (an exit after it cancels both), plus the pending
+    /// ask's form HTML when it is a form ask.
+    fn live_state(&self) -> Result<LiveState, TranscriptError> {
+        let none = || LiveState {
+            ask: None,
+            working: None,
+            form_html: None,
+        };
         let Some(position) = (0..self.branch.len())
             .rev()
             .find(|&position| matches!(self.kind(position), Kind::Assistant | Kind::SessionExit))
         else {
-            return Ok((None, None));
+            return Ok(none());
         };
         if self.kind(position) == Kind::SessionExit {
-            return Ok((None, None));
+            return Ok(none());
         }
         let Some(line) = self.parse::<AssistantLine>(self.branch[position])? else {
-            return Ok((None, None));
+            return Ok(none());
         };
         let message = &line.message;
         let open = message.content.iter().filter(|part| {
@@ -964,19 +1744,42 @@ impl View<'_> {
         let abandoned =
             (position + 1..self.branch.len()).any(|later| self.kind(later) == Kind::User);
         let mut ask = None;
+        let mut form_html = None;
         let mut running = None;
         for part in open {
             if part.name.as_deref() == Some("ask") {
                 if abandoned {
                     continue;
                 }
-                let questions = normalize::ask_questions(part.arguments.as_ref());
-                let answerable = matches!(questions.as_slice(), [only] if !only.multi && !only.options.is_empty());
-                ask = Some(PendingAsk {
-                    id: part.id.clone().unwrap_or_default(),
-                    questions,
-                    answerable,
+                let id = part.id.clone().unwrap_or_default();
+                let html = ask_form::form_html(part.arguments.as_ref());
+                ask = Some(match html {
+                    Some(html) => {
+                        let parsed = ask_form::parse(html);
+                        let wire = parsed.to_wire();
+                        PendingAsk {
+                            id,
+                            questions: parsed.compat_questions(&wire),
+                            answerable: false,
+                            form: Some(wire),
+                            form_answerable: parsed.drivable(),
+                            dismissable: true,
+                        }
+                    }
+                    None => {
+                        let questions = normalize::ask_questions(part.arguments.as_ref());
+                        let answerable = matches!(questions.as_slice(), [only] if !only.multi && !only.options.is_empty());
+                        PendingAsk {
+                            id,
+                            questions,
+                            answerable,
+                            form: None,
+                            form_answerable: false,
+                            dismissable: true,
+                        }
+                    }
                 });
+                form_html = html.map(str::to_owned);
             } else {
                 running = Some(part);
             }
@@ -991,6 +1794,16 @@ impl View<'_> {
             }),
             _ => None,
         };
-        Ok((ask, working))
+        Ok(LiveState {
+            ask,
+            working,
+            form_html,
+        })
     }
+}
+
+struct LiveState {
+    ask: Option<PendingAsk>,
+    working: Option<TranscriptWorking>,
+    form_html: Option<String>,
 }

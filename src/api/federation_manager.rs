@@ -45,7 +45,9 @@ use crate::api::client::{ApiClient, ConnectionTarget};
 use crate::api::federation_relay::{PeerRelay, RelayTiming};
 use crate::api::federation_store::FederationStore;
 use crate::api::peer_channel::PeerChannel;
-use crate::api::schema::{CoordinatorMachineStatus, MachineEndpointStatus, SavedMachineState};
+use crate::api::schema::{
+    CoordinatorMachineStatus, MachineEndpointStatus, SavedMachineState, ServerCapabilities,
+};
 use crate::api::server::{read_peer_token, run_federation_peer_poll};
 use crate::api::EventHub;
 use crate::config::{FederationConfig, FederationPeer, FederationSavedMachinePolicy};
@@ -120,6 +122,28 @@ struct PeerRouteState {
     generation_clock: Arc<AtomicU64>,
     identity_validated: AtomicBool,
     identity_validation_required: bool,
+    /// The peer's latest poll advertised `rename_preconditions`.
+    rename_preconditions: AtomicBool,
+    /// The peer's latest poll advertised `ask_form`.
+    ask_form: AtomicBool,
+    /// The peer's latest poll advertised `ask_dismiss`.
+    ask_dismiss: AtomicBool,
+    /// The peer's latest poll advertised `agent_topics`.
+    agent_topics: AtomicBool,
+    /// The peer's latest poll advertised `agent_transcript_topic`.
+    agent_transcript_topic: AtomicBool,
+    /// The peer's latest poll advertised `agent_topics_switch`.
+    agent_topics_switch: AtomicBool,
+    /// The peer's latest poll advertised `agent_topics_switch_when_idle`.
+    agent_topics_switch_when_idle: AtomicBool,
+    /// The peer's latest poll advertised `agent_topic_suggestions`.
+    agent_topic_suggestions: AtomicBool,
+    /// The peer's latest poll advertised `pane_send_text_bracketed`.
+    pane_send_text_bracketed: AtomicBool,
+    /// The peer's latest poll advertised `pane_send_bracketed_text`.
+    pane_send_bracketed_text: AtomicBool,
+    /// The peer's latest poll advertised `transcript_relay_entries`.
+    transcript_relay_entries: AtomicBool,
 }
 impl PeerRoute {
     pub(crate) fn new(
@@ -138,6 +162,17 @@ impl PeerRoute {
                 generation_clock,
                 identity_validated: AtomicBool::new(!requires_identity_validation),
                 identity_validation_required: requires_identity_validation,
+                rename_preconditions: AtomicBool::new(false),
+                ask_form: AtomicBool::new(false),
+                ask_dismiss: AtomicBool::new(false),
+                agent_topics: AtomicBool::new(false),
+                agent_transcript_topic: AtomicBool::new(false),
+                agent_topics_switch: AtomicBool::new(false),
+                agent_topics_switch_when_idle: AtomicBool::new(false),
+                agent_topic_suggestions: AtomicBool::new(false),
+                pane_send_text_bracketed: AtomicBool::new(false),
+                pane_send_bracketed_text: AtomicBool::new(false),
+                transcript_relay_entries: AtomicBool::new(false),
             }),
             presentation: None,
             peer_channel: None,
@@ -168,11 +203,122 @@ impl PeerRoute {
         ApiClient::for_target(self.target.clone()).with_peer_channel(self.peer_channel.clone())
     }
 
+    /// Record the capabilities the peer's latest poll advertised.
+    pub(crate) fn observe_capabilities(&self, capabilities: Option<&ServerCapabilities>) {
+        self.observe_api_bridge_multi(
+            capabilities.is_some_and(|capabilities| capabilities.api_bridge_multi),
+        );
+        self.state.rename_preconditions.store(
+            capabilities.is_some_and(|capabilities| capabilities.rename_preconditions),
+            Ordering::Release,
+        );
+        self.state.ask_form.store(
+            capabilities.is_some_and(|capabilities| capabilities.ask_form),
+            Ordering::Release,
+        );
+        self.state.ask_dismiss.store(
+            capabilities.is_some_and(|capabilities| capabilities.ask_dismiss),
+            Ordering::Release,
+        );
+        self.state.agent_topics.store(
+            capabilities.is_some_and(|capabilities| capabilities.agent_topics),
+            Ordering::Release,
+        );
+        self.state.agent_transcript_topic.store(
+            capabilities.is_some_and(|capabilities| capabilities.agent_transcript_topic),
+            Ordering::Release,
+        );
+        self.state.agent_topics_switch.store(
+            capabilities.is_some_and(|capabilities| capabilities.agent_topics_switch),
+            Ordering::Release,
+        );
+        self.state.agent_topics_switch_when_idle.store(
+            capabilities.is_some_and(|capabilities| capabilities.agent_topics_switch_when_idle),
+            Ordering::Release,
+        );
+        self.state.agent_topic_suggestions.store(
+            capabilities.is_some_and(|capabilities| capabilities.agent_topic_suggestions),
+            Ordering::Release,
+        );
+        self.state.pane_send_text_bracketed.store(
+            capabilities.is_some_and(|capabilities| capabilities.pane_send_text_bracketed),
+            Ordering::Release,
+        );
+        self.state.pane_send_bracketed_text.store(
+            capabilities.is_some_and(|capabilities| capabilities.pane_send_bracketed_text),
+            Ordering::Release,
+        );
+        self.state.transcript_relay_entries.store(
+            capabilities.is_some_and(|capabilities| capabilities.transcript_relay_entries),
+            Ordering::Release,
+        );
+    }
+
     /// Record whether the peer's latest poll advertised `api_bridge_multi`.
     pub(crate) fn observe_api_bridge_multi(&self, advertised: bool) {
         if let Some(channel) = &self.peer_channel {
             channel.set_advertised(advertised);
         }
+    }
+
+    /// Whether the peer is known to enforce `agent.rename` preconditions. An
+    /// unpolled peer, or one whose boot changed since its last poll, is not.
+    pub(crate) fn rename_preconditions(&self) -> bool {
+        self.state.rename_preconditions.load(Ordering::Acquire)
+    }
+
+    /// Whether the peer is known to serve `agent.topics.*`. An unpolled peer,
+    /// or one whose boot changed since its last poll, is not.
+    pub(crate) fn agent_topics(&self) -> bool {
+        self.state.agent_topics.load(Ordering::Acquire)
+    }
+
+    /// Whether the peer is known to serve `agent.topics.set_enabled`.
+    pub(crate) fn agent_topics_switch(&self) -> bool {
+        self.state.agent_topics_switch.load(Ordering::Acquire)
+    }
+
+    /// Whether the peer is known to honour `when_idle` on `agent.topics.set_enabled`.
+    pub(crate) fn agent_topics_switch_when_idle(&self) -> bool {
+        self.state
+            .agent_topics_switch_when_idle
+            .load(Ordering::Acquire)
+    }
+
+    /// Whether the peer is known to honour `topic` on `agent.transcript`.
+    pub(crate) fn agent_transcript_topic(&self) -> bool {
+        self.state.agent_transcript_topic.load(Ordering::Acquire)
+    }
+
+    /// Whether the peer is known to serve the topic suggestion methods.
+    pub(crate) fn agent_topic_suggestions(&self) -> bool {
+        self.state.agent_topic_suggestions.load(Ordering::Acquire)
+    }
+
+    /// Whether the peer is known to honour `bracketed` on `pane.send_text`.
+    pub(crate) fn pane_send_text_bracketed(&self) -> bool {
+        self.state.pane_send_text_bracketed.load(Ordering::Acquire)
+    }
+
+    /// Whether the peer is known to serve `pane.send_bracketed_text`.
+    pub(crate) fn pane_send_bracketed_text(&self) -> bool {
+        self.state.pane_send_bracketed_text.load(Ordering::Acquire)
+    }
+
+    /// Whether the peer is known to honour `relay_entries` on `agent.transcript`.
+    pub(crate) fn transcript_relay_entries(&self) -> bool {
+        self.state.transcript_relay_entries.load(Ordering::Acquire)
+    }
+
+    /// Whether the peer is known to serve `agent.answer_form`. An unpolled
+    /// peer, or one whose boot changed since its last poll, is not.
+    pub(crate) fn ask_form(&self) -> bool {
+        self.state.ask_form.load(Ordering::Acquire)
+    }
+
+    /// Whether the peer is known to serve `agent.dismiss_ask`.
+    pub(crate) fn ask_dismiss(&self) -> bool {
+        self.state.ask_dismiss.load(Ordering::Acquire)
     }
 
     /// The peer's current presentation, or the bare alias as its label when the
@@ -250,28 +396,71 @@ impl PeerRoute {
         (!self.state.retired.load(Ordering::Acquire) && self.stamp_unlocked() == *stamp).then(write)
     }
 
+    /// Record the boot the peer's latest answer came from. A changed boot is a
+    /// restarted peer server, perhaps on another build: replies from the old
+    /// boot are fenced, and the peer channel is recycled because its remote
+    /// bridge outlives the server it was started next to (#463).
     pub(crate) fn observe_remote_boot(&self, remote_boot_id: Option<&str>) {
         let Some(remote_boot_id) = remote_boot_id else {
             return;
         };
-        let _lifecycle = self
-            .state
-            .lifecycle
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut current = self
-            .state
-            .remote_boot_id
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if current.as_deref() == Some(remote_boot_id) {
-            return;
+        let restarted = {
+            let _lifecycle = self
+                .state
+                .lifecycle
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut current = self
+                .state
+                .remote_boot_id
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if current.as_deref() == Some(remote_boot_id) {
+                return;
+            }
+            let restarted = current.is_some();
+            if restarted {
+                let generation = self.state.generation_clock.fetch_add(1, Ordering::AcqRel) + 1;
+                self.state.generation.store(generation, Ordering::Release);
+                // A restarted peer may run another version; wait for its next poll.
+                self.state
+                    .rename_preconditions
+                    .store(false, Ordering::Release);
+                self.state.ask_form.store(false, Ordering::Release);
+                self.state.ask_dismiss.store(false, Ordering::Release);
+                self.state.agent_topics.store(false, Ordering::Release);
+                self.state
+                    .agent_transcript_topic
+                    .store(false, Ordering::Release);
+                self.state
+                    .agent_topics_switch
+                    .store(false, Ordering::Release);
+                self.state
+                    .agent_topics_switch_when_idle
+                    .store(false, Ordering::Release);
+                self.state
+                    .agent_topic_suggestions
+                    .store(false, Ordering::Release);
+                self.state
+                    .pane_send_text_bracketed
+                    .store(false, Ordering::Release);
+                self.state
+                    .pane_send_bracketed_text
+                    .store(false, Ordering::Release);
+                self.state
+                    .transcript_relay_entries
+                    .store(false, Ordering::Release);
+            }
+            *current = Some(remote_boot_id.to_owned());
+            restarted
+        };
+        // Outside the route locks: recycling can wait for a channel open in
+        // progress, and stopping an idle bridge joins its reader.
+        if restarted {
+            if let Some(channel) = &self.peer_channel {
+                channel.recycle();
+            }
         }
-        if current.is_some() {
-            let generation = self.state.generation_clock.fetch_add(1, Ordering::AcqRel) + 1;
-            self.state.generation.store(generation, Ordering::Release);
-        }
-        *current = Some(remote_boot_id.to_owned());
     }
 
     #[cfg(test)]
@@ -905,24 +1094,42 @@ impl FederationPeerManager {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-        // 4. Update display-only presentation in place, or spawn a poll thread
-        //    for every newly desired outbound alias.
+        // 4. Update display-only presentation on running handles first, then
+        //    sync configured peer presentations and restamp cached entries
+        //    under the store lock, and spawn poll threads for newly desired
+        //    outbound aliases. Any in-flight poll that read an older handle
+        //    presentation before this write either lands before the store lock
+        //    (and is restamped here) or lands after it (and is stamped from
+        //    `FederationStore::presentations` under the same store lock).
         for (alias, peer) in &desired_out {
             if let Some(handle) = handles.get(*alias) {
                 let presentation = PeerPresentation::from_peer(peer);
                 *handle
                     .presentation
                     .write()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = presentation.clone();
-                self.store
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .update_peer_presentation(
-                        alias,
-                        presentation.profile_id.as_deref(),
-                        &presentation.label,
-                    );
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = presentation;
                 debug!(alias = %alias, "federation peer route unchanged; presentation updated");
+            }
+        }
+        {
+            let desired_aliases: std::collections::HashSet<&str> =
+                desired.iter().map(|peer| peer.alias.as_str()).collect();
+            let mut store = self
+                .store
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            store.retain_peer_presentations(&desired_aliases);
+            for peer in desired {
+                let presentation = PeerPresentation::from_peer(peer);
+                store.update_peer_presentation(
+                    &peer.alias,
+                    presentation.profile_id.as_deref(),
+                    &presentation.label,
+                );
+            }
+        }
+        for (alias, peer) in &desired_out {
+            if handles.contains_key(*alias) {
                 continue;
             }
             if let Some(handle) = self.spawn_peer_poll((*peer).clone(), grants_for(peer, policies))

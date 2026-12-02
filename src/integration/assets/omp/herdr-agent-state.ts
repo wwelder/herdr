@@ -2,7 +2,7 @@
 // managed by herdr; reinstalling or updating the integration overwrites this file.
 // add custom hooks/plugins beside this file instead of editing it.
 // HERDR_INTEGRATION_ID=omp
-// HERDR_INTEGRATION_VERSION=12
+// HERDR_INTEGRATION_VERSION=16
 // @ts-nocheck
 
 import net from "node:net";
@@ -74,6 +74,8 @@ type QueuedState = {
   state: AgentState;
   message?: string;
   seq: number;
+  // Never replaced by a later state before it is sent (see `queueState`).
+  boundary: boolean;
 };
 
 const idleDebounceMs = parseDurationEnv("HERDR_OMP_IDLE_DEBOUNCE_MS", 250);
@@ -185,6 +187,81 @@ function reportSession(sessionStartSource = "startup"): Promise<void> {
   });
 }
 
+type AgentControl = { socketPath: string; token: string; protocol: number };
+
+// omp's getter for the topics control socket it serves this process's host
+// (`pi.pi.currentTopicsControl()`, absent on older omp). The `topics:control`
+// bus event only says it changed: any extension can emit on the bus, so its
+// payload is never read.
+const TOPICS_CONTROL_GETTER = "currentTopicsControl";
+
+// The token acts for the agent: it goes only to the Herdr socket, never into
+// a request id or a log.
+let controlReported = false;
+// A replaced Herdr server (`server.update_apply`, live handoff) keeps the
+// control socket in memory only and starts without it, and an idle agent
+// reports nothing else. While a socket is offered it is re-sent this often;
+// Herdr takes an identical report as a no-op.
+const controlRefreshMs = parseDurationEnv("HERDR_OMP_CONTROL_REFRESH_MS", 30_000);
+let controlRefresh: ReturnType<typeof setInterval> | undefined;
+
+export function parseAgentControl(data: unknown): AgentControl | undefined {
+  if (typeof data !== "object" || data === null) {
+    return undefined;
+  }
+  const { socketPath, token, protocol, pid } = data as Record<string, unknown>;
+  if (
+    typeof socketPath !== "string" ||
+    !path.isAbsolute(socketPath) ||
+    typeof token !== "string" ||
+    token.length < 32 ||
+    protocol !== 1 ||
+    (pid !== undefined && pid !== process.pid)
+  ) {
+    return undefined;
+  }
+  return { socketPath, token, protocol };
+}
+
+/** Hand omp's current control socket to Herdr, or clear the one it has. */
+function reportControl(pi: unknown, shutdown = false): Promise<void> {
+  // `pi.pi` is omp's own API object; older omp builds lack it or the getter.
+  const host = (pi as { pi?: Record<string, unknown> } | undefined)?.pi;
+  const getter = host?.[TOPICS_CONTROL_GETTER];
+  let control: AgentControl | undefined;
+  if (!shutdown && typeof getter === "function") {
+    try {
+      control = parseAgentControl(getter.call(host));
+    } catch {
+      control = undefined;
+    }
+  }
+  if (control && !controlRefresh && controlRefreshMs > 0) {
+    controlRefresh = setInterval(() => void reportControl(pi), controlRefreshMs);
+    controlRefresh.unref?.();
+  } else if (!control && controlRefresh) {
+    clearInterval(controlRefresh);
+    controlRefresh = undefined;
+  }
+  if (!control && !controlReported) {
+    return Promise.resolve();
+  }
+  controlReported = !!control;
+  return sendRequest({
+    id: `${source}:control:${Date.now()}:${Math.random().toString(36).slice(2)}`,
+    method: "pane.report_agent_control",
+    params: {
+      pane_id: paneId,
+      source,
+      agent: "omp",
+      agent_process_pid: process.pid,
+      ...(control
+        ? { socket_path: control.socketPath, token: control.token, protocol: control.protocol }
+        : {}),
+    },
+  });
+}
+
 function sendState(state: AgentState, message?: string, seq = nextReportSeq()): Promise<void> {
   return sendRequest({
     id: `${source}:${Date.now()}:${Math.random().toString(36).slice(2)}`,
@@ -200,11 +277,66 @@ function sendState(state: AgentState, message?: string, seq = nextReportSeq()): 
   });
 }
 
-let sendInFlight = false;
-let queuedState: QueuedState | undefined;
+// Herdr keeps 4 KiB of a prompt and 512 bytes of a reply; a guest prompt
+// reaches omp behind the guest's label, hence the headroom.
+const PROMPT_REPORT_MAX_CHARS = 8192;
+const REPLY_REPORT_MAX_CHARS = 512;
 
-function queueState(state: AgentState, message?: string): void {
-  queuedState = { state, message, seq: nextReportSeq() };
+function messageText(message: unknown): string {
+  const content =
+    message && typeof message === "object" && "content" in message ? message.content : undefined;
+  if (typeof content === "string") {
+    return content.trim();
+  }
+  if (!Array.isArray(content)) {
+    return "";
+  }
+  const texts: string[] = [];
+  for (const block of content) {
+    if (block && typeof block === "object" && block.type === "text" && typeof block.text === "string") {
+      texts.push(block.text);
+    }
+  }
+  return texts.join("\n").trim();
+}
+
+// Cut by code point so a surrogate pair is never split.
+function capChars(text: string, max: number): string {
+  const chars = Array.from(text);
+  return chars.length > max ? chars.slice(0, max).join("") : text;
+}
+
+// A user prompt entered the conversation: a run's first, or steering and
+// follow-up input omp takes in mid-run without settling. Herdr answers the
+// prompts it logged ahead of it (`reply` goes to the newest) and marks this
+// one working; an older Herdr answers "unknown method", which changes nothing.
+function reportPrompt(text: string, reply: string | undefined): Promise<void> {
+  return sendRequest({
+    id: `${source}:prompt:${Date.now()}:${Math.random().toString(36).slice(2)}`,
+    method: "pane.report_agent_prompt",
+    params: {
+      pane_id: paneId,
+      source,
+      agent: "omp",
+      text: capChars(text, PROMPT_REPORT_MAX_CHARS),
+      ...(reply ? { reply: capChars(reply, REPLY_REPORT_MAX_CHARS) } : {}),
+    },
+  });
+}
+
+let sendInFlight = false;
+let queuedStates: QueuedState[] = [];
+
+// A state still waiting to be sent is replaced by a newer one, except a
+// boundary: Herdr must see it, so the newer state queues behind it.
+function queueState(state: AgentState, message?: string, boundary = false): void {
+  const next = { state, message, seq: nextReportSeq(), boundary };
+  const last = queuedStates.length - 1;
+  if (last >= 0 && !queuedStates[last].boundary) {
+    queuedStates[last] = next;
+  } else {
+    queuedStates.push(next);
+  }
   if (!sendInFlight) {
     void drainStateQueue();
   }
@@ -217,14 +349,13 @@ async function drainStateQueue(): Promise<void> {
 
   sendInFlight = true;
   try {
-    while (queuedState) {
-      const next = queuedState;
-      queuedState = undefined;
+    let next: QueuedState | undefined;
+    while ((next = queuedStates.shift())) {
       await sendState(next.state, next.message, next.seq);
     }
   } finally {
     sendInFlight = false;
-    if (queuedState) {
+    if (queuedStates.length > 0) {
       void drainStateQueue();
     }
   }
@@ -279,6 +410,8 @@ export default function (pi) {
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let rootSession = false;
+  // The assistant's last words since the last reported prompt.
+  let lastAssistantText: string | undefined;
 
   function clearTimer(timer: ReturnType<typeof setTimeout> | undefined) {
     if (timer) {
@@ -332,6 +465,18 @@ export default function (pi) {
     idleTimer.unref?.();
   }
 
+  // A turn that yields while background jobs run is settled at once, as a
+  // boundary: a result already queued can start the next run within the idle
+  // debounce, and that run must not cancel or replace this turn's end.
+  function publishYield() {
+    clearPendingTimers();
+    clearFailureState();
+    const next = desiredState();
+    lastState = next.state;
+    lastMessage = next.message;
+    queueState(next.state, next.message, true);
+  }
+
   function holdForRetry(message: string) {
     clearPendingTimers();
     retryHoldActive = true;
@@ -352,9 +497,17 @@ export default function (pi) {
     if (ctx?.hasUI !== true) {
       return false;
     }
+    const firstActivation = !rootSession;
     rootSession = true;
     updateSessionRef(ctx);
     void reportSession(sessionStartSource);
+    // Herdr accepts the control socket only after the session report named
+    // this process; the request queue keeps that order.
+    void reportControl(pi);
+    if (firstActivation) {
+      // Ask omp to signal its socket again in case it did before we listened.
+      pi.events?.emit?.("topics:control:request");
+    }
     return true;
   }
 
@@ -393,6 +546,13 @@ export default function (pi) {
     activateBlocked(data.label);
   });
 
+  // A change signal only: the socket and token come from omp's getter.
+  pi.events.on("topics:control", () => {
+    if (rootSession) {
+      void reportControl(pi);
+    }
+  });
+
   pi.on("session_start", (_event, ctx) => {
     if (!activateRootSession(ctx)) {
       return;
@@ -426,10 +586,44 @@ export default function (pi) {
     }
     updateSessionRef(ctx);
     void reportSession();
+    // A replaced Herdr server (update, handoff) starts without the socket.
+    void reportControl(pi);
     clearPendingTimers();
     clearFailureState();
     agentActive = true;
+    lastAssistantText = undefined;
     publishState();
+  });
+
+  pi.on("message_start", (event) => {
+    const message = event?.message;
+    if (
+      !rootSession ||
+      message?.role !== "user" ||
+      message.attribution === "agent" ||
+      message.synthetic === true
+    ) {
+      return;
+    }
+    // Herdr only logs prompts with text; a textless one names none of them.
+    const text = messageText(message);
+    if (!text) {
+      return;
+    }
+    const reply = lastAssistantText;
+    lastAssistantText = undefined;
+    void reportPrompt(text, reply);
+  });
+
+  pi.on("message_end", (event) => {
+    const message = event?.message;
+    if (!rootSession || message?.role !== "assistant") {
+      return;
+    }
+    const text = messageText(message);
+    if (text) {
+      lastAssistantText = text;
+    }
   });
 
   pi.on("tool_approval_requested", (event, ctx) => {
@@ -477,9 +671,11 @@ export default function (pi) {
       // cancel the retry hold and publish a false Idle.
       return;
     }
-    if (event?.willContinue === true) {
+    if (event?.willContinue === true && event?.awaitingAsyncWork !== true) {
       // A continuation is already scheduled, so this end is not a settle.
-      // Older builds omit the field and fall through as before.
+      // Older builds omit the field and fall through as before. A pause that
+      // awaits background work did yield to the user: the agent is idle until
+      // a job result starts the next run, which reports `agent_start`.
       return;
     }
 
@@ -494,12 +690,18 @@ export default function (pi) {
       return;
     }
 
+    if (event?.awaitingAsyncWork === true) {
+      publishYield();
+      return;
+    }
+
     scheduleIdle();
   });
 
   pi.on("session_shutdown", () => {
     if (rootSession) {
       clearPendingTimers();
+      void reportControl(pi, true);
     }
   });
 }

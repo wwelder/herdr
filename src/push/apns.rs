@@ -70,7 +70,7 @@ fn payload_body_in(notification: &PushNotification, session: &str) -> String {
     // its kind, agent and question top-level, and is mutable so the notification
     // service extension can hand them to the home-screen widgets.
     let kind = match notification.kind {
-        PushKind::Gram | PushKind::Feed => None,
+        PushKind::Gram | PushKind::Feed | PushKind::GuestDevice => None,
         PushKind::NeedsInput => Some("needs_input"),
         PushKind::Finished => Some("finished"),
         PushKind::Died => Some("died"),
@@ -98,14 +98,30 @@ fn payload_body_in(notification: &PushNotification, session: &str) -> String {
             payload["aps"]["mutable-content"] = serde_json::json!(1);
         }
     }
+    // A guest added a device: the alert opens the owner's guest list, not a
+    // pane.
+    if notification.kind == PushKind::GuestDevice {
+        payload["guests"] = serde_json::Value::Bool(true);
+    }
     // An answerable question (herdr#309): the phone shows the options as
-    // notification actions and answers with `agent.answer`.
+    // notification actions and answers with `agent.answer`. A form ask
+    // offers one "Accept recommendations" action (`agent.answer_form` with
+    // `values: {}`) when every required field has a default.
     if let Some(ask) = &notification.ask {
+        let (body, category) = match &ask.form {
+            Some(form) => (
+                super::ask::form_body(form),
+                form.accept_defaults.then_some(super::ask::FORM_CATEGORY),
+            ),
+            None => (ask.question.clone(), Some(super::ask::CATEGORY)),
+        };
         payload["aps"]["alert"] = serde_json::json!({
             "title": format!("{} asks", ask.agent),
-            "body": ask.question,
+            "body": body,
         });
-        payload["aps"]["category"] = serde_json::json!(super::ask::CATEGORY);
+        if let Some(category) = category {
+            payload["aps"]["category"] = serde_json::json!(category);
+        }
         payload["aps"]["mutable-content"] = serde_json::json!(1);
         payload["herdr_ask"] = serde_json::json!(ask);
     }
@@ -417,6 +433,7 @@ mod tests {
 
     fn sample_notification() -> PushNotification {
         PushNotification {
+            turn_origin: None,
             title: "claude finished".to_string(),
             body: "herdr · 1".to_string(),
             pane_id: "w1-1".to_string(),
@@ -559,6 +576,7 @@ mod tests {
             ask_id: "call_7".into(),
             question: "Ship it?".into(),
             options: vec!["Yes".into(), "No".into()],
+            form: None,
         });
         let payload: serde_json::Value =
             serde_json::from_str(&payload_body(&notification)).unwrap();

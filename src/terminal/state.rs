@@ -27,6 +27,18 @@ pub enum TurnOutcome {
     Aborted,
 }
 
+/// Who started a turn: the owner (a HerdrUp client sending `input_source:
+/// "app"`, or typing in an attached herdr terminal), or anyone else (scripts,
+/// the CLI, gitmoot, other agents, guests). Unknown origins are left `None`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnOrigin {
+    Mine,
+    Other,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TurnRecord {
     pub turn: u64,
@@ -36,6 +48,7 @@ pub(crate) struct TurnRecord {
     pub message: Option<String>,
     pub message_truncated: bool,
     pub agent_session_path: Option<String>,
+    pub turn_origin: Option<TurnOrigin>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,10 +255,66 @@ struct AgentNameOwner {
     session_ref: Option<crate::agent_resume::AgentSessionRef>,
 }
 
+/// The name an agent held when it left this pane, and the session it ran.
+/// The name is free; only that session resuming in this pane takes it back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReleasedAgentName {
+    name: String,
+    agent_label: String,
+    session_ref: crate::agent_resume::AgentSessionRef,
+}
+
+/// See [`TerminalState::released_agent_name_disposition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleasedAgentNameDisposition<'a> {
+    /// Nothing remembered, or nothing yet decides it.
+    Wait,
+    /// Another agent, session or name took the pane.
+    Forget,
+    /// The session that held the name runs here again.
+    Restore(&'a str),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RecentAgentProcessExit {
     agent: Agent,
     observed_at: Instant,
+}
+
+/// Progress of one pane's wait for its missing saved directory (issue #477). The clock
+/// and window are supplied by the caller, so the wait is testable without sleeping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RestoreDirWait {
+    started: Option<Instant>,
+    next_check: Option<Instant>,
+    misses: u32,
+}
+
+impl RestoreDirWait {
+    /// When the directory is due to be checked again; `None` before the first check.
+    pub fn retry_at(&self) -> Option<Instant> {
+        self.next_check
+    }
+
+    /// Record that the directory was still missing at `now`. Returns when to check again,
+    /// or `None` once `window` (counted from the first miss) has run out and the pane
+    /// should fail. Checks back off from 1 s, doubling per miss, up to 30 s.
+    pub fn missed(&mut self, now: Instant, window: Duration) -> Option<Instant> {
+        const FIRST_BACKOFF: Duration = Duration::from_secs(1);
+        const MAX_BACKOFF: Duration = Duration::from_secs(30);
+        let started = *self.started.get_or_insert(now);
+        let end = started.checked_add(window)?;
+        if now >= end {
+            return None;
+        }
+        let backoff = FIRST_BACKOFF
+            .saturating_mul(1u32 << self.misses.min(16))
+            .min(MAX_BACKOFF);
+        self.misses = self.misses.saturating_add(1);
+        let at = now.checked_add(backoff).map_or(end, |at| at.min(end));
+        self.next_check = Some(at);
+        Some(at)
+    }
 }
 
 /// Pure state for a server-owned terminal.
@@ -271,11 +340,14 @@ pub struct TerminalState {
     pub(crate) reported_agent_session_path: Option<ReportedAgentSessionPath>,
     pub(crate) reported_agent_session_runtime: Option<ReportedAgentSessionRuntime>,
     reported_resume: Option<crate::agent_resume::ReportedAgentResume>,
+    /// The session the pane held when the resume command was stored.
+    reported_resume_session: Option<crate::agent_resume::AgentSessionRef>,
     reported_resume_revision: u64,
     pub terminal_title: Option<String>,
     pub manual_label: Option<String>,
     pub agent_name: Option<String>,
     agent_name_owner: Option<AgentNameOwner>,
+    released_agent_name: Option<ReleasedAgentName>,
     managed_agent: Option<ManagedAgent>,
     codex_prompt_ready: bool,
     managed_agent_launch_session: Option<crate::agent_resume::PersistedAgentSession>,
@@ -321,6 +393,13 @@ pub struct TerminalState {
     pub occupant_generation: u64,
     turn_records: VecDeque<TurnRecord>,
     turn_abort_pending_at: Option<Instant>,
+    /// Origin of the current (or next) turn; `None` while unknown. Cleared when
+    /// a turn completes and copied onto its `TurnRecord`.
+    pub(crate) turn_origin: Option<TurnOrigin>,
+    /// Brokered `agent.prompt` texts that were not the owner's, so
+    /// `agent.transcript` can mark their user turns. Delivered ones are
+    /// persisted with the pane.
+    pub(crate) other_prompts: crate::agent_transcript::OtherPromptLog,
     pub last_agent_completion_seq: Option<u64>,
     pub revision: u64,
     pub launch_argv: Option<Vec<String>>,
@@ -328,6 +407,12 @@ pub struct TerminalState {
     recent_agent_process_exit: Option<RecentAgentProcessExit>,
     agent_process_acquisition_pending: bool,
     pub pending_agent_resume_plan: Option<crate::agent_resume::AgentResumePlan>,
+    /// An `agent.restart` of this pane is in flight: from arming its resume plan
+    /// until the resumed agent is seen running again. The plan alone is not
+    /// enough, because it is consumed when the relaunch starts, before the new
+    /// shell is first observed without an agent. While this holds, the old
+    /// agent's exit and the shell in between are not a release of the seat.
+    restart_in_flight: bool,
     /// Extra `(env_var, value)` pairs to inject into the next deferred
     /// shell spawn for this terminal (the account config-home env selected by an
     /// `agent.restart`). Consumed and cleared at the resume/respawn spawn site so
@@ -339,6 +424,18 @@ pub struct TerminalState {
     /// keeps the same account; an explicit swap overrides it. Independent of the
     /// session-ref churn from hook reports.
     pub agent_account: Option<String>,
+    /// The owner switched this omp agent onto the topics build
+    /// (`agent.topics.set_enabled`). Persisted, so every later relaunch — a plain
+    /// `agent.restart`, a restore, an unarchive — resumes it on the same binary.
+    pub agent_topics_enabled: bool,
+    /// A `when_idle` Topics switch (`agent.topics.set_enabled`) requested while the
+    /// agent was busy: the choice the agent relaunches on at its next idle
+    /// transition, or at any earlier relaunch. Persisted, so it survives a live
+    /// update or a restart.
+    pub topics_switch_pending: Option<bool>,
+    /// Who this terminal's processes are fenced as. Set by `agent.start`, restore and
+    /// unarchive; a rename leaves it alone. Every respawn of the pane reuses it.
+    pub fence_identity: crate::fence::FenceIdentity,
     /// Set when a resume was REFUSED because `agent_account` no longer resolves to a
     /// registered account. Holds the unresolved account id.
     ///
@@ -351,11 +448,21 @@ pub struct TerminalState {
     /// Not persisted: re-derived on the next restore attempt, and cleared when the
     /// accounts registry reloads so a re-added account is picked straight up.
     pub account_resume_blocked: Option<String>,
+    /// Set on an agent pane whose resume may wait for a missing saved directory (issue
+    /// #477): a restore whose directory was missing, an `agent.restart` and an unarchive.
+    /// The resume re-checks the directory with backoff for a bounded window — a mount
+    /// often comes up just after the server — before failing the pane. The window starts
+    /// at the first miss, so arming it costs nothing when the directory exists; it is
+    /// cleared when the resume starts or fails. Not persisted.
+    pub restore_dir_wait: Option<RestoreDirWait>,
     /// Server-owned Claude Code <-> Codex session-transfer transaction. Kept
     /// separate from presentation state; the API projects it into `AgentInfo`.
     pub(crate) session_transfer: Option<crate::session_transfer::RuntimeSessionTransfer>,
     pub restore_error: Option<String>,
 }
+
+/// A pane's agent session: its source, agent and session reference.
+pub type CurrentSession<'a> = (&'a str, &'a str, &'a crate::agent_resume::AgentSessionRef);
 
 impl TerminalState {
     pub fn new(id: TerminalId, cwd: PathBuf) -> Self {
@@ -374,11 +481,13 @@ impl TerminalState {
             reported_agent_session_path: None,
             reported_agent_session_runtime: None,
             reported_resume: None,
+            reported_resume_session: None,
             reported_resume_revision: 0,
             terminal_title: None,
             manual_label: None,
             agent_name: None,
             agent_name_owner: None,
+            released_agent_name: None,
             managed_agent: None,
             codex_prompt_ready: false,
             managed_agent_launch_session: None,
@@ -403,6 +512,8 @@ impl TerminalState {
             occupant_generation: 0,
             turn_records: VecDeque::with_capacity(TURN_RECORD_LIMIT),
             turn_abort_pending_at: None,
+            turn_origin: None,
+            other_prompts: Default::default(),
             last_agent_completion_seq: None,
             revision: 0,
             launch_argv: None,
@@ -410,9 +521,14 @@ impl TerminalState {
             recent_agent_process_exit: None,
             agent_process_acquisition_pending: false,
             pending_agent_resume_plan: None,
+            restart_in_flight: false,
             pending_launch_env: Vec::new(),
             account_resume_blocked: None,
+            restore_dir_wait: None,
             agent_account: None,
+            agent_topics_enabled: false,
+            topics_switch_pending: None,
+            fence_identity: crate::fence::FenceIdentity::Anonymous,
             session_transfer: None,
             restore_error: None,
         }
@@ -501,11 +617,23 @@ impl TerminalState {
         });
         attempt_id
     }
+
+    /// Attribute input written to this terminal. Input while no turn runs
+    /// decides the next turn's origin; during a turn only the owner's input
+    /// counts, and it makes the turn the owner's.
+    pub(crate) fn record_input_origin(&mut self, origin: TurnOrigin) {
+        let in_turn = matches!(self.state, AgentState::Working | AgentState::Blocked);
+        if !in_turn || origin == TurnOrigin::Mine {
+            self.turn_origin = Some(origin);
+        }
+    }
+
     pub(crate) fn reset_turn_counter(&mut self, path: TurnCounterResetPath) {
         self.turn = 0;
         self.turn_epoch = fresh_turn_epoch_for(path);
         self.turn_records.clear();
         self.turn_abort_pending_at = None;
+        self.turn_origin = None;
     }
 
     pub(crate) fn mark_turn_aborted(&mut self) {
@@ -595,6 +723,7 @@ impl TerminalState {
             agent_session_path: current_context
                 .agent_session_path
                 .or(fallback_context.agent_session_path),
+            turn_origin: self.turn_origin.take(),
         };
         if self.turn_records.len() == TURN_RECORD_LIMIT {
             self.turn_records.pop_front();
@@ -859,6 +988,12 @@ impl TerminalState {
             }
         } else if agent.is_some() {
             self.recent_agent_process_exit = None;
+            // The relaunch has started and an agent runs again: the restart is
+            // over. Before the relaunch, a late observation of the old process
+            // must not end it.
+            if self.pending_agent_resume_plan.is_none() {
+                self.restart_in_flight = false;
+            }
         }
         if process_exited {
             let mut reset_sources = Vec::new();
@@ -1041,17 +1176,13 @@ impl TerminalState {
         // A process-exit notification is not enough to release a name: the
         // agent may still occupy the pane. Once a later observation confirms
         // absence, preserve deliberate restart/transfer identity while
-        // releasing its old session anchor; all other exits free the name.
+        // releasing its old session anchor; all other exits free the name,
+        // which only the same session resumed in this pane takes back.
         if agent.is_none() && self.recent_agent_process_exit.is_some() {
-            if self.pending_agent_resume_plan.is_some()
-                || self
-                    .session_transfer
-                    .as_ref()
-                    .is_some_and(|transfer| transfer.preserves_agent_name_on_process_exit())
-            {
+            if self.deliberate_relaunch_keeps_name() {
                 self.release_agent_name_session_anchor();
             } else {
-                self.clear_agent_name();
+                self.release_agent_name_on_exit();
             }
         }
         let effective_state_change = self.recompute_effective_state(
@@ -1727,24 +1858,39 @@ impl TerminalState {
         crate::agent_resume::AgentSessionRefKind,
         String,
     )> {
-        if let Some(authority) = self.hook_authority.as_ref() {
-            if let Some(session_ref) = authority.session_ref.as_ref() {
-                return Some((
-                    authority.source.clone(),
-                    authority.agent_label.clone(),
-                    session_ref.kind,
-                    session_ref.value.clone(),
-                ));
-            }
-        }
-        self.persisted_agent_session.as_ref().map(|session| {
+        self.current_session().map(|(source, agent, session_ref)| {
             (
-                session.source.clone(),
-                session.agent.clone(),
-                session.session_ref.kind,
-                session.session_ref.value.clone(),
+                source.to_string(),
+                agent.to_string(),
+                session_ref.kind,
+                session_ref.value.clone(),
             )
         })
+    }
+
+    /// The pane's source, agent and session: the hook authority's session
+    /// when it reported one, otherwise the persisted session.
+    pub fn current_session(&self) -> Option<CurrentSession<'_>> {
+        self.hook_authority
+            .as_ref()
+            .and_then(|authority| {
+                authority.session_ref.as_ref().map(|session_ref| {
+                    (
+                        authority.source.as_str(),
+                        authority.agent_label.as_str(),
+                        session_ref,
+                    )
+                })
+            })
+            .or_else(|| {
+                self.persisted_agent_session.as_ref().map(|session| {
+                    (
+                        session.source.as_str(),
+                        session.agent.as_str(),
+                        &session.session_ref,
+                    )
+                })
+            })
     }
 
     fn current_session_owner_conflicts(&self, source: &str, agent_label: &str) -> bool {
@@ -2361,7 +2507,7 @@ impl TerminalState {
         self.fallback_observed_at = None;
         if !process_owns_agent {
             self.detected_agent = None;
-            self.clear_agent_name();
+            self.release_agent_name_on_exit();
         }
         self.hook_authority = None;
         self.composer_write = None;
@@ -2412,7 +2558,7 @@ impl TerminalState {
         self.fallback_state = AgentState::Unknown;
         self.fallback_visible_blocker = false;
         self.fallback_observed_at = None;
-        self.clear_agent_name();
+        self.release_agent_name_on_exit();
         let current_session = self.current_session_identity_for_persistence();
         Some(TerminalStateMutation {
             effective_state_change: self.recompute_effective_state(
@@ -2495,13 +2641,38 @@ impl TerminalState {
         self.reported_resume.as_ref()
     }
 
+    /// The pane's current session with the reported command that resumes
+    /// exactly it, if any: a runnable command from the session's reporter that
+    /// selects this session by name. A command naming no session
+    /// (`claude --continue`) can open another one by the time it runs, so it
+    /// never qualifies.
+    pub fn current_session_resume(
+        &self,
+    ) -> Option<(
+        CurrentSession<'_>,
+        Option<&crate::agent_resume::ReportedAgentResume>,
+    )> {
+        let (source, agent, session_ref) = self.current_session()?;
+        let resume = self.reported_resume.as_ref().filter(|resume| {
+            resume.source == source
+                && resume.agent == agent
+                && crate::agent_resume::validate_resume_argv(&resume.argv).is_ok()
+                && session_ref.kind == crate::agent_resume::AgentSessionRefKind::Id
+                && resume.selected_session() == Some(session_ref.value.as_str())
+        });
+        Some(((source, agent, session_ref), resume))
+    }
+
     /// Changes whenever the stored resume command changes, so callers can
     /// persist removals as well as new commands.
     pub fn reported_resume_revision(&self) -> u64 {
         self.reported_resume_revision
     }
 
-    /// Drops the command once a different agent holds the pane.
+    /// Drops the command once a different agent holds the pane, or once the
+    /// pane holds a different session than the one the command was reported
+    /// with: a report of the new session may carry no command. A report that
+    /// names no session keeps it.
     pub fn reconcile_reported_resume(&mut self) {
         let Some(resume) = self.reported_resume.as_ref() else {
             return;
@@ -2512,7 +2683,12 @@ impl TerminalState {
         let other_process = self
             .detected_agent
             .is_some_and(|agent| crate::detect::agent_label(agent) != resume.agent);
-        if other_authority || other_process {
+        let other_session = self
+            .reported_resume_session
+            .as_ref()
+            .zip(self.current_session())
+            .is_some_and(|(reported, (_, _, current))| reported != current);
+        if other_authority || other_process || other_session {
             self.set_reported_resume(None);
         }
     }
@@ -2521,7 +2697,21 @@ impl TerminalState {
         self.set_reported_resume(Some(resume));
     }
 
+    /// Binds the command to the session the pane holds. A command the same
+    /// reporter refreshes while the pane names no session keeps its binding,
+    /// so a later switch to another session still drops it.
     fn set_reported_resume(&mut self, resume: Option<crate::agent_resume::ReportedAgentResume>) {
+        let binding = resume.as_ref().and_then(|new| {
+            self.current_session()
+                .map(|(_, _, session_ref)| session_ref.clone())
+                .or_else(|| {
+                    self.reported_resume
+                        .as_ref()
+                        .filter(|old| old.source == new.source && old.agent == new.agent)
+                        .and(self.reported_resume_session.clone())
+                })
+        });
+        self.reported_resume_session = binding;
         if self.reported_resume != resume {
             self.reported_resume = resume;
             self.reported_resume_revision += 1;
@@ -2638,6 +2828,7 @@ impl TerminalState {
     }
 
     pub fn set_agent_name(&mut self, name: String) {
+        self.released_agent_name = None;
         self.agent_name = (!name.is_empty()).then_some(name);
         self.agent_name_owner = self.agent_name.as_ref().and_then(|_| {
             self.hook_authority
@@ -2737,10 +2928,7 @@ impl TerminalState {
         let Some(managed) = self.managed_agent else {
             return false;
         };
-        let transfer_preserves_name = self
-            .session_transfer
-            .as_ref()
-            .is_some_and(|transfer| transfer.preserves_agent_name_on_process_exit());
+        let relaunch_keeps_name = self.deliberate_relaunch_keeps_name();
         let known_agent = self.effective_known_agent();
         let observed_expected = match managed.phase {
             ManagedAgentPhase::Pending {
@@ -2748,14 +2936,14 @@ impl TerminalState {
             } => observed_expected || known_agent == Some(managed.kind),
             ManagedAgentPhase::Blocked | ManagedAgentPhase::Active => false,
         };
-        let clear = !transfer_preserves_name
+        let clear = !relaunch_keeps_name
             && (process_exited
                 || known_agent.is_some_and(|agent| agent != managed.kind)
                 || matches!(managed.phase, ManagedAgentPhase::Pending { .. })
                     && observed_expected
                     && known_agent.is_none());
         if clear {
-            self.clear_agent_name();
+            self.release_agent_name_on_exit();
             return true;
         }
         if managed.phase == ManagedAgentPhase::Blocked {
@@ -2787,7 +2975,7 @@ impl TerminalState {
                 });
                 return true;
             }
-            if now >= deadline && !transfer_preserves_name {
+            if now >= deadline && !relaunch_keeps_name {
                 self.clear_agent_name();
                 return true;
             }
@@ -2860,6 +3048,45 @@ impl TerminalState {
         }
     }
 
+    /// Arm an `agent.restart`: the next exit relaunches `plan` in this pane, and
+    /// the seat's name, kind and owner survive the whole relaunch.
+    ///
+    /// The name's session anchor is released up front, so the resumed session is
+    /// adopted whichever of its first report or the shell's first observation
+    /// comes first. A launch window still open from `agent.start` is closed: a
+    /// restart needs a session to resume, so that launch already came up, and
+    /// its deadline must not expire the name while the resumed agent loads.
+    pub(crate) fn arm_restart(&mut self, plan: crate::agent_resume::AgentResumePlan) {
+        self.pending_agent_resume_plan = Some(plan);
+        // A restart waits for a missing directory like a restore does (#477).
+        self.restore_dir_wait = Some(RestoreDirWait::default());
+        self.restart_in_flight = true;
+        self.release_agent_name_session_anchor();
+        if let Some(managed) = self.managed_agent.as_mut() {
+            if managed.phase != ManagedAgentPhase::Active {
+                managed.phase = ManagedAgentPhase::Active;
+                self.managed_agent_launch_session = None;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn restart_in_flight_for_test(&self) -> bool {
+        self.restart_in_flight
+    }
+
+    /// Herdr is relaunching this pane's agent on purpose, as an `agent.restart`
+    /// or a session transfer: its exit, a sign-off from the old session and the
+    /// shell in between leave the seat's name in place.
+    fn deliberate_relaunch_keeps_name(&self) -> bool {
+        self.restart_in_flight
+            || self.pending_agent_resume_plan.is_some()
+            || self
+                .session_transfer
+                .as_ref()
+                .is_some_and(|transfer| transfer.preserves_agent_name_on_process_exit())
+    }
+
     pub fn clear_agent_name(&mut self) {
         self.codex_prompt_ready = false;
         if self
@@ -2872,7 +3099,97 @@ impl TerminalState {
         }
         self.agent_name = None;
         self.agent_name_owner = None;
+        self.released_agent_name = None;
         self.managed_agent = None;
+    }
+
+    /// The agent that held this pane's name left the pane. The name is free
+    /// again, but the pane remembers the session the agent ran: that session
+    /// resumed here takes the name back (#480), whatever binary resumes it.
+    /// An exit with no name to record keeps the name remembered already.
+    fn release_agent_name_on_exit(&mut self) {
+        let released = self.agent_name.clone().and_then(|name| {
+            let owner = self.agent_name_owner.as_ref()?;
+            let session_ref = owner
+                .session_ref
+                .clone()
+                .or_else(|| self.agent_session_ref_of(&owner.agent_label))?;
+            Some(ReleasedAgentName {
+                name,
+                agent_label: owner.agent_label.clone(),
+                session_ref,
+            })
+        });
+        let remembered = released.or_else(|| self.released_agent_name.take());
+        self.clear_agent_name();
+        self.released_agent_name = remembered;
+    }
+
+    fn agent_session_ref_of(
+        &self,
+        agent_label: &str,
+    ) -> Option<crate::agent_resume::AgentSessionRef> {
+        self.hook_authority
+            .as_ref()
+            .filter(|authority| authority.agent_label == agent_label)
+            .and_then(|authority| authority.session_ref.clone())
+            .or_else(|| {
+                self.persisted_agent_session
+                    .as_ref()
+                    .filter(|session| session.agent == agent_label)
+                    .map(|session| session.session_ref.clone())
+            })
+    }
+
+    /// What becomes of the name an exited agent left behind (see
+    /// [`Self::settle_released_agent_name`]). Reads only.
+    pub fn released_agent_name_disposition(&self) -> ReleasedAgentNameDisposition<'_> {
+        let Some(released) = self.released_agent_name.as_ref() else {
+            return ReleasedAgentNameDisposition::Wait;
+        };
+        if self.agent_name.is_some() {
+            return ReleasedAgentNameDisposition::Forget;
+        }
+        if self.recent_agent_process_exit.is_some() {
+            return ReleasedAgentNameDisposition::Wait;
+        }
+        let Some(agent_label) = self.effective_agent_label() else {
+            return ReleasedAgentNameDisposition::Wait;
+        };
+        if agent_label != released.agent_label {
+            return ReleasedAgentNameDisposition::Forget;
+        }
+        match self.agent_session_ref_of(agent_label) {
+            None => ReleasedAgentNameDisposition::Wait,
+            Some(session_ref) if session_ref == released.session_ref => {
+                ReleasedAgentNameDisposition::Restore(&released.name)
+            }
+            Some(_) => ReleasedAgentNameDisposition::Forget,
+        }
+    }
+
+    /// Apply [`Self::released_agent_name_disposition`]: while the pane is a
+    /// shell or its agent has not reported a session yet, keep the name
+    /// remembered; another agent, another session or another name here
+    /// forgets it for good; the same session resumed takes it back, unless
+    /// `name_held_elsewhere` (another agent took it meanwhile, which keeps
+    /// it). Returns the name restored.
+    pub fn settle_released_agent_name(&mut self, name_held_elsewhere: bool) -> Option<String> {
+        match self.released_agent_name_disposition() {
+            ReleasedAgentNameDisposition::Wait => return None,
+            ReleasedAgentNameDisposition::Restore(_) if !name_held_elsewhere => {}
+            ReleasedAgentNameDisposition::Restore(_) | ReleasedAgentNameDisposition::Forget => {
+                self.released_agent_name = None;
+                return None;
+            }
+        }
+        let released = self.released_agent_name.take()?;
+        self.agent_name = Some(released.name.clone());
+        self.agent_name_owner = Some(AgentNameOwner {
+            agent_label: released.agent_label,
+            session_ref: Some(released.session_ref),
+        });
+        Some(released.name)
     }
 
     pub fn clear_agent_runtime_identity_after_respawn(&mut self) {
@@ -2900,11 +3217,73 @@ impl TerminalState {
         self.recent_agent_process_exit = None;
         self.agent_process_acquisition_pending = false;
         self.pending_agent_resume_plan = None;
+        self.restart_in_flight = false;
         self.clear_agent_name();
     }
 
     pub fn is_agent_terminal(&self) -> bool {
         self.agent_name.is_some() || self.effective_agent_label().is_some()
+    }
+
+    /// No agent runs here, but the terminal still holds one's name or session:
+    /// its name, its session pointer, a session a hook reported, or the resume
+    /// command it reported. A pane restored without resuming its agent is one.
+    pub fn holds_inactive_agent_claim(&self) -> bool {
+        self.effective_agent_label().is_none()
+            && (self.agent_name.is_some()
+                || self.persisted_agent_session.is_some()
+                || self
+                    .hook_authority
+                    .as_ref()
+                    .is_some_and(|authority| authority.session_ref.is_some())
+                || self.reported_resume.is_some())
+    }
+
+    /// The kind of agent an inactive claim belongs to, when the terminal still
+    /// knows it. Guest grants follow a rename by it, and guests are Unix-only.
+    #[cfg(unix)]
+    pub fn inactive_agent_kind(&self) -> Option<&str> {
+        self.agent_name_owner
+            .as_ref()
+            .map(|owner| owner.agent_label.as_str())
+            .or_else(|| {
+                self.persisted_agent_session
+                    .as_ref()
+                    .map(|session| session.agent.as_str())
+            })
+            .or_else(|| self.managed_agent_kind().map(crate::detect::agent_label))
+    }
+
+    /// Forget an inactive claim: the name, the session pointer, the reported
+    /// resume command, session path and runtime, the hook authority the agent
+    /// left behind, and the account it ran under. The pane stays a shell that
+    /// no session owns, and no later restore relaunches that agent in it.
+    pub fn forget_inactive_agent_claim(&mut self) {
+        self.clear_agent_name();
+        self.persisted_agent_session = None;
+        self.hook_authority = None;
+        self.set_reported_resume(None);
+        self.reported_agent_session_path = None;
+        self.reported_agent_session_runtime = None;
+        self.agent_account = None;
+        self.agent_topics_enabled = false;
+        self.topics_switch_pending = None;
+    }
+
+    /// The one launch-time resolver for the Topics choice: every launch (a restart,
+    /// a restore, an unarchive, a `when_idle` switch applied at idle) runs on what
+    /// this returns. `requested` is an immediate switch and replaces a pending one;
+    /// otherwise a pending `when_idle` switch becomes the saved choice, since a
+    /// launch cuts no turn. Returns the choice and whether a pending switch applied.
+    pub fn resolve_launch_topics(&mut self, requested: Option<bool>) -> (bool, bool) {
+        let pending = self.topics_switch_pending.take();
+        if let Some(enabled) = requested.or(pending) {
+            self.agent_topics_enabled = enabled;
+        }
+        (
+            self.agent_topics_enabled,
+            requested.is_none() && pending.is_some(),
+        )
     }
 
     fn reconcile_agent_name_owner(
@@ -2940,6 +3319,13 @@ impl TerminalState {
         if self.managed_agent.is_some_and(|managed| {
             crate::detect::parse_agent_label(agent_label) == Some(managed.kind)
         }) {
+            // A managed seat keeps its name through its own session changes,
+            // and the name follows its current session, so an exit remembers
+            // the session a hand restart resumes (#480).
+            if let (Some(owner), Some(session_ref)) = (self.agent_name_owner.as_mut(), session_ref)
+            {
+                owner.session_ref = Some(session_ref.clone());
+            }
             return;
         }
         match self.agent_name_owner.as_mut() {
@@ -3067,6 +3453,46 @@ mod tests {
             agent: agent_label.into(),
             session_ref,
         });
+    }
+
+    /// A pane restored without its agent keeps the agent's name and session,
+    /// and that session refuses another source's report. Forgetting the claim
+    /// leaves a shell that nothing owns.
+    #[test]
+    fn forgetting_an_inactive_agent_claim_frees_the_pane() {
+        let mut terminal = test_terminal();
+        assert!(!terminal.holds_inactive_agent_claim());
+        terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+            source: "herdr:omp".into(),
+            agent: "omp".into(),
+            session_ref: crate::agent_resume::AgentSessionRef::id("omp-session").unwrap(),
+        });
+        terminal.set_agent_name("deimos".into());
+        terminal.agent_account = Some("work".into());
+        assert!(terminal.holds_inactive_agent_claim());
+        #[cfg(unix)]
+        assert_eq!(terminal.inactive_agent_kind(), Some("omp"));
+        let report = |terminal: &mut TerminalState| {
+            terminal.set_hook_authority_at(
+                "forge".into(),
+                "forge-manager".into(),
+                AgentState::Idle,
+                None,
+                None,
+                None,
+                Instant::now(),
+            )
+        };
+        assert!(report(&mut terminal).is_none(), "the session owns the pane");
+        assert_eq!(terminal.effective_agent_label(), None);
+
+        terminal.forget_inactive_agent_claim();
+        assert!(!terminal.holds_inactive_agent_claim());
+        assert_eq!(terminal.agent_name, None);
+        assert_eq!(terminal.persisted_agent_session, None);
+        assert_eq!(terminal.agent_account, None);
+        assert!(report(&mut terminal).is_some());
+        assert_eq!(terminal.effective_agent_label(), Some("forge-manager"));
     }
 
     #[test]
@@ -3530,6 +3956,49 @@ mod tests {
                 crate::agent_resume::AgentSessionRef::path(new_session)
             );
         }
+    }
+
+    #[test]
+    fn reported_resume_keeps_its_session_through_reports_that_name_none() {
+        let mut terminal = test_terminal();
+        let report = |terminal: &mut TerminalState, session: Option<&str>, seq| {
+            terminal.set_hook_authority_with_session_ref(
+                "herdr:claude".into(),
+                "claude".into(),
+                AgentState::Working,
+                None,
+                session.and_then(crate::agent_resume::AgentSessionRef::id),
+                Some(seq),
+            )
+        };
+        let resume = |model: &str| -> Vec<String> {
+            ["claude", "--resume", "claude-a", "--model", model]
+                .map(String::from)
+                .to_vec()
+        };
+        report(&mut terminal, Some("claude-a"), 20);
+        assert!(terminal.record_reported_resume("herdr:claude", "claude", Some(20), resume("x")));
+
+        // A state report that names no session keeps the command, and a
+        // refresh then still belongs to the first session.
+        assert!(report(&mut terminal, None, 21).is_some());
+        assert!(terminal.current_session().is_none());
+        terminal.reconcile_reported_resume();
+        assert!(terminal.reported_resume().is_some());
+        assert!(terminal.record_reported_resume("herdr:claude", "claude", Some(21), resume("y")));
+
+        // Moving to another session drops it.
+        assert!(terminal
+            .set_agent_session_ref_for_session_start(
+                "herdr:claude".into(),
+                "claude".into(),
+                crate::agent_resume::AgentSessionRef::id("claude-b"),
+                Some(22),
+                Some("clear".into()),
+            )
+            .is_some());
+        terminal.reconcile_reported_resume();
+        assert!(terminal.reported_resume().is_none());
     }
 
     #[test]
@@ -6700,13 +7169,16 @@ mod tests {
         assert_eq!(terminal.effective_known_agent(), Some(Agent::Claude));
     }
 
-    /// A DELIBERATE RESTART KEEPS THE SEAT'S NAME (issue #128).
+    /// A DELIBERATE RESTART KEEPS THE SEAT'S NAME (issue #128), in the order it
+    /// really happens.
     ///
     /// `agent.restart` — which is how an account swap is done — arms a resume plan and
-    /// kills the process itself. The resulting exit was being read as "the agent released
-    /// this pane", wiping the name; gitmoot resolves role -> pane by NAME, so the seat
-    /// went quietly unaddressable. The replacement then resumes under a NEW session ref,
-    /// which is the second way the name was lost, so both are exercised here.
+    /// kills the process itself. The PaneDied for that kill starts the relaunch, which
+    /// CONSUMES the plan before the new shell is first observed without an agent. That
+    /// observation was read as "the agent released this pane" and wiped the name;
+    /// gitmoot resolves role -> pane by NAME, so the seat went quietly unaddressable.
+    /// The replacement then resumes under a NEW session ref, which is the second way
+    /// the name was lost, so both are exercised here.
     #[test]
     fn a_deliberate_same_seat_restart_keeps_the_name_across_a_new_session() {
         let mut terminal = test_terminal();
@@ -6718,16 +7190,15 @@ mod tests {
             "pi",
             crate::agent_resume::AgentSessionRef::path(test_session_path("before.jsonl")).unwrap(),
         );
-        terminal.set_agent_name("keephair".into());
+        terminal.restore_managed_agent("keephair".into(), Agent::Pi);
         assert_eq!(terminal.agent_name.as_deref(), Some("keephair"));
 
         // What `agent.restart` does before killing the process.
-        terminal.pending_agent_resume_plan = Some(crate::agent_resume::AgentResumePlan {
+        terminal.arm_restart(crate::agent_resume::AgentResumePlan {
             agent: "pi".into(),
             argv: vec!["pi".into(), "--resume".into()],
             dedupe_key: "k".into(),
         });
-
         // The kill we asked for.
         terminal.set_detected_state_with_visible_blocker(
             Some(Agent::Pi),
@@ -6736,7 +7207,9 @@ mod tests {
             false,
             true, // process_exited
         );
-        // The next detection pass confirms the old process is gone.
+        // The relaunch starts and consumes the plan, as `start_pending_agent_resume` does.
+        terminal.pending_agent_resume_plan = None;
+        // The new shell's first observation: no agent yet.
         terminal.set_detected_state_with_visible_blocker(
             None,
             AgentState::Unknown,
@@ -6744,11 +7217,13 @@ mod tests {
             false,
             false,
         );
+        assert!(!terminal.reconcile_managed_agent_at(Instant::now(), false));
         assert_eq!(
             terminal.agent_name.as_deref(),
             Some("keephair"),
             "our own restart must not be read as the agent letting go of the pane"
         );
+        assert_eq!(terminal.managed_agent_kind(), Some(Agent::Pi));
         // The MECHANISM, asserted directly rather than inferred. The replacement resumes
         // under a new session ref, and only an owner holding NO anchor gets adopted
         // instead of being treated as a takeover. Asserting just "the name survived"
@@ -6763,8 +7238,7 @@ mod tests {
         );
 
         // The replacement comes back under a DIFFERENT session ref, via the SessionStart
-        // the resumed harness actually emits. The released anchor must let it be adopted
-        // rather than treated as a takeover.
+        // the resumed harness actually emits, and is then seen running.
         terminal.set_agent_session_ref_for_session_start(
             "herdr:pi".into(),
             "pi".into(),
@@ -6772,12 +7246,73 @@ mod tests {
             Some(40),
             None,
         );
-
+        terminal.set_detected_state(Some(Agent::Pi), AgentState::Idle);
+        assert!(!terminal.reconcile_managed_agent_at(Instant::now(), false));
         assert_eq!(
             terminal.agent_name.as_deref(),
             Some("keephair"),
             "the name must transfer to the resumed session"
         );
+        assert!(
+            !terminal.restart_in_flight,
+            "the restart ends once the agent is back"
+        );
+
+        // The restart is over: a later exit nobody asked for is a real release again.
+        terminal.set_detected_state_with_visible_blocker(
+            Some(Agent::Pi),
+            AgentState::Idle,
+            false,
+            false,
+            true,
+        );
+        terminal.set_detected_state(None, AgentState::Unknown);
+        assert!(terminal.agent_name.is_none());
+    }
+
+    /// A restart while `agent.start` is still inside its launch window. That window
+    /// used to clear the name as soon as the expected agent went missing, and again at
+    /// its deadline, which a resumed session can easily outlive.
+    #[test]
+    fn a_restart_during_an_agent_start_launch_window_keeps_the_name() {
+        let mut terminal = test_terminal();
+        let started_at = Instant::now();
+        terminal.begin_managed_agent(
+            "entmoot".into(),
+            Agent::Claude,
+            started_at,
+            Duration::from_secs(3),
+            Duration::from_secs(30),
+        );
+        terminal.set_detected_state(Some(Agent::Claude), AgentState::Working);
+        terminal.reconcile_managed_agent_at(started_at, false);
+        assert!(terminal.managed_agent_launch_pending());
+
+        terminal.arm_restart(crate::agent_resume::AgentResumePlan {
+            agent: "claude".into(),
+            argv: vec!["claude".into(), "--resume".into(), "s".into()],
+            dedupe_key: "k".into(),
+        });
+        assert!(
+            !terminal.managed_agent_launch_pending(),
+            "a restart closes the start's launch window, so rename and snapshots see the seat"
+        );
+        terminal.set_detected_state_with_visible_blocker(
+            Some(Agent::Claude),
+            AgentState::Idle,
+            false,
+            false,
+            true,
+        );
+        terminal.pending_agent_resume_plan = None;
+        terminal.set_detected_state(None, AgentState::Unknown);
+        // Well past the original start's deadline.
+        terminal.reconcile_managed_agent_at(started_at + Duration::from_secs(60), false);
+        assert_eq!(terminal.agent_name.as_deref(), Some("entmoot"));
+        terminal.set_detected_state(Some(Agent::Claude), AgentState::Idle);
+        terminal.reconcile_managed_agent_at(started_at + Duration::from_secs(61), false);
+        assert_eq!(terminal.agent_name.as_deref(), Some("entmoot"));
+        assert_eq!(terminal.managed_agent_kind(), Some(Agent::Claude));
     }
 
     /// A session-transfer resume plan is consumed before the replacement process starts.

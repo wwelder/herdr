@@ -43,7 +43,9 @@ pub(super) fn command() -> Command {
         .subcommand(notification_command())
         .subcommand(gram_command())
         .subcommand(guest_command())
+        .subcommand(owner_access_command())
         .subcommand(agent_command())
+        .subcommand(super::fence::command())
         .subcommand(pane_command())
         .subcommand(pair_command())
         .subcommand(terminal_command())
@@ -151,6 +153,15 @@ fn pair_command() -> Command {
                 .value_parser(clap::value_parser!(u16))
                 .help("Listen on a fixed port instead of one the OS picks"),
         )
+        .arg(
+            flag("list")
+                .conflicts_with("revoke")
+                .help("List the device keys pairing added to ~/.ssh/authorized_keys"),
+        )
+        .arg(option("revoke", "FINGERPRINT|LABEL").help(
+            "Remove one paired device key by its SHA256 fingerprint or its label; a label \
+             shared by several keys is refused",
+        ))
 }
 
 fn status_command() -> Command {
@@ -194,7 +205,12 @@ fn server_command() -> Command {
     let command = Command::new("server")
         .about("Run or control the headless server")
         .subcommand(super::server::live_handoff_command())
-        .subcommand(Command::new("stop").about("Stop the running server"))
+        .subcommand(
+            Command::new("stop")
+                .about("Stop the running server")
+                .arg(force_stop_flag())
+                .arg(stop_timeout_option()),
+        )
         .subcommand(Command::new("reload-config").about("Reload config in the running server"))
         .subcommand(
             Command::new("agent-manifests")
@@ -324,8 +340,21 @@ fn guest_command() -> Command {
         )
         .subcommand(
             Command::new("revoke")
-                .about("Revoke a guest or an invite; closes live sessions")
-                .arg(required("id", "ID"))
+                .about(
+                    "Revoke a guest or an invite, or every share of a person; closes live sessions",
+                )
+                .arg(Arg::new("id").value_name("ID"))
+                .arg(
+                    option("person", "PERSON")
+                        .help("A person from guest list: revoke all their shares"),
+                )
+                .arg(machine()),
+        )
+        .subcommand(
+            Command::new("remove-device")
+                .about("Drop one device from an account-bound share; closes its live sessions")
+                .arg(required("guest-id", "GUEST-ID"))
+                .arg(required("fingerprint", "FINGERPRINT"))
                 .arg(machine()),
         )
         .subcommand(
@@ -334,6 +363,48 @@ fn guest_command() -> Command {
                 .arg(Arg::new("guest-id").value_name("GUEST-ID"))
                 .arg(option("limit", "N"))
                 .arg(machine()),
+        )
+}
+
+fn owner_access_command() -> Command {
+    let scope = || {
+        option("scope", "SCOPE")
+            .value_parser(["chat", "terminal"])
+            .help("chat: agents only; terminal: agents and their terminals (a shell)")
+    };
+    let ttl = || option("ttl", "SECS").help("Grant lifetime, 3600 to 2592000 (1 hour to 30 days)");
+    Command::new("owner-access")
+        .about("Allow your own browsers on this machine through HerdrUp")
+        .subcommand(
+            Command::new("info").about("Show this machine's relay id, public key and relay link"),
+        )
+        .subcommand(Command::new("list").about("List the browsers allowed on this machine"))
+        .subcommand(
+            Command::new("add")
+                .about("Allow one browser key, bound to the approving device's account")
+                .arg(option("device-pub", "KEY").help("The browser's key (unpadded base64url)"))
+                .arg(option("device-name", "NAME"))
+                .arg(scope())
+                .arg(ttl())
+                .arg(
+                    option("statement", "JWS")
+                        .help("The approving device's account statement for this machine"),
+                )
+                .arg(option("approved-by", "NAME").help("The approving device's name")),
+        )
+        .subcommand(
+            Command::new("renew")
+                .about("Set a grant to expire SECS from now; revives an expired grant")
+                .arg(required("grant-id", "GRANT-ID"))
+                .arg(ttl())
+                .arg(scope()),
+        )
+        .subcommand(
+            Command::new("remove")
+                .about("Remove a browser's grants; unknown ones are not an error")
+                .arg(Arg::new("grant-id").value_name("GRANT-ID"))
+                .arg(option("device-pub", "KEY"))
+                .arg(option("fingerprint", "FINGERPRINT")),
         )
 }
 
@@ -389,7 +460,9 @@ fn session_command() -> Command {
             Command::new("stop")
                 .about("Stop a session")
                 .arg(required("name", "NAME"))
-                .arg(json_flag()),
+                .arg(json_flag())
+                .arg(force_stop_flag())
+                .arg(stop_timeout_option()),
         )
         .subcommand(
             Command::new("delete")
@@ -441,6 +514,15 @@ fn integration_target_values() -> Vec<&'static str> {
 
 fn json_flag() -> Arg {
     flag("json")
+}
+
+fn force_stop_flag() -> Arg {
+    flag("force").help("Stop it even when it hosts the pane this runs in")
+}
+
+fn stop_timeout_option() -> Arg {
+    option("timeout", "MS")
+        .help("Wait up to this many milliseconds for the server to stop (default: 60000)")
 }
 
 fn help_flag() -> Arg {
@@ -866,6 +948,16 @@ mod tests {
             ),
             "pane send-text is missing its next-step hint: {pane_send_text}"
         );
+    }
+
+    #[test]
+    fn spec_includes_stop_timeout_on_server_and_session_stop() {
+        let cmd = super::command();
+        for path in [&["server", "stop"][..], &["session", "stop"][..]] {
+            let stop = command_path(&cmd, path);
+            assert!(has_option(stop, "timeout"), "missing --timeout on {path:?}");
+            assert!(has_option(stop, "force"), "missing --force on {path:?}");
+        }
     }
 
     #[test]

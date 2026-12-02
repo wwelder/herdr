@@ -6,6 +6,7 @@ pub mod federation_manager;
 mod federation_relay;
 pub mod federation_store;
 pub(crate) mod feed;
+pub(crate) mod fence_policy;
 #[cfg(unix)]
 pub(crate) mod gram_gateway;
 pub(crate) mod gram_relay;
@@ -16,7 +17,9 @@ pub(crate) mod reverse;
 pub(crate) mod reverse_agents;
 pub mod schema;
 mod server;
-pub(crate) use server::{default_capabilities, UploadClaim};
+pub(crate) use server::{
+    advertise_topics_switch, default_capabilities, set_topics_switch_configured, UploadClaim,
+};
 mod status;
 mod subscriptions;
 mod transport;
@@ -28,7 +31,11 @@ pub(crate) use server::prefix_remote_agent;
 #[cfg(unix)]
 pub(crate) use server::serve_guest_stream;
 pub use server::ServerHandle;
+#[cfg(test)]
+pub(crate) use server::FEDERATION_MAX_RESPONSE_BYTES;
 pub(crate) use server::{api_method_name, start_server_with_stop_control};
+#[cfg(unix)]
+pub(crate) use server::{serve_owner_stream, serves_gram};
 pub use status::{read_runtime_status_at, RuntimeStatus};
 pub(crate) use transport::{ApiStream, ApiStreamRead};
 
@@ -59,7 +66,11 @@ pub(crate) fn server_boot_id() -> &'static str {
 }
 
 pub(crate) fn request_changes_ui(request: &Request) -> bool {
-    request.method.operation().changes_ui
+    match &request.method {
+        // A fenced caller's request changes the UI exactly when the wrapped one does.
+        schema::Method::FenceScoped(params) => params.method.operation().changes_ui,
+        method => method.operation().changes_ui,
+    }
 }
 
 pub struct ApiRequestMessage {

@@ -74,51 +74,105 @@ struct InputFrameError {
     error: ErrorBody,
 }
 
+/// `fenced` is the caller's mount namespace when the caller is inside a pane
+/// fence: the open and every frame then go through the own-pane check, so a
+/// stream cannot outlive the caller's ownership of the pane.
 pub(super) fn serve(
-    stream: ApiStream,
+    mut stream: ApiStream,
+    request_id: String,
+    params: PaneInputStreamParams,
+    fenced: Option<u64>,
+    api_tx: &ApiRequestSender,
+    running: &Arc<AtomicBool>,
+) -> std::io::Result<()> {
+    serve_with_open_timeout(
+        &mut stream,
+        request_id,
+        params,
+        fenced,
+        api_tx,
+        running,
+        APP_RESPONSE_TIMEOUT,
+        None,
+    )
+}
+
+/// The owner gate's check on a live input stream: the line that ends it, or
+/// `None` while it may go on. With `true` it checks everything now; with
+/// `false` (the read loop's idle wakes) it may throttle its slower checks.
+pub(super) type StreamGuard<'a> = &'a mut dyn FnMut(bool) -> Option<String>;
+
+/// [`serve`] for the owner gate: `guard` is asked, on the thread that reads
+/// the stream, on every wake of the frame read (about every 100 ms while
+/// idle) and in full before every frame is written. When it returns a line,
+/// that line is sent and the stream ends, so a removed, expired or narrowed
+/// grant cannot type another key. Unix only, like the owner gate.
+#[cfg(unix)]
+pub(super) fn serve_guarded(
+    stream: &mut ApiStream,
     request_id: String,
     params: PaneInputStreamParams,
     api_tx: &ApiRequestSender,
     running: &Arc<AtomicBool>,
+    guard: StreamGuard<'_>,
 ) -> std::io::Result<()> {
     serve_with_open_timeout(
         stream,
         request_id,
         params,
+        None,
         api_tx,
         running,
         APP_RESPONSE_TIMEOUT,
+        Some(guard),
     )
 }
 
+/// Wrap a request for a fenced caller so the app checks it targets the caller's pane.
+fn scoped(method: Method, fenced: Option<u64>) -> Method {
+    match fenced {
+        Some(mount_namespace) => Method::FenceScoped(crate::api::schema::FenceScopedParams {
+            mount_namespace,
+            method: Box::new(method),
+        }),
+        None => method,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn serve_with_open_timeout(
-    mut stream: ApiStream,
+    stream: &mut ApiStream,
     request_id: String,
     params: PaneInputStreamParams,
+    fenced: Option<u64>,
     api_tx: &ApiRequestSender,
     running: &Arc<AtomicBool>,
     open_timeout: Duration,
+    guard: Option<StreamGuard<'_>>,
 ) -> std::io::Result<()> {
     let pane_id = params.pane_id.clone();
+    let input_source = params.input_source;
     let stream_active = Arc::new(AtomicBool::new(true));
 
     // Open handshake: validate the pane exists (and reject an unknown pane) before
     // upgrading the connection into a held-open frame loop.
+    // For a fenced caller the open also checks that the pane is the caller's own.
+    let open_method = scoped(Method::PaneInputStreamOpen(params), fenced);
     let open_response = dispatch_to_app_with_timeout(
         Request {
             id: request_id.clone(),
-            method: Method::PaneInputStreamOpen(params),
+            method: open_method,
         },
         api_tx,
         Some(open_timeout),
     );
     if api_response_outcome(&open_response) != "ok" {
         stream_active.store(false, Ordering::Release);
-        return write_text_line_allow_disconnect(&mut stream, &open_response);
+        return write_text_line_allow_disconnect(stream, &open_response);
     }
 
     if let Err(err) = write_json_line(
-        &mut stream,
+        stream,
         &SuccessResponse {
             id: request_id.clone(),
             result: ResponseResult::Ok {},
@@ -132,28 +186,36 @@ fn serve_with_open_timeout(
     }
 
     let result = serve_frames(
-        &mut stream,
+        stream,
         &request_id,
         &pane_id,
+        input_source,
+        fenced,
         api_tx,
         running,
         &stream_active,
+        guard,
     );
     stream_active.store(false, Ordering::Release);
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn serve_frames(
     stream: &mut ApiStream,
     request_id: &str,
     pane_id: &str,
+    input_source: Option<crate::api::schema::InputSource>,
+    fenced: Option<u64>,
     api_tx: &ApiRequestSender,
     running: &Arc<AtomicBool>,
     stream_active: &Arc<AtomicBool>,
+    mut guard: Option<StreamGuard<'_>>,
 ) -> std::io::Result<()> {
     let mut last_seq: Option<u64> = None;
     while stream_is_running(running, stream_active) {
-        let Some(line) = read_line(
+        let mut ended = None;
+        let read = read_line(
             stream,
             running,
             stream_active,
@@ -161,8 +223,15 @@ fn serve_frames(
             INPUT_FRAME_IDLE_TIMEOUT,
             INPUT_FRAME_TOTAL_TIMEOUT,
             "input frame",
-        )?
-        else {
+            &mut || {
+                ended = guard.as_mut().and_then(|guard| guard(false));
+                ended.is_none()
+            },
+        )?;
+        if let Some(line) = ended {
+            return write_text_line_allow_disconnect(stream, &line);
+        }
+        let Some(line) = read else {
             return Ok(());
         };
         let line = line.trim();
@@ -216,18 +285,26 @@ fn serve_frames(
             Method::PaneSendText(PaneSendTextParams {
                 pane_id: pane_id.to_string(),
                 text: frame.text,
+                input_source,
+                bracketed: false,
             })
         } else {
             Method::PaneSendInput(PaneSendInputParams {
                 pane_id: pane_id.to_string(),
                 text: frame.text,
                 keys: frame.keys,
+                input_source,
             })
         };
+        // In full, on this thread, after the frame was read: a grant removed
+        // a moment ago never gets this frame through.
+        if let Some(line) = guard.as_mut().and_then(|guard| guard(true)) {
+            return write_text_line_allow_disconnect(stream, &line);
+        }
         let response = dispatch_to_app_with_timeout(
             Request {
                 id: format!("{request_id}:frame:{seq}"),
-                method,
+                method: scoped(method, fenced),
             },
             api_tx,
             Some(APP_RESPONSE_TIMEOUT),
@@ -512,6 +589,61 @@ mod tests {
             api_rx.try_recv().is_err(),
             "no dispatch for the malformed frame"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fenced_stream_open_and_frames_are_own_pane_scoped_without_writing() {
+        let (api_tx, mut api_rx) = mpsc::unbounded_channel::<ApiRequestMessage>();
+        let (mut client, server, _path) = local_stream_pair();
+        let running = Arc::new(AtomicBool::new(true));
+        let server_running = Arc::clone(&running);
+        let server_thread = std::thread::spawn(move || {
+            serve(
+                ApiStream::Local(server),
+                "in_1".into(),
+                PaneInputStreamParams {
+                    pane_id: "w1:p2".into(),
+                    input_source: None,
+                },
+                Some(42),
+                &api_tx,
+                &server_running,
+            )
+        });
+
+        // The open is the real open handshake, wrapped for the own-pane check; it
+        // must not be a write to the pane.
+        let open = api_rx.blocking_recv().unwrap();
+        match &open.request.method {
+            Method::FenceScoped(scoped) => {
+                assert_eq!(scoped.mount_namespace, 42);
+                assert!(
+                    matches!(scoped.method.as_ref(), Method::PaneInputStreamOpen(p) if p.pane_id == "w1:p2"),
+                    "{:?}",
+                    scoped.method
+                );
+            }
+            other => panic!("expected a scoped open, got {other:?}"),
+        }
+        respond_ok(open);
+        let _ack = read_response_line(&mut client);
+
+        // Every frame is scoped too.
+        client.write_all(br#"{"seq":1,"text":"ls"}"#).unwrap();
+        client.write_all(b"\n").unwrap();
+        client.flush().unwrap();
+        let frame = api_rx.blocking_recv().unwrap();
+        assert!(
+            matches!(&frame.request.method, Method::FenceScoped(s) if s.mount_namespace == 42),
+            "{:?}",
+            frame.request.method
+        );
+        respond_ok(frame);
+
+        drop(client);
+        running.store(false, Ordering::Relaxed);
+        assert!(server_thread.join().unwrap().is_ok());
     }
 
     #[test]

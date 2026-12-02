@@ -151,8 +151,8 @@ pub(crate) fn prepare_socket_path(
 fn stale_socket_connect_error(kind: io::ErrorKind) -> bool {
     matches!(
         kind,
-        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound | io::ErrorKind::TimedOut
-    ) || (cfg!(windows) && kind == io::ErrorKind::WouldBlock)
+        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+    ) || (cfg!(windows) && matches!(kind, io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock))
 }
 
 pub(crate) fn local_stream_peer_closed(stream: &mut LocalStream) -> io::Result<bool> {
@@ -308,23 +308,34 @@ pub(crate) fn socket_file_identity(path: &Path) -> io::Result<SocketFileIdentity
     }
 }
 
+/// What [`remove_socket_file_if_owned`] found at its path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SocketFileRemoval {
+    /// The socket file was ours and is gone now.
+    Removed,
+    /// No file was at the path.
+    Missing,
+    /// Another socket file holds the path; it was left in place.
+    NotOwned,
+}
+
 pub(crate) fn remove_socket_file_if_owned(
     path: &Path,
     identity: &SocketFileIdentity,
-) -> io::Result<()> {
+) -> io::Result<SocketFileRemoval> {
     let current = match socket_file_identity(path) {
         Ok(current) => current,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(SocketFileRemoval::Missing),
         Err(err) => return Err(err),
     };
 
     if current != *identity {
-        return Ok(());
+        return Ok(SocketFileRemoval::NotOwned);
     }
 
     match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(()) => Ok(SocketFileRemoval::Removed),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(SocketFileRemoval::Missing),
         Err(err) => Err(err),
     }
 }
@@ -362,7 +373,10 @@ mod tests {
     fn stale_socket_connect_errors_keep_unix_would_block_strict() {
         assert!(stale_socket_connect_error(io::ErrorKind::ConnectionRefused));
         assert!(stale_socket_connect_error(io::ErrorKind::NotFound));
-        assert!(stale_socket_connect_error(io::ErrorKind::TimedOut));
+        assert_eq!(
+            stale_socket_connect_error(io::ErrorKind::TimedOut),
+            cfg!(windows)
+        );
         assert_eq!(
             stale_socket_connect_error(io::ErrorKind::WouldBlock),
             cfg!(windows)

@@ -44,7 +44,7 @@ const BRIDGE_FAILURE_REPORT_TIMEOUT: Duration = Duration::from_secs(1);
 const REMOTE_SERVER_SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const CURRENT_PROTOCOL: u32 = crate::protocol::PROTOCOL_VERSION;
 const REMOTE_BINARY_ENV_VAR: &str = "HERDR_REMOTE_BINARY";
-const REMOTE_OUTPUT_READY_MARKER: &str = "herdr-remote-output-ready:1";
+pub(crate) const REMOTE_OUTPUT_READY_MARKER: &str = "herdr-remote-output-ready:1";
 const WINDOWS_REMOTE_PATH_MARKER: &str = "herdr-remote-path:1:";
 const WINDOWS_REMOTE_INSTALL_DIR_MARKER: &str = "herdr-remote-install-dir:1:";
 const WINDOWS_REMOTE_INSTALL_RESULT_MARKER: &str = "herdr-remote-install-result:1:";
@@ -571,7 +571,7 @@ fn windows_powershell_streaming_application_script(path: &str, args: &[&str]) ->
 }
 
 fn posix_remote_output_command(command: &str) -> String {
-    format!("printf '\n%s\n' '{REMOTE_OUTPUT_READY_MARKER}'\n{command}")
+    format!("printf '\\n%s\\n' '{REMOTE_OUTPUT_READY_MARKER}'\n{command}")
 }
 
 fn posix_base64_command(script: &str) -> String {
@@ -2791,19 +2791,21 @@ pub(super) fn cached_remote_api_command(
 
 /// The persistent `api-bridge --multi` for a saved machine's cached API
 /// executable, selecting `session` exactly as [`cached_remote_api_command`]
-/// does for `remote-api-bridge` and travelling base64-encoded for the same
-/// reason. `None` for Windows, which has no `api-bridge --multi`.
+/// does for `remote-api-bridge` and launched the same way on each platform.
 pub(super) fn cached_remote_api_multi_command(
     metadata: &crate::client::endpoint::SshMachineMetadata,
     session: &str,
-) -> Option<String> {
+) -> String {
     if metadata.os == "windows" {
-        return None;
+        return windows_powershell_streaming_application_command(
+            &metadata.executable,
+            &["--session", session, "api-bridge", "--multi"],
+        );
     }
     let path = shell_quote(&metadata.executable);
     let session = shell_quote(session);
-    Some(posix_base64_command(&posix_remote_output_command(
-        &format!("exec {path} --session {session} api-bridge --multi <&3"),
+    posix_base64_command(&posix_remote_output_command(&format!(
+        "exec {path} --session {session} api-bridge --multi <&3"
     )))
 }
 
@@ -5335,6 +5337,26 @@ mod tests {
         let _ = fs::remove_dir_all(&directory);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn posix_remote_output_command_supports_tcsh() {
+        let output = match Command::new("tcsh")
+            .args(["-f", "-c"])
+            .arg(posix_remote_output_command("echo probe-ok"))
+            .output()
+        {
+            Ok(output) => output,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+            Err(error) => panic!("failed to run tcsh: {error}"),
+        };
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        assert_eq!(
+            output.stdout,
+            format!("\n{REMOTE_OUTPUT_READY_MARKER}\nprobe-ok\n").as_bytes()
+        );
+    }
+
     #[test]
     fn windows_remote_commands_use_one_encoded_powershell_grammar() {
         let executable = RemoteExecutable::WindowsPath("herdr.exe".to_string());
@@ -5728,7 +5750,7 @@ function Get-Process {
             .expect("UTF-8 script")
         };
         for session in ["default", "agents"] {
-            let multi = decode(&cached_remote_api_multi_command(&posix, session).unwrap());
+            let multi = decode(&cached_remote_api_multi_command(&posix, session));
             assert_eq!(
                 multi,
                 posix_remote_output_command(&format!(
@@ -5745,7 +5767,21 @@ function Get-Process {
             os: "windows".into(),
             executable: "C:\\herdr.exe".into(),
         };
-        assert_eq!(cached_remote_api_multi_command(&windows, "default"), None);
+        for session in ["default", "agents"] {
+            let multi = decode_windows_command(&cached_remote_api_multi_command(&windows, session));
+            assert!(
+                multi.contains("Start-Process -FilePath 'C:\\herdr.exe'"),
+                "{multi}"
+            );
+            assert!(
+                multi.contains(&format!("--session {session} api-bridge --multi")),
+                "{multi}"
+            );
+            assert!(
+                decode_windows_command(&cached_remote_api_command(&windows, session))
+                    .contains(&format!("--session {session} remote-api-bridge")),
+            );
+        }
     }
 
     #[test]
@@ -5777,7 +5813,7 @@ function Get-Process {
             remote_herdr
                 .executable
                 .bridge_command(crate::session::DEFAULT_SESSION_NAME),
-            "printf '\n%s\n' 'herdr-remote-output-ready:1'\nexec \"$HOME/.local/bin/herdr\" remote-client-bridge"
+            "printf '\\n%s\\n' 'herdr-remote-output-ready:1'\nexec \"$HOME/.local/bin/herdr\" remote-client-bridge"
         );
         assert_eq!(
             remote_herdr.executable.saved_bridge_command("agents"),
@@ -5798,7 +5834,7 @@ function Get-Process {
             remote_herdr
                 .executable
                 .bridge_command(crate::session::DEFAULT_SESSION_NAME),
-            "printf '\n%s\n' 'herdr-remote-output-ready:1'\nexec /usr/bin/herdr remote-client-bridge"
+            "printf '\\n%s\\n' 'herdr-remote-output-ready:1'\nexec /usr/bin/herdr remote-client-bridge"
         );
     }
 
@@ -5816,7 +5852,7 @@ function Get-Process {
             remote_herdr
                 .executable
                 .bridge_command(crate::session::DEFAULT_SESSION_NAME),
-            "printf '\n%s\n' 'herdr-remote-output-ready:1'\nexec '/opt/herdr bin/herdr' remote-client-bridge"
+            "printf '\\n%s\\n' 'herdr-remote-output-ready:1'\nexec '/opt/herdr bin/herdr' remote-client-bridge"
         );
     }
 
@@ -5834,7 +5870,7 @@ function Get-Process {
             remote_herdr
                 .executable
                 .bridge_command(crate::session::DEFAULT_SESSION_NAME),
-            "printf '\n%s\n' 'herdr-remote-output-ready:1'\nexec /opt/homebrew/bin/herdr remote-client-bridge"
+            "printf '\\n%s\\n' 'herdr-remote-output-ready:1'\nexec /opt/homebrew/bin/herdr remote-client-bridge"
         );
         assert_eq!(remote_herdr.platform.asset_key(), "macos-aarch64");
     }
@@ -5931,7 +5967,7 @@ function Get-Process {
             remote_herdr
                 .executable
                 .bridge_command(crate::session::DEFAULT_SESSION_NAME),
-            "printf '\n%s\n' 'herdr-remote-output-ready:1'\nexec '/opt/herdr'\\''s/bin/herdr' remote-client-bridge"
+            "printf '\\n%s\\n' 'herdr-remote-output-ready:1'\nexec '/opt/herdr'\\''s/bin/herdr' remote-client-bridge"
         );
     }
 

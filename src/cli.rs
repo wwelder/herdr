@@ -3,7 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 
 use crate::api::client::{ApiClient, ApiClientError};
-use crate::api::schema::{Method, Request};
+use crate::api::schema::{Method, Request, ServerCapabilities};
 
 macro_rules! print {
     ($($arg:tt)*) => {{
@@ -24,12 +24,14 @@ pub(crate) mod agent;
 mod api;
 mod completion;
 mod feed;
+mod fence;
 mod gram;
 mod guest;
 mod integration;
 mod machine;
 mod machine_federation;
 pub(crate) mod notification;
+mod owner_access;
 mod pair;
 mod pair_qr;
 pub(crate) mod pane;
@@ -40,6 +42,7 @@ mod server;
 mod server_not_running;
 mod spec;
 mod status;
+mod stop_guard;
 pub(crate) mod tab;
 mod target;
 mod title;
@@ -53,12 +56,10 @@ const TERMINAL_SESSION_CONTROL_USAGE: &str =
     "usage: herdr terminal session control <target> [--takeover] [--cols N] [--rows N]";
 pub(crate) const AGENT_HELP_FOOTER: &str = concat!(
     "Are you an AI? Use these resources ONLY IF your task specifically asks you to:\n",
-    "  Help a human understand or set up Herdr for the first time:\n",
-    "    https://herdr.dev/agent-guide.md\n",
-    "  Debug or investigate a problem with Herdr:\n",
-    "    https://herdr.dev/llms.txt\n",
     "  Control Herdr panes, agents, or workspaces:\n",
-    "    SKIP if a Herdr skill is already in your context. Otherwise run: herdr --skill",
+    "    SKIP if a Herdr skill is already in your context. Otherwise run: herdr --skill\n",
+    "  Help a human understand or set up Herdr, or debug a problem with it:\n",
+    "    read the source and docs: https://github.com/herdrdev/herdr",
 );
 
 pub(crate) fn parse_token_assignment(raw: &str) -> Result<(String, Option<String>), String> {
@@ -141,7 +142,9 @@ pub fn maybe_run(args: &[String]) -> std::io::Result<CommandOutcome> {
         "gram" => gram::run_gram_command(&args[2..])?,
         "feed" => feed::run_feed_command(&args[2..])?,
         "guest" => guest::run_guest_command(&args[2..])?,
+        "owner-access" => owner_access::run_owner_access_command(&args[2..])?,
         "agent" => agent::run_agent_command(&args[2..])?,
+        "fence" => fence::run_fence_command(&args[2..])?,
         "terminal" => run_terminal_command(&args[2..])?,
         "pair" => pair::run_pair_command(&args[2..])?,
         "pane" => pane::run_pane_command(&args[2..])?,
@@ -504,23 +507,114 @@ fn session_list(args: &[String]) -> std::io::Result<i32> {
     Ok(0)
 }
 
-fn session_stop(args: &[String]) -> std::io::Result<i32> {
-    let (name, json) =
-        match parse_session_name_and_json(args, "usage: herdr session stop <name> [--json]") {
-            Ok(parsed) => parsed,
-            Err(code) => return Ok(code),
-        };
+const SESSION_STOP_USAGE: &str =
+    "usage: herdr session stop <name> [--json] [--force] [--timeout <MS>]";
 
-    let target = match crate::session::parse_target_name(&name) {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionStopOptions {
+    name: String,
+    json: bool,
+    force: bool,
+    timeout: std::time::Duration,
+}
+
+fn parse_session_stop_args(args: &[String]) -> Result<SessionStopOptions, String> {
+    let mut name = None;
+    let mut json = false;
+    let mut force = false;
+    let mut timeout = crate::session::STOP_WAIT_TIMEOUT;
+    let mut options_ended = false;
+    let mut index = 0;
+
+    while index < args.len() {
+        let arg = &args[index];
+        if !options_ended && arg == "--" {
+            options_ended = true;
+            index += 1;
+            continue;
+        }
+        if !options_ended && arg == "--json" {
+            json = true;
+            index += 1;
+            continue;
+        }
+        if !options_ended && arg == "--force" {
+            force = true;
+            index += 1;
+            continue;
+        }
+        if !options_ended && arg == "--timeout" {
+            let Some(value) = args.get(index + 1) else {
+                return Err("missing value for --timeout".to_string());
+            };
+            let timeout_ms = parse_u64_flag("--timeout", value).map_err(|err| err.to_string())?;
+            timeout = crate::session::validate_stop_timeout_ms(timeout_ms)?;
+            index += 2;
+            continue;
+        }
+        if !options_ended {
+            if let Some(value) = arg.strip_prefix("--timeout=") {
+                let timeout_ms =
+                    parse_u64_flag("--timeout", value).map_err(|err| err.to_string())?;
+                timeout = crate::session::validate_stop_timeout_ms(timeout_ms)?;
+                index += 1;
+                continue;
+            }
+        }
+        if name.is_none() {
+            name = Some(arg.clone());
+            index += 1;
+        } else {
+            return Err(SESSION_STOP_USAGE.to_string());
+        }
+    }
+
+    let Some(name) = name else {
+        return Err(SESSION_STOP_USAGE.to_string());
+    };
+    Ok(SessionStopOptions {
+        name,
+        json,
+        force,
+        timeout,
+    })
+}
+
+fn session_stop(args: &[String]) -> std::io::Result<i32> {
+    let options = match parse_session_stop_args(args) {
+        Ok(options) => options,
+        Err(err) => {
+            eprintln!("{err}");
+            if err != SESSION_STOP_USAGE {
+                eprintln!("{SESSION_STOP_USAGE}");
+            }
+            return Ok(2);
+        }
+    };
+
+    let target = match crate::session::parse_target_name(&options.name) {
         Ok(target) => target,
         Err(message) => {
             print_session_error("invalid_session_name", &message);
             return Ok(1);
         }
     };
-    match crate::session::stop_session(target.as_deref()) {
+    if let Err(message) = stop_guard::check(
+        &crate::session::api_socket_path_for(target.as_deref()),
+        &format!(
+            "from session name {}",
+            target
+                .as_deref()
+                .unwrap_or(crate::session::DEFAULT_SESSION_NAME)
+        ),
+        options.force,
+    ) {
+        print_session_error("stop_refused_hosting_server", &message);
+        return Ok(1);
+    }
+    match crate::session::stop_session_with_timeout(target.as_deref(), options.timeout) {
         Ok(session) => {
-            if json {
+            if options.json {
                 _print_json(&serde_json::json!({
                     "stopped": true,
                     "session": session,
@@ -793,6 +887,24 @@ pub(super) fn send_request(request: &Request) -> std::io::Result<serde_json::Val
         .map_err(|err| map_server_not_running_or_io(err, &request.id, &client))
 }
 
+/// Like [`send_request`], but sends nothing and answers `None` unless the
+/// server's `ping` capabilities pass `supported`. For request fields an older
+/// server would silently ignore.
+pub(super) fn send_request_if_supported(
+    request: &Request,
+    supported: impl FnOnce(&ServerCapabilities) -> bool,
+) -> std::io::Result<Option<serde_json::Value>> {
+    let client = target::api_client()?;
+    let status = ensure_server_protocol_compatible(&client, &request.id)?;
+    if !status.capabilities.as_ref().is_some_and(supported) {
+        return Ok(None);
+    }
+    client
+        .request_value(request)
+        .map(Some)
+        .map_err(|err| map_server_not_running_or_io(err, &request.id, &client))
+}
+
 pub(super) fn send_request_unchecked(request: &Request) -> std::io::Result<serde_json::Value> {
     let client = target::api_client()?;
     client
@@ -800,7 +912,10 @@ pub(super) fn send_request_unchecked(request: &Request) -> std::io::Result<serde
         .map_err(|err| map_server_not_running_or_io(err, &request.id, &client))
 }
 
-fn ensure_server_protocol_compatible(client: &ApiClient, request_id: &str) -> std::io::Result<()> {
+fn ensure_server_protocol_compatible(
+    client: &ApiClient,
+    request_id: &str,
+) -> std::io::Result<crate::api::RuntimeStatus> {
     let status = target::server_status(client)
         .map_err(|err| map_server_not_running_or_io(err, request_id, client))?;
     let server_protocol = status
@@ -809,7 +924,7 @@ fn ensure_server_protocol_compatible(client: &ApiClient, request_id: &str) -> st
     let Some(response) =
         protocol_guard::mismatch_response(request_id, server_protocol, &target::restart_guidance())
     else {
-        return Ok(());
+        return Ok(status);
     };
 
     eprintln!(
@@ -1009,17 +1124,102 @@ fn print_session_help() {
     eprintln!("herdr session commands:");
     eprintln!("  herdr session list [--json]");
     eprintln!("  herdr session attach <name>");
-    eprintln!("  herdr session stop <name> [--json]");
+    eprintln!("  herdr session stop <name> [--json] [--force] [--timeout <MS>]");
     eprintln!("  herdr session delete <name> [--json]");
     eprintln!("  use 'default' as <name> to target the default session for stop");
+    eprintln!("  inside a pane, stop refuses the session hosting it unless --force is given");
 }
 
 fn _print_json<T: Serialize>(value: &T) {
     println!("{}", serde_json::to_string(value).unwrap());
 }
 
+/// The account name this process runs as, read through `env`.
+///
+/// Unix shells set `USER` (`LOGNAME` on some); Windows sets `USERNAME` and `USERPROFILE`
+/// instead, and a Win32-OpenSSH session has no `USER` at all. The profile or home
+/// directory's last component is the last resort. Empty values count as unset.
+fn login_user_from_env(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<String> {
+    let named = |name: &str| {
+        env(name)
+            .map(|value| value.to_string_lossy().into_owned())
+            .filter(|value| !value.is_empty())
+    };
+    let home_component = |name: &str| {
+        named(name).and_then(|home| {
+            home.rsplit(['/', '\\'])
+                .find(|component| !component.is_empty() && !component.ends_with(':'))
+                .map(str::to_string)
+        })
+    };
+    named("USER")
+        .or_else(|| named("LOGNAME"))
+        .or_else(|| named("USERNAME"))
+        .or_else(|| home_component("USERPROFILE"))
+        .or_else(|| home_component("HOME"))
+}
+
 #[cfg(test)]
 mod tests {
+    fn env_of(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<std::ffi::OsString> {
+        let vars: Vec<(String, String)> = vars
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        move |name| {
+            vars.iter()
+                .find(|(var, _)| var == name)
+                .map(|(_, value)| value.into())
+        }
+    }
+
+    #[test]
+    fn login_user_prefers_user_then_logname_then_username() {
+        let all = [
+            ("USER", "alice"),
+            ("LOGNAME", "bob"),
+            ("USERNAME", "carol"),
+            ("USERPROFILE", r"C:\Users\dave"),
+        ];
+        assert_eq!(
+            super::login_user_from_env(env_of(&all)),
+            Some("alice".into())
+        );
+        assert_eq!(
+            super::login_user_from_env(env_of(&all[1..])),
+            Some("bob".into())
+        );
+        assert_eq!(
+            super::login_user_from_env(env_of(&all[2..])),
+            Some("carol".into())
+        );
+    }
+
+    #[test]
+    fn login_user_falls_back_to_the_profile_directory_name() {
+        assert_eq!(
+            super::login_user_from_env(env_of(&[("USERPROFILE", r"C:\Users\warez\")])),
+            Some("warez".into())
+        );
+        assert_eq!(
+            super::login_user_from_env(env_of(&[("HOME", "/c/Users/warez")])),
+            Some("warez".into())
+        );
+        assert_eq!(
+            super::login_user_from_env(env_of(&[("USER", ""), ("USERPROFILE", r"C:\Users\ann")])),
+            Some("ann".into())
+        );
+    }
+
+    #[test]
+    fn login_user_is_unknown_when_nothing_names_it() {
+        assert_eq!(super::login_user_from_env(env_of(&[])), None);
+        assert_eq!(
+            super::login_user_from_env(env_of(&[("USERPROFILE", r"C:\")])),
+            None
+        );
+    }
+
     #[test]
     fn parses_channel_set_argument() {
         assert_eq!(
@@ -1070,6 +1270,67 @@ mod tests {
             assert_eq!(
                 super::parse_session_name_and_json(&["--".to_string(), name.to_string()], "usage",),
                 Ok((name.to_string(), false))
+            );
+        }
+    }
+
+    #[test]
+    fn session_stop_parser_handles_timeout_force_json_and_option_terminator() {
+        let to_args = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            super::parse_session_stop_args(&to_args(&["work"])).unwrap(),
+            super::SessionStopOptions {
+                name: "work".to_string(),
+                json: false,
+                force: false,
+                timeout: crate::session::STOP_WAIT_TIMEOUT,
+            }
+        );
+        assert_eq!(
+            super::parse_session_stop_args(&to_args(&[
+                "work",
+                "--json",
+                "--force",
+                "--timeout",
+                "90000"
+            ]))
+            .unwrap(),
+            super::SessionStopOptions {
+                name: "work".to_string(),
+                json: true,
+                force: true,
+                timeout: std::time::Duration::from_secs(90),
+            }
+        );
+        assert_eq!(
+            super::parse_session_stop_args(&to_args(&["--timeout=250", "work"])).unwrap(),
+            super::SessionStopOptions {
+                name: "work".to_string(),
+                json: false,
+                force: false,
+                timeout: std::time::Duration::from_millis(250),
+            }
+        );
+        assert_eq!(
+            super::parse_session_stop_args(&to_args(&["--", "--timeout=250"])).unwrap(),
+            super::SessionStopOptions {
+                name: "--timeout=250".to_string(),
+                json: false,
+                force: false,
+                timeout: crate::session::STOP_WAIT_TIMEOUT,
+            }
+        );
+        for invalid in [
+            &[][..],
+            &["work", "--timeout"][..],
+            &["work", "--timeout", "0"][..],
+            &["work", "--timeout=bad"][..],
+            &["work", "extra"][..],
+        ] {
+            assert!(
+                super::parse_session_stop_args(&to_args(invalid)).is_err(),
+                "expected invalid args to fail: {invalid:?}"
             );
         }
     }

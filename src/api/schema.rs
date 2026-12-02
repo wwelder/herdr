@@ -6,18 +6,23 @@ pub mod commands;
 pub mod common;
 pub mod events;
 pub mod feed;
+pub mod fence;
 pub mod fs;
 pub mod gram;
 pub mod guest;
 pub mod integrations;
 pub mod machines;
 pub(crate) mod operations;
+pub mod owner_access;
+pub mod pair;
 pub mod panes;
 pub mod plugins;
+pub mod prompt_log;
 pub mod response;
 pub mod server;
 pub mod session;
 pub mod tabs;
+pub mod topics;
 pub mod transcript;
 pub mod update;
 pub mod workspaces;
@@ -29,17 +34,22 @@ pub use commands::*;
 pub use common::*;
 pub use events::*;
 pub use feed::*;
+pub use fence::*;
 pub use fs::*;
 pub use gram::*;
 pub use guest::*;
 pub use integrations::*;
 pub use machines::*;
+pub use owner_access::*;
+pub use pair::*;
 pub use panes::*;
 pub use plugins::*;
+pub use prompt_log::*;
 pub use response::*;
 pub use server::*;
 pub use session::*;
 pub use tabs::*;
+pub use topics::*;
 pub use transcript::*;
 pub use update::*;
 pub use workspaces::*;
@@ -101,11 +111,27 @@ operations::define_operations! {
     GuestList(GuestListParams) => "guest.list", false, false;
     GuestRevoke(GuestRevokeParams) => "guest.revoke", false, false;
     GuestUpdate(GuestUpdateParams) => "guest.update", false, false;
+    GuestRemoveDevice(GuestRemoveDeviceParams) => "guest.remove_device", false, false;
     GuestAudit(GuestAuditParams) => "guest.audit", false, false;
+    /// Owner only: the owner's browsers allowed on this machine (owner
+    /// grants). Never reachable by guests, federation peers or fenced callers.
+    OwnerAccessInfo(OwnerAccessInfoParams) => "owner_access.info", false, false;
+    OwnerAccessList(OwnerAccessListParams) => "owner_access.list", false, false;
+    OwnerAccessAdd(OwnerAccessAddParams) => "owner_access.add", false, false;
+    OwnerAccessRenew(OwnerAccessRenewParams) => "owner_access.renew", false, false;
+    OwnerAccessRemove(OwnerAccessRemoveParams) => "owner_access.remove", false, false;
+    /// Owner only: device keys in this machine's `authorized_keys`. Never
+    /// reachable by guests, owner browsers, federation peers or fenced callers.
+    PairAddKey(PairAddKeyParams) => "pair.add_key", false, false;
+    PairKeysList(PairKeysListParams) => "pair.keys.list", false, false;
+    PairKeysRemove(PairKeysRemoveParams) => "pair.keys.remove", false, false;
     /// Internal only: resolve an agent and its live-agent check for the guest gate.
     #[serde(skip)]
     #[schemars(skip)]
     GuestAgentProbe(GuestAgentProbeParams) => "guest.agent_probe", false, false, cfg(unix);
+    /// Owner only: prompt history log (`prompt_log.list`, `prompt_log.mark_read`).
+    PromptLogList(PromptLogListParams) => "prompt_log.list", false, false;
+    PromptLogMarkRead(PromptLogMarkReadParams) => "prompt_log.mark_read", false, false;
     ClientWindowTitleSet(ClientWindowTitleSetParams) => "client.window_title.set", false, false;
     ClientWindowTitleClear(EmptyParams) => "client.window_title.clear", false, false;
     ClientShellSurfaceSet(ClientShellSurfaceSetParams) => "client_shell.surface.set", false, true;
@@ -135,6 +161,8 @@ operations::define_operations! {
     AgentRead(AgentReadParams) => "agent.read", false, false;
     AgentTranscript(AgentTranscriptParams) => "agent.transcript", false, false;
     AgentExplain(AgentTarget) => "agent.explain", false, false;
+    /// How the pane fence treats a pane and, optionally, one path. Local only.
+    FenceExplain(FenceExplainParams) => "fence.explain", false, false;
     AgentSendKeys(AgentSendKeysParams) => "agent.send_keys", true, false;
     AgentRename(AgentRenameParams) => "agent.rename", true, false;
     AgentAvatarSet(AgentAvatarSetParams) => "agent.avatar.set", false, false;
@@ -151,6 +179,8 @@ operations::define_operations! {
     AgentPrompt(AgentPromptParams) => "agent.prompt", true, false;
     AgentWait(AgentWaitParams) => "agent.wait", false, false;
     AgentAnswer(AgentAnswerParams) => "agent.answer", true, false;
+    AgentAnswerForm(AgentAnswerFormParams) => "agent.answer_form", true, false;
+    AgentDismissAsk(AgentDismissAskParams) => "agent.dismiss_ask", true, false;
     AgentRestart(AgentRestartParams) => "agent.restart", false, false;
     AgentTransferSession(AgentTransferSessionParams) => "agent.transfer_session", false, false;
     AccountsList(EmptyParams) => "accounts.list", false, false;
@@ -191,6 +221,7 @@ operations::define_operations! {
     PaneLinkResolve(PaneLinkActivateParams) => "pane.link.resolve", false, true;
     PaneRename(PaneRenameParams) => "pane.rename", true, true;
     PaneSendText(PaneSendTextParams) => "pane.send_text", false, false;
+    PaneSendBracketedText(PaneSendBracketedTextParams) => "pane.send_bracketed_text", false, false;
     PaneSendKeys(PaneSendKeysParams) => "pane.send_keys", false, false;
     PaneSendInput(PaneSendInputParams) => "pane.send_input", false, false;
     PaneRead(PaneReadParams) => "pane.read", false, false;
@@ -222,6 +253,10 @@ operations::define_operations! {
     #[serde(skip)]
     #[schemars(skip)]
     GramUploadStreamOpen(GramUploadStreamParams) => "gram.upload.stream.open", false, false;
+    /// Internal only: a fenced caller's request that may act only on its own pane.
+    #[serde(skip)]
+    #[schemars(skip)]
+    FenceScoped(FenceScopedParams) => "fence.scoped", false, false;
     PaneReportAgent(PaneReportAgentParams) => "pane.report_agent", true, false;
     PaneReportAgentSession(PaneReportAgentSessionParams) => "pane.report_agent_session", true, false;
     PaneReportMetadata(PaneReportMetadataParams) => "pane.report_metadata", true, false;
@@ -246,6 +281,74 @@ operations::define_operations! {
     PluginPaneOpen(PluginPaneOpenParams) => "plugin.pane.open", true, false;
     PluginPaneFocus(PluginPaneFocusParams) => "plugin.pane.focus", true, false;
     PluginPaneClose(PluginPaneCloseParams) => "plugin.pane.close", true, false;
+    /// The omp integration hands over the control socket its agent offers
+    /// (or clears it). Herdr keeps it in memory only.
+    PaneReportAgentControl(PaneReportAgentControlParams) => "pane.report_agent_control", false, false;
+    /// The agent integration saw a user prompt enter the running conversation;
+    /// Herdr advances the pane's prompt log.
+    PaneReportAgentPrompt(PaneReportAgentPromptParams) => "pane.report_agent_prompt", false, false;
+    /// An omp agent's topics, live from the agent (`capabilities.agent_topics`).
+    AgentTopicsList(AgentTarget) => "agent.topics.list", false, false;
+    AgentTopicsNew(AgentTopicsNewParams) => "agent.topics.new", false, false;
+    AgentTopicsSend(AgentTopicsSendParams) => "agent.topics.send", false, false;
+    AgentTopicsClose(AgentTopicTarget) => "agent.topics.close", false, false;
+    AgentTopicsReopen(AgentTopicTarget) => "agent.topics.reopen", false, false;
+    AgentTopicsRename(AgentTopicsRenameParams) => "agent.topics.rename", false, false;
+    /// Restart an omp agent on the topics build or the stock omp, resuming the
+    /// same session (`capabilities.agent_topics_switch`). Owner only.
+    AgentTopicsSetEnabled(AgentTopicsSetEnabledParams) => "agent.topics.set_enabled", false, false;
+    /// Start the topic an omp agent suggested (`capabilities.agent_topic_suggestions`).
+    AgentTopicsAcceptSuggestion(AgentTopicSuggestionTarget) => "agent.topics.accept_suggestion", false, false;
+    AgentTopicsDismissSuggestion(AgentTopicSuggestionTarget) => "agent.topics.dismiss_suggestion", false, false;
+    /// Ask an omp agent to review its main conversation and suggest topics.
+    AgentTopicsOrganise(AgentTopicsOrganiseParams) => "agent.topics.organise", false, false;
+}
+
+impl Method {
+    /// One of the `agent.topics.*` methods.
+    pub(crate) fn is_agent_topics(&self) -> bool {
+        matches!(
+            self,
+            Self::AgentTopicsList(_)
+                | Self::AgentTopicsNew(_)
+                | Self::AgentTopicsSend(_)
+                | Self::AgentTopicsClose(_)
+                | Self::AgentTopicsReopen(_)
+                | Self::AgentTopicsRename(_)
+        ) || self.is_agent_topic_suggestions()
+    }
+
+    /// One of the `agent.topics.*` methods on suggestions
+    /// (`capabilities.agent_topic_suggestions`).
+    pub(crate) fn is_agent_topic_suggestions(&self) -> bool {
+        matches!(
+            self,
+            Self::AgentTopicsAcceptSuggestion(_)
+                | Self::AgentTopicsDismissSuggestion(_)
+                | Self::AgentTopicsOrganise(_)
+        )
+    }
+
+    /// Forget the request's `input_source` claim. Only the owner may say a
+    /// write acts for the owner; guests and federation peers never can.
+    pub(crate) fn clear_input_source(&mut self) {
+        self.set_input_source(None);
+    }
+
+    /// Replace the request's `input_source` claim on every write that
+    /// carries one: a gate that knows who is writing says so itself.
+    pub(crate) fn set_input_source(&mut self, source: Option<InputSource>) {
+        match self {
+            Self::AgentPrompt(params) => params.input_source = source,
+            Self::AgentSendKeys(params) => params.input_source = source,
+            Self::PaneSendText(params) => params.input_source = source,
+            Self::PaneSendBracketedText(params) => params.input_source = source,
+            Self::PaneSendInput(params) => params.input_source = source,
+            Self::PaneSendKeys(params) => params.input_source = source,
+            Self::PaneInputStream(params) => params.input_source = source,
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]

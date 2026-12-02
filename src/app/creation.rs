@@ -102,6 +102,74 @@ pub(super) fn launch_cwd_for_terminal(
 }
 
 impl App {
+    /// Attribute a write to a pane's current or next turn: `mine` for a
+    /// HerdrUp client acting for the owner, `other` for anyone else.
+    pub(crate) fn record_pane_input_source(
+        &mut self,
+        ws_idx: usize,
+        pane_id: crate::layout::PaneId,
+        input_source: Option<crate::api::schema::InputSource>,
+    ) {
+        let origin = match input_source {
+            Some(crate::api::schema::InputSource::App) => crate::terminal::TurnOrigin::Mine,
+            None => crate::terminal::TurnOrigin::Other,
+        };
+        if let Some(terminal_id) = self
+            .state
+            .workspaces
+            .get(ws_idx)
+            .and_then(|workspace| workspace.terminal_id(pane_id))
+            .cloned()
+        {
+            self.record_terminal_input_origin(&terminal_id, origin);
+        }
+    }
+
+    pub(crate) fn record_terminal_input_origin(
+        &mut self,
+        terminal_id: &crate::terminal::TerminalId,
+        origin: crate::terminal::TurnOrigin,
+    ) {
+        if let Some(terminal) = self.state.terminals.get_mut(terminal_id) {
+            terminal.record_input_origin(origin);
+        }
+    }
+
+    /// Admit a brokered prompt that is not the owner's, before it is written,
+    /// so the transcript can mark its user turn once the submission reports
+    /// it delivered through the returned handle. `None` when the pane has no
+    /// terminal; an error while too many are still submitting.
+    pub(crate) fn admit_pane_other_prompt(
+        &mut self,
+        ws_idx: usize,
+        pane_id: crate::layout::PaneId,
+        text: &str,
+    ) -> Result<
+        Option<crate::agent_transcript::PromptOutcome>,
+        crate::agent_transcript::TooManyPendingPrompts,
+    > {
+        let Some(terminal_id) = self
+            .state
+            .workspaces
+            .get(ws_idx)
+            .and_then(|workspace| workspace.terminal_id(pane_id))
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let Some(terminal) = self.state.terminals.get_mut(&terminal_id) else {
+            return Ok(None);
+        };
+        let saved_changed = terminal.other_prompts.prune();
+        let outcome = terminal
+            .other_prompts
+            .admit(text, crate::app::actions::current_unix_ms())?;
+        if saved_changed {
+            self.state.mark_session_dirty();
+        }
+        Ok(Some(outcome))
+    }
+
     pub(crate) fn record_pane_composer_write(
         &mut self,
         ws_idx: usize,
@@ -276,7 +344,7 @@ impl App {
             cols,
             self.state.pane_scrollback_limit_bytes,
             self.state.host_terminal_theme,
-            self.state.host_terminal_appearance,
+            self.pane_host_terminal_appearance(),
             crate::pane::PaneShellConfig::new(&self.state.default_shell, self.state.shell_mode),
             self.event_tx.clone(),
             self.render_notify.clone(),
@@ -339,6 +407,30 @@ impl App {
         }
     }
 
+    /// True when `terminal`'s restore or deferred agent resume failed and nothing runs
+    /// in its pane: `restore_error` is set and no runtime exists.
+    pub(crate) fn terminal_restore_failed(
+        &self,
+        terminal: &crate::terminal::TerminalState,
+    ) -> bool {
+        terminal.restore_error.is_some() && self.terminal_runtimes.get(&terminal.id).is_none()
+    }
+
+    /// The agent state to report for `terminal`. A failed restore leaves the state the
+    /// pane was restored with — `idle` for a deferred agent resume — although no process
+    /// runs there, so callers would keep addressing an agent that can never answer.
+    /// Such a pane reports `unknown` until something starts in it again.
+    pub(crate) fn reported_agent_state(
+        &self,
+        terminal: &crate::terminal::TerminalState,
+    ) -> crate::detect::AgentState {
+        if self.terminal_restore_failed(terminal) {
+            crate::detect::AgentState::Unknown
+        } else {
+            terminal.state
+        }
+    }
+
     pub(super) fn tab_info(
         &self,
         ws_idx: usize,
@@ -353,7 +445,7 @@ impl App {
                 self.state
                     .terminals
                     .get(&pane.attached_terminal_id)
-                    .map(|terminal| (terminal.state, pane.seen))
+                    .map(|terminal| (self.reported_agent_state(terminal), pane.seen))
             })
             .max_by_key(|(state, seen)| tab_attention_priority(*state, *seen))
             .unwrap_or((crate::detect::AgentState::Unknown, true));
@@ -565,7 +657,7 @@ impl App {
             terminal_title: terminal.terminal_title.clone(),
             terminal_title_stripped: terminal.terminal_title_stripped(),
             display_agent: presentation.display_agent,
-            agent_status: pane_agent_status(terminal.state, pane.seen),
+            agent_status: pane_agent_status(self.reported_agent_state(terminal), pane.seen),
             input_pending: terminal.input_pending,
             input_prompt_kind: terminal.input_prompt_kind,
             composer,
@@ -574,6 +666,7 @@ impl App {
             agent_session: terminal_agent_session_info(terminal),
             last_completed_turn: terminal.last_completed_turn().map(|record| {
                 crate::api::schema::LastCompletedTurn {
+                    turn_origin: record.turn_origin,
                     turn: record.turn,
                     turn_epoch: record.turn_epoch,
                     completed_unix_ms: record.completed_unix_ms,

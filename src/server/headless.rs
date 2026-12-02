@@ -66,7 +66,7 @@ use crate::server::notifications::{
 use crate::server::pane_input::{
     apply_client_pane_input_events, apply_client_popup_input_events,
     apply_client_terminal_input_events, apply_terminal_attach_input, apply_terminal_attach_scroll,
-    terminal_attach_mouse_position,
+    terminal_attach_mouse_position, ForwardedInput,
 };
 use crate::server::shutdown::{ServerStop, ShutdownReason};
 use crate::server::socket_paths::{
@@ -188,6 +188,41 @@ enum AltScreenReadConflict {
     Defer,
 }
 
+/// Target per-queue read positions snapshotted when an armed `when_idle`
+/// Topics switch became due. While any queue's monotonic read position is
+/// behind its target (and the queue is non-empty), that switch waits so queued
+/// input beyond one bounded batch moves the pane's input mark first; new
+/// arrivals after the snapshot do not starve it.
+#[derive(Clone, Copy, Debug)]
+struct TopicsSwitchBacklogFence {
+    armed_at: Instant,
+    internal_target: u64,
+    api_target: u64,
+    server_target: u64,
+}
+
+#[derive(Default)]
+pub(super) struct TopicsSwitchBacklogFences {
+    internal_read: u64,
+    api_read: u64,
+    server_read: u64,
+    by_terminal: HashMap<crate::terminal::TerminalId, TopicsSwitchBacklogFence>,
+}
+
+impl TopicsSwitchBacklogFences {
+    pub(super) fn note_internal_read(&mut self) {
+        self.internal_read = self.internal_read.saturating_add(1);
+    }
+
+    pub(super) fn note_api_read(&mut self) {
+        self.api_read = self.api_read.saturating_add(1);
+    }
+
+    pub(super) fn note_server_read(&mut self) {
+        self.server_read = self.server_read.saturating_add(1);
+    }
+}
+
 /// The headless server — runs the herdr event loop without a real terminal.
 pub struct HeadlessServer {
     app: app::App,
@@ -264,6 +299,9 @@ pub struct HeadlessServer {
     server_event_rx: mpsc::Receiver<ServerEvent>,
     /// Sender for server events (cloned for each client thread).
     server_event_tx: mpsc::Sender<ServerEvent>,
+    /// Per-queue monotonic read positions and per-terminal backlog fences for
+    /// armed `when_idle` Topics switches.
+    topics_switch_fences: TopicsSwitchBacklogFences,
 }
 
 #[cfg(windows)]
@@ -421,6 +459,7 @@ impl HeadlessServer {
             server_stop,
             server_event_rx,
             server_event_tx,
+            topics_switch_fences: TopicsSwitchBacklogFences::default(),
         })
     }
 
@@ -547,12 +586,24 @@ impl HeadlessServer {
                 needs_graphics_render = false;
                 crate::render_prof::event("full_render_cause.scheduled_tasks");
             }
+            // The prompt log publishes, expires, saves and looks up text in
+            // one place, after every mutation this tick could make.
+            self.app.sync_prompt_log();
 
             self.poll_pending_alt_screen_reads(now);
             if self.process_deferred_alt_screen_reads() {
                 needs_render = true;
                 needs_full_render = true;
                 needs_graphics_render = false;
+            }
+
+            // After the API, client-input and server-event drains: input already
+            // queued before the deadline reaches the PTY (and moves its input mark)
+            // before an armed `when_idle` Topics switch decides it saw none, even
+            // when a burst spans multiple bounded batches.
+            if self.step_due_topics_switches(Instant::now()) {
+                needs_render = true;
+                needs_full_render = true;
             }
 
             if latest_shell_client(&self.clients).is_some() && self.app.ensure_default_workspace() {
@@ -675,6 +726,13 @@ impl HeadlessServer {
                     _ = self.app.render_notify.notified() => LoopEvent::RenderRequested,
                 }
             };
+
+            match &event {
+                LoopEvent::Internal(_) => self.topics_switch_fences.note_internal_read(),
+                LoopEvent::Api(_) => self.topics_switch_fences.note_api_read(),
+                LoopEvent::ServerEvent(_) => self.topics_switch_fences.note_server_read(),
+                LoopEvent::Timer | LoopEvent::RenderRequested => {}
+            }
 
             if self.should_quit.load(Ordering::Acquire) || self.host_shutdown_requested() {
                 match event {
@@ -879,11 +937,11 @@ impl HeadlessServer {
         if outer_terminal_focus == Some(true) {
             self.app.state.mark_active_tab_seen();
         }
-        self.app.set_host_terminal_appearance_state(
+        self.app.set_host_terminal_state(
+            host_terminal_theme,
             host_terminal_appearance,
             host_terminal_appearance_explicit,
         );
-        self.app.set_host_terminal_theme(host_terminal_theme);
     }
 
     fn sync_visible_server_config_diagnostic(&mut self, uses_local_keybindings: bool) {
@@ -908,23 +966,26 @@ impl HeadlessServer {
         // The handoff below hands the sockets and PTYs to a replacement and then lets THIS
         // process exit. Under a `Type=simple` systemd unit that exit deactivates the unit,
         // and the default `KillMode=control-group` kills everything still in the cgroup —
-        // the replacement and every pane it just imported.
+        // the replacement and every pane it just imported. A `Type=notify` unit that takes
+        // `MAINPID=` from this process follows the replacement instead.
         //
         // The handoff cannot notice: spawn, import and version validation all succeed, the
         // API answers `ok`, and the supervisor kills the lot a moment later. On this fleet
         // that took 30 live panes down and they came back from the snapshot under the wrong
         // account. So the check must be here, before the first destructive step, and it
         // must fail closed.
-        if crate::server::supervision::detect().forbids_process_handoff() {
+        let supervision = crate::server::supervision::detect();
+        if supervision.forbids_process_handoff() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "refusing a live handoff: this process is the systemd unit's main process, so \
-                 exiting after the handoff would deactivate the unit and kill the replacement \
-                 and every pane with it. The staged manifest is left in place, but a \
-                 RESTART ALONE WILL NOT PICK IT UP: the live-path swap used to happen inside \
-                 the handoff this refusal prevents, so deploying now means moving \
-                 herdr.staged over the live binary (a rename, not a copy — the running \
-                 image is busy) and then restarting the service.",
+                format!(
+                    "{}. The staged manifest is left in place, but a RESTART ALONE WILL NOT \
+                     PICK IT UP: the live-path swap used to happen inside the handoff this \
+                     refusal prevents, so deploying now means moving herdr.staged over the \
+                     live binary (a rename, not a copy — the running image is busy) and then \
+                     restarting the service.",
+                    crate::server::supervision::HANDOFF_REFUSAL
+                ),
             ));
         }
 
@@ -942,11 +1003,14 @@ impl HeadlessServer {
         // staged binary and commits), with the live path untouched, so a failed handoff leaves the
         // live binary byte-unchanged. The live path is swapped only AFTER commit (best-effort).
         let outcome = staged_build::apply_with_handoff(&staged_path, &live, || {
-            self.perform_live_handoff(crate::api::schema::ServerLiveHandoffParams {
-                import_exe: Some(staged_path.to_string_lossy().into_owned()),
-                expected_protocol: None,
-                expected_version: Some(staged.version.clone()),
-            })
+            self.perform_supervised_live_handoff(
+                crate::api::schema::ServerLiveHandoffParams {
+                    import_exe: Some(staged_path.to_string_lossy().into_owned()),
+                    expected_protocol: None,
+                    expected_version: Some(staged.version.clone()),
+                },
+                supervision,
+            )
         })?;
 
         // Stop advertising the update only once it is fully activated on disk; on a partial apply
@@ -1163,14 +1227,62 @@ impl HeadlessServer {
             let Ok(ev) = self.server_event_rx.try_recv() else {
                 break;
             };
+            self.topics_switch_fences.note_server_read();
             changed |= self.handle_server_event_with_render_impact(ev) == RenderImpact::Full;
         }
         changed
     }
 
+    /// Apply due `when_idle` Topics switches once every event already queued
+    /// when each switch became due has been handled, keeping event batches
+    /// bounded and preventing post-deadline arrivals from starving the switch.
+    fn step_due_topics_switches(&mut self, now: Instant) -> bool {
+        let due = self.app.due_topics_switches(now);
+        if due.is_empty() {
+            self.topics_switch_fences.by_terminal.clear();
+            return false;
+        }
+        self.topics_switch_fences
+            .by_terminal
+            .retain(|terminal_id, fence| {
+                due.iter()
+                    .any(|(due_id, armed_at)| due_id == terminal_id && *armed_at == fence.armed_at)
+            });
+        let internal_pos = self.topics_switch_fences.internal_read;
+        let api_pos = self.topics_switch_fences.api_read;
+        let server_pos = self.topics_switch_fences.server_read;
+        let internal_len = self.app.event_rx.len() as u64;
+        let api_len = self.app.api_rx.len() as u64;
+        let server_len = self.server_event_rx.len() as u64;
+        let mut ready = HashSet::new();
+        for (terminal_id, armed_at) in due {
+            let fence = self
+                .topics_switch_fences
+                .by_terminal
+                .entry(terminal_id.clone())
+                .or_insert_with(|| TopicsSwitchBacklogFence {
+                    armed_at,
+                    internal_target: internal_pos.saturating_add(internal_len),
+                    api_target: api_pos.saturating_add(api_len),
+                    server_target: server_pos.saturating_add(server_len),
+                });
+            let internal_clear = internal_pos >= fence.internal_target || internal_len == 0;
+            let api_clear = api_pos >= fence.api_target || api_len == 0;
+            let server_clear = server_pos >= fence.server_target || server_len == 0;
+            if internal_clear && api_clear && server_clear {
+                ready.insert(terminal_id);
+            }
+        }
+        for terminal_id in &ready {
+            self.topics_switch_fences.by_terminal.remove(terminal_id);
+        }
+        self.app.apply_due_topics_switches_for(now, &ready)
+    }
+
     async fn reject_late_client_connections(&mut self) {
         self.server_event_rx.close();
         while let Some(event) = self.server_event_rx.recv().await {
+            self.topics_switch_fences.note_server_read();
             if let ServerEvent::ClientConnected { writer, .. }
             | ServerEvent::ClientShellConnected { writer, .. } = event
             {
@@ -1923,8 +2035,9 @@ impl HeadlessServer {
             .state
             .direct_attach_resize_locks
             .insert(real_terminal_id.clone());
-        self.app
-            .start_pending_agent_resume_for_terminal(&real_terminal_id, rows, cols, true);
+        let _ =
+            self.app
+                .start_pending_agent_resume_for_terminal(&real_terminal_id, rows, cols, true);
         if let Some(runtime) = self.app.terminal_runtimes.get(&real_terminal_id) {
             runtime.resize(rows, cols, cell_size.width_px, cell_size.height_px);
         }
@@ -2211,6 +2324,10 @@ impl HeadlessServer {
                                 true,
                                 false,
                             );
+                            self.app.record_terminal_input_origin(
+                                internal_terminal_id,
+                                crate::terminal::TurnOrigin::Mine,
+                            );
                         }
                     }
                     return true;
@@ -2389,11 +2506,11 @@ impl HeadlessServer {
                 if !client.shell_surface_active || self.foreground_client_id != Some(client_id) {
                     return false;
                 }
-                let mut changed = self.app.set_host_terminal_appearance_state(
+                let changed = self.app.set_host_terminal_state(
+                    client.host_terminal_theme,
                     client.host_terminal_appearance,
                     client.host_terminal_appearance_explicit,
                 );
-                changed |= self.app.set_host_terminal_theme(client.host_terminal_theme);
                 if changed {
                     self.resize_shared_runtime_to_effective_size_before_input();
                 }
@@ -2558,16 +2675,20 @@ impl HeadlessServer {
                     return foreground_changed | geometry_changed;
                 };
                 let scroll_before = runtime.scroll_metrics();
-                let mut keyboard_forwarded = false;
-                let input_result = apply_client_terminal_input_events(
-                    runtime,
-                    &events,
-                    true,
-                    &mut keyboard_forwarded,
-                );
+                let mut forwarded = ForwardedInput::default();
+                let input_result =
+                    apply_client_terminal_input_events(runtime, &events, true, &mut forwarded);
                 let scroll_changed = runtime.scroll_metrics() != scroll_before;
-                if keyboard_forwarded {
+                if forwarded.keyboard {
                     self.note_interactive_input(runtime_pane_id, Instant::now());
+                }
+                // Typing or pasting in an attached herdr client is the owner's.
+                if forwarded.owner_input() {
+                    self.app.record_pane_input_source(
+                        workspace_index,
+                        runtime_pane_id,
+                        Some(crate::api::schema::InputSource::App),
+                    );
                 }
                 if let Err(err) = input_result {
                     warn!(client_id, pane_id, err = %err, "targeted client shell input failed");
@@ -2647,15 +2768,11 @@ impl HeadlessServer {
                     return foreground_changed | geometry_changed;
                 };
                 let scroll_before = runtime.scroll_metrics();
-                let mut keyboard_forwarded = false;
-                let input_result = apply_client_terminal_input_events(
-                    runtime,
-                    &events,
-                    false,
-                    &mut keyboard_forwarded,
-                );
+                let mut forwarded = ForwardedInput::default();
+                let input_result =
+                    apply_client_terminal_input_events(runtime, &events, false, &mut forwarded);
                 let scroll_changed = runtime.scroll_metrics() != scroll_before;
-                if keyboard_forwarded {
+                if forwarded.keyboard {
                     self.note_interactive_input(popup_pane_id, Instant::now());
                 }
                 if let Err(err) = input_result {
@@ -3012,6 +3129,7 @@ impl HeadlessServer {
             let Ok(msg) = self.app.api_rx.try_recv() else {
                 break;
             };
+            self.topics_switch_fences.note_api_read();
             changed |= self.handle_api_request_with_shutdown_check(msg);
         }
         changed
@@ -3022,6 +3140,7 @@ impl HeadlessServer {
             let Ok(msg) = self.app.api_rx.try_recv() else {
                 break;
             };
+            self.topics_switch_fences.note_api_read();
             self.handle_api_request_with_shutdown_check(msg);
         }
     }
@@ -3261,10 +3380,26 @@ impl HeadlessServer {
                 .handle_deferred_agent_api_request(msg.request, msg.respond_to);
             return changed | deferred_changed;
         }
+        #[cfg(unix)]
+        if msg.request.method.is_agent_topics() {
+            // The agent answers on its control socket, from a worker thread.
+            self.app
+                .handle_deferred_topics_request(msg.request, msg.respond_to);
+            return changed;
+        }
         if matches!(&msg.request.method, api::schema::Method::AgentTranscript(_)) {
             // Read-only: the page is answered from a worker thread.
             self.app
                 .handle_deferred_transcript_request(msg.request, msg.respond_to);
+            return changed;
+        }
+        if matches!(
+            &msg.request.method,
+            api::schema::Method::GramGetFile(params) if params.thumbnail.is_some()
+        ) {
+            // Read-only: the image is decoded on a worker thread.
+            self.app
+                .handle_deferred_gram_thumbnail_request(msg.request, msg.respond_to);
             return changed;
         }
         if matches!(
@@ -3586,6 +3721,9 @@ impl HeadlessServer {
             self.app.start_background_session_save();
         }
 
+        #[cfg(unix)]
+        self.app.follow_recreated_guest_agents_if_changed();
+
         if let Some(deadline) = self
             .app
             .agent_metadata_deadline
@@ -3595,6 +3733,7 @@ impl HeadlessServer {
             changed = true;
         }
 
+        changed |= self.app.release_host_appearance_if_ready(now);
         changed |= self.app.handle_tab_bar_status_tasks(now);
         changed |= self.app.expire_session_transfer_deadlines(now);
 

@@ -1083,6 +1083,7 @@ mod tests {
             account: None,
             account_config_dir: None,
             account_unresolved: false,
+            restore_error: None,
             terminal_id: "term_1".into(),
             name: Some("reviewer".into()),
             agent: Some("claude".into()),
@@ -1120,10 +1121,14 @@ mod tests {
             origin_machine_id: None,
             reachability: None,
             last_known_status: None,
+            gram_reachable: None,
             archived: None,
             parked_work: Vec::new(),
             session_transfer: None,
             avatar: None,
+            topic_sessions: None,
+            topics_enabled: None,
+            topics_switch_pending: false,
         }
     }
 
@@ -1267,6 +1272,8 @@ mod tests {
         let response = prompt_agent_with_effect_timeout(
             name.into(),
             crate::api::schema::AgentPromptParams {
+                input_source: None,
+                guest_prompt: None,
                 target: "reviewer".into(),
                 text: text.into(),
                 wait: Some(crate::api::schema::AgentPromptWaitOptions {

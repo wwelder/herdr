@@ -415,7 +415,32 @@ crate::cli::projection::cli_params! {
     pub struct PaneSendTextParams => PaneSendTextProjection {
         pub pane_id: String => Field::new(String::new()).input(binding::pane_id()),
         pub text: String => Field::new(String::new()).input(binding::joined("text", "TEXT")),
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub input_source: Option<super::InputSource> => Field::new(None::<super::InputSource>),
+        /// Write the text as one bracketed paste (`ESC[200~` … `ESC[201~`),
+        /// so a shell runs none of its lines. Refused with
+        /// `bracketed_paste_unavailable`, writing nothing, while the pane's
+        /// program has not turned bracketed paste on (DECSET 2004).
+        ///
+        /// Deprecated: use `pane.send_bracketed_text`, which a server that
+        /// predates it refuses instead of writing the text raw.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub bracketed: bool => Field::new(false),
     }
+}
+
+/// `pane.send_bracketed_text`: `text` as one bracketed paste (`ESC[200~` …
+/// `ESC[201~`, every `ESC[201~` inside it removed), so a shell runs none of
+/// its lines. Refused with `bracketed_paste_unavailable`, writing nothing,
+/// while the pane's program has not turned bracketed paste on (DECSET 2004).
+/// A method of its own, not a `pane.send_text` field, so a server that
+/// predates it answers `unknown_method` instead of writing the text raw.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneSendBracketedTextParams {
+    pub pane_id: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_source: Option<super::InputSource>,
 }
 
 crate::cli::projection::cli_params! {
@@ -423,6 +448,8 @@ crate::cli::projection::cli_params! {
     pub struct PaneSendKeysParams => PaneSendKeysProjection {
         pub pane_id: String => Field::new(String::new()).input(binding::pane_id()),
         pub keys: Vec<String> => Field::new(Vec::new()).input(binding::keys()),
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub input_source: Option<super::InputSource> => Field::new(None::<super::InputSource>),
     }
 }
 
@@ -434,14 +461,19 @@ crate::cli::projection::cli_params! {
         pub text: String => Field::new(String::new()).input(binding::joined("command", "COMMAND")),
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         pub keys: Vec<String> => Field::new(vec![String::from("Enter")]),
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub input_source: Option<super::InputSource> => Field::new(None::<super::InputSource>),
     }
 }
 
 /// Open params for the persistent `pane.input.stream` write channel. Frames on
-/// the held-open connection are field-compatible with `PaneSendInputParams`.
+/// the held-open connection are field-compatible with `PaneSendInputParams`;
+/// the `input_source` given at open applies to every frame.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PaneInputStreamParams {
     pub pane_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_source: Option<super::InputSource>,
 }
 
 fn default_include_history() -> bool {
@@ -482,6 +514,13 @@ pub struct PaneStreamParams {
     /// for legacy clients (their leases rely on the TTL backstop).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub viewer_id: Option<String>,
+    /// Internal only: per-open attachment id minted by the stream server before
+    /// dispatching `pane.stream.open` and echoed on `pane.stream.close` so close
+    /// releases the exact terminal attached at open instead of re-resolving
+    /// `pane_id`.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub(crate) stream_attachment_id: Option<u64>,
 }
 
 /// Params for `pane.history`: page further back from a `pane.stream` keyframe
@@ -575,6 +614,81 @@ crate::cli::projection::cli_params! {
     }
 }
 
+/// The secret an agent's control socket asks for. It acts for the agent, so
+/// `Debug` never prints it; it serializes as a plain string only for the wire.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(transparent)]
+pub struct AgentControlToken(String);
+
+impl AgentControlToken {
+    // Its callers (agent_topics and the topics API tests) are unix-only.
+    #[cfg(all(test, unix))]
+    pub(crate) fn new(token: impl Into<String>) -> Self {
+        Self(token.into())
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for AgentControlToken {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("AgentControlToken(<redacted>)")
+    }
+}
+
+/// `pane.report_agent_control`: the agent integration running inside the
+/// pane's agent process hands over the control socket that process offers,
+/// or clears it when `socket_path` is absent. Accepted only from the agent
+/// process Herdr tracks for the pane (see `agent_process_pid`). Deliberately
+/// no CLI projection: the token must not reach a command line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneReportAgentControlParams {
+    pub pane_id: String,
+    pub source: String,
+    pub agent: String,
+    /// The reporting agent process; must be the one its session report named.
+    pub agent_process_pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<AgentControlToken>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<u32>,
+    /// The process on the other end of the API connection, stamped by the
+    /// server when the socket tells it; never read from the wire.
+    #[serde(skip)]
+    #[schemars(skip)]
+    // Read by the Unix-only control handler; elsewhere topics do not exist.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) reporter_pid: Option<u32>,
+}
+
+/// `pane.report_agent_prompt`: the integration reporting the pane's agent
+/// state saw a user prompt enter the conversation the agent is running
+/// (steering or follow-up input taken in mid-run). Herdr answers the prompt
+/// log entries ahead of that prompt and marks it working. Ignored unless
+/// `source` and `agent` hold the pane's hook authority. Each report needs its
+/// own request `id`: a request repeating the id of an earlier report is a
+/// retry and changes nothing. No CLI projection: only integrations send it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct PaneReportAgentPromptParams {
+    pub pane_id: String,
+    pub source: String,
+    pub agent: String,
+    /// The prompt as the agent received it (a guest prompt with the guest's
+    /// label), matched against logged prompts in order: the oldest one no
+    /// earlier report named. Absent: the oldest queued prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// The agent's last reply before this prompt; recorded on the newest
+    /// prompt it answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<String>,
+}
+
 crate::cli::projection::cli_params! {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
     pub struct PaneReportMetadataParams => PaneMetadataProjection {
@@ -638,6 +752,9 @@ pub struct PaneInfo {
     pub cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub foreground_cwd: Option<String>,
+    /// Why this pane could not be brought back after a restore. While it is set and
+    /// nothing runs in the pane, `agent_status` is `unknown` and `pane.process_info`
+    /// fails with `pane_unavailable`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -799,6 +916,10 @@ pub struct LastCompletedTurn {
     pub turn_epoch: u64,
     /// Unix timestamp in milliseconds.
     pub completed_unix_ms: u64,
+    /// `mine` when the owner started or joined the turn, `other` otherwise;
+    /// omitted when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_origin: Option<crate::terminal::TurnOrigin>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -816,6 +937,10 @@ pub struct PaneTurnRecord {
     pub message_truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_session_path: Option<String>,
+    /// `mine` when the owner started or joined the turn, `other` otherwise;
+    /// omitted when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_origin: Option<crate::terminal::TurnOrigin>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -836,6 +961,9 @@ pub struct PaneScrollInfo {
     pub viewport_rows: u64,
 }
 
+/// `pane.process_info` result. A pane that exists but has no running process (a failed
+/// restore, or an agent still waiting to resume) fails with error code
+/// `pane_unavailable` instead; `pane_not_found` means the pane does not exist.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PaneProcessInfo {
     pub pane_id: String,

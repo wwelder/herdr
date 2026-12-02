@@ -120,7 +120,7 @@ compinit
 
 ```bash
 herdr server
-herdr server stop
+herdr server stop [--force]
 herdr server reload-config
 herdr server agent-manifests [--json]
 herdr server update-agent-manifests [--json]
@@ -130,6 +130,7 @@ herdr server reload-agent-manifests
 `herdr server` 显式运行无界面服务器,适合被监管或服务式的部署。`reload-config` 在不重启窗格的情况下应用可重载设置。`agent-manifests` 显示生效的智能体检测清单来源、缓存的远程版本和最近的远程更新结果。`update-agent-manifests` 立即拉取远程清单更新,重载到运行中的服务器,并打印更新后的清单状态;要原始状态响应就加 `--json`。`reload-agent-manifests` 在编辑本地覆盖后,把智能体检测清单重载到运行中的服务器。
 `submit-verify` 列（`--json` 中为 `submission_verification_supported`）表示当前生效的清单是否声明了 `[composer]`，但不保证某个窗格在运行时一定可观察。
 
+在 Herdr 窗格内,`server stop` 会拒绝停止托管该窗格的服务器,并给出它本要停止的套接字以及选择方式(`--session`、继承的 `HERDR_SOCKET_PATH`、`HERDR_SESSION` 或默认值)。窗格会从服务器继承 `HERDR_SOCKET_PATH`,所以在窗格里直接运行 `herdr server stop` 会指向该窗格自己的服务器。仍要停止时加 `--force`。从窗格停止另一个服务器,以及在窗格外停止,行为不变。
 
 ## 通知
 
@@ -176,16 +177,36 @@ herdr guest log [<guest-id>] [--limit N]          # 活动记录,最新在前
 
 只要存在至少一位访客或一个未过期的邀请,服务器就会保持一条到中继的出站 TLS WebSocket 连接,断开后以 2 到 60 秒的退避重连;没有访客和邀请时即关闭该连接。这是 Herdr 唯一在进程内建立的 TLS 连接;更新检查和推送投递则改为运行 `curl`。`herdr guest list` 会显示其状态(`off`、`connecting`、`up` 或 `retrying`)及最近一次错误。
 
+## 配对
+
+```bash
+herdr pair [--lan] [--ttl <seconds>] [--port <port>] [--open] [--qr-file <path>]
+herdr pair --list
+herdr pair --revoke <fingerprint|label>
+```
+
+`herdr pair` 会显示一个供 HerdrUp 应用扫描的二维码。二维码只包含一次性令牌(有效期为 `--ttl`,默认 300 秒)和本机的公开信息,绝不包含密钥:应用自行生成密钥对,只发送公钥,`herdr pair` 将其追加到 `~/.ssh/authorized_keys`。
+
+二维码下方还会打印一个应用链接,用于在同一台电脑上配对 HerdrUp 桌面版(这台电脑无法扫描自己屏幕上的二维码):
+
+```text
+  Or open   herdrup://pair#eyJ2IjoxLCJob3N0Ijoi…   (this computer)
+```
+
+`#` 之后是二维码所编码的同一份 JSON,经无填充的 base64url 编码,因此只携带同一个一次性令牌。在终端中该链接以 OSC 8 超链接输出,点击一次即可打开;完整 URL 也始终以纯文本显示,便于在不支持 OSC 8 的终端或非终端输出中复制。
+
+`herdr pair --list` 列出配对添加的设备密钥(`~/.ssh/authorized_keys` 中带 `herdr-pair` 标记的行),每行一个 `SHA256:…` 指纹和标签。`herdr pair --revoke` 按指纹或完全匹配的标签移除一个密钥;若多个密钥共用同一标签,则拒绝移除并列出这些密钥,请改用指纹。文件中的其他行既不会列出也不会被移除,文件以 0600 权限原子地重写。
+
 ## 会话
 
 ```bash
 herdr session list [--json]
 herdr session attach <name>
-herdr session stop <name> [--json]
+herdr session stop <name> [--json] [--force]
 herdr session delete <name> [--json]
 ```
 
-需要显式停止默认会话时,把会话名写成 `default`。
+需要显式停止默认会话时,把会话名写成 `default`。与 `server stop` 一样,在窗格内运行的 `session stop` 不加 `--force` 时会拒绝停止托管该窗格的会话。
 
 ## 工作区
 
@@ -363,7 +384,7 @@ herdr agent get <target>
 herdr agent read <target> [--source visible|recent|recent-unwrapped|detection] [--lines N] [--format text|ansi] [--ansi]
 herdr agent send-keys <target> <key> [key ...]
 herdr agent prompt <target> <text> [--wait] [--until STATUS]... [--timeout MS]
-herdr agent rename <target> <name>|--clear
+herdr agent rename <target> <name>|--clear [--expect-name NAME] [--expect-inactive]
 herdr agent focus <target>
 herdr agent wait <target> [--until STATUS]... [--timeout MS]
 herdr agent attach <target> [--takeover]

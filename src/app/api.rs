@@ -4,6 +4,7 @@ pub(crate) mod accounts;
 mod agent_view;
 pub(super) mod agents;
 mod env;
+mod fence;
 mod gram;
 pub(crate) mod gram_events;
 #[cfg(unix)]
@@ -13,11 +14,13 @@ mod layouts;
 mod machines;
 mod panes;
 pub(crate) mod plugins;
+pub(crate) mod prompt_log;
 pub(super) mod remote_push;
 pub(super) mod responses;
 mod session;
 mod session_transfer;
 mod tabs;
+mod topics;
 pub(crate) mod transcript;
 pub(crate) mod usage_fetch;
 mod workspaces;
@@ -67,10 +70,32 @@ impl App {
                 self.emit_apns_new_cards(cards, pending);
                 false
             }
+            #[cfg(unix)]
+            AppEvent::AgentTopicsChanged {
+                terminal_id,
+                generation,
+                change,
+            } => {
+                self.handle_agent_topics_changed(&terminal_id, generation, change);
+                false
+            }
             AppEvent::UsageRefreshed { account_id, usage } => {
                 self.handle_usage_refreshed(account_id, usage);
                 // Live usage is surfaced only through the `accounts.list` API,
                 // never the TUI, so it never dirties a render.
+                false
+            }
+            AppEvent::PromptLogTextResolved { entry_id, page } => {
+                self.handle_prompt_log_text_resolved(entry_id, page);
+                // Prompt log updates are API-only and never dirty a TUI render.
+                false
+            }
+            AppEvent::PromptLogSubmissionSettled {
+                entry_id,
+                delivered,
+            } => {
+                self.handle_prompt_log_submission_settled(&entry_id, delivered);
+                // Prompt log updates are API-only and never dirty a TUI render.
                 false
             }
             AppEvent::AgentSessionTransferPrepared {
@@ -414,8 +439,33 @@ impl App {
             return Vec::new();
         }
 
+        #[cfg(unix)]
+        if let AppEvent::AgentTopicsChanged {
+            terminal_id,
+            generation,
+            change,
+        } = ev
+        {
+            self.handle_agent_topics_changed(&terminal_id, generation, change);
+            return Vec::new();
+        }
+
         if let AppEvent::UsageRefreshed { account_id, usage } = ev {
             self.handle_usage_refreshed(account_id, usage);
+            return Vec::new();
+        }
+
+        if let AppEvent::PromptLogTextResolved { entry_id, page } = ev {
+            self.handle_prompt_log_text_resolved(entry_id, page);
+            return Vec::new();
+        }
+
+        if let AppEvent::PromptLogSubmissionSettled {
+            entry_id,
+            delivered,
+        } = ev
+        {
+            self.handle_prompt_log_submission_settled(&entry_id, delivered);
             return Vec::new();
         }
 
@@ -539,8 +589,14 @@ impl App {
                 self.session_transfer_process_exited(*pane_id);
                 if self.runtime_exit_action(*pane_id) == RuntimeExitAction::RespawnShell {
                     let relaunched = if self.pane_has_pending_agent_resume(*pane_id) {
-                        self.resume_pending_agent_for_pane(*pane_id)
-                            || self.respawn_shell_for_launch_pane(*pane_id, true)
+                        // Only a declined resume falls back to a shell: a deferred one
+                        // is waiting for its saved directory and the scheduler retries it.
+                        match self.resume_pending_agent_for_pane(*pane_id) {
+                            crate::app::agent_resume::AgentResumeStart::Declined => {
+                                self.respawn_shell_for_launch_pane(*pane_id, true)
+                            }
+                            _ => true,
+                        }
                     } else {
                         self.respawn_shell_for_launch_pane(*pane_id, true)
                     };
@@ -560,7 +616,10 @@ impl App {
                 pane_id,
                 exit_reason,
                 ..
-            } if exit_reason.requires_session_checkpoint() && self.find_pane(*pane_id).is_some() && !self.overlay_panes.contains_key(pane_id)
+            } if (exit_reason.requires_session_checkpoint()
+                || (*exit_reason == crate::platform::ChildExitReason::Exited
+                    && (self.server_hangup_probe)()))
+                && self.find_pane(*pane_id).is_some() && !self.overlay_panes.contains_key(pane_id)
         );
         if checkpointed_pane_exit {
             self.checkpoint_session_before_pane_exit();
@@ -590,7 +649,11 @@ impl App {
         };
 
         if let AppEvent::PaneDied { pane_id, .. } = &ev {
-            if let Some((ws_idx, _)) = self.find_pane(*pane_id) {
+            if let Some((ws_idx, pane)) = self.find_pane(*pane_id) {
+                let terminal_id = pane.attached_terminal_id.as_str().to_owned();
+                self.state
+                    .prompt_log
+                    .mark_terminal_gone(&terminal_id, crate::app::actions::current_unix_ms());
                 if let Some(public_pane_id) = self.public_pane_id(ws_idx, *pane_id) {
                     self.emit_event(crate::api::schema::EventEnvelope {
                         event: crate::api::schema::EventKind::PaneExited,
@@ -639,6 +702,7 @@ impl App {
         let terminal_cwd_reported = matches!(ev, AppEvent::TerminalCwdReported { .. });
         let previous_toast = self.state.toast.clone();
         let mut pane_updates = self.state.handle_app_event(ev);
+        self.record_retaken_agent_names();
         if update_ready.is_some() {
             self.state.latest_release_notes = crate::release_notes::load_latest();
         }
@@ -674,6 +738,9 @@ impl App {
         self.emit_apns_agent_notifications(&pane_updates, false);
         self.record_gram_events(&pane_updates, gram_events::GramTrigger::StateChange);
         self.emit_live_activity_updates();
+        // Record each agent's input mark as it turns busy, and arm a `when_idle`
+        // Topics switch on one that just went idle (applied only after a quiet window).
+        self.arm_idle_topics_switches(&pane_updates);
         self.sync_agent_metadata_deadline();
         if let Some((
             overlay,
@@ -871,49 +938,10 @@ impl App {
         pane_id: crate::layout::PaneId,
         focus_pane: bool,
     ) -> bool {
-        let Some((ws_idx, pane_state)) = self.find_pane(pane_id) else {
+        let Some((ws_idx, terminal_id, spawned)) = self.spawn_pane_shell(pane_id, None) else {
             return false;
         };
-        let terminal_id = pane_state.attached_terminal_id.clone();
-        let Some(terminal) = self.state.terminals.get(&terminal_id) else {
-            return false;
-        };
-
-        let cwd = terminal.cwd.clone();
-        // Reuse any account config-home env armed for this pane so a bare-shell
-        // fallback keeps the same account. Empty for an ordinary launch-pane
-        // respawn, so that path stays byte-identical.
-        let account_env = crate::config::AccountLaunchEnv::from_resolved_vars(
-            terminal.pending_launch_env.clone(),
-        );
-        let (rows, cols) = self
-            .terminal_runtimes
-            .get(&terminal_id)
-            .map(|runtime| runtime.current_size())
-            .unwrap_or_else(|| {
-                self.state
-                    .new_pane_size(crate::ui::NewPanePlacement::Existing {
-                        ws_idx,
-                        pane: pane_id,
-                    })
-            });
-        let Some(launch_env) = self.pane_launch_env(ws_idx, pane_id, account_env) else {
-            return false;
-        };
-        let runtime = match crate::terminal::TerminalRuntime::spawn(
-            pane_id,
-            rows,
-            cols,
-            cwd,
-            self.state.pane_scrollback_limit_bytes,
-            self.state.host_terminal_theme,
-            self.state.host_terminal_appearance,
-            crate::pane::PaneShellConfig::new(&self.state.default_shell, self.state.shell_mode),
-            &launch_env,
-            self.event_tx.clone(),
-            self.render_notify.clone(),
-            self.render_dirty.clone(),
-        ) {
+        let runtime = match spawned {
             Ok(runtime) => runtime,
             Err(err) => {
                 tracing::warn!(
@@ -936,6 +964,63 @@ impl App {
         }
         self.schedule_session_save();
         true
+    }
+
+    /// Start a fresh shell for an existing pane, with its cwd, size and armed account
+    /// env. It runs under `fence`, or under the terminal's own fence identity when
+    /// `None`. The caller installs the runtime. `None` when the pane or its terminal
+    /// is gone.
+    pub(super) fn spawn_pane_shell(
+        &self,
+        pane_id: crate::layout::PaneId,
+        fence: Option<crate::fence::FenceIdentity>,
+    ) -> Option<(
+        usize,
+        crate::terminal::TerminalId,
+        std::io::Result<crate::terminal::TerminalRuntime>,
+    )> {
+        let (ws_idx, pane_state) = self.find_pane(pane_id)?;
+        let terminal_id = pane_state.attached_terminal_id.clone();
+        let terminal = self.state.terminals.get(&terminal_id)?;
+
+        let cwd = terminal.cwd.clone();
+        // Reuse any account config-home env armed for this pane so a bare-shell
+        // fallback keeps the same account. Empty for an ordinary launch-pane
+        // respawn, so that path stays byte-identical.
+        let account_env = crate::config::AccountLaunchEnv::from_resolved_vars(
+            terminal.pending_launch_env.clone(),
+        );
+        let (rows, cols) = self
+            .terminal_runtimes
+            .get(&terminal_id)
+            .map(|runtime| runtime.current_size())
+            .unwrap_or_else(|| {
+                self.state
+                    .new_pane_size(crate::ui::NewPanePlacement::Existing {
+                        ws_idx,
+                        pane: pane_id,
+                    })
+            });
+        let launch_env = self.pane_launch_env(ws_idx, pane_id, account_env)?;
+        let launch_env = match fence {
+            Some(fence) => launch_env.with_fence_identity(fence),
+            None => launch_env,
+        };
+        let spawned = crate::terminal::TerminalRuntime::spawn(
+            pane_id,
+            rows,
+            cols,
+            cwd,
+            self.state.pane_scrollback_limit_bytes,
+            self.state.host_terminal_theme,
+            self.pane_host_terminal_appearance(),
+            crate::pane::PaneShellConfig::new(&self.state.default_shell, self.state.shell_mode),
+            &launch_env,
+            self.event_tx.clone(),
+            self.render_notify.clone(),
+            self.render_dirty.clone(),
+        );
+        Some((ws_idx, terminal_id, spawned))
     }
 
     pub(crate) fn claim_worktree_runtime_restore_failure(
@@ -999,9 +1084,12 @@ impl App {
     /// started. The old runtime was already removed by `agent.restart`'s
     /// `shutdown_terminal_runtime`, so the launcher (which requires no live
     /// runtime) proceeds.
-    pub(super) fn resume_pending_agent_for_pane(&mut self, pane_id: crate::layout::PaneId) -> bool {
+    pub(super) fn resume_pending_agent_for_pane(
+        &mut self,
+        pane_id: crate::layout::PaneId,
+    ) -> crate::app::agent_resume::AgentResumeStart {
         let Some((ws_idx, pane)) = self.find_pane(pane_id) else {
-            return false;
+            return crate::app::agent_resume::AgentResumeStart::Declined;
         };
         let terminal_id = pane.attached_terminal_id.clone();
         let (rows, cols) = self
@@ -1019,6 +1107,11 @@ impl App {
     }
 
     pub(crate) fn emit_pane_state_update(&mut self, update: &crate::app::actions::PaneStateUpdate) {
+        // The agent that offered a control socket exited or changed: forget it.
+        #[cfg(unix)]
+        if update.agent_released || update.previous_agent_label != update.agent_label {
+            self.reconcile_agent_control(update.ws_idx, update.pane_id);
+        }
         let Some(pane_id) = self.public_pane_id(update.ws_idx, update.pane_id) else {
             return;
         };
@@ -1079,6 +1172,7 @@ impl App {
                 self.emit_event(crate::api::schema::EventEnvelope {
                     event: crate::api::schema::EventKind::PaneTurnCompleted,
                     data: crate::api::schema::EventData::PaneTurnCompleted {
+                        turn_origin: completed.turn_origin,
                         pane,
                         turn: completed.turn,
                         turn_epoch: completed.turn_epoch,
@@ -1199,6 +1293,10 @@ impl App {
                 ask_source: push_ask_source(push_kind, agent_label, terminal, agent_display),
                 ask: None,
                 feed: None,
+                turn_origin: update
+                    .completed_turn
+                    .as_ref()
+                    .and_then(|turn| turn.turn_origin),
             });
         }
 
@@ -1227,6 +1325,7 @@ impl App {
                 guest_scope: None,
                 ask_source: None,
                 ask: None,
+                turn_origin: None,
                 feed: Some(crate::push::PushFeed {
                     card: format!("{}/{}", card.source, card.id),
                     urgent: card.urgent,
@@ -1696,9 +1795,16 @@ impl App {
                 return self.handle_gram_get_file_chunk(request.id, params);
             }
             Method::GramRelayStatus(_) => return self.handle_gram_relay_status(request.id),
+            Method::FenceScoped(params) => return self.handle_fence_scoped(request.id, params),
             #[cfg(unix)]
             Method::GuestAgentProbe(params) => {
                 return self.handle_guest_agent_probe(request.id, params);
+            }
+            Method::PromptLogList(params) => {
+                return self.handle_prompt_log_list(request.id, params);
+            }
+            Method::PromptLogMarkRead(params) => {
+                return self.handle_prompt_log_mark_read(request.id, params);
             }
             Method::GramRelay(params) => {
                 #[cfg(unix)]
@@ -1804,6 +1910,9 @@ impl App {
             }
             Method::AgentStart(params) => return self.handle_agent_start(request.id, params),
             Method::AgentRestart(params) => return self.handle_agent_restart(request.id, params),
+            Method::AgentTopicsSetEnabled(params) => {
+                return self.handle_agent_topics_set_enabled(request.id, params);
+            }
             Method::AgentTransferSession(params) => {
                 return self.handle_agent_transfer_session(request.id, params)
             }
@@ -1858,8 +1967,23 @@ impl App {
                     "agent.answer is handled by the api server",
                 );
             }
+            Method::AgentAnswerForm(_) => {
+                return responses::encode_error(
+                    request.id,
+                    "invalid_request",
+                    "agent.answer_form is handled by the api server",
+                );
+            }
+            Method::AgentDismissAsk(_) => {
+                return responses::encode_error(
+                    request.id,
+                    "invalid_request",
+                    "agent.dismiss_ask is handled by the api server",
+                );
+            }
             Method::AgentRead(params) => return self.handle_agent_read(request.id, params),
             Method::AgentExplain(target) => return self.handle_agent_explain(request.id, target),
+            Method::FenceExplain(params) => return self.handle_fence_explain(request.id, params),
             Method::AgentSendKeys(params) => {
                 return self.handle_agent_send_keys(request.id, params);
             }
@@ -1954,6 +2078,26 @@ impl App {
             Method::PaneReportAgent(params) => {
                 return self.handle_pane_report_agent(request.id, params);
             }
+            #[cfg(unix)]
+            Method::PaneReportAgentControl(params) => {
+                return self.handle_pane_report_agent_control(request.id, params);
+            }
+            #[cfg(unix)]
+            Method::AgentTopicsList(_)
+            | Method::AgentTopicsNew(_)
+            | Method::AgentTopicsSend(_)
+            | Method::AgentTopicsClose(_)
+            | Method::AgentTopicsReopen(_)
+            | Method::AgentTopicsRename(_)
+            | Method::AgentTopicsAcceptSuggestion(_)
+            | Method::AgentTopicsDismissSuggestion(_)
+            | Method::AgentTopicsOrganise(_) => {
+                return responses::encode_error(
+                    request.id,
+                    "invalid_request",
+                    "agent.topics.* is handled asynchronously by the app runtime",
+                );
+            }
             Method::PaneReportAgentSession(params) => {
                 return self.handle_pane_report_agent_session(request.id, params);
             }
@@ -1966,7 +2110,21 @@ impl App {
             Method::PaneReleaseAgent(params) => {
                 return self.handle_pane_release_agent(request.id, params);
             }
+            Method::PaneReportAgentPrompt(params) => {
+                return self.handle_pane_report_agent_prompt(request.id, params);
+            }
             Method::PaneSendText(params) => return self.handle_pane_send_text(request.id, params),
+            Method::PaneSendBracketedText(params) => {
+                return self.handle_pane_send_text(
+                    request.id,
+                    crate::api::schema::PaneSendTextParams {
+                        pane_id: params.pane_id,
+                        text: params.text,
+                        input_source: params.input_source,
+                        bracketed: true,
+                    },
+                );
+            }
             Method::PaneSendInput(params) => {
                 return self.handle_pane_send_input(request.id, params);
             }
@@ -2349,6 +2507,7 @@ pub(crate) fn registered_device(
         notify_needs_input: params.notify_needs_input,
         notify_dies: params.notify_dies,
         notify_finishes: params.notify_finishes,
+        notify_finishes_mine_only: params.notify_finishes_mine_only,
         notify_gram: params.notify_gram,
         // The client owns the mute set and re-sends it whole on each change;
         // store a normalised copy (trimmed, blanks dropped, sorted,
@@ -2720,6 +2879,8 @@ fn push_event_text(kind: crate::push::PushKind) -> &'static str {
         // transition, so this arm only keeps the match exhaustive.
         crate::push::PushKind::Gram => "sent a message",
         crate::push::PushKind::Feed => "asks",
+        // Built in `guest::device_added_alert`, never from an agent.
+        crate::push::PushKind::GuestDevice => "added a device",
     }
 }
 
@@ -4294,6 +4455,131 @@ mod tests {
         for (_, runtime) in app.terminal_runtimes.drain() {
             runtime.shutdown();
         }
+    }
+
+    /// `agent.restart` CHANGES NOTHING THE USER SEES, driven in the order a real restart
+    /// runs: the restart arms the resume and kills the agent; its PaneDied relaunches
+    /// the pane (consuming the plan); the new shell is first seen with no agent; the
+    /// resumed agent is then seen again. The name used to be wiped at the "no agent"
+    /// step, because the plan that protected it was already gone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agent_restart_keeps_the_seats_identity_through_the_relaunch() {
+        let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut app = App::new(
+            &crate::config::Config::default(),
+            crate::app::AppPolicy::TEST,
+            None,
+            api_rx,
+            crate::api::EventHub::default(),
+        );
+        let mut workspace = crate::workspace::Workspace::test_new("restart");
+        workspace.tabs[0].custom_name = Some("fleet".into());
+        let pane_id = workspace.tabs[0].root_pane;
+        let terminal_id = workspace.terminal_id(pane_id).cloned().unwrap();
+        app.state.workspaces = vec![workspace];
+        app.state.ensure_test_terminals();
+        app.state.default_shell = "/bin/sh".into();
+        let cwd = std::env::temp_dir();
+        {
+            let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+            terminal.cwd = cwd.clone();
+            // A seat `agent.start` launched: managed, named, its session reported.
+            // droid is not installed here, so the relaunch types a command that fails.
+            terminal.restore_managed_agent("entmoot".into(), crate::detect::Agent::Droid);
+            terminal.set_manual_label("entmoot pane".into());
+            terminal.set_detected_state(Some(crate::detect::Agent::Droid), AgentState::Idle);
+            terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                source: "herdr:droid".into(),
+                agent: "droid".into(),
+                session_ref: crate::agent_resume::AgentSessionRef::id("sess-1").unwrap(),
+            });
+        }
+        let (runtime, _rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        app.state.insert_test_runtime(pane_id, runtime);
+
+        let seen = |app: &App| {
+            let info = app.agent_info(0, pane_id).expect("agent info");
+            let terminal = &app.state.terminals[&terminal_id];
+            (
+                info.name,
+                info.pane_id,
+                info.tab_id,
+                info.terminal_id,
+                app.state.workspaces[0].tab_display_name(0),
+                terminal.manual_label.clone(),
+                terminal.cwd.clone(),
+                terminal.managed_agent_kind(),
+            )
+        };
+        let before = seen(&app);
+        assert_eq!(before.0.as_deref(), Some("entmoot"));
+
+        let response = app.handle_agent_restart(
+            "restart".into(),
+            crate::api::schema::AgentRestartParams {
+                target: "entmoot".into(),
+                account: None,
+            },
+        );
+        assert!(response.contains("\"result\""), "{response}");
+        // The kill's PaneDied relaunches the pane and consumes the plan.
+        app.handle_internal_event(AppEvent::PaneDied {
+            pane_id,
+            runtime_epoch: None,
+            exit_reason: crate::platform::ChildExitReason::Exited,
+        });
+        assert!(app.state.terminals[&terminal_id]
+            .pending_agent_resume_plan
+            .is_none());
+        assert!(
+            app.terminal_runtimes.get(&terminal_id).is_some(),
+            "relaunched"
+        );
+
+        let state_changed = |agent| AppEvent::StateChanged {
+            runtime_epoch: None,
+            pane_id,
+            agent,
+            state: if agent.is_some() {
+                AgentState::Idle
+            } else {
+                AgentState::Unknown
+            },
+            visible_blocker: false,
+            visible_working: false,
+            process_exited: false,
+            observed_at: std::time::Instant::now(),
+        };
+        // The new shell, before the resumed agent starts.
+        app.handle_internal_event(state_changed(None));
+        assert_eq!(seen(&app), before, "mid-restart");
+        let snapshot = crate::persist::capture(
+            &app.state.workspaces,
+            &app.state.terminals,
+            &app.terminal_runtimes,
+            app.state.active,
+            app.state.selected,
+            &app.state.archived_agents,
+        );
+        let saved = &snapshot.workspaces[0].tabs[0].panes[&pane_id.raw()];
+        assert_eq!(saved.agent_name.as_deref(), Some("entmoot"));
+        assert_eq!(saved.managed_agent_kind.as_deref(), Some("droid"));
+        assert_eq!(saved.label.as_deref(), Some("entmoot pane"));
+        assert_eq!(
+            saved.terminal_id.as_deref(),
+            Some(terminal_id.to_string().as_str())
+        );
+        assert_eq!(
+            snapshot.workspaces[0].tabs[0].custom_name.as_deref(),
+            Some("fleet")
+        );
+
+        // The resumed agent is seen running again.
+        app.handle_internal_event(state_changed(Some(crate::detect::Agent::Droid)));
+        assert_eq!(seen(&app), before, "after the restart");
+
+        super::test_support::shutdown_test_runtimes(&mut app);
     }
 
     #[cfg(windows)]

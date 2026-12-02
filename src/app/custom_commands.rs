@@ -246,7 +246,7 @@ impl App {
             crate::api::SOCKET_PATH_ENV_VAR.to_string(),
             crate::api::socket_path().display().to_string(),
         )];
-        if let Ok(current_exe) = std::env::current_exe() {
+        if let Ok(current_exe) = crate::platform::launch_executable() {
             env.push((
                 "HERDR_BIN_PATH".to_string(),
                 current_exe.display().to_string(),
@@ -373,6 +373,7 @@ impl App {
             .state
             .new_pane_size(crate::ui::NewPanePlacement::ZoomedOverlay);
         let (env, _) = self.custom_command_env();
+        let host_terminal_appearance = self.pane_host_terminal_appearance();
 
         let ws = self
             .state
@@ -400,7 +401,7 @@ impl App {
             env,
             self.state.pane_scrollback_limit_bytes,
             self.state.host_terminal_theme,
-            self.state.host_terminal_appearance,
+            host_terminal_appearance,
         )?;
         let new_pane_id = new_pane.pane_id;
         self.terminal_runtimes
@@ -470,6 +471,7 @@ impl App {
             })
         });
 
+        let host_terminal_appearance = self.pane_host_terminal_appearance();
         let (tab_idx, new_pane, workspace_id) = {
             let ws = self
                 .state
@@ -487,7 +489,7 @@ impl App {
                 extra_env,
                 self.state.pane_scrollback_limit_bytes,
                 self.state.host_terminal_theme,
-                self.state.host_terminal_appearance,
+                host_terminal_appearance,
                 true,
             );
             let (tab_idx, new_pane) = match result {
@@ -759,11 +761,13 @@ mod tests {
         let success: crate::api::schema::SuccessResponse = serde_json::from_str(&response).unwrap();
         assert_eq!(success.result, crate::api::schema::ResponseResult::Ok {});
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while !path.exists() && std::time::Instant::now() < deadline {
+        let mut last_read = std::fs::read_to_string(&path);
+        while last_read.as_deref().ok() != Some("invoked") && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
+            last_read = std::fs::read_to_string(&path);
         }
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "invoked");
-        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(last_read.unwrap(), "invoked");
     }
 
     #[test]

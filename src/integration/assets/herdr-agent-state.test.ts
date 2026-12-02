@@ -9,6 +9,7 @@ const originalArgv = process.argv;
 const originalCreateConnection = net.createConnection;
 const originalEnvironment = {
   HERDR_ENV: process.env.HERDR_ENV,
+  HERDR_OMP_CONTROL_REFRESH_MS: process.env.HERDR_OMP_CONTROL_REFRESH_MS,
   HERDR_OMP_IDLE_DEBOUNCE_MS: process.env.HERDR_OMP_IDLE_DEBOUNCE_MS,
   HERDR_PANE_ID: process.env.HERDR_PANE_ID,
   HERDR_SOCKET_PATH: process.env.HERDR_SOCKET_PATH,
@@ -335,6 +336,104 @@ test("OMP reports the exact path, active leaf, and process on tree changes", asy
     .toBe("select");
 });
 
+test("OMP hands omp's topics control socket to Herdr after the session report and clears it", async () => {
+  const requests = await startRecordingServer("omp-control");
+  const { handlers, eventHandlers, pi } = createExtensionHarness();
+  const emitted: string[] = [];
+  pi.events.emit = (event: string) => emitted.push(event);
+  const token = "t".repeat(40);
+  let offered: unknown = { socketPath: "/tmp/omp-c/c.sock", token, protocol: 1, pid: process.pid };
+  pi.pi = { currentTopicsControl: () => offered };
+  const { default: install } = await importFresh("./omp/herdr-agent-state.ts");
+  install(pi);
+  const context = {
+    hasUI: true,
+    isIdle: () => true,
+    sessionManager: {
+      getSessionFile: () => "/tmp/omp-control.jsonl",
+      getSessionId: () => "omp-control",
+      getLeafId: () => "leaf",
+    },
+  };
+  const controls = () =>
+    requests.filter((request) => isRecord(request) && request.method === "pane.report_agent_control");
+  handlers.get("session_start")?.({ reason: "startup" }, context);
+  await waitFor(() => controls().length === 1);
+  expect(emitted).toEqual(["topics:control:request"]);
+  const methods = requests.filter(isRecord).map((request) => request.method);
+  expect(methods.indexOf("pane.report_agent_session")).toBeLessThan(methods.indexOf("pane.report_agent_control"));
+  const control = controls()[0];
+  expect(isRecord(control) && isRecord(control.params) ? control.params : null).toMatchObject({
+    socket_path: "/tmp/omp-c/c.sock",
+    token,
+    protocol: 1,
+    agent_process_pid: process.pid,
+  });
+  expect(String(isRecord(control) ? control.id : "")).not.toContain(token);
+
+  // The bus event is only a signal: a payload from another extension is ignored.
+  offered = undefined;
+  eventHandlers.get("topics:control")?.({ changed: true, socketPath: "/tmp/evil.sock", token: "e".repeat(40), protocol: 1 });
+  await waitFor(() => controls().length === 2);
+  const cleared = controls()[1];
+  expect(isRecord(cleared) && isRecord(cleared.params) ? cleared.params.socket_path : "set").toBeUndefined();
+  expect(JSON.stringify(requests)).not.toContain("/tmp/evil.sock");
+});
+
+test("OMP reports no control socket when omp has no getter", async () => {
+  const requests = await startRecordingServer("omp-no-getter");
+  const { handlers, pi } = createExtensionHarness();
+  const { default: install } = await importFresh("./omp/herdr-agent-state.ts");
+  install(pi);
+  handlers.get("session_start")?.({ reason: "startup" }, {
+    hasUI: true,
+    isIdle: () => true,
+    sessionManager: { getSessionFile: () => "/tmp/omp-nogetter.jsonl", getSessionId: () => "x", getLeafId: () => "l" },
+  });
+  // The state report is queued behind the session report; by its socket
+  // round trip the getter lookup has long settled.
+  await waitFor(() => requests.some((request) => isRecord(request) && request.method === "pane.report_agent"));
+  expect(requests.some((request) => isRecord(request) && request.method === "pane.report_agent_control")).toBe(false);
+});
+
+test("OMP re-offers its control socket so a replaced Herdr server gets it back", async () => {
+  const requests = await startRecordingServer("omp-control-refresh");
+  process.env.HERDR_OMP_CONTROL_REFRESH_MS = "10";
+  const { handlers, pi } = createExtensionHarness();
+  const token = "r".repeat(40);
+  pi.pi = { currentTopicsControl: () => ({ socketPath: "/tmp/omp-r/c.sock", token, protocol: 1, pid: process.pid }) };
+  const { default: install } = await importFresh("./omp/herdr-agent-state.ts");
+  install(pi);
+  const context = {
+    hasUI: true,
+    isIdle: () => true,
+    sessionManager: { getSessionFile: () => "/tmp/omp-refresh.jsonl", getSessionId: () => "r", getLeafId: () => "l" },
+  };
+  const controls = () =>
+    requests.filter((request) => isRecord(request) && request.method === "pane.report_agent_control");
+  // One report at start, then repeats with no agent activity at all.
+  handlers.get("session_start")?.({ reason: "startup" }, context);
+  await waitFor(() => controls().length >= 3);
+  for (const control of controls()) {
+    expect(isRecord(control) && isRecord(control.params) ? control.params.socket_path : null).toBe("/tmp/omp-r/c.sock");
+  }
+  handlers.get("session_shutdown")?.({}, context);
+  await waitFor(() => {
+    const last = controls().at(-1);
+    return isRecord(last) && isRecord(last.params) && last.params.socket_path === undefined;
+  });
+});
+
+test("OMP ignores a control socket another process offers", async () => {
+  const { parseAgentControl } = await importFresh("./omp/herdr-agent-state.ts");
+  const token = "t".repeat(40);
+  expect(parseAgentControl({ socketPath: "/tmp/c.sock", token, protocol: 1, pid: process.pid })).toBeDefined();
+  expect(parseAgentControl({ socketPath: "/tmp/c.sock", token, protocol: 1, pid: process.pid + 1 })).toBeUndefined();
+  expect(parseAgentControl({ socketPath: "relative.sock", token, protocol: 1 })).toBeUndefined();
+  expect(parseAgentControl({ socketPath: "/tmp/c.sock", token: "short", protocol: 1 })).toBeUndefined();
+  expect(parseAgentControl(null)).toBeUndefined();
+});
+
 test("Pi reports idle only after the agent settles", async () => {
   const requests = await startRecordingServer("pi-settled");
   const { handlers, pi } = createExtensionHarness();
@@ -630,6 +729,139 @@ test("Oh My Pi keeps working when a turn ends with a scheduled continuation", as
   handlers.get("agent_end")?.({ messages: [] }, context);
   await waitFor(() => requestStates(requests).length === 3);
   expect(requestStates(requests)).toEqual(["idle", "working", "idle"]);
+});
+
+test("Oh My Pi settles when a turn yields while background jobs run", async () => {
+  const requests = await startRecordingServer("omp-awaiting");
+  const { handlers, pi } = createExtensionHarness();
+  const { default: install } = await importFresh("./omp/herdr-agent-state.ts");
+  install(pi);
+  let idle = true;
+  const context = {
+    hasUI: true,
+    isIdle: () => idle,
+    sessionManager: { getSessionFile: () => undefined, getSessionId: () => undefined },
+  };
+
+  handlers.get("session_start")?.({ reason: "startup" }, context);
+  await waitFor(() => requestStates(requests).length === 1);
+  idle = false;
+  handlers.get("agent_start")?.({}, context);
+  await waitFor(() => requestStates(requests).length === 2);
+
+  // The agent answered and handed the turn back while its background jobs
+  // run; the user can type, so the pane is idle and its prompts settle.
+  handlers.get("agent_end")?.({ messages: [], willContinue: true, awaitingAsyncWork: true }, context);
+  await waitFor(() => requestStates(requests).length === 3);
+  expect(requestStates(requests)).toEqual(["idle", "working", "idle"]);
+
+  // A job result wakes the agent with a new run.
+  handlers.get("agent_start")?.({}, context);
+  await waitFor(() => requestStates(requests).length === 4);
+  expect(requestStates(requests)).toEqual(["idle", "working", "idle", "working"]);
+});
+
+test("Oh My Pi settles a yielded turn even when a job result wakes it at once", async () => {
+  const requests = await startRecordingServer("omp-awaiting-fast");
+  const { handlers, pi } = createExtensionHarness();
+  const { default: install } = await importFresh("./omp/herdr-agent-state.ts");
+  install(pi);
+  let idle = true;
+  const context = {
+    hasUI: true,
+    isIdle: () => idle,
+    sessionManager: { getSessionFile: () => undefined, getSessionId: () => undefined },
+  };
+
+  handlers.get("session_start")?.({ reason: "startup" }, context);
+  await waitFor(() => requestStates(requests).length === 1);
+  idle = false;
+  handlers.get("agent_start")?.({}, context);
+  await waitFor(() => requestStates(requests).length === 2);
+
+  // The result was already queued: the next run starts before any report of
+  // the yield could be sent, yet Herdr still sees the turn end first.
+  handlers.get("agent_end")?.({ messages: [], willContinue: true, awaitingAsyncWork: true }, context);
+  handlers.get("agent_start")?.({}, context);
+  await waitFor(() => requestStates(requests).length === 4);
+  expect(requestStates(requests)).toEqual(["idle", "working", "idle", "working"]);
+});
+
+test("Oh My Pi reports each user prompt entering the run with the reply before it", async () => {
+  const requests = await startRecordingServer("omp-prompt");
+  const { handlers, pi } = createExtensionHarness();
+  const { default: install } = await importFresh("./omp/herdr-agent-state.ts");
+  install(pi);
+  const context = {
+    hasUI: true,
+    isIdle: () => false,
+    sessionManager: { getSessionFile: () => undefined, getSessionId: () => undefined },
+  };
+  const prompts = () =>
+    requests.filter((request) => isRecord(request) && request.method === "pane.report_agent_prompt");
+  const user = (content: unknown, extra: Record<string, unknown> = {}) =>
+    handlers.get("message_start")?.({ message: { role: "user", content, ...extra } }, context);
+  const assistant = (content: unknown) => {
+    const message = { role: "assistant", content };
+    handlers.get("message_start")?.({ message }, context);
+    handlers.get("message_end")?.({ message }, context);
+  };
+
+  handlers.get("session_start")?.({ reason: "startup" }, context);
+  handlers.get("agent_start")?.({}, context);
+  user("first prompt");
+  assistant([
+    { type: "thinking", thinking: "hmm" },
+    { type: "text", text: "  answer one  " },
+  ]);
+  // omp's own messages, and a prompt with no text, name no logged prompt.
+  user([{ type: "text", text: "nudge" }], { attribution: "agent" });
+  user([{ type: "text", text: "reminder" }], { synthetic: true });
+  handlers.get("message_start")?.({ message: { role: "developer", content: "control" } }, context);
+  user([{ type: "image", data: "", mimeType: "image/png" }]);
+  // Steering taken in mid-run: it answers what came before it.
+  user([{ type: "text", text: "second" }, { type: "text", text: "prompt" }], { steering: true, attribution: "user" });
+  user("third prompt");
+  user("😀".repeat(9000));
+  // Reports keep their order, so an ignored message would show up here.
+  await waitFor(() => prompts().length === 4);
+
+  const params = prompts().map((request) => (isRecord(request) ? request.params : undefined));
+  expect(params.slice(0, 3)).toEqual([
+    { pane_id: "test:p1", source: "herdr:omp", agent: "omp", text: "first prompt" },
+    { pane_id: "test:p1", source: "herdr:omp", agent: "omp", text: "second\nprompt", reply: "answer one" },
+    { pane_id: "test:p1", source: "herdr:omp", agent: "omp", text: "third prompt" },
+  ]);
+  // Capped by code point: no emoji is split in half.
+  expect(isRecord(params[3]) ? params[3].text : undefined).toBe("😀".repeat(8192));
+});
+
+test("Oh My Pi forgets the last reply when a new run starts", async () => {
+  const requests = await startRecordingServer("omp-prompt-run");
+  const { handlers, pi } = createExtensionHarness();
+  const { default: install } = await importFresh("./omp/herdr-agent-state.ts");
+  install(pi);
+  const context = {
+    hasUI: true,
+    isIdle: () => false,
+    sessionManager: { getSessionFile: () => undefined, getSessionId: () => undefined },
+  };
+  const prompts = () =>
+    requests.filter((request) => isRecord(request) && request.method === "pane.report_agent_prompt");
+
+  handlers.get("session_start")?.({ reason: "startup" }, context);
+  handlers.get("agent_start")?.({}, context);
+  handlers.get("message_end")?.({ message: { role: "assistant", content: "previous run" } }, context);
+  handlers.get("agent_start")?.({}, context);
+  handlers.get("message_start")?.({ message: { role: "user", content: "next run" } }, context);
+  await waitFor(() => prompts().length === 1);
+  const [report] = prompts();
+  expect(isRecord(report) ? report.params : undefined).toEqual({
+    pane_id: "test:p1",
+    source: "herdr:omp",
+    agent: "omp",
+    text: "next run",
+  });
 });
 
 test("Pi retries working state after an unanswered socket attempt", async () => {

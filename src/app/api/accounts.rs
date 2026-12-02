@@ -122,7 +122,16 @@ impl App {
                 }
             })
             .collect();
-        encode_success(id, ResponseResult::AccountsList { accounts })
+        // The home-screen widget refreshes from this one call: usage, APM and cards together.
+        let (apm, pending_cards) = crate::push::fleet::widget_numbers();
+        encode_success(
+            id,
+            ResponseResult::AccountsList {
+                accounts,
+                apm,
+                pending_cards: Some(pending_cards),
+            },
+        )
     }
 
     /// `accounts.create`: register a NEW account. Validates the kind, derives a fresh

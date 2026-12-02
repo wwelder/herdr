@@ -3,7 +3,8 @@
 //! session. Instead every server records its own aggregate as `live-activity/<pid>.json`
 //! under the config dir and pushes the merge of every live server's file.
 //!
-//! The lowest live pid also measures host APM every [`TICK`]: Claude + Codex tool calls per
+//! The lowest live pid also measures host APM every [`TICK`], with or without an activity (the
+//! home-screen widget reads it through `accounts.list`): Claude + Codex tool calls per
 //! minute over the last five minutes, summed over every user's home on the machine, counted
 //! from their transcripts with the same rules as the wezterm status bar's `ai-usage --apm`.
 //!
@@ -39,6 +40,8 @@ pub(crate) fn set_card_pushes(on: bool) {
 /// How long a machine's reported APM counts. Reports come once a minute, so a machine that
 /// misses two drops out of the sum.
 const REPORT_MAX_AGE: Duration = Duration::from_secs(150);
+/// How long `herdr fleet-apm` under `sudo -n` may take before this host counts only its own.
+const SUDO_TIMEOUT: Duration = Duration::from_secs(5);
 const APM_WINDOW_SECS: u64 = 5 * 60;
 // ponytail: reads only the last 8 MiB of each transcript touched in the window; an agent
 // that writes more than that in five minutes is undercounted.
@@ -75,6 +78,11 @@ pub(crate) fn merge_with_peers(own: &Value) -> Value {
     merged["apm"] = read_apm(&dir).map_or(Value::Null, Value::from);
     merged["pendingCards"] = pending_cards().into();
     merged
+}
+
+/// What the home-screen widget shows beside usage (`accounts.list`): the pushed APM and cards.
+pub(crate) fn widget_numbers() -> (Option<f64>, usize) {
+    (read_apm(&dir()), pending_cards())
 }
 
 /// Unanswered Feed cards here (the feeds dir is shared by every session) plus what the
@@ -159,7 +167,10 @@ pub(crate) fn start(events: tokio::sync::mpsc::Sender<crate::events::AppEvent>) 
                 }
             }
             let mut changed = std::mem::take(&mut first);
-            if !crate::persist::activities::load().is_empty() && is_leader(&dir()) {
+            let pushing = !crate::persist::activities::load().is_empty();
+            // Measured with or without a registered activity: `accounts.list` hands the same
+            // APM to the home-screen widget, which must not freeze when the island ends.
+            if is_leader(&dir()) {
                 // A card written or answered moves no agent, so the ticker notices it.
                 // ponytail: up to one TICK late; a push from feed.ask/act would make it instant.
                 let cards = Some(pending_cards());
@@ -176,6 +187,7 @@ pub(crate) fn start(events: tokio::sync::mpsc::Sender<crate::events::AppEvent>) 
                 }
             }
             if changed
+                && pushing
                 && events
                     .blocking_send(crate::events::AppEvent::LiveActivityTick)
                     .is_err()
@@ -209,20 +221,46 @@ fn host_apm(home: &Path, sudo: &mut bool) -> f64 {
         return own;
     }
     let counted = std::env::current_exe().ok().and_then(|exe| {
-        let out = std::process::Command::new("sudo")
+        let mut command = std::process::Command::new("sudo");
+        command
             .arg("-n")
             .arg(exe)
             .arg("fleet-apm")
             .args(&others)
             .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()?;
-        out.status.success().then_some(())?;
-        String::from_utf8_lossy(&out.stdout)
-            .trim()
-            .parse::<f64>()
-            .ok()
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        // Its own session, so sudo has no terminal to open: with one (a server started from a
+        // shell) macOS sudo held it and never returned, even with -n.
+        #[cfg(unix)]
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            command.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().ok()?;
+        // A `sudo -n` that neither answers nor refuses (seen on macOS) must not hold the
+        // ticker, which also sends the card pushes: give up, and `*sudo = false` below
+        // stops asking. The child is not reaped: a setuid sudo may not be ours to kill.
+        let deadline = std::time::Instant::now() + SUDO_TIMEOUT;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => break,
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+        let mut text = String::new();
+        child.stdout.take()?.read_to_string(&mut text).ok()?;
+        text.trim().parse::<f64>().ok()
     });
     *sudo = counted.is_some();
     own + counted.unwrap_or(0.0)

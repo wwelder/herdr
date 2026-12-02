@@ -234,6 +234,28 @@ fn classify_status(status: &str) -> DeliveryOutcome {
     }
 }
 
+/// Like [`classify_status`], with the APNs `reason`: a token minted for another app
+/// (`DeviceTokenNotForTopic`) can never take this host's topic, so it is dropped too
+/// rather than retried on every Live Activity tick. A wrong `push.topic` would drop
+/// every token, but such a config delivers nothing, and HerdrUp registers its device
+/// and Live Activity tokens again on its next connect.
+fn classify_response(status: &str, reason: Option<&str>) -> DeliveryOutcome {
+    match (status, reason) {
+        ("400", Some("DeviceTokenNotForTopic")) => DeliveryOutcome::PruneToken,
+        _ => classify_status(status),
+    }
+}
+
+/// The last six characters of a token, to tell devices apart in the log. Tokens are
+/// not secrets, but the log needs no more of them.
+fn token_tail(token: &str) -> &str {
+    token
+        .char_indices()
+        .rev()
+        .nth(5)
+        .map_or(token, |(index, _)| &token[index..])
+}
+
 /// Classify curl's combined output. Test-only convenience that mirrors what
 /// `deliver_one` does (split then classify) so the end-to-end parsing is
 /// unit-tested; production splits once to also surface the reason.
@@ -275,17 +297,24 @@ pub(super) fn deliver_one_typed(
         return DeliveryOutcome::Failed;
     };
     let (body, status) = split_body_status(&stdout);
-    let outcome = classify_status(status);
-    if matches!(
-        outcome,
-        DeliveryOutcome::Failed | DeliveryOutcome::AuthExpired
-    ) {
+    let reason = reason_from_body(body);
+    let outcome = classify_response(status, reason.as_deref());
+    let token = token_tail(device_token);
+    match outcome {
+        // Alerts are rare (one per new card), so each accepted one is logged: the log
+        // is the only record that a push reached Apple. Live Activity updates are not.
+        DeliveryOutcome::Delivered if push_type == "alert" => {
+            tracing::info!(push_type, token, "apns push accepted");
+        }
+        DeliveryOutcome::Delivered => {}
         // Status and APNs reason are diagnostics, not secrets.
-        tracing::warn!(
+        _ => tracing::warn!(
+            push_type,
+            token,
             status = %status,
-            reason = %reason_from_body(body).unwrap_or_else(|| "unknown".to_string()),
+            reason = %reason.as_deref().unwrap_or("unknown"),
             "apns push delivery rejected"
-        );
+        ),
     }
     outcome
 }
@@ -652,6 +681,22 @@ mod tests {
         );
         assert_eq!(classify("\n500"), DeliveryOutcome::Failed);
         assert_eq!(classify(""), DeliveryOutcome::Failed);
+    }
+
+    #[test]
+    fn a_token_for_another_app_is_dropped_but_bad_device_token_is_kept() {
+        assert_eq!(
+            classify_response("400", Some("DeviceTokenNotForTopic")),
+            DeliveryOutcome::PruneToken
+        );
+        assert_eq!(
+            classify_response("400", Some("BadDeviceToken")),
+            DeliveryOutcome::Failed
+        );
+        assert_eq!(classify_response("410", None), DeliveryOutcome::PruneToken);
+        assert_eq!(classify_response("200", None), DeliveryOutcome::Delivered);
+        assert_eq!(token_tail("abcdef0123456789"), "456789");
+        assert_eq!(token_tail("abc"), "abc");
     }
 
     #[test]

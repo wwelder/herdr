@@ -169,8 +169,11 @@ pub(crate) fn start(events: tokio::sync::mpsc::Sender<crate::events::AppEvent>) 
             let mut changed = std::mem::take(&mut first);
             let pushing = !crate::persist::activities::load().is_empty();
             // Measured with or without a registered activity: `accounts.list` hands the same
-            // APM to the home-screen widget, which must not freeze when the island ends.
-            if is_leader(&dir()) {
+            // APM to the home-screen widget, which must not freeze when the island ends. Only
+            // where pushes can go out: leaders are found by the files a pushing server writes,
+            // so without push every session would measure.
+            let can_push = CARD_PUSHES.load(std::sync::atomic::Ordering::Relaxed);
+            if (pushing || can_push) && is_leader(&dir()) {
                 // A card written or answered moves no agent, so the ticker notices it.
                 // ponytail: up to one TICK late; a push from feed.ask/act would make it instant.
                 let cards = Some(pending_cards());

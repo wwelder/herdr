@@ -2,75 +2,75 @@
   "schema_version": 2,
   "channel": "preview",
   "base_version": "0.9.5",
-  "build_id": "2026-12-01-ee937a6c84af",
-  "commit": "ee937a6c84afd4d091c26bab70d983f4cc94032d",
-  "commit_time": 1796169058,
-  "built_at": "2026-12-02T00:23:59Z",
+  "build_id": "2026-12-01-87e64d4eb477",
+  "commit": "87e64d4eb4777cd5ba146cd8b2e242731c1a9a41",
+  "commit_time": 1796172156,
+  "built_at": "2026-12-02T00:53:40Z",
   "protocol": 22,
   "endpoint_generation": 1,
-  "notes": "Herdr fork preview (wwelder/herdr): HerdrUp's one notification is a new Feed card\n\nSource: ee937a6c84afd4d091c26bab70d983f4cc94032d (wwelder/herdr#8).\n\n- A push only when a card id new to the feeds folder asks the owner something (actions or input, no reply, no outcome, not expired), once across all sessions. Cards written straight into the folder notify too. On first start, herdr records the cards already there and pushes none of them.\n- `\"urgent\": true` in the card makes the push Time Sensitive; otherwise it is a normal alert. A tap opens the card (`feed: \"<source>/<id>\"`).\n- Agent needs-input, finished and died pushes, Gram, critical Gram and guest pushes are no longer sent. The Live Activity is unchanged.\n\nLinux and Windows assets were built by the manual Build artifacts workflow (run 46773664776). Its macOS jobs never got a runner, so both macOS assets were built on an arm64 Mac from this commit with the workflow's settings (ReleaseSafe, SIMD off).\n\nUpdate with `herdr update` on the preview channel.",
+  "notes": "Herdr fork preview (wwelder/herdr): drop push tokens minted for another app; log each alert's outcome\n\nSource: 87e64d4eb4777cd5ba146cd8b2e242731c1a9a41 (wwelder/herdr#9, on top of #8's new-card pushes).\n\n- APNs `400 DeviceTokenNotForTopic` now drops the device or Live Activity token, as 410 does. A relay-era Live Activity token was retried on every 20 s tick. `BadDeviceToken` is still kept.\n- Every alert's outcome is logged with its push type and the token's last six characters.\n- From #8: HerdrUp's one notification is a new Feed card (Time Sensitive with `\"urgent\": true`); agent, Gram and guest pushes are not sent.\n\nLinux, Windows and macOS arm64 were built by the manual Build artifacts workflow (run 46781192812). Its macOS x86_64 job got no runner, so that asset was built on an arm64 Mac from this commit with the workflow's settings (ReleaseSafe, SIMD off).\n\nUpdate with `herdr update` on the preview channel.",
   "assets": {
     "linux-x86_64": {
-      "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-01-ee937a6c84af/herdr-linux-x86_64",
-      "sha256": "66a4580d0b6e93c959004e40b303a2570e7c65f6d6b0394e0e507dd9f767ef62",
-      "size": 44539056
+      "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-01-87e64d4eb477/herdr-linux-x86_64",
+      "sha256": "3f17bd7d9a871baa6192a9ae0313523fbdf90ac140fa3346357e5817e0d83841",
+      "size": 44584392
     },
     "linux-aarch64": {
-      "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-01-ee937a6c84af/herdr-linux-aarch64",
-      "sha256": "853d52c7a565ed66da254589b075da21559a3afb9e0f688a53c386bc8525d550",
-      "size": 40732192
+      "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-01-87e64d4eb477/herdr-linux-aarch64",
+      "sha256": "3e65a8016c10fc91c61c55c8c96640898fb73659f50a2ae9adfe240b7000c4e7",
+      "size": 40958656
     },
     "macos-x86_64": {
-      "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-01-ee937a6c84af/herdr-macos-x86_64",
-      "sha256": "a4d5e311cae5a083f6ea3261cc05a907888ae9d91017daa2605dd944be1adaff",
-      "size": 37466880
+      "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-01-87e64d4eb477/herdr-macos-x86_64",
+      "sha256": "76cb3e9777e8834898e4154d1690c4ae375bedfafb5303b37a19aeebdea26746",
+      "size": 37392864
     },
     "macos-aarch64": {
-      "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-01-ee937a6c84af/herdr-macos-aarch64",
-      "sha256": "148536047192a47f352ffa316ea400170c51983b83801bd84d01cc56386e4029",
-      "size": 34544816
+      "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-01-87e64d4eb477/herdr-macos-aarch64",
+      "sha256": "f78e45a34d664411448d9f69d4eb76592085d5934654604d7e315ace3d3fd447",
+      "size": 34487440
     },
     "windows-x86_64": {
-      "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-01-ee937a6c84af/herdr-windows-x86_64.zip",
-      "sha256": "e07da5cf066f3ae60fbbf90b181ed5ffe0d72c426de1891af054f9a40bc57705",
-      "size": 13721198,
+      "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-01-87e64d4eb477/herdr-windows-x86_64.zip",
+      "sha256": "60e84c278dd7b9398d72882b117fb4f8bf1abef72fdd5a3c5e30dd6a6d38fc46",
+      "size": 13728677,
       "format": "zip"
     }
   },
   "builds": {
-    "2026-12-01-ee937a6c84af": {
+    "2026-12-01-87e64d4eb477": {
       "base_version": "0.9.5",
-      "commit": "ee937a6c84afd4d091c26bab70d983f4cc94032d",
-      "commit_time": 1796169058,
-      "built_at": "2026-12-02T00:23:59Z",
+      "commit": "87e64d4eb4777cd5ba146cd8b2e242731c1a9a41",
+      "commit_time": 1796172156,
+      "built_at": "2026-12-02T00:53:40Z",
       "protocol": 22,
       "endpoint_generation": 1,
-      "tag": "preview-2026-12-01-ee937a6c84af",
+      "tag": "preview-2026-12-01-87e64d4eb477",
       "assets": {
         "linux-x86_64": {
-          "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-01-ee937a6c84af/herdr-linux-x86_64",
-          "sha256": "66a4580d0b6e93c959004e40b303a2570e7c65f6d6b0394e0e507dd9f767ef62",
-          "size": 44539056
+          "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-01-87e64d4eb477/herdr-linux-x86_64",
+          "sha256": "3f17bd7d9a871baa6192a9ae0313523fbdf90ac140fa3346357e5817e0d83841",
+          "size": 44584392
         },
         "linux-aarch64": {
-          "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-01-ee937a6c84af/herdr-linux-aarch64",
-          "sha256": "853d52c7a565ed66da254589b075da21559a3afb9e0f688a53c386bc8525d550",
-          "size": 40732192
+          "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-01-87e64d4eb477/herdr-linux-aarch64",
+          "sha256": "3e65a8016c10fc91c61c55c8c96640898fb73659f50a2ae9adfe240b7000c4e7",
+          "size": 40958656
         },
         "macos-x86_64": {
-          "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-01-ee937a6c84af/herdr-macos-x86_64",
-          "sha256": "a4d5e311cae5a083f6ea3261cc05a907888ae9d91017daa2605dd944be1adaff",
-          "size": 37466880
+          "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-01-87e64d4eb477/herdr-macos-x86_64",
+          "sha256": "76cb3e9777e8834898e4154d1690c4ae375bedfafb5303b37a19aeebdea26746",
+          "size": 37392864
         },
         "macos-aarch64": {
-          "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-01-ee937a6c84af/herdr-macos-aarch64",
-          "sha256": "148536047192a47f352ffa316ea400170c51983b83801bd84d01cc56386e4029",
-          "size": 34544816
+          "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-01-87e64d4eb477/herdr-macos-aarch64",
+          "sha256": "f78e45a34d664411448d9f69d4eb76592085d5934654604d7e315ace3d3fd447",
+          "size": 34487440
         },
         "windows-x86_64": {
-          "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-01-ee937a6c84af/herdr-windows-x86_64.zip",
-          "sha256": "e07da5cf066f3ae60fbbf90b181ed5ffe0d72c426de1891af054f9a40bc57705",
-          "size": 13721198,
+          "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-01-87e64d4eb477/herdr-windows-x86_64.zip",
+          "sha256": "60e84c278dd7b9398d72882b117fb4f8bf1abef72fdd5a3c5e30dd6a6d38fc46",
+          "size": 13728677,
           "format": "zip"
         }
       }

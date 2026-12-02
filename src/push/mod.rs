@@ -762,6 +762,8 @@ mod tests {
             key_id: fill.then(|| "ABC123DEFG".to_string()),
             team_id: fill.then(|| "TEAM123456".to_string()),
             topic: fill.then(|| "com.example.herdr".to_string()),
+            // The fork ships no default relay; these tests exercise one.
+            relay_url: "https://relay.test".to_string(),
             ..PushConfig::default()
         }
     }

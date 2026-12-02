@@ -75,6 +75,8 @@ pub(in crate::api::server) fn start(tag: &str) -> Harness {
             app_rx,
             EventHub::default(),
         );
+        // The fork ships no default push relay; guest-alert tests exercise one.
+        app.state.push_config.relay_url = "https://push.example".into();
         app.state.workspaces = vec![
             crate::workspace::Workspace::test_new("agent"),
             crate::workspace::Workspace::test_new("other"),

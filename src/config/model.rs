@@ -1412,7 +1412,8 @@ pub struct PushConfig {
     pub sandbox: bool,
 }
 
-pub const DEFAULT_PUSH_RELAY_URL: &str = "https://push.herdrup.app";
+// Fork: no third-party relay unless configured; our hosts push direct to APNs.
+pub const DEFAULT_PUSH_RELAY_URL: &str = "";
 
 /// `[guest]`: guest access through the HerdrUp guest relay (unix only).
 #[derive(Debug, Clone, Deserialize)]
@@ -1434,14 +1435,16 @@ pub struct GuestConfig {
     pub account_issuer: String,
 }
 
-pub const DEFAULT_GUEST_RELAY_URL: &str = "https://guest.herdrup.app";
-pub const DEFAULT_GUEST_ACCOUNT_ISSUER: &str = "https://accounts.herdrup.app";
+// Fork: guest sharing and HerdrUp accounts stay off (never dial upstream's
+// relay or account service) unless `[guest]` names a relay and an issuer.
+pub const DEFAULT_GUEST_RELAY_URL: &str = "";
+pub const DEFAULT_GUEST_ACCOUNT_ISSUER: &str = "";
 
 impl Default for GuestConfig {
     fn default() -> Self {
         Self {
             relay_url: DEFAULT_GUEST_RELAY_URL.to_string(),
-            accounts: true,
+            accounts: false,
             account_issuer: DEFAULT_GUEST_ACCOUNT_ISSUER.to_string(),
         }
     }

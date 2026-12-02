@@ -594,6 +594,7 @@ mod tests {
     fn relay_push() -> PushConfig {
         PushConfig {
             mode: PushMode::Relay,
+            relay_url: "https://relay.test".to_string(),
             ..PushConfig::default()
         }
     }

@@ -6451,6 +6451,10 @@ pub(super) mod tests {
     /// A harness whose guest store is this daemon's real one.
     pub(in crate::api::server) fn relay_remote(tag: &str) -> (ConfigHome, Harness, Coordinator) {
         let config = ConfigHome::new(tag);
+        // The relayed-Gram path reads `[push]` from disk; the fork has no default relay.
+        let path = crate::config::config_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "[push]\nrelay_url = \"https://push.example\"\n").unwrap();
         let mut harness = start(tag);
         harness.dir = TempDir(crate::guest::store::guest_dir());
         let coordinator = Coordinator::start(&harness);

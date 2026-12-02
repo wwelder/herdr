@@ -23,6 +23,10 @@ use crate::api::schema::{AccountUsage, UsageWindow};
 const USAGE_CODEX_TTL: Duration = Duration::from_secs(60);
 /// Claude's endpoint 429s more readily, so cache its result longer.
 pub(crate) const USAGE_CLAUDE_TTL: Duration = Duration::from_secs(300);
+/// `agy -p /usage` starts the whole CLI (about 2 s), so ask it at most this often.
+const USAGE_AGY_TTL: Duration = Duration::from_secs(600);
+/// Bound on one `agy -p /usage` run, so a hung CLI never strands the fetch thread.
+const AGY_MAX_TIME: Duration = Duration::from_secs(30);
 /// Hard per-request bound so a hung network never strands the fetch thread.
 const CURL_MAX_TIME_SECS: u64 = 4;
 
@@ -57,13 +61,14 @@ pub(crate) struct CachedUsage {
 pub(crate) fn usage_ttl(kind: &str) -> Duration {
     match kind {
         "claude" => USAGE_CLAUDE_TTL,
+        "agy" => USAGE_AGY_TTL,
         _ => USAGE_CODEX_TTL,
     }
 }
 
-/// Whether a kind has a live-usage provider fetch at all (Codex / Claude only).
+/// Whether a kind has a live-usage provider fetch at all (Codex / Claude / agy).
 pub(crate) fn kind_supports_live_usage(kind: &str) -> bool {
-    matches!(kind, "codex" | "claude")
+    matches!(kind, "codex" | "claude" | "agy")
 }
 
 /// Synchronous entry, called ONLY from a background thread (it blocks on
@@ -73,9 +78,120 @@ pub(crate) fn fetch_live_usage(kind: &str, config_dir: &str) -> Option<(AccountU
     match kind {
         "codex" => fetch_codex_live(config_dir),
         "claude" => fetch_claude_live(config_dir),
+        "agy" => fetch_agy_live(),
         // Kimi and any unknown kind: no live provider endpoint.
         _ => None,
     }
+}
+
+// --- agy (Antigravity CLI) ---------------------------------------------------
+
+/// agy's own `/usage`, in print mode: it reads the login of the user herdr runs as and
+/// prints one `group\twindow\tN%\treset` line per quota bucket. Nothing is copied or
+/// refreshed here; agy handles its own token.
+// ponytail: ignores `config_dir`, so one agy login per user; a second Google account
+// would need agy pointed at another home.
+fn fetch_agy_live() -> Option<(AccountUsage, bool)> {
+    // A failed run is not cached, so without this every `accounts.list` poll would start
+    // the CLI again during an agy outage; wait one TTL after a failure instead.
+    static LAST_FAILURE: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    if LAST_FAILURE
+        .lock()
+        .ok()
+        .and_then(|last| *last)
+        .is_some_and(|at| at.elapsed() < USAGE_AGY_TTL)
+    {
+        return None;
+    }
+    let usage = run_agy_usage();
+    if usage.is_none() {
+        if let Ok(mut last) = LAST_FAILURE.lock() {
+            *last = Some(Instant::now());
+        }
+    }
+    usage
+}
+
+fn run_agy_usage() -> Option<(AccountUsage, bool)> {
+    let mut child = crate::noninteractive_process::command("agy")
+        .args(["-p", "/usage"])
+        .current_dir(std::env::temp_dir())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let started = Instant::now();
+    while child.try_wait().ok()?.is_none() {
+        if started.elapsed() > AGY_MAX_TIME {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let output = child.wait_with_output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_agy_usage(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Parse `agy -p /usage`. Pure. `Gemini Models\tFive Hour Limit Remaining\t93%\t<ISO>`
+/// becomes window "gemini 5h" at 7% used; agy's `1970-01-01` reset means none.
+fn parse_agy_usage(text: &str) -> Option<(AccountUsage, bool)> {
+    let windows: Vec<UsageWindow> = text
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t').map(str::trim);
+            let (group, window, left, reset) = (
+                fields.next()?,
+                fields.next()?,
+                fields.next()?,
+                fields.next()?,
+            );
+            let left: f32 = left.strip_suffix('%')?.trim().parse().ok()?;
+            let used = (100.0 - left).clamp(0.0, 100.0);
+            let group = group
+                .split_whitespace()
+                .filter(|word| !matches!(word.to_lowercase().as_str(), "and" | "models"))
+                .collect::<Vec<_>>()
+                .join("/")
+                .to_lowercase();
+            let window = if window.contains("Five Hour") {
+                "5h".to_string()
+            } else if window.contains("Weekly") {
+                "weekly".to_string()
+            } else {
+                window.trim_end_matches(" Limit Remaining").to_lowercase()
+            };
+            Some(UsageWindow {
+                label: format!("{group} {window}"),
+                used_percent: Some(used),
+                resets_at: (!reset.starts_with("1970")).then(|| reset.to_string()),
+                status: Some(window_status(Some(used), false)),
+            })
+        })
+        .collect();
+    if windows.is_empty() {
+        return None;
+    }
+    // Model groups ("gemini", "claude/gpt") are alternatives: the account stays usable
+    // while any group has every window under 100%.
+    let group = |w: &UsageWindow| w.label.rsplit_once(' ').map_or("", |(g, _)| g).to_string();
+    let active = windows.iter().any(|w| {
+        windows
+            .iter()
+            .filter(|other| group(other) == group(w))
+            .all(|other| other.used_percent < Some(100.0))
+    });
+    let mut usage = AccountUsage {
+        windows,
+        source: Some("live".to_string()),
+        ..Default::default()
+    };
+    usage.backfill_flat_fields();
+    Some((usage, active))
 }
 
 // --- Codex --------------------------------------------------------------------
@@ -1012,6 +1128,38 @@ mod tests {
         assert!(!kind_supports_live_usage("kimi"));
         assert!(kind_supports_live_usage("codex"));
         assert!(kind_supports_live_usage("claude"));
+        assert!(kind_supports_live_usage("agy"));
+        assert_eq!(usage_ttl("agy"), Duration::from_secs(600));
+    }
+
+    #[test]
+    fn agy_usage_lines_become_used_windows() {
+        // `agy -p /usage` on r2, 2026-12-02.
+        let text = "Gemini Models\tWeekly Limit Remaining\t96%\t2026-12-08T20:10:03Z\n\
+                    Gemini Models\tFive Hour Limit Remaining\t93%\t2026-12-02T06:10:03Z\n\
+                    Claude and GPT models\tWeekly Limit Remaining\t0%\t1970-01-01T00:00:00Z\n\
+                    not a quota line\n";
+        let (usage, active) = parse_agy_usage(text).unwrap();
+        let got: Vec<_> = usage
+            .windows
+            .iter()
+            .map(|w| (w.label.as_str(), w.used_percent, w.resets_at.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("gemini weekly", Some(4.0), Some("2026-12-08T20:10:03Z")),
+                ("gemini 5h", Some(7.0), Some("2026-12-02T06:10:03Z")),
+                ("claude/gpt weekly", Some(100.0), None),
+            ]
+        );
+        assert!(active, "Gemini is still usable with Claude/GPT used up");
+        assert_eq!(usage.windows[2].status.as_deref(), Some("exhausted"));
+        let (_, active) =
+            parse_agy_usage("Gemini Models\tFive Hour Limit Remaining\t0%\tx\n").unwrap();
+        assert!(!active, "every group used up");
+        assert_eq!(usage.source.as_deref(), Some("live"));
+        assert!(parse_agy_usage("Error: /usage failed: deadline exceeded").is_none());
     }
 
     #[test]

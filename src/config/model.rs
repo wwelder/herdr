@@ -350,7 +350,8 @@ pub struct AccountConfig {
     /// Stable identifier used to select this account on `agent.start` /
     /// `agent.restart` and to key it in `accounts.list`.
     pub id: String,
-    /// Harness this account belongs to: `claude`, `codex`, `omp`, or `kimi`.
+    /// Harness this account belongs to: `claude`, `codex`, `omp`, or `kimi`; or `agy`,
+    /// listed for its usage only (`agy -p /usage`), with no config-home lever.
     pub kind: String,
     /// Human-facing label shown in listings.
     pub label: String,

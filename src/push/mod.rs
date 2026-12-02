@@ -86,6 +86,9 @@ pub(crate) struct PushFeed {
     pub card: String,
     /// The card says `"urgent": true`: a Time Sensitive alert, else a normal one.
     pub urgent: bool,
+    /// Cards waiting for the owner, this one included (the Live Activity's `pendingCards`),
+    /// for HerdrUp's home-screen widget.
+    pub pending: usize,
 }
 
 /// HerdrUp's one notification is a new Feed card (the owner, 2026-12-01): every other

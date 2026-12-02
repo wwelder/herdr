@@ -266,8 +266,8 @@ pub enum AppEvent {
     /// Activity again (see `push::fleet`).
     LiveActivityTick,
     /// Cards that appeared in the feeds folder and wait for the owner: push each once
-    /// (see `push::fleet`).
-    FeedCardsAdded(Vec<crate::api::feed::NewCard>),
+    /// (see `push::fleet`), with how many cards wait in all.
+    FeedCardsAdded(Vec<crate::api::feed::NewCard>, usize),
     /// A plugin action or event command finished.
     PluginCommandFinished {
         log_id: String,

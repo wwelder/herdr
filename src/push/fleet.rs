@@ -149,7 +149,10 @@ pub(crate) fn start(events: tokio::sync::mpsc::Sender<crate::events::AppEvent>) 
                 );
                 if !added.is_empty()
                     && events
-                        .blocking_send(crate::events::AppEvent::FeedCardsAdded(added))
+                        .blocking_send(crate::events::AppEvent::FeedCardsAdded(
+                            added,
+                            pending_cards(),
+                        ))
                         .is_err()
                 {
                     return;

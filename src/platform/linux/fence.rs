@@ -661,15 +661,24 @@ mod tests {
     fn only_a_process_in_its_own_mount_namespace_without_sys_admin_is_fenced() {
         let fenced = FencePeer::Fenced { mount_namespace: 9 };
         // An ordinary child: full bounding set.
-        assert_eq!(classify_peer(true, true, Some(1), Some(1)), FencePeer::Unfenced);
+        assert_eq!(
+            classify_peer(true, true, Some(1), Some(1)),
+            FencePeer::Unfenced
+        );
         // A child of a server whose bounding set already lacked CAP_SYS_ADMIN.
-        assert_eq!(classify_peer(true, false, Some(1), Some(1)), FencePeer::Unfenced);
+        assert_eq!(
+            classify_peer(true, false, Some(1), Some(1)),
+            FencePeer::Unfenced
+        );
         // A fenced pane: its own mount namespace, CAP_SYS_ADMIN dropped.
         assert_eq!(classify_peer(true, false, Some(1), Some(9)), fenced);
         // A new user namespace shows a full bounding set but is not the server's.
         assert_eq!(classify_peer(false, true, Some(1), Some(9)), fenced);
         assert_eq!(classify_peer(false, false, Some(9), Some(9)), fenced);
-        assert_eq!(classify_peer(true, false, Some(1), None), FencePeer::Unknown);
+        assert_eq!(
+            classify_peer(true, false, Some(1), None),
+            FencePeer::Unknown
+        );
     }
 
     #[test]

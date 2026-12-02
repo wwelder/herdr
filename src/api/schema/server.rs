@@ -106,4 +106,131 @@ pub struct ServerCapabilities {
     /// `server.update_status`: the owner's in-app update to a signed preview build.
     #[serde(default)]
     pub server_update: bool,
+    /// Tracks who started each turn: `input_source` on owner writes,
+    /// `turn_origin` on completed turns, `notify_finishes_mine_only` on
+    /// device registration and `origin` on transcript user entries.
+    #[serde(default)]
+    pub turn_origin: bool,
+    /// `agent.rename` enforces `expected_name` and `expect_inactive`. Older
+    /// servers ignore both fields and rename unconditionally, so a caller must
+    /// see this before relying on them.
+    #[serde(default)]
+    pub rename_preconditions: bool,
+    /// Parses omp HTML form asks (`form` on transcript asks and `pending_ask`)
+    /// and serves `agent.answer_form`.
+    #[serde(default)]
+    pub ask_form: bool,
+    /// Serves `agent.dismiss_ask`: closes a pending omp ask (plain or form)
+    /// as cancelled.
+    #[serde(default)]
+    pub ask_dismiss: bool,
+    /// Serves `agent.topics.*`, the `agent.topics.changed` event and
+    /// `topic_sessions` on `agent.list`/`agent.get`.
+    #[serde(default)]
+    pub agent_topics: bool,
+    /// Serves `agent.topics.set_enabled` and reports `topics_enabled` on
+    /// `agent.list`/`agent.get`: `[topics] omp_binary` is configured.
+    #[serde(default)]
+    pub agent_topics_switch: bool,
+    /// `agent.topics.set_enabled` honours `when_idle` (a busy agent switches at
+    /// its next idle transition) and `agent.list`/`agent.get` report
+    /// `topics_switch_pending`. A server without it ignores `when_idle` and
+    /// restarts the agent at once, so clients must not send it there.
+    #[serde(default)]
+    pub agent_topics_switch_when_idle: bool,
+    /// `agent.transcript` honours `topic` (pages a topic's own conversation).
+    /// A server without it ignores the field and pages the agent's main
+    /// conversation, so clients must not send `topic` to it.
+    #[serde(default)]
+    pub agent_transcript_topic: bool,
+    /// Serves `agent.topics.accept_suggestion`, `agent.topics.dismiss_suggestion`
+    /// and `agent.topics.organise`, `suggestions` on `agent.topics.list` and
+    /// `topic_suggestion` entries on `agent.transcript`. Whether one agent's
+    /// omp has suggestions shows per agent: its `agent.topics.list` carries
+    /// `suggestions` only then, and an omp without them answers these
+    /// methods `topics_unsupported`.
+    #[serde(default)]
+    pub agent_topic_suggestions: bool,
+    /// Writes from an owner browser (`agent.prompt`, pane input) are recorded
+    /// as the owner's: they start turns with origin `mine`, as if they had
+    /// sent `"input_source": "app"`.
+    #[serde(default)]
+    pub owner_browser_origin: bool,
+    /// `agent.list` marks each remote agent with `gram_reachable`, whether
+    /// `gram.post` may name it. Without this, a client cannot tell and should
+    /// keep offering every live agent.
+    #[serde(default)]
+    pub gram_reachable: bool,
+    /// `agent.transcript` honours `max_bytes`: a newest or `before` page keeps
+    /// only its newest entries whose JSON fits. Older servers ignore the param
+    /// and page by turns alone.
+    #[serde(default)]
+    pub transcript_max_bytes: bool,
+    /// `api-bridge --multi` answers `bridge.hello {frames: true}` and then
+    /// writes replies as interleaved frames, and answers `bridge.cancel {id}`.
+    /// The bridge's own `bridge.hello` reply is authoritative; this flag only
+    /// says the daemon's binary ships that bridge.
+    #[serde(default)]
+    pub api_bridge_frames: bool,
+    /// `pane.stream` waits out a slow reader (60 s without progress instead of
+    /// 5 s), sends a reader that falls behind a `lagged` keyframe instead of
+    /// the backlog, and ends with a `stream_stalled` or `stream_failed` error
+    /// line instead of closing without a word.
+    #[serde(default)]
+    pub pane_stream_resync: bool,
+    /// `api-bridge --multi` answers `bridge.hello {frames: true, compress:
+    /// "gzip"}` with `compress: "gzip"` and then gzips large replies, each
+    /// frame of one marked `"enc":"gzip"`. The hello reply is authoritative.
+    #[serde(default)]
+    pub compressed_replies: bool,
+    /// `gram.get_file` accepts `thumbnail: {max_px}` and answers it with a
+    /// small JPEG (`gram_file_thumbnail`). Older servers ignore the field and
+    /// send the whole file.
+    #[serde(default)]
+    pub gram_thumbnails: bool,
+    /// Deprecated: use `pane.send_bracketed_text` (`pane_send_bracketed_text`).
+    /// `pane.send_text` honours `bracketed`: the text goes out as one bracketed
+    /// paste, or is refused with `bracketed_paste_unavailable` while the pane's
+    /// program has bracketed paste off. Older servers ignore the field and
+    /// write the text as it is, so a shell would run its lines, and a client
+    /// that checked this flag can still reach an older server on its next
+    /// connection.
+    #[serde(default)]
+    pub pane_send_text_bracketed: bool,
+    /// `pane.send_bracketed_text` is served: the text goes out as one
+    /// bracketed paste, or is refused with `bracketed_paste_unavailable`,
+    /// writing nothing, while the pane's program has bracketed paste off.
+    /// Older servers answer the method with `unknown_method`, never writing.
+    #[serde(default)]
+    pub pane_send_bracketed_text: bool,
+    /// `guest.update` takes `machine_label` (scoped by `guest_id`,
+    /// `invite_id` or neither). Older servers refuse a call without
+    /// `guest_id` and `share_gram`.
+    #[serde(default)]
+    pub guest_relabel: bool,
+    /// `guest.update` and `guest.invite.create` take `machine_label_rev`:
+    /// a relabel lands only on records holding a lower revision, so one
+    /// held across a reconnect never reverts a newer one. Older servers
+    /// ignore the field and overwrite unconditionally.
+    #[serde(default)]
+    pub guest_relabel_rev: bool,
+    /// `pair.add_key`, `pair.keys.list` and `pair.keys.remove` manage device
+    /// keys in `authorized_keys` (macOS and Linux). Owner's own connection
+    /// only; an owner browser's `ping` never reports it.
+    #[serde(default)]
+    pub pair_add_key: bool,
+    /// `agent.transcript` honours `relay_entries`: with it, the messages omp
+    /// hands between an agent's Inbox and its topics are `relay` entries.
+    /// Older servers ignore the field and send them as `user`/`note`.
+    #[serde(default)]
+    pub transcript_relay_entries: bool,
+    /// `agent.transcript` also serves Antigravity CLI (`agy`) agents by reading
+    /// their SQLite conversation database. Clients offer Chat for `agy` only
+    /// when this is true.
+    #[serde(default)]
+    pub transcript_agy: bool,
+    /// Serves `prompt_log.list`, `prompt_log.mark_read`, and the
+    /// `prompt_log.changed` subscription event.
+    #[serde(default)]
+    pub prompt_log: bool,
 }

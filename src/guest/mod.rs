@@ -1,23 +1,33 @@
 //! Guest access: one outside person uses one shared agent through the HerdrUp
 //! guest relay. This module owns the guest store, invites, admission, the
 //! audit log and the live-session registry. The relay client lives in `link`;
-//! the per-request gate lives in `crate::api::server::guest_gate`.
+//! the per-request gate lives in `crate::api::server::guest_gate`. A guest may
+//! bind a share to their HerdrUp account to use it from each of their devices
+//! ([`account`]). The owner's own browsers use the same relay with owner
+//! grants ([`owner`]); their gate is `crate::api::server::owner_gate`.
 //!
 //! The interface functions below are the contract with `link`, which is the
-//! only production caller of `host_info`, `link_wanted`, `admit`, `serve` and
-//! `subscribe_changes`.
+//! only production caller of `host_info`, `link_wanted`, `admit`, `serve`,
+//! `refresh_account` and `subscribe_changes`.
 
+pub(crate) mod account;
+#[cfg(test)]
+mod account_tests;
 pub(crate) mod audit;
 pub(crate) mod gram;
 pub(crate) mod link;
 pub(crate) mod mirror;
+pub(crate) mod owner;
+#[cfg(test)]
+mod owner_tests;
 pub(crate) mod push;
 pub(crate) mod store;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex, Weak};
+use std::sync::{mpsc, Arc, Condvar, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
@@ -25,7 +35,9 @@ use crate::api::schema::{
     AgentInfo, GuestAuditEntry, GuestAuditEvent, GuestAuditFile, GuestGrantInfo, GuestInfo,
     GuestInviteInfo, GuestLinkInfo, GuestLinkState,
 };
-use store::{AdmitOutcome, RevokeTarget};
+use store::{
+    AccountHello, AdmitOutcome, DeviceRemoval, RelabelScope, RevokeTarget, Revoked, ShortInvite,
+};
 
 pub struct GuestHostInfo {
     pub host_id: String,
@@ -49,8 +61,9 @@ pub(crate) fn host_info() -> std::io::Result<GuestHostInfo> {
     })
 }
 
-/// At least one non-revoked guest or one unexpired, unused invite. Invite
-/// expiry does not fire [`subscribe_changes`]; poll this on a timer too.
+/// At least one non-revoked guest, one unexpired, unused invite, or one live
+/// owner grant (see [`store::link_wanted_in`]). Expiry does not fire
+/// [`subscribe_changes`]; poll this on a timer too.
 pub(crate) fn link_wanted() -> bool {
     store::link_wanted_in(&store::guest_dir(), store::now_ms())
 }
@@ -93,6 +106,10 @@ pub struct GuestPrincipal {
     pub(crate) created_ms: u64,
     /// Names the agent had before the owner renamed it.
     pub(crate) former_names: Vec<store::FormerName>,
+    /// Terminals the agent ran in before it was recreated in another one.
+    pub(crate) former_terminals: Vec<store::FormerTerminal>,
+    /// The sessions the agent ran in its terminal since the grant moved there.
+    pub(crate) terminal_sessions: Vec<crate::api::schema::AgentSessionInfo>,
 }
 
 impl GuestPrincipal {
@@ -105,7 +122,36 @@ impl GuestPrincipal {
             dir,
             created_ms: record.created_ms,
             former_names: record.former_names.clone(),
+            former_terminals: record.former_terminals.clone(),
+            terminal_sessions: record.terminal_sessions.clone(),
         }
+    }
+
+    /// `record` as used from the device with `fingerprint`: the redeeming
+    /// device, or another device of an account-bound share's person.
+    fn on_device(record: &store::GuestRecord, dir: PathBuf, fingerprint: String) -> Self {
+        Self {
+            fingerprint,
+            ..Self::from_record(record, dir)
+        }
+    }
+
+    /// This guest with its grant and rename history as stored now, as a new
+    /// connection's admission would read them; `None` once the guest was
+    /// revoked or removed, its record holds another device's key, or the
+    /// owner removed this device from the share.
+    pub(crate) fn current(&self) -> Option<Self> {
+        let record = store::active_record(&self.dir, &self.guest_id)?;
+        record
+            .admits_fingerprint(&self.fingerprint)
+            .then(|| Self::on_device(&record, self.dir.clone(), self.fingerprint.clone()))
+    }
+
+    /// Registers this connection as live, so revoking the guest (or removing
+    /// this device) closes it.
+    pub(crate) fn register_live(&self) -> LiveSession {
+        let device = device_live_key(&self.guest_id, &self.fingerprint);
+        register_live_keys(&[self.guest_id.as_str(), device.as_str()])
     }
 
     /// Whether the guest shares the agent's Gram now. Read from the store on
@@ -208,6 +254,44 @@ pub(crate) fn sent_from_grant(
     })
 }
 
+/// A Gram was sent by the granted agent, with the grant's kind: from the
+/// grant's terminal, or from a terminal it left. A terminal the grant
+/// followed the agent to (see [`follow_recreated_agents`]) counts only for
+/// the sessions the agent ran there since, as this machine recorded them
+/// when the Gram was sent (`GramSender::session`): before the agent came,
+/// that terminal held another conversation. No timestamp is compared, so a
+/// coordinator's clock cannot widen or narrow this.
+pub(crate) fn sent_while_granted(
+    grant: &GuestGrantInfo,
+    terminal_sessions: &[crate::api::schema::AgentSessionInfo],
+    former_terminals: &[store::FormerTerminal],
+    sender: Option<&crate::persist::gram::GramSender>,
+) -> bool {
+    let Some(sender) = sender else {
+        return false;
+    };
+    if !sender
+        .agent
+        .as_deref()
+        .is_some_and(|kind| same_kind(kind, grant.kind()))
+    {
+        return false;
+    }
+    let sent_in = |sessions: &[crate::api::schema::AgentSessionInfo]| {
+        sessions.is_empty()
+            || sender
+                .session
+                .as_ref()
+                .is_some_and(|session| sessions.contains(session))
+    };
+    if sender.terminal_id == grant.terminal_id {
+        return sent_in(terminal_sessions);
+    }
+    former_terminals
+        .iter()
+        .any(|former| former.terminal_id == sender.terminal_id && sent_in(&former.sessions))
+}
+
 /// The owner renamed the agent in `terminal_id` from `old` to `new`. Its
 /// guests and pending invites follow it: the grant is the terminal's agent,
 /// not the name, so a guest keeps access without a new invite, and another
@@ -227,65 +311,412 @@ pub(crate) fn follow_rename(terminal_id: &str, old: Option<&str>, new: &str, kin
     }
 }
 
+/// The agent `name` of kind `kind` in `terminal_id` sends a Gram from
+/// harness session `session`, as this machine sees it run there. A guest
+/// grant that followed this agent to that terminal takes the session first,
+/// so its Gram (and a relayed Gram's copy) is the guest's at once after the
+/// agent restarted there, not only once the guest probed it (#387-f2).
+pub(crate) fn note_sending_session(
+    terminal_id: &str,
+    name: Option<&str>,
+    kind: Option<&str>,
+    session: Option<&crate::api::schema::AgentSessionInfo>,
+) {
+    let (Some(name), Some(kind), Some(session)) = (name, kind, session) else {
+        return;
+    };
+    let dir = store::guest_dir();
+    // No guest was ever invited here: leave the guest directory alone.
+    if !dir.join("guests.json").exists() {
+        return;
+    }
+    match store::note_terminal_session(&dir, terminal_id, name, kind, session) {
+        Ok(true) => notify_changes(),
+        Ok(false) => {}
+        Err(err) => tracing::warn!(err = %err, "guest grant session record failed"),
+    }
+}
+
+/// A terminal holding an agent session, as this server sees it now.
+pub(crate) struct SessionHolder {
+    pub terminal_id: String,
+    pub session: crate::api::schema::AgentSessionInfo,
+    /// The agent kind in the terminal when a grant may move there: a live
+    /// local agent, not archived and not being transferred. `None` still
+    /// holds the session.
+    pub kind: Option<String>,
+    /// The agent's name there.
+    pub name: Option<String>,
+}
+
+/// The terminal the grant's agent was recreated in: the grant's terminal is
+/// not in `terminals` (live or archived), and exactly one holder has the
+/// grant's exact harness session, with the grant's agent kind. Two holders
+/// of the session, or another kind there, leave the grant where it is.
+fn recreated_in<'a>(
+    grant: &GuestGrantInfo,
+    terminals: &std::collections::HashSet<String>,
+    holders: &'a [SessionHolder],
+) -> Option<&'a SessionHolder> {
+    if terminals.contains(&grant.terminal_id) {
+        return None;
+    }
+    let mut holding = holders
+        .iter()
+        .filter(|holder| holder.session == grant.agent_session);
+    let holder = holding.next()?;
+    if holding.next().is_some() {
+        return None;
+    }
+    holder
+        .kind
+        .as_deref()
+        .is_some_and(|kind| same_kind(kind, grant.kind()))
+        .then_some(holder)
+}
+
+/// The owner recreated agents in new terminals, resuming their harness
+/// sessions (or the server restarted without some terminals). A guest grant or
+/// pending invite whose terminal is gone follows its agent session to the one
+/// terminal now holding it; see [`recreated_in`] for when it stays. `terminals`
+/// holds every live and archived terminal id, `holders` every terminal with
+/// an agent session. Only the default session serves guests: a named
+/// session's terminals are not the store's, so it never moves a grant.
+pub(crate) fn follow_recreated_agents(
+    terminals: &std::collections::HashSet<String>,
+    holders: &[SessionHolder],
+) {
+    let dir = store::guest_dir();
+    // No guest was ever invited here: leave the guest directory alone.
+    if !session_serves_guests(crate::session::active_name().as_deref())
+        || !dir.join("guests.json").exists()
+    {
+        return;
+    }
+    let rebound = store::rebind_grants(&dir, store::now_ms(), |grant| {
+        recreated_in(grant, terminals, holders)
+    });
+    match rebound {
+        Ok(rebound) if rebound.is_empty() => {}
+        Ok(rebound) => {
+            for moved in &rebound {
+                tracing::info!(
+                    id = %moved.id,
+                    invite = moved.invite,
+                    from = %moved.from,
+                    to = %moved.to,
+                    "guest grant followed its agent session to a new terminal"
+                );
+            }
+            notify_changes();
+        }
+        Err(err) => tracing::warn!(err = %err, "guest grants did not follow recreated agents"),
+    }
+}
+
 // Short-lived per-connection value; the contract shape stays unboxed.
 #[allow(clippy::large_enum_variant)]
 pub enum Admission {
+    /// `account` is set for an account-bound share (see [`AccountSession`]).
     Admitted {
         principal: GuestPrincipal,
         reply: serde_json::Value,
+        account: Option<AccountSession>,
     },
     Refused(&'static str),
 }
 
-/// Message-1 payload in, message-2 payload out.
-pub(crate) fn admit(device_pub: [u8; 32], hello: &serde_json::Value) -> Admission {
-    admit_in(store::guest_dir(), device_pub, hello)
+/// Who an account-bound session belongs to: a guest share or an owner
+/// grant. Its statement is refreshed against that record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccountHolder {
+    Guest(String),
+    Owner(String),
 }
 
+/// An admitted account-bound session: it ends at `deadline_ms` unless the
+/// device sends a newer statement in-band ([`refresh_account`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountSession {
+    pub(crate) holder: AccountHolder,
+    pub(crate) device_pub: [u8; 32],
+    /// Unix ms: the statement's `exp` plus the allowed skew (for an owner
+    /// grant, never past the grant's expiry).
+    pub(crate) deadline_ms: u64,
+}
+
+impl AccountSession {
+    /// Time left until the deadline.
+    pub(crate) fn left(&self) -> Duration {
+        Duration::from_millis(self.deadline_ms.saturating_sub(store::now_ms()))
+    }
+}
+
+/// Who a relay connection serves: a guest on its share, or the owner's
+/// browser on an owner grant.
+// One per connection and moved, not stored.
+#[allow(clippy::large_enum_variant)]
+pub enum Principal {
+    Guest(GuestPrincipal),
+    Owner(owner::OwnerPrincipal),
+}
+
+/// Message-1 payload in, message-2 payload out. A hello with
+/// `"mode": "owner"` is checked against owner grants only; any other hello
+/// against guest shares only, even when one key holds both.
+pub(crate) fn admit(
+    device_pub: [u8; 32],
+    hello: &serde_json::Value,
+) -> link::host::Admission<Principal> {
+    admit_principal_in(
+        store::guest_dir(),
+        &account::Env::PRODUCTION,
+        device_pub,
+        hello,
+    )
+}
+
+pub(crate) fn admit_principal_in(
+    dir: PathBuf,
+    env: &account::Env<'_>,
+    device_pub: [u8; 32],
+    hello: &serde_json::Value,
+) -> link::host::Admission<Principal> {
+    use link::host::Admission as Link;
+    if hello.get("mode").and_then(serde_json::Value::as_str) == Some("owner") {
+        return match owner::admit_in(&dir, env, device_pub, hello, store::now_ms()) {
+            Ok(admitted) => Link::Admitted {
+                principal: Principal::Owner(admitted.principal),
+                reply: admitted.reply,
+                account: Some(admitted.account),
+            },
+            Err(code) => Link::Refused(code),
+        };
+    }
+    match admit_with(dir, env, device_pub, hello) {
+        Admission::Admitted {
+            principal,
+            reply,
+            account,
+        } => Link::Admitted {
+            principal: Principal::Guest(principal),
+            reply,
+            account,
+        },
+        Admission::Refused(code) => Link::Refused(code),
+    }
+}
+
+/// A guest hello in `dir`, with the production account service.
+#[cfg(test)]
 pub(crate) fn admit_in(dir: PathBuf, device_pub: [u8; 32], hello: &serde_json::Value) -> Admission {
-    let outcome = match store::admit_in(&dir, &device_pub, hello, store::now_ms()) {
+    admit_with(dir, &account::Env::PRODUCTION, device_pub, hello)
+}
+
+/// Checks a hello's `account` statement for this host and device. Absent
+/// for a plain hello, which never reads the account settings or keys.
+fn account_hello(
+    dir: &std::path::Path,
+    env: &account::Env<'_>,
+    device_pub: &[u8; 32],
+    hello: &serde_json::Value,
+    now: u64,
+) -> AccountHello {
+    let jws = match hello.get("account") {
+        None | Some(serde_json::Value::Null) => return AccountHello::Absent,
+        Some(serde_json::Value::String(jws)) => jws,
+        Some(_) => return AccountHello::Refused(account::codes::INVALID),
+    };
+    let settings = (env.settings)();
+    if !settings.enabled {
+        return AccountHello::Refused(account::codes::DISABLED);
+    }
+    let host = match store::load_host(dir) {
+        Ok((host, _)) => host,
+        Err(err) => {
+            tracing::warn!(err = %err, "guest host identity unavailable; refusing statement");
+            return AccountHello::Refused(account::codes::INVALID);
+        }
+    };
+    match account::check(
+        dir,
+        &settings,
+        env.fetch_keys,
+        &host.host_id,
+        device_pub,
+        jws,
+        now,
+    ) {
+        Ok(verified) => AccountHello::Verified(verified),
+        Err(code) => AccountHello::Refused(code),
+    }
+}
+
+pub(crate) fn admit_with(
+    dir: PathBuf,
+    env: &account::Env<'_>,
+    device_pub: [u8; 32],
+    hello: &serde_json::Value,
+) -> Admission {
+    let now = store::now_ms();
+    let statement = account_hello(&dir, env, &device_pub, hello, now);
+    let outcome = match store::admit_in(&dir, &device_pub, hello, &statement, now) {
         Ok(outcome) => outcome,
         Err(err) => {
             tracing::warn!(err = %err, "guest store unavailable; refusing guest");
             return Admission::Refused("unknown");
         }
     };
-    let (record, event) = match outcome {
+    let (record, event, added) = match outcome {
         AdmitOutcome::Refused(error) => return Admission::Refused(error),
-        AdmitOutcome::Accepted { guest, replaced } => {
+        AdmitOutcome::Accepted {
+            guest,
+            replaced,
+            short,
+        } => {
             // Close the replaced grants' live sessions now, not at their next
             // request, and stop pushing to them.
             for guest_id in &replaced {
                 revoke_live(guest_id);
                 forget_guest(&dir, guest_id);
             }
+            if let Some(short) = short {
+                delete_short_invite(&dir, short);
+            }
             notify_changes();
-            (guest, Some(GuestAuditEvent::Accepted))
+            (guest, Some(GuestAuditEvent::Accepted), None)
         }
-        AdmitOutcome::Returning { guest, connected } => {
-            (guest, connected.then_some(GuestAuditEvent::Connected))
-        }
+        AdmitOutcome::Returning {
+            guest,
+            connected,
+            added,
+        } => (
+            guest,
+            connected.then_some(GuestAuditEvent::Connected),
+            added,
+        ),
     };
-    let principal = GuestPrincipal::from_record(&record, dir);
+    let principal = GuestPrincipal::on_device(&record, dir, store::fingerprint(&device_pub));
+    if let Some(device) = &added {
+        principal.audit(
+            GuestAuditEvent::DeviceAdded,
+            None,
+            (!device.device.is_empty()).then(|| device.device.clone()),
+            None,
+        );
+        (env.notify_owner)(device_added_alert(&record, device));
+        notify_changes();
+    }
     if let Some(event) = event {
         principal.audit(event, None, None, None);
     }
-    let reply = serde_json::json!({
+    let account = match (&record.account, &statement) {
+        (Some(_), AccountHello::Verified(verified)) => Some(AccountSession {
+            holder: AccountHolder::Guest(record.guest_id.clone()),
+            device_pub,
+            deadline_ms: verified.deadline_ms,
+        }),
+        _ => None,
+    };
+    let mut reply = serde_json::json!({
         "ok": true,
         "guest_id": record.guest_id,
         "name": record.name,
         "machine_label": record.machine_label,
         "owner_name": record.owner_name,
         "agent": {"name": record.grant.agent_name, "target": record.grant.terminal_id},
-        "features": {"gram": record.share_gram, "push": true},
+        // `multi_request`: the connection serves further requests after a
+        // reply (see `serve_session` in the API's guest gate).
+        "features": {"gram": record.share_gram, "push": true, "multi_request": true},
     });
-    Admission::Admitted { principal, reply }
+    // An account-bound session ends at this deadline unless the guest sends
+    // `{"t":"account.refresh","account":"<jws>"}` before it.
+    if let Some(session) = &account {
+        reply["account"] = serde_json::json!({"deadline_unix": session.deadline_ms / 1000});
+    }
+    Admission::Admitted {
+        principal,
+        reply,
+        account,
+    }
 }
 
-/// Run one API connection as `principal`. Blocks until the request is
-/// answered or the stream ends, then closes the stream.
-pub(crate) fn serve(principal: GuestPrincipal, stream: std::os::unix::net::UnixStream) {
-    crate::api::serve_guest_stream(principal, stream);
+/// The owner's alert for a device a person added to an account-bound share.
+fn device_added_alert(
+    record: &store::GuestRecord,
+    device: &store::AccountDevice,
+) -> crate::push::PushNotification {
+    let agent = record
+        .grant
+        .agent_name
+        .as_deref()
+        .unwrap_or(&record.grant.terminal_id);
+    let device_name = if device.device.is_empty() {
+        "A new device"
+    } else {
+        device.device.as_str()
+    };
+    crate::push::PushNotification {
+        title: format!("{} added a device", record.name),
+        body: format!("{device_name} ({}) can now use {agent}", device.fingerprint),
+        pane_id: String::new(),
+        workspace_id: String::new(),
+        kind: crate::push::PushKind::GuestDevice,
+        agent: String::new(),
+        request: None,
+        critical: false,
+        feed: None,
+        guest_scope: None,
+        ask_source: None,
+        ask: None,
+        turn_origin: None,
+    }
+}
+
+/// `account.refresh` on a live account-bound session: the new deadline when
+/// the statement is valid for the session's account and device and the
+/// device is still on the share (or its owner grant is still live), else the
+/// code that ends the session.
+pub(crate) fn refresh_account(session: &AccountSession, jws: &str) -> Result<u64, &'static str> {
+    refresh_account_in(&store::guest_dir(), &account::Env::PRODUCTION, session, jws)
+}
+
+pub(crate) fn refresh_account_in(
+    dir: &std::path::Path,
+    env: &account::Env<'_>,
+    session: &AccountSession,
+    jws: &str,
+) -> Result<u64, &'static str> {
+    let guest_id = match &session.holder {
+        AccountHolder::Guest(guest_id) => guest_id,
+        AccountHolder::Owner(grant_id) => {
+            return owner::refresh_in(
+                dir,
+                env,
+                grant_id,
+                &session.device_pub,
+                jws,
+                store::now_ms(),
+            )
+        }
+    };
+    let hello = serde_json::json!({ "account": jws });
+    let verified = match account_hello(dir, env, &session.device_pub, &hello, store::now_ms()) {
+        AccountHello::Verified(verified) => verified,
+        AccountHello::Refused(code) => return Err(code),
+        AccountHello::Absent => return Err(account::codes::REQUIRED),
+    };
+    store::account_session_holds(dir, guest_id, &session.device_pub, &verified)?;
+    Ok(verified.deadline_ms)
+}
+
+/// Run one API connection as `principal`. Blocks until the connection's
+/// session ends (see `features.multi_request`), then closes the stream.
+pub(crate) fn serve(principal: Principal, stream: std::os::unix::net::UnixStream) {
+    match principal {
+        Principal::Guest(guest) => crate::api::serve_guest_stream(guest, stream),
+        Principal::Owner(owner) => crate::api::serve_owner_stream(owner, stream),
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -295,11 +726,40 @@ pub struct LinkStatus {
 }
 
 static LINK_STATUS: Mutex<Option<LinkStatus>> = Mutex::new(None);
+/// Signalled on every [`LINK_STATUS`] change.
+static LINK_CHANGED: Condvar = Condvar::new();
+/// How long a new invite waits for the relay link before storing its short
+/// link: the relay accepts invites only from a host that has connected.
+const SHORT_INVITE_LINK_WAIT: Duration = Duration::from_secs(5);
 
 pub(crate) fn set_link_status(status: LinkStatus) {
     *LINK_STATUS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(status);
+    LINK_CHANGED.notify_all();
+}
+
+/// Whether the relay link is up, waiting up to `timeout` for it to come up.
+fn wait_link_up(timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let mut status = LINK_STATUS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    loop {
+        if status.as_ref().is_some_and(|status| status.state == "up") {
+            return true;
+        }
+        let Some(left) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+        else {
+            return false;
+        };
+        status = LINK_CHANGED
+            .wait_timeout(status, left)
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .0;
+    }
 }
 
 fn link_info() -> GuestLinkInfo {
@@ -327,7 +787,8 @@ fn link_info() -> GuestLinkInfo {
 
 static SUBSCRIBERS: Mutex<Vec<mpsc::Sender<()>>> = Mutex::new(Vec::new());
 
-/// Fires when guests or invites change (created, accepted, revoked).
+/// Fires when guests, invites or owner grants change (created, accepted,
+/// renewed, revoked).
 pub(crate) fn subscribe_changes() -> mpsc::Receiver<()> {
     let (tx, rx) = mpsc::channel();
     SUBSCRIBERS
@@ -337,15 +798,25 @@ pub(crate) fn subscribe_changes() -> mpsc::Receiver<()> {
     rx
 }
 
+#[cfg(test)]
+thread_local! {
+    /// [`notify_changes`] calls made on this thread: subscribers are global,
+    /// so tests running in parallel count their own notifications here.
+    pub(crate) static NOTIFIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn notify_changes() {
+    #[cfg(test)]
+    NOTIFIED.with(|count| count.set(count.get() + 1));
     SUBSCRIBERS
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .retain(|subscriber| subscriber.send(()).is_ok());
 }
 
-/// Live guest connections per guest id. Revoke trips every flag; gates and
-/// stream watchers check theirs and close with `guest_revoked`.
+/// Live guest connections per guest id, and per guest device
+/// ([`device_live_key`]). Revoke trips every flag; gates and stream watchers
+/// check theirs and close with `guest_revoked`.
 static LIVE: Mutex<Option<HashMap<String, Vec<Weak<AtomicBool>>>>> = Mutex::new(None);
 
 pub(crate) struct LiveSession {
@@ -358,27 +829,62 @@ impl LiveSession {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn register_live(guest_id: &str) -> LiveSession {
+    register_live_keys(&[guest_id])
+}
+
+/// The live-registry key of one device of a guest.
+fn device_live_key(guest_id: &str, fingerprint: &str) -> String {
+    format!("{guest_id}\n{fingerprint}")
+}
+
+/// One live connection under `key`, or `None` while `cap` connections are
+/// already live there. Counted and registered under one lock, so two
+/// connections at once cannot both take the last slot.
+fn register_live_capped(key: &str, cap: usize) -> Option<LiveSession> {
     let revoked = Arc::new(AtomicBool::new(false));
     let mut live = LIVE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let sessions = live
         .get_or_insert_with(HashMap::new)
-        .entry(guest_id.to_string())
+        .entry(key.to_string())
         .or_default();
     sessions.retain(|session| session.strong_count() > 0);
+    if sessions.len() >= cap {
+        return None;
+    }
     sessions.push(Arc::downgrade(&revoked));
+    Some(LiveSession { revoked })
+}
+
+/// One live connection, closed by revoking any of `keys`.
+fn register_live_keys(keys: &[&str]) -> LiveSession {
+    let revoked = Arc::new(AtomicBool::new(false));
+    let mut live = LIVE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let live = live.get_or_insert_with(HashMap::new);
+    // Drop ended connections, and keys (guests, devices) with none left.
+    live.retain(|_, sessions| {
+        sessions.retain(|session| session.strong_count() > 0);
+        !sessions.is_empty()
+    });
+    for key in keys {
+        live.entry((*key).to_string())
+            .or_default()
+            .push(Arc::downgrade(&revoked));
+    }
     LiveSession { revoked }
 }
 
-fn revoke_live(guest_id: &str) -> usize {
+/// Closes the live connections registered under `key`; returns how many.
+fn revoke_live(key: &str) -> usize {
     let mut live = LIVE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let Some(sessions) = live.as_mut().and_then(|live| live.remove(guest_id)) else {
+    let Some(sessions) = live.as_mut().and_then(|live| live.remove(key)) else {
         return 0;
     };
     sessions
         .iter()
         .filter_map(Weak::upgrade)
-        .inspect(|flag| flag.store(true, Ordering::Release))
+        .filter(|flag| !flag.swap(true, Ordering::AcqRel))
         .count()
 }
 
@@ -389,6 +895,28 @@ fn io_error(err: std::io::Error) -> OwnerError {
     ("guest_store_failed", err.to_string())
 }
 
+/// The relay a new invite's links point at, how long its short link waits
+/// for the relay link to come up, and whether the invite offers binding the
+/// share to the guest's account (`acct: 1`).
+pub(crate) struct InviteRelay {
+    pub url: String,
+    pub link_wait: Duration,
+    pub accounts: bool,
+}
+
+impl InviteRelay {
+    /// `[guest] relay_url` and `[guest] accounts`, waiting
+    /// [`SHORT_INVITE_LINK_WAIT`].
+    pub(crate) fn configured() -> Self {
+        let guest = crate::config::Config::load().config.guest;
+        Self {
+            url: guest.relay_url,
+            link_wait: SHORT_INVITE_LINK_WAIT,
+            accounts: guest.accounts,
+        }
+    }
+}
+
 /// `guest.invite.create` after the app resolved `agent` and its live check.
 pub(crate) fn create_invite(
     agent: &AgentInfo,
@@ -396,8 +924,10 @@ pub(crate) fn create_invite(
     name: &str,
     owner_name: &str,
     machine_label: &str,
+    machine_label_rev: u64,
     ttl_secs: Option<u64>,
     share_gram: bool,
+    relay: &InviteRelay,
 ) -> Result<(GuestInviteInfo, String, String), OwnerError> {
     invite_session_check(crate::session::active_name().as_deref())?;
     if !store::valid_guest_name(name) {
@@ -407,15 +937,7 @@ pub(crate) fn create_invite(
         ));
     }
     for (field, value) in [("owner_name", owner_name), ("machine_label", machine_label)] {
-        if value.trim().is_empty()
-            || value.chars().count() > 64
-            || value.chars().any(char::is_control)
-        {
-            return Err((
-                "invalid_params",
-                format!("{field} must be 1 to 64 printable characters"),
-            ));
-        }
+        check_label(field, value)?;
     }
     let ttl_secs = ttl_secs.unwrap_or(store::DEFAULT_INVITE_TTL_SECS);
     if !(store::MIN_INVITE_TTL_SECS..=store::MAX_INVITE_TTL_SECS).contains(&ttl_secs) {
@@ -437,20 +959,107 @@ pub(crate) fn create_invite(
         grant,
         owner_name,
         machine_label,
+        machine_label_rev,
         ttl_secs,
         share_gram,
         store::now_ms(),
     )
     .map_err(io_error)?;
     notify_changes();
-    let relay_url = crate::config::Config::load().config.guest.relay_url;
-    let (url, web_url) = store::invite_links(
-        &relay_url,
-        &host,
-        &store::x25519_public(&node_secret),
-        &invite,
-    );
+    let (url, web_url) = share_links(&dir, relay, &host, &node_secret, &invite);
     Ok((invite.record.info(), url, web_url))
+}
+
+/// The app link and the web link for a new invite: the short web link when
+/// the relay stored the sealed invite, else the long one. The relay stores
+/// invites only for a host that has connected, and the link may have started
+/// dialling just now for this invite, so the request waits up to `link_wait`
+/// for the link to come up.
+fn share_links(
+    dir: &std::path::Path,
+    relay: &InviteRelay,
+    host: &store::HostIdentity,
+    node_secret: &[u8; 32],
+    invite: &store::NewInvite,
+) -> (String, String) {
+    let (relay_url, link_wait) = (relay.url.as_str(), relay.link_wait);
+    let payload = store::invite_payload(
+        relay_url,
+        host,
+        &store::x25519_public(node_secret),
+        invite,
+        relay.accounts,
+    );
+    let (url, long_web_url) = store::invite_links(relay_url, &payload);
+    if !wait_link_up(link_wait) {
+        tracing::warn!("guest relay link is not up; trying the short invite link anyway");
+    }
+    let web_url = publish_short_invite(dir, relay_url, host, &invite.record, &payload)
+        .unwrap_or(long_web_url);
+    (url, web_url)
+}
+
+/// Store the sealed invite on the relay for a short web link. `None`, after a
+/// warning, when the relay refuses or is unreachable: the long link always
+/// works, and an old relay has no invite store.
+fn publish_short_invite(
+    dir: &std::path::Path,
+    relay_url: &str,
+    host: &store::HostIdentity,
+    record: &store::InviteRecord,
+    payload: &str,
+) -> Option<String> {
+    let relay = relay_url.trim_end_matches('/');
+    let published = match link::invite::publish(
+        relay,
+        host,
+        record.expires_ms / 1000,
+        payload.as_bytes(),
+    ) {
+        Ok(published) => published,
+        Err(error) => {
+            tracing::warn!(error = %error, "short invite link unavailable; sharing the long link");
+            return None;
+        }
+    };
+    let short = ShortInvite {
+        id: published.id,
+        relay: relay.to_owned(),
+    };
+    match store::set_invite_short(dir, &record.invite_id, short.clone()) {
+        Ok(true) => Some(published.web_url),
+        // Revoked before its link was even handed out.
+        Ok(false) => {
+            delete_short_invite(dir, short);
+            None
+        }
+        Err(err) => {
+            tracing::warn!(err = %err, "short invite not recorded; sharing the long link");
+            delete_short_invite(dir, short);
+            None
+        }
+    }
+}
+
+/// Drop a short invite's relay blob, best effort, off the caller's thread.
+fn delete_short_invite(dir: &std::path::Path, short: ShortInvite) {
+    let host = match store::load_host(dir) {
+        Ok((host, _)) => host,
+        Err(err) => {
+            tracing::warn!(err = %err, "guest keys unavailable; short invite blob kept until it expires");
+            return;
+        }
+    };
+    let spawned = std::thread::Builder::new()
+        .name("herdr-guest-invite-delete".into())
+        .spawn(move || {
+            if let Err(error) = link::invite::delete(&short.relay, &host, &short.id) {
+                tracing::warn!(error = %error, "short invite blob deletion failed; it expires on the relay");
+            }
+        });
+    if let Err(err) = spawned {
+        tracing::warn!(err = %err, "short invite blob deletion not started");
+    }
 }
 
 /// The grant for a live, named, local agent with a stable harness session,
@@ -496,19 +1105,21 @@ pub(crate) fn list() -> Result<(Vec<GuestInfo>, Vec<GuestInviteInfo>, GuestLinkI
     ))
 }
 
-/// Revoke a guest or delete an invite. Returns the live connections closed,
-/// or `None` for an unknown id.
+/// Revoke a guest, every share of a person, or delete an invite. Returns the
+/// live connections closed, or `None` for an unknown id or person.
 pub(crate) fn revoke(
     guest_id: Option<&str>,
     invite_id: Option<&str>,
+    person: Option<&str>,
 ) -> Result<Option<usize>, OwnerError> {
-    let target = match (guest_id, invite_id) {
-        (Some(guest_id), None) => RevokeTarget::Guest(guest_id),
-        (None, Some(invite_id)) => RevokeTarget::Invite(invite_id),
+    let target = match (guest_id, invite_id, person) {
+        (Some(guest_id), None, None) => RevokeTarget::Guest(guest_id),
+        (None, Some(invite_id), None) => RevokeTarget::Invite(invite_id),
+        (None, None, Some(person)) => RevokeTarget::Person(person),
         _ => {
             return Err((
                 "invalid_params",
-                "pass exactly one of guest_id or invite_id".into(),
+                "pass exactly one of guest_id, invite_id or person".into(),
             ))
         }
     };
@@ -523,13 +1134,75 @@ pub(crate) fn revoke_at(
         return Ok(None);
     };
     notify_changes();
-    let Some(record) = revoked else {
-        return Ok(Some(0));
+    let records = match revoked {
+        Revoked::Guest(record) => vec![record],
+        Revoked::Person(records) => records,
+        Revoked::Invite(invite) => {
+            if let Some(short) = invite.short {
+                delete_short_invite(&dir, short);
+            }
+            return Ok(Some(0));
+        }
     };
-    let closed = revoke_live(&record.guest_id);
-    forget_guest(&dir, &record.guest_id);
-    GuestPrincipal::from_record(&record, dir).audit(GuestAuditEvent::Revoked, None, None, None);
+    let mut closed = 0;
+    for record in records {
+        closed += revoke_live(&record.guest_id);
+        forget_guest(&dir, &record.guest_id);
+        GuestPrincipal::from_record(&record, dir.clone()).audit(
+            GuestAuditEvent::Revoked,
+            None,
+            None,
+            None,
+        );
+    }
     Ok(Some(closed))
+}
+
+/// `guest.remove_device`: drop one device from an account-bound share for
+/// good and close its live connections. `Ok(None)` when no active guest has
+/// this id.
+pub(crate) fn remove_device(
+    guest_id: &str,
+    fingerprint: &str,
+) -> Result<Option<(GuestInfo, usize)>, OwnerError> {
+    remove_device_at(&store::guest_dir(), guest_id, fingerprint)
+}
+
+/// Removing a device that was removed before answers success again without
+/// another audit entry or change notification.
+pub(crate) fn remove_device_at(
+    dir: &std::path::Path,
+    guest_id: &str,
+    fingerprint: &str,
+) -> Result<Option<(GuestInfo, usize)>, OwnerError> {
+    let removal =
+        store::remove_device_in(dir, guest_id, fingerprint, store::now_ms()).map_err(io_error)?;
+    let record = match removal {
+        DeviceRemoval::Removed(record) => record,
+        DeviceRemoval::AlreadyRemoved(record) => return Ok(Some((record.info(), 0))),
+        DeviceRemoval::UnknownGuest => return Ok(None),
+        DeviceRemoval::UnknownDevice => {
+            return Err((
+                "guest_device_not_found",
+                "this guest has no device with that fingerprint".into(),
+            ))
+        }
+        DeviceRemoval::PlainShare => {
+            return Err((
+                "guest_not_account_bound",
+                "this share is bound to one device; revoke the guest instead".into(),
+            ))
+        }
+    };
+    notify_changes();
+    let closed = revoke_live(&device_live_key(guest_id, fingerprint));
+    GuestPrincipal::on_device(&record, dir.to_path_buf(), fingerprint.to_owned()).audit(
+        GuestAuditEvent::DeviceRemoved,
+        None,
+        None,
+        None,
+    );
+    Ok(Some((record.info(), closed)))
 }
 
 /// Drop a revoked guest's push devices and Gram read marks.
@@ -574,6 +1247,78 @@ pub(crate) fn update_at(
         prune_mirror(dir);
     }
     Ok(updated.as_ref().map(store::GuestRecord::info))
+}
+
+/// `owner_name` and `machine_label`: 1 to 64 printable characters.
+fn check_label(field: &str, value: &str) -> Result<(), OwnerError> {
+    if value.trim().is_empty() || value.chars().count() > 64 || value.chars().any(char::is_control)
+    {
+        return Err((
+            "invalid_params",
+            format!("{field} must be 1 to 64 printable characters"),
+        ));
+    }
+    Ok(())
+}
+
+/// What `guest.update {machine_label}` relabeled.
+#[derive(Debug)]
+pub(crate) enum Relabeled {
+    /// The one guest of [`RelabelScope::Guest`].
+    Guest(Box<GuestInfo>),
+    /// The guests and pending invites of [`RelabelScope::Invite`] or
+    /// [`RelabelScope::All`].
+    Shares {
+        guests: Vec<GuestInfo>,
+        invites: Vec<GuestInviteInfo>,
+    },
+}
+
+/// `guest.update {machine_label}`: relabel this machine for the shares in
+/// `scope`. Guests see it in their next hello reply. A pending invite's links
+/// keep the old label; whoever accepts it gets the new one. With `rev`, only
+/// records holding a lower revision change (`store::relabel`); the others
+/// still come back, as they are.
+pub(crate) fn relabel(
+    scope: RelabelScope<'_>,
+    machine_label: &str,
+    rev: Option<u64>,
+) -> Result<Relabeled, OwnerError> {
+    relabel_at(&store::guest_dir(), scope, machine_label, rev)
+}
+
+pub(crate) fn relabel_at(
+    dir: &std::path::Path,
+    scope: RelabelScope<'_>,
+    machine_label: &str,
+    rev: Option<u64>,
+) -> Result<Relabeled, OwnerError> {
+    check_label("machine_label", machine_label)?;
+    let (guests, invites) =
+        store::relabel(dir, scope, machine_label, rev, store::now_ms()).map_err(io_error)?;
+    let relabeled = match scope {
+        RelabelScope::Guest(_) => {
+            let guest = guests.first().ok_or((
+                "guest_not_found",
+                "no active guest with that id".to_string(),
+            ))?;
+            Relabeled::Guest(Box::new(guest.info()))
+        }
+        RelabelScope::Invite(_) if invites.is_empty() => {
+            return Err((
+                "guest_not_found",
+                "no pending invite with that id".to_string(),
+            ));
+        }
+        RelabelScope::Invite(_) | RelabelScope::All => Relabeled::Shares {
+            guests: guests.iter().map(store::GuestRecord::info).collect(),
+            invites: invites.iter().map(store::InviteRecord::info).collect(),
+        },
+    };
+    if !guests.is_empty() || !invites.is_empty() {
+        notify_changes();
+    }
+    Ok(relabeled)
 }
 
 pub(crate) fn read_audit(
@@ -661,14 +1406,49 @@ mod tests {
         let config_home = root.0.parent().unwrap().to_path_buf();
         let previous = std::env::var_os("XDG_CONFIG_HOME");
         std::env::set_var("XDG_CONFIG_HOME", &config_home);
-        let (invite, url, _) =
-            create_invite(&agent(), true, "plotarmordev", "Jerry", "Mac", None, false).unwrap();
+        // A local stub relay and no link wait: the test never reaches the
+        // production relay.
+        let stub = link::invite::tests::StubInviteRelay::start(201);
+        let relay = InviteRelay {
+            url: stub.url.clone(),
+            link_wait: Duration::ZERO,
+            accounts: false,
+        };
+        let (invite, url, _) = create_invite(
+            &agent(),
+            true,
+            "plotarmordev",
+            "Jerry",
+            "Mac",
+            0,
+            None,
+            false,
+            &relay,
+        )
+        .unwrap();
         let secret = url.rsplit('#').next().unwrap().to_string();
         let payload: serde_json::Value =
             serde_json::from_slice(&store::b64url_decode(&secret).unwrap()).unwrap();
         let hello = json!({"v": 1, "invite_id": invite.invite_id, "secret": payload["secret"], "device": "iPhone"});
-        assert!(matches!(admit([6; 32], &hello), Admission::Admitted { .. }));
-        let pending = create_invite(&agent(), true, "second", "Jerry", "Mac", None, false).unwrap();
+        assert!(matches!(
+            admit([6; 32], &hello),
+            link::host::Admission::Admitted {
+                principal: Principal::Guest(_),
+                ..
+            }
+        ));
+        let pending = create_invite(
+            &agent(),
+            true,
+            "second",
+            "Jerry",
+            "Mac",
+            0,
+            None,
+            false,
+            &relay,
+        )
+        .unwrap();
         let (guests, invites, link) = list().unwrap();
         let rendered = serde_json::to_string(&(guests, invites, link)).unwrap();
         let dir = store::guest_dir();
@@ -705,13 +1485,18 @@ mod tests {
             store::tests::grant(),
             "Jerry",
             "Jerry's Mac Studio",
+            0,
             3600,
             false,
             store::now_ms(),
         )
         .unwrap();
         let hello = json!({"v": 1, "invite_id": invite.record.invite_id, "secret": invite.secret, "device": "iPhone"});
-        let Admission::Admitted { principal, reply } = admit_in(dir.0.clone(), [3; 32], &hello)
+        let Admission::Admitted {
+            principal,
+            reply,
+            account: None,
+        } = admit_in(dir.0.clone(), [3; 32], &hello)
         else {
             panic!("accepted");
         };
@@ -741,6 +1526,7 @@ mod tests {
             store::tests::grant(),
             "Jerry",
             "Mac",
+            0,
             3600,
             share_gram,
             store::now_ms(),
@@ -764,10 +1550,16 @@ mod tests {
     fn hello_features_follow_share_gram_from_the_invite_and_updates() {
         let dir = store::tests::TempDir::new("features");
         let shared = accept_in(&dir.0, &invite_in(&dir.0, true), 1);
-        assert_eq!(shared["features"], json!({"gram": true, "push": true}));
+        assert_eq!(
+            shared["features"],
+            json!({"gram": true, "push": true, "multi_request": true})
+        );
 
         let reply = accept_in(&dir.0, &invite_in(&dir.0, false), 2);
-        assert_eq!(reply["features"], json!({"gram": false, "push": true}));
+        assert_eq!(
+            reply["features"],
+            json!({"gram": false, "push": true, "multi_request": true})
+        );
         let guest_id = reply["guest_id"].as_str().unwrap();
         let returning = || match admit_in(dir.0.clone(), [2; 32], &json!({"v": 1})) {
             Admission::Admitted { reply, .. } => reply,
@@ -776,7 +1568,10 @@ mod tests {
 
         let updated = update_at(&dir.0, guest_id, true).unwrap().unwrap();
         assert!(updated.share_gram);
-        assert_eq!(returning()["features"], json!({"gram": true, "push": true}));
+        assert_eq!(
+            returning()["features"],
+            json!({"gram": true, "push": true, "multi_request": true})
+        );
 
         update_at(&dir.0, guest_id, false).unwrap().unwrap();
         assert_eq!(returning()["features"]["gram"], false);
@@ -786,8 +1581,218 @@ mod tests {
         assert!(update_at(&dir.0, "unknown", true).unwrap().is_none());
     }
 
+    #[test]
+    fn relabel_validates_like_invites_and_reaches_the_next_hello() {
+        let dir = store::tests::TempDir::new("relabel");
+        for bad in ["", "   ", "a\nb", &"x".repeat(65)] {
+            let err = relabel_at(&dir.0, RelabelScope::All, bad, None).unwrap_err();
+            assert_eq!(err.0, "invalid_params", "{bad:?}");
+        }
+        let refused = |scope| relabel_at(&dir.0, scope, "Mac", None).unwrap_err().0;
+        assert_eq!(refused(RelabelScope::Guest("unknown")), "guest_not_found");
+        assert_eq!(refused(RelabelScope::Invite("unknown")), "guest_not_found");
+
+        let first = accept_in(&dir.0, &invite_in(&dir.0, false), 1);
+        let second = accept_in(&dir.0, &invite_in(&dir.0, false), 2);
+        assert_eq!(first["machine_label"], "Mac");
+        let first_id = first["guest_id"].as_str().unwrap();
+        let second_id = second["guest_id"].as_str().unwrap();
+        let pending = invite_in(&dir.0, false);
+        let other = invite_in(&dir.0, false);
+        let returning = |device: u8| match admit_in(dir.0.clone(), [device; 32], &json!({"v": 1})) {
+            Admission::Admitted { reply, .. } => reply["machine_label"].clone(),
+            Admission::Refused(error) => panic!("refused: {error}"),
+        };
+        let shares = |scope, label| match relabel_at(&dir.0, scope, label, None).unwrap() {
+            Relabeled::Shares { guests, invites } => (guests, invites),
+            Relabeled::Guest(guest) => panic!("one guest: {guest:?}"),
+        };
+
+        // One guest.
+        let Relabeled::Guest(guest) =
+            relabel_at(&dir.0, RelabelScope::Guest(first_id), "Studio", None).unwrap()
+        else {
+            panic!("the guest");
+        };
+        assert_eq!(guest.guest_id, first_id);
+        assert_eq!(guest.machine_label, "Studio");
+        assert_eq!(returning(1), "Studio");
+        assert_eq!(returning(2), "Mac");
+
+        // One pending invite: the guest who accepts it gets the new label.
+        let (guests, invites) = shares(RelabelScope::Invite(&pending.record.invite_id), "Laptop");
+        assert!(guests.is_empty());
+        assert_eq!(invites.len(), 1);
+        assert_eq!(accept_in(&dir.0, &pending, 3)["machine_label"], "Laptop");
+        // A used invite is no longer pending.
+        assert_eq!(
+            refused(RelabelScope::Invite(&pending.record.invite_id)),
+            "guest_not_found"
+        );
+
+        // The whole host: every active guest and pending invite, not revoked ones.
+        revoke_at(dir.0.clone(), RevokeTarget::Guest(second_id)).unwrap();
+        let (guests, invites) = shares(RelabelScope::All, "Jerry's Mac");
+        let ids: Vec<_> = guests.iter().map(|guest| guest.guest_id.as_str()).collect();
+        assert_eq!(ids.len(), 2, "{ids:?}");
+        assert!(!ids.contains(&second_id));
+        assert_eq!(invites.len(), 1);
+        assert_eq!(invites[0].invite_id, other.record.invite_id);
+        assert!(guests
+            .iter()
+            .all(|guest| guest.machine_label == "Jerry's Mac"));
+        assert_eq!(returning(1), "Jerry's Mac");
+        assert_eq!(returning(3), "Jerry's Mac");
+        assert_eq!(accept_in(&dir.0, &other, 4)["machine_label"], "Jerry's Mac");
+    }
+
+    #[test]
+    fn relabel_rev_never_reverts_a_newer_label() {
+        let dir = store::tests::TempDir::new("relabel-rev");
+        let guest = accept_in(&dir.0, &invite_in(&dir.0, false), 1);
+        let guest_id = guest["guest_id"].as_str().unwrap();
+        let pending = invite_in(&dir.0, false);
+        let stored_guest = |dir: &std::path::Path| {
+            store::load_store(dir)
+                .unwrap()
+                .guests
+                .into_iter()
+                .find(|guest| guest.guest_id == guest_id)
+                .unwrap()
+        };
+        let shares = |label, rev| match relabel_at(&dir.0, RelabelScope::All, label, rev).unwrap() {
+            Relabeled::Shares { guests, invites } => (guests, invites),
+            Relabeled::Guest(guest) => panic!("one guest: {guest:?}"),
+        };
+
+        let (guests, invites) = shares("Studio", Some(20));
+        assert_eq!(
+            (
+                guests[0].machine_label.as_str(),
+                guests[0].machine_label_rev
+            ),
+            ("Studio", 20)
+        );
+        assert_eq!(
+            (
+                invites[0].machine_label.as_str(),
+                invites[0].machine_label_rev
+            ),
+            ("Studio", 20)
+        );
+
+        // An older rev arriving late changes no record and still succeeds,
+        // reporting the current label and rev.
+        let (guests, invites) = shares("Old", Some(10));
+        assert_eq!(
+            (
+                guests[0].machine_label.as_str(),
+                guests[0].machine_label_rev
+            ),
+            ("Studio", 20)
+        );
+        assert_eq!(
+            (
+                invites[0].machine_label.as_str(),
+                invites[0].machine_label_rev
+            ),
+            ("Studio", 20)
+        );
+        let Relabeled::Guest(one) =
+            relabel_at(&dir.0, RelabelScope::Guest(guest_id), "Old", Some(19)).unwrap()
+        else {
+            panic!("the guest");
+        };
+        assert_eq!(
+            (one.machine_label.as_str(), one.machine_label_rev),
+            ("Studio", 20)
+        );
+        assert_eq!(stored_guest(&dir.0).machine_label, "Studio");
+        assert_eq!(
+            stored_invite(&dir.0, &pending.record.invite_id).machine_label,
+            "Studio"
+        );
+
+        // The same rev again is an idempotent resend.
+        let (guests, _) = shares("Other", Some(20));
+        assert_eq!(
+            (
+                guests[0].machine_label.as_str(),
+                guests[0].machine_label_rev
+            ),
+            ("Studio", 20)
+        );
+
+        // No rev overwrites unconditionally and keeps the stored rev.
+        let (guests, invites) = shares("Plain", None);
+        assert_eq!(
+            (
+                guests[0].machine_label.as_str(),
+                guests[0].machine_label_rev
+            ),
+            ("Plain", 20)
+        );
+        assert_eq!(
+            (
+                invites[0].machine_label.as_str(),
+                invites[0].machine_label_rev
+            ),
+            ("Plain", 20)
+        );
+
+        // A newer rev applies; redemption carries the invite's rev over.
+        shares("Newest", Some(30));
+        let accepted = accept_in(&dir.0, &pending, 2);
+        assert_eq!(accepted["machine_label"], "Newest");
+        let redeemed = store::load_store(&dir.0)
+            .unwrap()
+            .guests
+            .into_iter()
+            .find(|guest| Some(guest.guest_id.as_str()) == accepted["guest_id"].as_str())
+            .unwrap();
+        assert_eq!(redeemed.machine_label_rev, 30);
+        assert_eq!(stored_guest(&dir.0).machine_label_rev, 30);
+    }
+
+    #[test]
+    fn invite_rev_carries_over_on_redemption() {
+        let dir = store::tests::TempDir::new("invite-rev");
+        let invite = store::create_invite(
+            &dir.0,
+            "plotarmordev",
+            store::tests::grant(),
+            "Jerry",
+            "Mac",
+            42,
+            3600,
+            false,
+            store::now_ms(),
+        )
+        .unwrap();
+        assert_eq!(invite.record.info().machine_label_rev, 42);
+        let accepted = accept_in(&dir.0, &invite, 1);
+        let guest = store::load_store(&dir.0).unwrap().guests.remove(0);
+        assert_eq!(Some(guest.guest_id.as_str()), accepted["guest_id"].as_str());
+        assert_eq!(guest.info().machine_label_rev, 42);
+        // A relabel at or below the inherited rev leaves it alone.
+        let Relabeled::Guest(same) = relabel_at(
+            &dir.0,
+            RelabelScope::Guest(&guest.guest_id),
+            "Old",
+            Some(42),
+        )
+        .unwrap() else {
+            panic!("the guest");
+        };
+        assert_eq!(
+            (same.machine_label.as_str(), same.machine_label_rev),
+            ("Mac", 42)
+        );
+    }
+
     fn device(token: &str) -> crate::persist::devices::RegisteredDevice {
         crate::persist::devices::RegisteredDevice {
+            notify_finishes_mine_only: false,
             device_token: token.to_string(),
             platform: "ios".to_string(),
             notify_needs_input: true,
@@ -828,5 +1833,239 @@ mod tests {
         let replacement = accept_in(&dir.0, &invite_in(&dir.0, true), 2);
         assert_ne!(replacement["guest_id"], second.as_str());
         assert!(device_owners(&dir.0).is_empty());
+    }
+
+    /// The links `create_invite` hands out for `invite`, with the relay at
+    /// `relay_url`, not waiting for the relay link.
+    fn links_in(
+        dir: &std::path::Path,
+        relay_url: &str,
+        invite: &store::NewInvite,
+    ) -> (String, String) {
+        links_waiting(dir, relay_url, invite, Duration::ZERO)
+    }
+
+    fn links_waiting(
+        dir: &std::path::Path,
+        relay_url: &str,
+        invite: &store::NewInvite,
+        link_wait: Duration,
+    ) -> (String, String) {
+        let (host, node_secret) = store::load_host(dir).unwrap();
+        let relay = InviteRelay {
+            url: relay_url.to_owned(),
+            link_wait,
+            accounts: false,
+        };
+        share_links(dir, &relay, &host, &node_secret, invite)
+    }
+
+    fn link_status(state: &'static str) {
+        set_link_status(LinkStatus {
+            state,
+            last_error: None,
+        });
+    }
+
+    /// The relay stores invites only for a host whose link has connected: a
+    /// new invite waits for a connecting link, and past the bound still tries
+    /// once and shares the long link.
+    #[test]
+    fn a_new_invite_waits_for_the_relay_link_before_storing_its_short_link() {
+        let dir = store::tests::TempDir::new("short-link-wait");
+        let relay = link::invite::tests::StubInviteRelay::start_with(|| {
+            let up = LINK_STATUS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_ref()
+                .is_some_and(|status| status.state == "up");
+            if up {
+                201
+            } else {
+                401
+            }
+        });
+
+        link_status("connecting");
+        let invite = invite_in(&dir.0, false);
+        let comes_up = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(200));
+            link_status("up");
+        });
+        let (_, web_url) = links_waiting(&dir.0, &relay.url, &invite, Duration::from_secs(5));
+        comes_up.join().unwrap();
+        assert_eq!(relay.next().method, "PUT");
+        assert_eq!(
+            web_url.len(),
+            relay.url.len() + "/i/".len() + 34,
+            "{web_url}"
+        );
+
+        link_status("connecting");
+        let invite = invite_in(&dir.0, false);
+        let started = Instant::now();
+        let (url, web_url) = links_waiting(&dir.0, &relay.url, &invite, Duration::from_millis(300));
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        assert_eq!(relay.next().method, "PUT", "one attempt past the bound");
+        let payload = url.strip_prefix("herdrup://guest-invite#").unwrap();
+        assert_eq!(web_url, format!("{}/i/{payload}", relay.url));
+        assert!(
+            relay
+                .received
+                .recv_timeout(Duration::from_millis(300))
+                .is_err(),
+            "no retry"
+        );
+        link_status("off");
+    }
+
+    /// A relay that never answers the short invite's PUT gets it once more,
+    /// then the owner gets the long link and the log one warning.
+    #[test]
+    fn a_short_invite_put_without_an_answer_is_retried_once_then_warns_once() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("capture").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+            type Writer = Capture;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let dir = store::tests::TempDir::new("short-link-retry");
+        let relay = link::invite::tests::StubInviteRelay::start_replying(|| {
+            link::invite::tests::Reply::HangUp
+        });
+        let invite = invite_in(&dir.0, false);
+        let capture = Capture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(capture.clone())
+            .with_ansi(false)
+            .finish();
+        let (url, web_url) =
+            tracing::subscriber::with_default(subscriber, || links_in(&dir.0, &relay.url, &invite));
+
+        let payload = url.strip_prefix("herdrup://guest-invite#").unwrap();
+        assert_eq!(web_url, format!("{}/i/{payload}", relay.url));
+        let (first, retry) = (relay.next(), relay.next());
+        assert_eq!(
+            (first.method.as_str(), retry.method.as_str()),
+            ("PUT", "PUT")
+        );
+        assert_eq!(retry.body, first.body);
+        assert!(
+            relay
+                .received
+                .recv_timeout(Duration::from_millis(300))
+                .is_err(),
+            "one retry only"
+        );
+        let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            log.matches("short invite link unavailable").count(),
+            1,
+            "{log}"
+        );
+    }
+
+    fn stored_invite(dir: &std::path::Path, invite_id: &str) -> store::InviteRecord {
+        store::load_store(dir)
+            .unwrap()
+            .invites
+            .into_iter()
+            .find(|invite| invite.invite_id == invite_id)
+            .unwrap()
+    }
+
+    #[test]
+    fn the_short_link_opens_to_the_long_links_payload_and_is_deleted_on_redemption() {
+        let dir = store::tests::TempDir::new("short-link");
+        let relay = link::invite::tests::StubInviteRelay::start(201);
+        let invite = invite_in(&dir.0, false);
+        let (url, web_url) = links_in(&dir.0, &relay.url, &invite);
+        let put = relay.next();
+        assert_eq!(put.method, "PUT");
+
+        // The app link stays the long v1 form; the blob holds its exact bytes.
+        let payload =
+            store::b64url_decode(url.strip_prefix("herdrup://guest-invite#").unwrap()).unwrap();
+        let segment = web_url.strip_prefix(&format!("{}/i/", relay.url)).unwrap();
+        let (id, key) = segment.split_at(12);
+        let key = store::b64url_decode(key).unwrap();
+        assert_eq!(
+            link::invite::tests::open(&key, id, &put.body).as_deref(),
+            Some(&payload[..])
+        );
+        let (host, _) = store::load_host(&dir.0).unwrap();
+        assert_eq!(put.headers["x-herdr-host"], host.host_id);
+        assert_eq!(
+            put.headers["x-herdr-expires"],
+            (invite.record.expires_ms / 1000).to_string()
+        );
+        assert_eq!(
+            stored_invite(&dir.0, &invite.record.invite_id).short,
+            Some(ShortInvite {
+                id: id.to_string(),
+                relay: relay.url.clone(),
+            })
+        );
+
+        accept_in(&dir.0, &invite, 1);
+        let delete = relay.next();
+        assert_eq!(delete.method, "DELETE");
+        assert_eq!(delete.path, format!("/v1/invite/{id}"));
+        assert_eq!(
+            delete.headers["authorization"],
+            format!("Bearer {}", host.relay_secret)
+        );
+        assert_eq!(stored_invite(&dir.0, &invite.record.invite_id).short, None);
+    }
+
+    #[test]
+    fn a_relay_that_refuses_the_blob_gets_the_long_link() {
+        let dir = store::tests::TempDir::new("short-fallback");
+        for status in [404, 500] {
+            let relay = link::invite::tests::StubInviteRelay::start(status);
+            let invite = invite_in(&dir.0, false);
+            let (url, web_url) = links_in(&dir.0, &relay.url, &invite);
+            relay.next();
+            let payload = url.strip_prefix("herdrup://guest-invite#").unwrap();
+            assert_eq!(web_url, format!("{}/i/{payload}", relay.url));
+            assert_eq!(stored_invite(&dir.0, &invite.record.invite_id).short, None);
+        }
+    }
+
+    #[test]
+    fn revoking_a_short_invite_deletes_its_blob_on_the_relay_it_went_to() {
+        let dir = store::tests::TempDir::new("short-revoke");
+        let relay = link::invite::tests::StubInviteRelay::start(201);
+        let invite = invite_in(&dir.0, false);
+        let (_, web_url) = links_in(&dir.0, &format!("{}/", relay.url), &invite);
+        relay.next();
+        let id = &web_url[web_url.len() - 34..][..12];
+        assert_eq!(
+            revoke_at(
+                dir.0.clone(),
+                RevokeTarget::Invite(&invite.record.invite_id)
+            )
+            .unwrap(),
+            Some(0)
+        );
+        let delete = relay.next();
+        assert_eq!(delete.method, "DELETE");
+        assert_eq!(delete.path, format!("/v1/invite/{id}"));
+        let (host, _) = store::load_host(&dir.0).unwrap();
+        assert_eq!(delete.headers["x-herdr-host"], host.host_id);
     }
 }

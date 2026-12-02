@@ -1,11 +1,14 @@
 //! `agent.answer` (herdr#308): pick one option of an omp agent's pending `ask`
 //! question by driving its on-screen selector, then confirm the pick from the
-//! agent's session file.
+//! agent's session file. `agent.answer_form` does the same for omp's HTML
+//! form asks (omp ≥ 18.18.3), driving the terminal form (`form.rs`).
 //!
 //! Runs on the API connection thread: every pane read and key write is a
 //! normal app request, so the app loop is never blocked while the selector
 //! settles or the answer is confirmed.
 
+mod agy;
+mod form;
 mod selector;
 
 use std::collections::HashMap;
@@ -15,9 +18,10 @@ use std::time::{Duration, Instant};
 
 use crate::agent_resume::AgentSessionRefKind;
 use crate::api::schema::{
-    AgentAnswerParams, AgentAnswerStatus, AgentInfo, AskQuestion, ErrorBody, ErrorResponse, Method,
-    PaneReadParams, PaneReadResult, PaneSendKeysParams, PendingAsk, ReadFormat, ReadIntent,
-    ReadSource, Request, ResponseResult, SuccessResponse,
+    AgentAnswerFormParams, AgentAnswerParams, AgentAnswerStatus, AgentDismissAskParams, AgentInfo,
+    AskFormAnswer, AskQuestion, ErrorBody, ErrorResponse, Method, PaneReadParams, PaneReadResult,
+    PaneSendInputParams, PaneSendKeysParams, PendingAsk, ReadFormat, ReadIntent, ReadSource,
+    Request, ResponseResult, SuccessResponse,
 };
 use crate::api::server::{dispatch_to_app_with_timeout, APP_RESPONSE_TIMEOUT};
 use crate::api::ApiRequestSender;
@@ -51,6 +55,429 @@ pub(super) fn answer_agent(
     answer_response(request_id, &params, api_tx, LIVE)
 }
 
+pub(super) fn answer_agent_form(
+    request_id: String,
+    params: AgentAnswerFormParams,
+    api_tx: &ApiRequestSender,
+) -> String {
+    answer_form_response(request_id, &params, api_tx, LIVE)
+}
+
+pub(super) fn dismiss_agent_ask(
+    request_id: String,
+    params: AgentDismissAskParams,
+    api_tx: &ApiRequestSender,
+) -> String {
+    dismiss_response(request_id, &params, api_tx, LIVE)
+}
+
+fn dismiss_response(
+    request_id: String,
+    params: &AgentDismissAskParams,
+    api_tx: &ApiRequestSender,
+    timing: Timing,
+) -> String {
+    match dismiss(&request_id, params, api_tx, timing) {
+        Ok(()) => serde_json::to_string(&SuccessResponse {
+            id: request_id,
+            result: ResponseResult::AskDismissed { dismissed: true },
+        }),
+        Err(error) => serde_json::to_string(&ErrorResponse {
+            id: request_id,
+            error,
+        }),
+    }
+    .expect("agent.dismiss_ask response serializes")
+}
+
+/// Close the agent's pending ask with Esc, as the owner does in the
+/// terminal: omp cancels both the plain selector and the HTML form on Esc
+/// and records an error tool result. Esc goes out only while `ask_id` is the
+/// agent's current pending ask, so a stale request never reaches a later
+/// ask, the composer or a running turn.
+fn dismiss(
+    request_id: &str,
+    params: &AgentDismissAskParams,
+    api_tx: &ApiRequestSender,
+    timing: Timing,
+) -> Result<(), ErrorBody> {
+    let agent = crate::api::wait::agent_get(request_id, &params.target, api_tx)
+        .map_err(|response| response.error)?;
+    let store = session_store(&agent).ok_or_else(|| {
+        error(
+            "ask_unsupported",
+            "agent.dismiss_ask needs an omp or agy agent with a session store",
+        )
+    })?;
+    match store {
+        SessionStore::Omp(session_path) => dismiss_omp(
+            request_id,
+            params,
+            &agent.pane_id,
+            &session_path,
+            api_tx,
+            timing,
+        ),
+        SessionStore::Agy(db_path) => {
+            dismiss_agy(request_id, params, &agent.pane_id, &db_path, api_tx, timing)
+        }
+    }
+}
+
+fn dismiss_omp(
+    request_id: &str,
+    params: &AgentDismissAskParams,
+    pane_id: &str,
+    session_path: &Path,
+    api_tx: &ApiRequestSender,
+    timing: Timing,
+) -> Result<(), ErrorBody> {
+    // Shared with the answer methods: an ask being answered is not
+    // dismissed under it, and an ask already dismissed gets no second Esc.
+    let mut claim = Claim::take(pane_id, &params.ask_id).ok_or_else(|| {
+        error(
+            "ask_not_pending",
+            "this ask is already being answered or dismissed",
+        )
+    })?;
+    let pending = crate::agent_transcript::pending_ask(session_path)
+        .map_err(|err| {
+            error(
+                "ask_not_pending",
+                format!("the agent's session file cannot be read: {err}"),
+            )
+        })?
+        .ok_or_else(|| error("ask_not_pending", "the agent is not waiting on any ask"))?;
+    if pending.id != params.ask_id {
+        return Err(error(
+            "ask_mismatch",
+            "the agent's pending ask is a different one; reload the transcript",
+        ));
+    }
+    let mut pane = AppPane {
+        request_id,
+        pane_id,
+        api_tx,
+        pause: timing.selector_pause,
+    };
+    selector::SelectorPane::send_keys(&mut pane, &["escape"])?;
+    // Esc is out: a retry must not press it again into whatever comes next.
+    claim.keep();
+    let deadline = Instant::now() + timing.confirm_timeout;
+    loop {
+        match crate::agent_transcript::ask_cancelled(session_path, &params.ask_id) {
+            Ok(Some(true)) => return Ok(()),
+            Ok(Some(false)) => {
+                return Err(error(
+                    "not_cancelled",
+                    "the ask was answered before Esc took effect",
+                ))
+            }
+            Ok(None) | Err(_) => {}
+        }
+        if Instant::now() >= deadline {
+            return Err(error(
+                "timeout",
+                "Esc was sent but no cancelled result reached the session file in time",
+            ));
+        }
+        std::thread::sleep(timing.confirm_poll);
+    }
+}
+
+fn dismiss_agy(
+    request_id: &str,
+    params: &AgentDismissAskParams,
+    pane_id: &str,
+    db_path: &Path,
+    api_tx: &ApiRequestSender,
+    timing: Timing,
+) -> Result<(), ErrorBody> {
+    let mut claim = Claim::take(pane_id, &params.ask_id).ok_or_else(|| {
+        error(
+            "ask_not_pending",
+            "this ask is already being answered or dismissed",
+        )
+    })?;
+    let pending = crate::agent_transcript::agy::pending_ask(db_path)
+        .map_err(|err| {
+            error(
+                "ask_not_pending",
+                format!("the agent's conversation database cannot be read: {err}"),
+            )
+        })?
+        .ok_or_else(|| error("ask_not_pending", "the agent is not waiting on any ask"))?;
+    if pending.id != params.ask_id {
+        return Err(error(
+            "ask_mismatch",
+            "the agent's pending ask is a different one; reload the transcript",
+        ));
+    }
+    let mut pane = AppPane {
+        request_id,
+        pane_id,
+        api_tx,
+        pause: timing.selector_pause,
+    };
+    agy::drive_dismiss(&mut pane, &pending.questions, || claim.keep())?;
+    claim.keep();
+    let deadline = Instant::now() + timing.confirm_timeout;
+    loop {
+        match crate::agent_transcript::agy::ask_cancelled(db_path, &params.ask_id) {
+            Ok(Some(true)) => return Ok(()),
+            Ok(Some(false)) => {
+                return Err(error(
+                    "not_cancelled",
+                    "the ask was answered before Esc took effect",
+                ))
+            }
+            Ok(None) | Err(_) => {}
+        }
+        if Instant::now() >= deadline {
+            return Err(error(
+                "timeout",
+                "Esc was sent but no cancelled result reached the conversation database in time",
+            ));
+        }
+        std::thread::sleep(timing.confirm_poll);
+    }
+}
+
+fn answer_form_response(
+    request_id: String,
+    params: &AgentAnswerFormParams,
+    api_tx: &ApiRequestSender,
+    timing: Timing,
+) -> String {
+    match answer_form(&request_id, params, api_tx, timing) {
+        Ok((status, answers)) => serde_json::to_string(&SuccessResponse {
+            id: request_id,
+            result: ResponseResult::AskFormAnswered { status, answers },
+        }),
+        Err(error) => serde_json::to_string(&ErrorResponse {
+            id: request_id,
+            error,
+        }),
+    }
+    .expect("agent.answer_form response serializes")
+}
+
+fn answer_form(
+    request_id: &str,
+    params: &AgentAnswerFormParams,
+    api_tx: &ApiRequestSender,
+    timing: Timing,
+) -> Result<(AgentAnswerStatus, Vec<AskFormAnswer>), ErrorBody> {
+    let agent = crate::api::wait::agent_get(request_id, &params.target, api_tx)
+        .map_err(|response| response.error)?;
+    let store = session_store(&agent).ok_or_else(|| {
+        error(
+            "ask_unsupported",
+            "agent.answer_form needs an omp or agy agent with a session store",
+        )
+    })?;
+    match store {
+        SessionStore::Omp(session_path) => answer_form_omp(
+            request_id,
+            params,
+            &agent.pane_id,
+            &session_path,
+            api_tx,
+            timing,
+        ),
+        SessionStore::Agy(db_path) => {
+            answer_form_agy(request_id, params, &agent.pane_id, &db_path, api_tx, timing)
+        }
+    }
+}
+
+fn answer_form_omp(
+    request_id: &str,
+    params: &AgentAnswerFormParams,
+    pane_id: &str,
+    session_path: &Path,
+    api_tx: &ApiRequestSender,
+    timing: Timing,
+) -> Result<(AgentAnswerStatus, Vec<AskFormAnswer>), ErrorBody> {
+    let mut claim = Claim::take(pane_id, &params.ask_id).ok_or_else(|| {
+        error(
+            "ask_not_pending",
+            "this ask is already being answered or was just answered",
+        )
+    })?;
+    let (_, html) = crate::agent_transcript::pending_ask_with_form(session_path)
+        .map_err(|err| {
+            error(
+                "ask_not_pending",
+                format!("the agent's session file cannot be read: {err}"),
+            )
+        })?
+        .filter(|(ask, _)| ask.id == params.ask_id)
+        .ok_or_else(|| error("ask_not_pending", "the agent is not waiting on this ask"))?;
+    let html = html.ok_or_else(|| {
+        error(
+            "ask_unsupported",
+            "this ask is not an HTML form; answer it with agent.answer",
+        )
+    })?;
+    let parsed = crate::agent_transcript::ask_form::parse(&html);
+    if let Some(reason) = parsed.refusal() {
+        return Err(error("ask_unsupported", reason));
+    }
+    let plan = form::plan(&parsed, &params.values)?;
+    let mut pane = AppPane {
+        request_id,
+        pane_id,
+        api_tx,
+        pause: timing.selector_pause,
+    };
+    form::drive(&mut pane, &parsed, &plan).map_err(|error| {
+        if let Some(reason) = &error.moved {
+            crate::logging::ask_form_moved(
+                request_id,
+                &params.target,
+                &reason.to_string(),
+                error.focus.as_deref(),
+            );
+        }
+        error.body
+    })?;
+    // The claim stays only once omp recorded a result: the ask is answered.
+    // Otherwise (refused, or no result in time) it is released when it
+    // drops, so a later attempt is not refused while the terminal still
+    // shows the form. That cannot submit twice: a retry sends keys only to
+    // a form `form::drive` finds untouched at its first stop
+    // (`form::start_state`; before it, only the ↑ that releases a draft and
+    // the ↑ that shows the focus's page, each sent once for what the screen
+    // shows), and a
+    // submission omp took closes the form, while one it refused leaves the
+    // focus on the field in error.
+    match confirm_form(
+        &mut pane,
+        session_path,
+        &params.ask_id,
+        &parsed,
+        &plan,
+        timing,
+    )? {
+        Some(answered) => {
+            claim.keep();
+            Ok(answered)
+        }
+        None => Ok((AgentAnswerStatus::SentUnconfirmed, Vec::new())),
+    }
+}
+
+fn answer_form_agy(
+    request_id: &str,
+    params: &AgentAnswerFormParams,
+    pane_id: &str,
+    db_path: &Path,
+    api_tx: &ApiRequestSender,
+    timing: Timing,
+) -> Result<(AgentAnswerStatus, Vec<AskFormAnswer>), ErrorBody> {
+    let mut claim = Claim::take(pane_id, &params.ask_id).ok_or_else(|| {
+        error(
+            "ask_not_pending",
+            "this ask is already being answered or was just answered",
+        )
+    })?;
+    let pending = crate::agent_transcript::agy::pending_ask(db_path)
+        .map_err(|err| {
+            error(
+                "ask_not_pending",
+                format!("the agent's conversation database cannot be read: {err}"),
+            )
+        })?
+        .filter(|ask| ask.id == params.ask_id)
+        .ok_or_else(|| error("ask_not_pending", "the agent is not waiting on this ask"))?;
+    let plan = agy::plan_form(&pending.questions, &params.values)?;
+    let mut pane = AppPane {
+        request_id,
+        pane_id,
+        api_tx,
+        pause: timing.selector_pause,
+    };
+    agy::drive_form(&mut pane, &pending.questions, &plan, || claim.keep())?;
+    claim.keep();
+    Ok(confirm_agy_form(db_path, &params.ask_id, &plan, timing))
+}
+
+fn confirm_agy_form(
+    db_path: &Path,
+    ask_id: &str,
+    plan: &agy::AgyPlan,
+    timing: Timing,
+) -> (AgentAnswerStatus, Vec<AskFormAnswer>) {
+    let deadline = Instant::now() + timing.confirm_timeout;
+    loop {
+        if let Ok(Some(outcome)) = crate::agent_transcript::agy::ask_outcome(db_path, ask_id) {
+            return match outcome {
+                crate::agent_transcript::agy::AgyAskOutcome::Answered {
+                    answers,
+                    raw_answers,
+                } => {
+                    let status = if agy::answers_match(&plan.expected, &raw_answers) {
+                        AgentAnswerStatus::Answered
+                    } else {
+                        AgentAnswerStatus::SentUnconfirmed
+                    };
+                    (status, answers)
+                }
+                crate::agent_transcript::agy::AgyAskOutcome::Cancelled => {
+                    (AgentAnswerStatus::SentUnconfirmed, Vec::new())
+                }
+            };
+        }
+        if Instant::now() >= deadline {
+            return (AgentAnswerStatus::SentUnconfirmed, Vec::new());
+        }
+        std::thread::sleep(timing.confirm_poll);
+    }
+}
+
+/// Wait for the form ask's result and compare the data omp recorded with
+/// the data the plan asked for, by value; `None` when no result came in
+/// time. While waiting, a validation error omp shows under a field (its own
+/// `pattern` and URL checks, a kept textarea's content) means it refused
+/// the submission: that is `ask_form_invalid`, and the form stays open in
+/// the terminal with what was typed.
+fn confirm_form(
+    pane: &mut AppPane<'_>,
+    path: &Path,
+    ask_id: &str,
+    parsed: &crate::agent_transcript::ask_form::ParsedForm,
+    plan: &form::Plan,
+    timing: Timing,
+) -> Result<Option<(AgentAnswerStatus, Vec<AskFormAnswer>)>, ErrorBody> {
+    let deadline = Instant::now() + timing.confirm_timeout;
+    loop {
+        if let Ok(Some(result)) = crate::agent_transcript::form_ask_outcome(path, ask_id) {
+            let answered = !result.timed_out
+                && result
+                    .data
+                    .as_ref()
+                    .is_some_and(|data| form::submission_matches(&plan.expected, data));
+            let status = if answered {
+                AgentAnswerStatus::Answered
+            } else {
+                AgentAnswerStatus::SentUnconfirmed
+            };
+            return Ok(Some((status, result.answers)));
+        }
+        if let Some((name, message)) = form::FormPane::read_screen(pane)
+            .ok()
+            .and_then(|screen| form::submit_error(&screen, parsed))
+        {
+            return Err(error("ask_form_invalid", format!("{name}: {message}")));
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(timing.confirm_poll);
+    }
+}
+
 fn answer_response(
     request_id: String,
     params: &AgentAnswerParams,
@@ -78,19 +505,42 @@ fn answer(
 ) -> Result<AgentAnswerStatus, ErrorBody> {
     let agent = crate::api::wait::agent_get(request_id, &params.target, api_tx)
         .map_err(|response| response.error)?;
-    let session_path = omp_session_path(&agent).ok_or_else(|| {
+    let store = session_store(&agent).ok_or_else(|| {
         error(
             "ask_unsupported",
-            "agent.answer needs an omp agent with a session file",
+            "agent.answer needs an omp or agy agent with a session store",
         )
     })?;
-    let mut claim = Claim::take(&agent.pane_id, &params.ask_id).ok_or_else(|| {
+    match store {
+        SessionStore::Omp(session_path) => answer_omp(
+            request_id,
+            params,
+            &agent.pane_id,
+            &session_path,
+            api_tx,
+            timing,
+        ),
+        SessionStore::Agy(db_path) => {
+            answer_agy(request_id, params, &agent.pane_id, &db_path, api_tx, timing)
+        }
+    }
+}
+
+fn answer_omp(
+    request_id: &str,
+    params: &AgentAnswerParams,
+    pane_id: &str,
+    session_path: &Path,
+    api_tx: &ApiRequestSender,
+    timing: Timing,
+) -> Result<AgentAnswerStatus, ErrorBody> {
+    let mut claim = Claim::take(pane_id, &params.ask_id).ok_or_else(|| {
         error(
             "ask_not_pending",
             "this ask is already being answered or was just answered",
         )
     })?;
-    let pending = crate::agent_transcript::pending_ask(&session_path)
+    let pending = crate::agent_transcript::pending_ask(session_path)
         .map_err(|err| {
             error(
                 "ask_not_pending",
@@ -118,7 +568,7 @@ fn answer(
     );
     let mut pane = AppPane {
         request_id,
-        pane_id: &agent.pane_id,
+        pane_id,
         api_tx,
         pause: timing.selector_pause,
     };
@@ -126,11 +576,72 @@ fn answer(
     // Enter is out: from here on a retry must not press it again.
     claim.keep();
     Ok(confirm(
-        &session_path,
+        session_path,
         &params.ask_id,
         &params.option,
         timing,
     ))
+}
+
+fn answer_agy(
+    request_id: &str,
+    params: &AgentAnswerParams,
+    pane_id: &str,
+    db_path: &Path,
+    api_tx: &ApiRequestSender,
+    timing: Timing,
+) -> Result<AgentAnswerStatus, ErrorBody> {
+    let mut claim = Claim::take(pane_id, &params.ask_id).ok_or_else(|| {
+        error(
+            "ask_not_pending",
+            "this ask is already being answered or was just answered",
+        )
+    })?;
+    let pending = crate::agent_transcript::agy::pending_ask(db_path)
+        .map_err(|err| {
+            error(
+                "ask_not_pending",
+                format!("the agent's conversation database cannot be read: {err}"),
+            )
+        })?
+        .filter(|ask| ask.id == params.ask_id)
+        .ok_or_else(|| error("ask_not_pending", "the agent is not waiting on this ask"))?;
+    let question = match pending.questions.as_slice() {
+        [question]
+            if !question.multi
+                && crate::agent_transcript::agy::agy_form_drivable(&pending.questions) =>
+        {
+            question
+        }
+        _ => {
+            return Err(error(
+                "ask_unsupported",
+                "only a single single-select question can be answered",
+            ));
+        }
+    };
+    let target = question
+        .options
+        .iter()
+        .position(|option| option == &params.option)
+        .ok_or_else(|| error("invalid_request", "option is not one of the ask's labels"))?;
+    let plan = agy::AgyPlan {
+        targets: vec![agy::QuestionTarget {
+            checked: vec![target],
+            other: None,
+        }],
+        expected: vec![(1, params.option.clone())],
+    };
+    let mut pane = AppPane {
+        request_id,
+        pane_id,
+        api_tx,
+        pause: timing.selector_pause,
+    };
+    agy::drive_form(&mut pane, &pending.questions, &plan, || claim.keep())?;
+    claim.keep();
+    let (status, _) = confirm_agy_form(db_path, &params.ask_id, &plan, timing);
+    Ok(status)
 }
 
 /// The question `agent.answer` (and an actionable push) can drive: the ask's
@@ -142,6 +653,18 @@ pub(crate) fn drivable_question(ask: &PendingAsk) -> Option<&AskQuestion> {
     }
 }
 
+enum SessionStore {
+    Omp(PathBuf),
+    Agy(PathBuf),
+}
+
+fn session_store(agent: &AgentInfo) -> Option<SessionStore> {
+    if let Some(path) = omp_session_path(agent) {
+        return Some(SessionStore::Omp(path));
+    }
+    agy_session_db(agent).map(SessionStore::Agy)
+}
+
 /// The session file of an omp agent whose session herdr tracks by path.
 fn omp_session_path(agent: &AgentInfo) -> Option<PathBuf> {
     if agent.agent.as_deref() != Some("omp") {
@@ -150,6 +673,35 @@ fn omp_session_path(agent: &AgentInfo) -> Option<PathBuf> {
     let session = agent.agent_session.as_ref()?;
     (session.kind == AgentSessionRefKind::Path && !session.value.is_empty())
         .then(|| PathBuf::from(&session.value))
+}
+
+/// The conversation `.db` path of an Antigravity CLI (`agy`) agent.
+fn agy_session_db(agent: &AgentInfo) -> Option<PathBuf> {
+    if agent
+        .agent
+        .as_deref()
+        .and_then(crate::detect::parse_agent_label)
+        != Some(crate::detect::Agent::Antigravity)
+    {
+        return None;
+    }
+    let session = agent.agent_session.as_ref()?;
+    if session.value.trim().is_empty() {
+        return None;
+    }
+    match session.kind {
+        AgentSessionRefKind::Path => {
+            let path = PathBuf::from(&session.value);
+            if path.extension().and_then(|e| e.to_str()) == Some("db") {
+                Some(path)
+            } else {
+                crate::agent_transcript::agy::conversation_db_from_brain_path(&path, None)
+            }
+        }
+        AgentSessionRefKind::Id => {
+            crate::agent_transcript::agy::resolve_db_path(None, Some(&session.value), None)
+        }
+    }
 }
 
 /// Look for the ask's tool result: `answered` once it records exactly
@@ -272,11 +824,42 @@ impl selector::SelectorPane for AppPane<'_> {
         self.call(
             "keys",
             Method::PaneSendKeys(PaneSendKeysParams {
+                input_source: None,
                 pane_id: self.pane_id.to_owned(),
                 keys: keys.iter().map(|key| (*key).to_owned()).collect(),
             }),
         )
         .map(drop)
+    }
+
+    fn pause(&mut self) {
+        std::thread::sleep(self.pause);
+    }
+}
+
+impl form::FormPane for AppPane<'_> {
+    fn read_screen(&mut self) -> Result<String, ErrorBody> {
+        selector::SelectorPane::read_screen(self)
+    }
+
+    fn send(&mut self, action: &form::Action) -> Result<(), ErrorBody> {
+        match action {
+            form::Action::Keys(keys) => selector::SelectorPane::send_keys(self, keys),
+            // Text goes through `pane.send_input`, which wraps it in a
+            // bracketed paste when omp asked for one, so a newline in a
+            // textarea answer is text, not Enter.
+            form::Action::Text(text) => self
+                .call(
+                    "text",
+                    Method::PaneSendInput(PaneSendInputParams {
+                        pane_id: self.pane_id.to_owned(),
+                        text: text.clone(),
+                        keys: Vec::new(),
+                        input_source: None,
+                    }),
+                )
+                .map(drop),
+        }
     }
 
     fn pause(&mut self) {

@@ -28,6 +28,9 @@ impl App {
     }
 
     pub(crate) fn shutdown_terminal_runtime(&mut self, terminal_id: crate::terminal::TerminalId) {
+        // The agent process goes with its terminal, and its control socket too.
+        #[cfg(unix)]
+        self.agent_controls.remove(terminal_id.as_str());
         if let Some(runtime) = self.terminal_runtimes.remove(&terminal_id) {
             if let Some(pane_id) = self.state.workspaces.iter().find_map(|workspace| {
                 workspace.tabs.iter().find_map(|tab| {
@@ -337,7 +340,10 @@ impl App {
             self.next_agent_manifest_update_check,
             self.agent_metadata_deadline,
             self.pending_agent_resume_deadline,
+            self.pending_host_appearance_deadline,
             self.session_save_deadline,
+            self.prompt_log_deadline,
+            self.next_topics_switch_deadline(),
             self.next_tab_bar_status_deadline(),
             render_deadline,
         ]

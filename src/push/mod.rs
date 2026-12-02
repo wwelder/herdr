@@ -45,6 +45,9 @@ pub(crate) enum PushKind {
     Gram,
     /// An agent asked the owner a question as a feed card (`herdr feed ask`).
     Feed,
+    /// A guest added a device to an account-bound share. A security notice
+    /// for the owner: sent to every registered device, whatever its prefs.
+    GuestDevice,
 }
 
 /// One agent-state transition to deliver as an APNs alert. `pane_id` and
@@ -75,6 +78,8 @@ pub(crate) struct PushNotification {
     /// The question this alert lets the owner answer (`herdr_ask`), filled on
     /// the push thread from `ask_source`.
     pub ask: Option<PushAsk>,
+    /// For a finished push: who started the turn (`None` when unknown).
+    pub turn_origin: Option<crate::terminal::TurnOrigin>,
     /// A `Feed` alert's card: tapping it opens that card.
     pub feed: Option<PushFeed>,
 }
@@ -207,7 +212,16 @@ fn device_wants(device: &RegisteredDevice, kind: PushKind) -> bool {
         PushKind::Gram => device.notify_gram,
         // A question waits for the owner, as a blocked agent does.
         PushKind::Feed => device.notify_needs_input,
+        PushKind::GuestDevice => true,
     }
+}
+
+/// A mine-only device skips finished turns someone else started. Unknown
+/// origin counts as the owner's, so missing data never loses a notification.
+fn device_wants_origin(device: &RegisteredDevice, notification: &PushNotification) -> bool {
+    !(notification.kind == PushKind::Finished
+        && device.notify_finishes_mine_only
+        && notification.turn_origin == Some(crate::terminal::TurnOrigin::Other))
 }
 
 /// True when the owner has muted this notification's pane on this device.
@@ -222,6 +236,7 @@ fn device_muted(device: &RegisteredDevice, pane_id: &str) -> bool {
 /// muted its pane.
 pub(crate) fn device_accepts(device: &RegisteredDevice, notification: &PushNotification) -> bool {
     (notification.critical || device_wants(device, notification.kind))
+        && device_wants_origin(device, notification)
         && !device_muted(device, &notification.pane_id)
 }
 
@@ -747,12 +762,15 @@ mod tests {
             key_id: fill.then(|| "ABC123DEFG".to_string()),
             team_id: fill.then(|| "TEAM123456".to_string()),
             topic: fill.then(|| "com.example.herdr".to_string()),
+            // The fork ships no default relay; these tests exercise one.
+            relay_url: "https://relay.test".to_string(),
             ..PushConfig::default()
         }
     }
 
     fn device(needs_input: bool, dies: bool, finishes: bool) -> RegisteredDevice {
         RegisteredDevice {
+            notify_finishes_mine_only: false,
             device_token: "token".to_string(),
             platform: "ios".to_string(),
             notify_needs_input: needs_input,
@@ -960,6 +978,7 @@ mod tests {
             guest_scope: None,
             ask_source: None,
             ask: None,
+            turn_origin: None,
             feed: None,
         };
         assert!(!device_accepts(&device, &gram(false)));

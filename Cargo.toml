@@ -35,6 +35,9 @@ crossterm = "0.29"
 ctrlc = { version = "3", features = ["termination"] }
 interprocess = "2.4.2"
 jsonc-parser = { version = "0.33.1", default-features = false, features = ["cst", "serde_json"] }
+# gzip for `api-bridge --multi` replies (`bridge.hello {compress: "gzip"}`). Already in the
+# tree through `png` (pure-Rust miniz_oxide backend), so this adds no crate.
+flate2 = "1"
 libc = "0.2"
 # ES256 JWT signing for APNs push auth (see src/push). Pure-Rust (RustCrypto, same family as sha2);
 # no TLS/socket stack — push delivery shells out to curl like `herdr update` does, so this adds crypto
@@ -42,11 +45,21 @@ libc = "0.2"
 p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
 portable-pty = "=0.9.0"
 png = "0.17"
+# `gram.get_file {thumbnail}`: decode JPEG attachments (PNG goes through `png` above) and
+# encode the small JPEG preview. Both pure Rust; zune-jpeg's only dependency is zune-core, and
+# jpeg-encoder has none. Chosen over `image`, which would add about eight crates (moxcms,
+# bytemuck, a second `png`, ...) for the same two codecs. jpeg-encoder's DCT derives from
+# libjpeg, so its IJG license asks for the acknowledgement in docs/next/README.md.
+zune-jpeg = "0.5"
+jpeg-encoder = "0.7"
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_ignored = "0.1.14"
-serde_json = "1"
+# `float_roundtrip`: parse JSON numbers correctly rounded, so a number omp
+# records in an `ask` form result compares exactly with the one herdr typed
+# (`src/api/answer/form.rs`). No extra crates.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.10"
 time = { version = "0.3.47", features = ["formatting", "parsing"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "signal"] }
@@ -69,6 +82,11 @@ rusqlite = { version = "0.41.0", features = ["bundled"] }
 # Verifies the minisign signature on the preview update manifest (`src/update/verify.rs`).
 # Zero dependencies; legacy (non-prehashed) signatures are refused by the caller.
 minisign-verify = "0.3"
+
+[dev-dependencies]
+# Reads the Markdown that omp form asks serve back as CommonMark in tests
+# (`src/agent_transcript/ask_form/tests.rs`); never a runtime dependency.
+pulldown-cmark = { version = "0.13", default-features = false }
 
 [patch.crates-io]
 portable-pty = { path = "vendor/portable-pty" }
@@ -100,6 +118,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_Memory",
     "Win32_System_LibraryLoader",
     "Win32_System_Ole",
+    "Win32_System_IO",
     "Win32_System_Pipes",
     "Win32_System_Power",
     "Win32_System_Registry",
@@ -112,18 +131,24 @@ windows-sys = { version = "0.61.2", features = [
 ] }
 
 [target.'cfg(unix)'.dependencies]
+signal-hook = "0.3"
 # Guest access relay link (src/guest/link), the one documented exception to
 # keeping TLS and internet traffic out of process: while guests exist, the daemon
 # keeps one outbound WSS socket to the HerdrUp guest relay, and each guest session
 # through it is end-to-end encrypted with Noise IK (snow). TLS uses rustls on
-# ring with the webpki root set.
+# ring with the webpki root set. Short invite links seal the invite with
+# AES-128-GCM from ring (already in the tree through rustls) before storing it
+# on the same relay. Account-bound shares fetch the HerdrUp account service's
+# public statement keys (accounts.herdrup.app, `[guest] account_issuer`) over
+# the same TLS setup, only when a guest presents a statement, and verify the
+# Ed25519 statements with ring.
 snow = { version = "0.10", default-features = false, features = ["use-chacha20poly1305", "use-curve25519", "use-getrandom", "use-sha2"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tungstenite = { version = "0.30", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 webpki-roots = "1"
+ring = "0.17"
 
 [target.'cfg(unix)'.dev-dependencies]
 # Tests sign throwaway update manifests in the minisign format: Ed25519 from ring
-# (already in the tree through rustls) over a BLAKE2b-512 prehash.
-ring = "0.17"
+# (a unix dependency above) over a BLAKE2b-512 prehash.
 blake2 = "0.10"

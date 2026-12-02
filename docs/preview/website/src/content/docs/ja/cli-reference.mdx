@@ -120,7 +120,7 @@ compinit
 
 ```bash
 herdr server
-herdr server stop
+herdr server stop [--force]
 herdr server reload-config
 herdr server agent-manifests [--json]
 herdr server update-agent-manifests [--json]
@@ -130,6 +130,7 @@ herdr server reload-agent-manifests
 `herdr server` はヘッドレスサーバーを明示的に起動します。監視下やサービス的な構成で使ってください。`reload-config` はペインを再起動せずにリロード可能な設定を適用します。`agent-manifests` は、アクティブなエージェント検出マニフェストのソース、キャッシュされたリモートバージョン、直近のリモート更新結果を表示します。`update-agent-manifests` はリモートマニフェストの更新を即座に取得し、実行中のサーバーにリロードして、更新後のマニフェスト状態を表示します。生のステータスレスポンスが欲しいときは `--json` を渡してください。`reload-agent-manifests` は、ローカルオーバーライドの編集後にエージェント検出マニフェストを実行中のサーバーにリロードします。
 `submit-verify` 列（`--json` では `submission_verification_supported`）は、現在有効なマニフェストに `[composer]` があるかを示します。個々のペインで実際に観測できることまでは保証しません。
 
+Herdr のペイン内では、`server stop` はそのペインをホストしているサーバーの停止を拒否し、停止しようとしたソケットと、それをどう選んだか（`--session`、継承した `HERDR_SOCKET_PATH`、`HERDR_SESSION`、またはデフォルト）を表示します。ペインはサーバーから `HERDR_SOCKET_PATH` を継承するので、ペイン内でそのまま `herdr server stop` を実行すると、そのペイン自身のサーバーが対象になります。それでも停止するときは `--force` を渡してください。ペインから別のサーバーを停止する場合や、ペインの外で停止する場合はこれまでどおり動作します。
 
 ## 通知
 
@@ -176,16 +177,50 @@ herdr guest log [<guest-id>] [--limit N]          # アクティビティ(新し
 
 ゲストまたは有効期限内の招待が 1 つ以上ある間、サーバーはリレーへの送信方向の TLS WebSocket 接続を 1 本維持し、切断時は 2〜60 秒のバックオフで再接続します。ゲストも招待もなくなると接続を閉じます。これは Herdr がプロセス内で開く唯一の TLS 接続で、アップデート確認やプッシュ配信は代わりに `curl` を実行します。`herdr guest list` で接続状態(`off`・`connecting`・`up`・`retrying`)と直近のエラーを確認できます。
 
+オーナーグラントを使うと、自分のブラウザーを同じリレー経由でこのマシンに許可できます。信頼済みデバイスでブラウザーを承認すると、HerdrUp がマシンごとに SSH で次のコマンドを実行します。
+
+```bash
+herdr owner-access info                           # このマシンのリレー ID(host_id)、公開鍵(node_pub)、リレーと接続状態
+herdr owner-access list                           # 許可済みのブラウザー(削除済み・期限切れのものも、消去されるまで表示)
+herdr owner-access add --device-pub KEY --device-name NAME --scope chat|terminal --ttl SECS --statement JWS --approved-by NAME
+herdr owner-access renew <grant-id> --ttl SECS [--scope chat|terminal]
+herdr owner-access remove <grant-id> | --device-pub KEY | --fingerprint FINGERPRINT
+```
+
+グラントは 1 つのブラウザー鍵(パディングなしの base64url。パディング付きは拒否)を指定し、有効期間は 1 時間〜30 日です。範囲外の `--ttl` は短縮されず拒否されます。`--statement` は承認するデバイス自身の、このマシン向け HerdrUp アカウントステートメント(`aud` は `info` の `host_id`)です。サーバーは署名・発行者・マシン・有効時間を確認し、グラントをそのアカウントに結び付けます。`[guest] accounts` がオフでも同じです。`terminal` アクセスはこのマシンのシェルと同等で、`chat` はエージェントのみです。同じ鍵を再度追加すると以前のグラントを置き換えます。同時に有効なグラントは最大 10 個です。`renew` は有効期限を現在から `--ttl` 後に設定し、削除されていない期限切れのグラントも復活させます。存在しないグラントの `remove` は何も削除せずに成功するため、繰り返し実行できます。削除済み・期限切れのグラントは 30 日後に消去されます。有効なグラントがある間はゲストと同様にリレー接続を維持し、最後のグラントが期限切れまたは削除されてから 24 時間後に閉じます。追加・更新・削除は `herdr guest log` に記録されます。これらのコマンドはこのマシンでのみ動作します(`--machine` なし)。
+
+許可されたブラウザーはゲストのアプリと同じくリレー経由で接続し、接続ごとに自身の HerdrUp アカウントステートメントを提示します。グラントとアカウントの両方が有効である必要があるため、HerdrUp のデバイスからブラウザーを削除すると約 11 分以内にアクセスが終了し、`herdr owner-access remove` では即座に終了します。`chat` アクセスはローカルのエージェントの読み取りとプロンプト送信、質問やメニューへの回答、エージェントペインの閲覧、自分の Gram の利用ができます。`terminal` アクセスはさらにすべてのローカルペインの一覧・閲覧・入力ができます。それ以外(ゲストやオーナーグラント、サーバー・プラグイン・worktree・アカウントのメソッド、他のマシン)には届きません。グラントごとの同時接続は最大 8 本で、接続は `herdr guest log` に記録されます(`owner_connected`、拒否されたリクエストは `owner_denied`)。デフォルトセッションのエージェントのみ利用できます。
+
+## ペアリング
+
+```bash
+herdr pair [--lan] [--ttl <seconds>] [--port <port>] [--open] [--qr-file <path>]
+herdr pair --list
+herdr pair --revoke <fingerprint|label>
+```
+
+`herdr pair` は HerdrUp アプリで読み取る QR を表示します。QR には 1 回限りのトークン(有効期間は `--ttl`、既定 300 秒)とこのマシンの公開情報だけが入り、鍵は含まれません。アプリは自分で鍵ペアを作り、公開鍵だけを送ります。`herdr pair` はそれを `~/.ssh/authorized_keys` に追加します。
+
+QR の下には、画面の QR を自分では読み取れない同じコンピューター上の HerdrUp デスクトップ用のアプリリンクも表示します:
+
+```text
+  Or open   herdrup://pair#eyJ2IjoxLCJob3N0Ijoi…   (this computer)
+```
+
+`#` 以降は QR と同じ JSON をパディングなしの base64url にしたもので、同じ 1 回限りのトークン以外は含みません。端末ではリンクを OSC 8 ハイパーリンクとして出力するのでクリック 1 回で開けます。OSC 8 非対応の端末や端末以外への出力でもコピーできるよう、URL 全体は常にプレーンテキストでも表示します。
+
+`herdr pair --list` はペアリングで追加したデバイス鍵(`~/.ssh/authorized_keys` の `herdr-pair` 行)を、1 行に 1 つずつ `SHA256:…` フィンガープリントとラベルで表示します。`herdr pair --revoke` はフィンガープリントか完全一致のラベルで 1 つ削除します。複数の鍵が同じラベルを持つ場合は削除せずに該当する鍵を一覧表示するので、フィンガープリントで指定してください。ファイルの他の行は表示も削除もされず、ファイルはモード 0600 でアトミックに書き換えられます。
+
 ## セッション
 
 ```bash
 herdr session list [--json]
 herdr session attach <name>
-herdr session stop <name> [--json]
+herdr session stop <name> [--json] [--force]
 herdr session delete <name> [--json]
 ```
 
-デフォルトセッションを明示的に停止する必要があるときは、セッション名として `default` を使ってください。
+デフォルトセッションを明示的に停止する必要があるときは、セッション名として `default` を使ってください。`server stop` と同様に、ペイン内で実行した `session stop` は、そのペインをホストしているセッションの停止を `--force` なしでは拒否します。
 
 ## ワークスペース
 
@@ -363,7 +398,7 @@ herdr agent get <target>
 herdr agent read <target> [--source visible|recent|recent-unwrapped|detection] [--lines N] [--format text|ansi] [--ansi]
 herdr agent send-keys <target> <key> [key ...]
 herdr agent prompt <target> <text> [--wait] [--until STATUS]... [--timeout MS]
-herdr agent rename <target> <name>|--clear
+herdr agent rename <target> <name>|--clear [--expect-name NAME] [--expect-inactive]
 herdr agent focus <target>
 herdr agent wait <target> [--until STATUS]... [--timeout MS]
 herdr agent attach <target> [--takeover]

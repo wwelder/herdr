@@ -38,6 +38,10 @@ pub(crate) const TEST_PUBLIC_KEY_ENV: &str = "HERDR_UPDATE_TEST_PUBLIC_KEY";
 /// downgrade guard, so a test can offer a copy of its own binary as newer.
 #[cfg(debug_assertions)]
 pub(crate) const TEST_RUNNING_COMMIT_ENV: &str = "HERDR_UPDATE_TEST_RUNNING_COMMIT";
+/// Debug builds only: the build id the running server reports, so a test can
+/// make a server the build a `restart_later` attempt downloaded.
+#[cfg(debug_assertions)]
+pub(crate) const TEST_RUNNING_BUILD_ID_ENV: &str = "HERDR_UPDATE_TEST_RUNNING_BUILD_ID";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum VerifyError {
@@ -86,15 +90,22 @@ pub(super) struct RunningBuild {
 impl RunningBuild {
     pub(super) fn current() -> Self {
         #[cfg(debug_assertions)]
-        if let Some(commit) = std::env::var(TEST_RUNNING_COMMIT_ENV)
-            .ok()
-            .filter(|commit| !commit.trim().is_empty())
         {
-            return Self {
-                commit: Some(commit.trim().to_string()),
-                build_id: None,
-                commit_time: crate::build_info::commit_time(),
+            let var = |name: &str| {
+                std::env::var(name)
+                    .ok()
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
             };
+            let commit = var(TEST_RUNNING_COMMIT_ENV);
+            let build_id = var(TEST_RUNNING_BUILD_ID_ENV);
+            if commit.is_some() || build_id.is_some() {
+                return Self {
+                    commit,
+                    build_id,
+                    commit_time: crate::build_info::commit_time(),
+                };
+            }
         }
         Self {
             commit: crate::build_info::commit().map(str::to_string),
@@ -265,14 +276,18 @@ fn is_hex(value: &str, len: usize) -> bool {
 /// A `build_id` names a directory under `updates/` that every apply removes
 /// and recreates, so it must be a plain name of its own there: at most
 /// `MAX_BUILD_ID_LEN` of `[A-Za-z0-9._-]`, starting with a letter or digit
-/// (so never `.`, `..` or a temp file), and not one of the layout's names.
+/// (so never `.`, `..` or a temp file), and not one of the layout's names in
+/// any letter case: on a case-insensitive filesystem (default macOS APFS)
+/// `PREVIOUS` is the same directory as `previous`, the rollback copy.
 fn is_build_id(value: &str) -> bool {
     (1..=MAX_BUILD_ID_LEN).contains(&value.len())
         && value.as_bytes()[0].is_ascii_alphanumeric()
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-        && !super::state::LAYOUT_NAMES.contains(&value)
+        && !super::state::LAYOUT_NAMES
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(value))
 }
 
 /// Fetch `manifest_url` and `<manifest_url>.minisig`, and verify them.
@@ -1028,4 +1043,6 @@ mod tests {
         let err = seed(&value, &signer, &running(BUILD_ID)).expect_err("protocol mismatch");
         assert_eq!(err.code(), "update_manifest_invalid");
     }
+
+    mod build_id;
 }

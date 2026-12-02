@@ -79,6 +79,57 @@
           ],
           "type": "string"
         },
+        "AgentTopicChangeReason": {
+          "description": "Why a topic changed (`agent.topics.changed`).",
+          "oneOf": [
+            {
+              "enum": [
+                "spawned",
+                "turn_started",
+                "turn_settled",
+                "closed",
+                "reopened",
+                "retitled"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "restored",
+              "description": "The agent restored the topic with its session (startup, session switch).",
+              "type": "string"
+            },
+            {
+              "const": "suggested",
+              "description": "The agent suggested a topic: `suggestion_id` names it and `topic_id`\nis empty. The suggestion is in `agent.topics.list` at once; its\n`agent.transcript` entry appears once the agent's current turn ends.",
+              "type": "string"
+            },
+            {
+              "const": "suggestion_accepted",
+              "description": "Suggestion `suggestion_id` was accepted; `topic_id` is empty (the\ntopic's id is in the accept reply and the transcript entry).",
+              "type": "string"
+            },
+            {
+              "const": "suggestion_dismissed",
+              "description": "Suggestion `suggestion_id` was dismissed; `topic_id` is empty.",
+              "type": "string"
+            },
+            {
+              "const": "start_failed",
+              "description": "Topic `topic_id` ended before its first turn, so it never started:\n`code` says why (`seed_too_large`: the messages copied from the\nsuggestion did not fit its model). For a topic accepted from a\nsuggestion, `suggestion_id` names it: it stays open, and the agent's\nInbox note about it is in `agent.transcript`.",
+              "type": "string"
+            },
+            {
+              "const": "listed",
+              "description": "Herdr's list of the agent's topics changed: a refresh behind an\n`agent.topics.list` answer, or after a change the agent streamed,\nfound it different. `topic_id` is empty; list again.",
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "description": "A reason this server does not know yet.",
+              "type": "string"
+            }
+          ]
+        },
         "ComposerAuthor": {
           "oneOf": [
             {
@@ -906,6 +957,17 @@
                   "minimum": 0,
                   "type": "integer"
                 },
+                "turn_origin": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/event/$defs/TurnOrigin"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "`mine` when the owner started or joined the turn, `other`\notherwise; omitted when unknown."
+                },
                 "type": {
                   "const": "pane_turn_completed",
                   "type": "string"
@@ -934,6 +996,74 @@
               "required": [
                 "type",
                 "layout"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "One of an omp agent's topics changed (`agent.topics.changed`), or one\nof its topic suggestions was accepted or dismissed (`suggestion_id`).",
+              "properties": {
+                "agent": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "code": {
+                  "description": "Why the topic failed to start (`start_failed`), e.g.\n`seed_too_large`.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "pane_id": {
+                  "type": "string"
+                },
+                "reason": {
+                  "$ref": "#/schemas/event/$defs/AgentTopicChangeReason"
+                },
+                "suggestion_id": {
+                  "description": "The suggestion whose state changed (`suggestion_accepted`,\n`suggestion_dismissed`), or that `topic_id` was accepted from\n(`start_failed`).",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "topic_id": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "agent_topics_changed",
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "pane_id",
+                "workspace_id",
+                "topic_id",
+                "reason"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The server's prompt log changed (`prompt_log.changed`).",
+              "properties": {
+                "revision": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "prompt_log_changed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "revision"
               ],
               "type": "object"
             }
@@ -967,7 +1097,9 @@
             "pane_agent_detected",
             "pane_agent_status_changed",
             "pane_turn_completed",
-            "layout_updated"
+            "layout_updated",
+            "agent_topics_changed",
+            "prompt_log_changed"
           ],
           "type": "string"
         },
@@ -998,6 +1130,17 @@
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
+            },
+            "turn_origin": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/event/$defs/TurnOrigin"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "`mine` when the owner started or joined the turn, `other` otherwise;\nomitted when unknown."
             }
           },
           "required": [
@@ -1099,6 +1242,7 @@
               "type": "string"
             },
             "restore_error": {
+              "description": "Why this pane could not be brought back after a restore. While it is set and\nnothing runs in the pane, `agent_status` is `unknown` and `pane.process_info`\nfails with `pane_unavailable`.",
               "type": [
                 "string",
                 "null"
@@ -1423,6 +1567,14 @@
           ],
           "type": "object"
         },
+        "TurnOrigin": {
+          "description": "Who started a turn: the owner (a HerdrUp client sending `input_source:\n\"app\"`, or typing in an attached herdr terminal), or anyone else (scripts,\nthe CLI, gitmoot, other agents, guests). Unknown origins are left `None`.",
+          "enum": [
+            "mine",
+            "other"
+          ],
+          "type": "string"
+        },
         "TurnOutcome": {
           "oneOf": [
             {
@@ -1672,6 +1824,32 @@
           ],
           "type": "object"
         },
+        "AgentAnswerFormParams": {
+          "description": "`agent.answer_form` — answer an omp agent's pending HTML form `ask` by\ndriving its terminal form, then confirm the answers from the tool result.",
+          "properties": {
+            "ask_id": {
+              "description": "The pending ask's tool call id, from `agent.transcript`'s `pending_ask`.",
+              "type": "string"
+            },
+            "target": {
+              "description": "Agent name or pane id, resolved like `agent.read`.",
+              "type": "string"
+            },
+            "values": {
+              "additionalProperties": {
+                "$ref": "#/schemas/request/$defs/AskFormValue"
+              },
+              "default": {},
+              "description": "Answers by field name. A field left out keeps its default (its checked\nor selected options, or its prefilled text); `{}` accepts every\nrecommendation.",
+              "type": "object"
+            }
+          },
+          "required": [
+            "target",
+            "ask_id"
+          ],
+          "type": "object"
+        },
         "AgentAnswerParams": {
           "description": "`agent.answer` — pick one option of an omp agent's pending `ask` question\nby driving its on-screen selector.",
           "properties": {
@@ -1819,6 +1997,28 @@
           ],
           "type": "object"
         },
+        "AgentControlToken": {
+          "description": "The secret an agent's control socket asks for. It acts for the agent, so\n`Debug` never prints it; it serializes as a plain string only for the wire.",
+          "type": "string"
+        },
+        "AgentDismissAskParams": {
+          "description": "`agent.dismiss_ask` — close an omp agent's pending `ask` (plain or HTML\nform) as cancelled, as Esc in the terminal does.",
+          "properties": {
+            "ask_id": {
+              "description": "The pending ask's tool call id, from `agent.transcript`'s `pending_ask`.\nRefused unless it is still the agent's current pending ask.",
+              "type": "string"
+            },
+            "target": {
+              "description": "Agent name or pane id, resolved like `agent.read`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "target",
+            "ask_id"
+          ],
+          "type": "object"
+        },
         "AgentForgetParams": {
           "description": "`agent.forget` — permanently drop an archived agent's record (issue #291).\nOnly herdr's resume pointer is removed; the harness transcript and session\nfiles on disk are left untouched. Live agents are refused.",
           "properties": {
@@ -1906,6 +2106,17 @@
         },
         "AgentPromptParams": {
           "properties": {
+            "input_source": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/request/$defs/InputSource"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "`app` when a HerdrUp client sends for the owner (owner connection\nonly); absent for scripts, the CLI and other agents."
+            },
             "target": {
               "type": "string"
             },
@@ -1981,6 +2192,20 @@
         },
         "AgentRenameParams": {
           "properties": {
+            "expect_inactive": {
+              "description": "Apply only while no live agent runs in the pane, such as one restored\nwithout resuming its agent. Otherwise answers `agent_active`.\nEnforced only by servers whose `ping` advertises\n`capabilities.rename_preconditions`; older ones ignore it.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "expected_name": {
+              "description": "Apply only while the agent's current name is this one; `\"\"` expects\nno name. Otherwise answers `agent_name_changed` and changes nothing.\nEnforced only by servers whose `ping` advertises\n`capabilities.rename_preconditions`; older ones ignore it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "name": {
               "type": [
                 "string",
@@ -2016,6 +2241,16 @@
         },
         "AgentSendKeysParams": {
           "properties": {
+            "input_source": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/request/$defs/InputSource"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "keys": {
               "items": {
                 "type": "string"
@@ -2102,6 +2337,129 @@
           ],
           "type": "object"
         },
+        "AgentTopicSuggestionTarget": {
+          "description": "One suggestion of one agent (`agent.topics.accept_suggestion`, which\nstarts the topic with the messages the agent picked, and\n`agent.topics.dismiss_suggestion`).",
+          "properties": {
+            "suggestion_id": {
+              "type": "string"
+            },
+            "target": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "target",
+            "suggestion_id"
+          ],
+          "type": "object"
+        },
+        "AgentTopicTarget": {
+          "description": "One topic of one agent (`agent.topics.close`, `agent.topics.reopen`).",
+          "properties": {
+            "target": {
+              "type": "string"
+            },
+            "topic_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "target",
+            "topic_id"
+          ],
+          "type": "object"
+        },
+        "AgentTopicsNewParams": {
+          "properties": {
+            "message": {
+              "description": "The topic's first message.",
+              "type": "string"
+            },
+            "target": {
+              "type": "string"
+            },
+            "title": {
+              "description": "The topic's owner-facing title.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "target",
+            "title",
+            "message"
+          ],
+          "type": "object"
+        },
+        "AgentTopicsOrganiseParams": {
+          "description": "`agent.topics.organise`: one agent.",
+          "properties": {
+            "target": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "target"
+          ],
+          "type": "object"
+        },
+        "AgentTopicsRenameParams": {
+          "properties": {
+            "target": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "topic_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "target",
+            "topic_id",
+            "title"
+          ],
+          "type": "object"
+        },
+        "AgentTopicsSendParams": {
+          "properties": {
+            "message": {
+              "type": "string"
+            },
+            "target": {
+              "type": "string"
+            },
+            "topic_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "target",
+            "topic_id",
+            "message"
+          ],
+          "type": "object"
+        },
+        "AgentTopicsSetEnabledParams": {
+          "description": "`agent.topics.set_enabled`: switch one omp agent onto the topics build or\nback onto the stock omp (servers advertising `agent_topics_switch`).",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "target": {
+              "type": "string"
+            },
+            "when_idle": {
+              "description": "Never cut a running turn: on an agent that is working or blocked, keep\nthe requested choice pending and relaunch at its next idle transition\n(`scheduled: true`). On an idle agent the switch happens now. A later\ncall replaces a pending switch; asking for the state the agent runs now\ncancels it.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "target",
+            "enabled"
+          ],
+          "type": "object"
+        },
         "AgentTranscriptParams": {
           "properties": {
             "after": {
@@ -2116,6 +2474,13 @@
                 "null"
               ]
             },
+            "held_from": {
+              "description": "With `after`: the `before` cursor of the oldest page the client\nholds, or `\"\"` when it holds the session from its start, so origin\nmarks that changed are re-sent for the history it scrolled in too.\nOlder servers ignore it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "limit": {
               "format": "uint32",
               "minimum": 0,
@@ -2123,6 +2488,19 @@
                 "integer",
                 "null"
               ]
+            },
+            "max_bytes": {
+              "description": "Byte budget for a newest or `before` page: the page keeps only its\nnewest entries whose JSON fits, and at least one record's entries.\nIts `before` cursor pages the rest. Honoured by servers that\nadvertise `capabilities.transcript_max_bytes`; older ones ignore it.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "relay_entries": {
+              "description": "Show the messages omp hands between the agent's Inbox and its\ntopics as `relay` entries; without it they stay `user`/`note`\nentries, as before. Honoured by servers that advertise\n`capabilities.transcript_relay_entries`; older ones ignore it.",
+              "type": "boolean"
             },
             "subagent": {
               "type": [
@@ -2132,6 +2510,13 @@
             },
             "target": {
               "type": "string"
+            },
+            "topic": {
+              "description": "Page this topic's own conversation instead of the agent's (an id\nfrom `agent.topics.list` or the agent's `topic_sessions`). With\n`subagent`, pages that topic's subagent. Honoured by servers that\nadvertise `capabilities.agent_transcript_topic`; older ones ignore\nit and page the main conversation, so never send it to them.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -2491,6 +2876,36 @@
           "required": [
             "target"
           ],
+          "type": "object"
+        },
+        "AskFormValue": {
+          "description": "One field's answer in `agent.answer_form`.",
+          "properties": {
+            "options": {
+              "description": "Choice fields: the chosen option values (a radio group or single\nselect takes at most one; none when answering with `other`).",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "other": {
+              "description": "Choice fields with `other`: the free text typed into Other.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "text": {
+              "description": "Text fields: the whole answer, replacing any prefilled text.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
           "type": "object"
         },
         "ClientShellSurfaceSetParams": {
@@ -3016,6 +3431,26 @@
           ],
           "type": "object"
         },
+        "FenceExplainParams": {
+          "description": "`fence.explain`: how the pane fence treats a pane, and optionally one path in it.",
+          "properties": {
+            "path": {
+              "description": "An absolute path, or one starting with `~/` (the server's home).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "target": {
+              "description": "A pane id, or an agent name or label.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "target"
+          ],
+          "type": "object"
+        },
         "FsListDirParams": {
           "description": "Parameters for `fs.list_dir` — list a single directory's entries, for an app\nfolder picker. `path` is absolute; a leading `~` is expanded and `None`\ndefaults to `$HOME`. Read-only; never writes or traverses recursively.",
           "properties": {
@@ -3098,7 +3533,7 @@
           "type": "object"
         },
         "GramGetFileParams": {
-          "description": "`gram.get_file` — legacy one-response download on the local socket. The\nbytes are inline base64 and can be as large as 100 MiB. For a remote relay,\nand for bounded new clients, use `gram.get_file_chunk` instead. Owner (no\ncaller pane) may download any file; an agent may only download one it can see.",
+          "description": "`gram.get_file` — legacy one-response download on the local socket. The\nbytes are inline base64 and can be as large as 100 MiB. For a remote relay,\nand for bounded new clients, use `gram.get_file_chunk` instead. Owner (no\ncaller pane) may download any file; an agent may only download one it can see.\n\nWith `thumbnail`, the reply is instead a small JPEG preview of an image\nattachment (`gram_file_thumbnail`), `thumbnail_unavailable`, or `busy`\nwhile too many previews wait to render (retry shortly). Servers that do\nthis advertise `capabilities.gram_thumbnails`; older ones ignore the field\nand return the whole file (`gram_file_content`).",
           "properties": {
             "caller_pane_id": {
               "type": [
@@ -3108,6 +3543,16 @@
             },
             "id": {
               "type": "string"
+            },
+            "thumbnail": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/request/$defs/GramThumbnailParams"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "required": [
@@ -3403,7 +3848,7 @@
           "type": "object"
         },
         "GramSendParams": {
-          "description": "`gram.send` — an agent sends the owner a push-notified message.\n\nThe sender identity is `from` when provided; otherwise it is resolved\nserver-side from `caller_pane_id` (the agent's `HERDR_PANE_ID`) to the agent's\nname (else the pane's public id). The agent name is the durable identity — it\nsurvives a restart or live-handoff — but it is a name: it can be renamed,\ncleared, or reused, so attribution and the \"sent by me\" view follow the\nidentity as it stands, not a fixed token. An explicit `from` overrides\nattribution entirely. `text` is capped server-side (~8 KiB); send large\ncontent as a file, not a message.",
+          "description": "`gram.send` — an agent sends the owner a push-notified message.\n\nThe sender identity is `from` when provided; otherwise it is resolved\nserver-side from `caller_pane_id` (the agent's `HERDR_PANE_ID`) to the agent's\nname (else the pane's public id). The agent name is the durable identity — it\nsurvives a restart or live-handoff — but it is a name: it can be renamed,\ncleared, or reused, so attribution and the \"sent by me\" view follow the\nidentity as it stands, not a fixed token. An explicit `from` overrides\nattribution entirely. `text` is capped server-side (~8 KiB); send large\ncontent as a file, not a message.\n\nTrust model: `caller_pane_id` is caller-supplied attribution on the local\nAPI, not per-process authentication (matching the existing flat local trust\nmodel where `from` is caller-supplied). Any local process with access to the\nlocal API socket can pass a granted agent's `caller_pane_id` (and `from`) to\nstamp the Gram's `sender` binding and make it guest-visible. On the\ncoordinator side, relayed (`gram.relay`) sends cannot stamp `sender` because\nthe relay path records `sender: None` on the coordinator's `GramItem`; on\nthe sending daemon, however, a local caller-supplied `caller_pane_id` can\nstill cause the sending daemon to record a local guest-visible mirror bound\nto that local pane.",
           "properties": {
             "caller_pane_id": {
               "type": [
@@ -3438,6 +3883,21 @@
           },
           "required": [
             "text"
+          ],
+          "type": "object"
+        },
+        "GramThumbnailParams": {
+          "description": "The preview `gram.get_file` returns for `thumbnail`.",
+          "properties": {
+            "max_px": {
+              "description": "Longest edge of the preview in pixels, clamped to 16..=1024. An image\nalready that small keeps its size.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "max_px"
           ],
           "type": "object"
         },
@@ -3524,6 +3984,15 @@
             "machine_label": {
               "type": "string"
             },
+            "machine_label_rev": {
+              "description": "Revision of `machine_label` (see `guest.update`). The guest who\naccepts the invite inherits it. Default: 0. Served where ping reports\n`guest_relabel_rev`.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "name": {
               "description": "Guest name, `^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$`. Prompts arrive labeled\n`<name> (via HerdrUp): `.",
               "type": "string"
@@ -3570,8 +4039,31 @@
           },
           "type": "object"
         },
+        "GuestRemoveDeviceParams": {
+          "description": "`guest.remove_device`: drop one device from an account-bound share for\ngood, closing its live sessions. The person's other devices keep the\nshare, and no statement brings the removed device back.",
+          "properties": {
+            "fingerprint": {
+              "description": "The device's fingerprint, from `guest.list` (`fingerprint` or a\n`devices[].fingerprint`).",
+              "type": "string"
+            },
+            "guest_id": {
+              "type": "string"
+            },
+            "machine": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "guest_id",
+            "fingerprint"
+          ],
+          "type": "object"
+        },
         "GuestRevokeParams": {
-          "description": "`guest.revoke`: exactly one of `guest_id` or `invite_id`. Revoking a guest\ncloses its live sessions immediately.",
+          "description": "`guest.revoke`: exactly one of `guest_id`, `invite_id` or `person`.\nRevoking a guest closes its live sessions immediately; `person` revokes\nevery share of one person at once (a `person` from `guest.list`).",
           "properties": {
             "guest_id": {
               "type": [
@@ -3590,15 +4082,30 @@
                 "string",
                 "null"
               ]
+            },
+            "person": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "type": "object"
         },
         "GuestUpdateParams": {
-          "description": "`guest.update`: change an accepted guest's settings.",
+          "description": "`guest.update`: change shares on this machine, either `share_gram` or\n`machine_label`, never both. `share_gram` needs `guest_id`.\n`machine_label` (1 to 64 printable characters, as for\n`guest.invite.create`) relabels the machine for the guest picked by\n`guest_id`, the pending invite picked by `invite_id`, or, with neither,\nevery active guest and pending invite. Guests see the new label in their\nnext hello reply; a pending invite's links keep showing the old label\nuntil it is accepted. Served where ping reports `guest_relabel`.\n\nWith `machine_label_rev` (where ping reports `guest_relabel_rev`) the\nlabel reaches only records whose stored revision is lower, which then\nstore this one; an equal or lower revision leaves the record as it is\nand still succeeds, the reply showing each record's current label and\nrevision, so a relabel held across a reconnect never reverts a newer\none. Without it the label overwrites unconditionally and the stored\nrevisions stay as they are.",
           "properties": {
             "guest_id": {
-              "type": "string"
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "invite_id": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "machine": {
               "type": [
@@ -3606,16 +4113,37 @@
                 "null"
               ]
             },
+            "machine_label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "machine_label_rev": {
+              "description": "Revision of `machine_label`, for example the unix-ms it was chosen.\nNeeds `machine_label`.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "share_gram": {
               "description": "Share the agent's Gram with this guest (see `guest.invite.create`).",
-              "type": "boolean"
+              "type": [
+                "boolean",
+                "null"
+              ]
             }
           },
-          "required": [
-            "guest_id",
-            "share_gram"
-          ],
           "type": "object"
+        },
+        "InputSource": {
+          "description": "Who a write is acting for. `app` is a HerdrUp client acting for the owner;\nhonoured only from the owner's own connection (never from a guest or a\nfederation peer). Absent means a script, the CLI or another agent.",
+          "enum": [
+            "app"
+          ],
+          "type": "string"
         },
         "IntegrationInstallParams": {
           "properties": {
@@ -3899,6 +4427,10 @@
               "default": false,
               "type": "boolean"
             },
+            "notify_finishes_mine_only": {
+              "description": "With `notify_finishes`, push a finished turn only when the owner\nstarted or joined it (`turn_origin` `mine`, or unknown). Absent on\nolder clients, which get every finished turn.",
+              "type": "boolean"
+            },
             "notify_gram": {
               "default": false,
               "type": "boolean"
@@ -3971,6 +4503,166 @@
               "type": "object"
             }
           ]
+        },
+        "OwnerAccessAddParams": {
+          "additionalProperties": false,
+          "description": "`owner_access.add`: allow one browser key on this machine, bound to the\naccount of the device approving it. A live grant for the same key is\nreplaced.",
+          "properties": {
+            "account_statement": {
+              "description": "The approving device's own account statement for this machine\n(`aud` = `host_id` from `owner_access.info`). Its `sub` becomes the\ngrant's account.",
+              "type": "string"
+            },
+            "approved_by": {
+              "description": "The approving device's name, for display: 1 to 64 printable\ncharacters.",
+              "type": "string"
+            },
+            "device_name": {
+              "description": "For example `Chrome on macOS`: 1 to 64 printable characters.",
+              "type": "string"
+            },
+            "device_pub": {
+              "description": "The browser's X25519 key (its Noise key), unpadded base64url of 32\nbytes.",
+              "type": "string"
+            },
+            "scope": {
+              "$ref": "#/schemas/request/$defs/OwnerScope",
+              "default": "terminal",
+              "description": "Default: `terminal`."
+            },
+            "ttl_secs": {
+              "description": "Grant lifetime in seconds, 3600 to 2592000 (1 hour to 30 days).\nAnything else is refused with `owner_ttl_invalid`, never clamped.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "device_pub",
+            "device_name",
+            "ttl_secs",
+            "account_statement",
+            "approved_by"
+          ],
+          "type": "object"
+        },
+        "OwnerAccessInfoParams": {
+          "additionalProperties": false,
+          "description": "`owner_access.info`: this machine's relay identity, created on first use.",
+          "type": "object"
+        },
+        "OwnerAccessListParams": {
+          "additionalProperties": false,
+          "description": "`owner_access.list`: every owner grant kept, revoked and expired ones\nincluded until they are deleted 30 days after they ended.",
+          "type": "object"
+        },
+        "OwnerAccessRemoveParams": {
+          "additionalProperties": false,
+          "description": "`owner_access.remove`: exactly one of `grant_id`, `device_pub` or\n`fingerprint`. Unknown or already removed grants answer `removed: []`.",
+          "properties": {
+            "device_pub": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "fingerprint": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "grant_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "OwnerAccessRenewParams": {
+          "additionalProperties": false,
+          "description": "`owner_access.renew`: `expires = now + ttl_secs` (not added to the time\nleft). Revives an expired grant that was not removed, within 30 days of\nits expiry.",
+          "properties": {
+            "grant_id": {
+              "type": "string"
+            },
+            "scope": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/request/$defs/OwnerScope"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Change the scope; unchanged when absent."
+            },
+            "ttl_secs": {
+              "description": "3600 to 2592000, as for `owner_access.add`.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "grant_id",
+            "ttl_secs"
+          ],
+          "type": "object"
+        },
+        "OwnerScope": {
+          "description": "What a granted browser may do on this machine.",
+          "oneOf": [
+            {
+              "const": "chat",
+              "description": "Agents only: read and talk to local agents.",
+              "type": "string"
+            },
+            {
+              "const": "terminal",
+              "description": "Agents and their terminals. A terminal is a shell on this machine.",
+              "type": "string"
+            }
+          ]
+        },
+        "PairAddKeyParams": {
+          "additionalProperties": false,
+          "description": "`pair.add_key`: authorize one device key for SSH as this machine's user.\nThe line written is `ssh-ed25519 <material> herdr-pair:<label>`; the key's\nown comment is dropped. Adding a key whose material is already in the\nfile changes nothing and replies `added: false, already: true`.",
+          "properties": {
+            "label": {
+              "description": "The device's name: 1 to 80 characters without newlines or other\ncontrol characters (else `pair_label_invalid`). It is stored reduced to\nletters, digits, spaces and `-_.'`, at most 48 characters.",
+              "type": "string"
+            },
+            "public_key": {
+              "description": "An OpenSSH `ssh-ed25519` public key line. Other key types are refused\nwith `pair_key_invalid`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "public_key",
+            "label"
+          ],
+          "type": "object"
+        },
+        "PairKeysListParams": {
+          "additionalProperties": false,
+          "description": "`pair.keys.list`: the `herdr-pair` lines of `authorized_keys`. Other\nlines are never listed.",
+          "type": "object"
+        },
+        "PairKeysRemoveParams": {
+          "additionalProperties": false,
+          "description": "`pair.keys.remove`: remove the `herdr-pair` lines holding this key. Other\nlines, a user's own line for the same key included, are kept.",
+          "properties": {
+            "fingerprint": {
+              "description": "`SHA256:…`, as `pair.keys.list` and `ssh-keygen -l` show it.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "fingerprint"
+          ],
+          "type": "object"
         },
         "PaneAgentState": {
           "enum": [
@@ -4453,6 +5145,57 @@
           ],
           "type": "object"
         },
+        "PaneReportAgentControlParams": {
+          "description": "`pane.report_agent_control`: the agent integration running inside the\npane's agent process hands over the control socket that process offers,\nor clears it when `socket_path` is absent. Accepted only from the agent\nprocess Herdr tracks for the pane (see `agent_process_pid`). Deliberately\nno CLI projection: the token must not reach a command line.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "agent_process_pid": {
+              "description": "The reporting agent process; must be the one its session report named.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "protocol": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "socket_path": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "source": {
+              "type": "string"
+            },
+            "token": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/request/$defs/AgentControlToken"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "pane_id",
+            "source",
+            "agent",
+            "agent_process_pid"
+          ],
+          "type": "object"
+        },
         "PaneReportAgentParams": {
           "properties": {
             "agent": {
@@ -4523,6 +5266,40 @@
             "source",
             "agent",
             "state"
+          ],
+          "type": "object"
+        },
+        "PaneReportAgentPromptParams": {
+          "description": "`pane.report_agent_prompt`: the integration reporting the pane's agent\nstate saw a user prompt enter the conversation the agent is running\n(steering or follow-up input taken in mid-run). Herdr answers the prompt\nlog entries ahead of that prompt and marks it working. Ignored unless\n`source` and `agent` hold the pane's hook authority. Each report needs its\nown request `id`: a request repeating the id of an earlier report is a\nretry and changes nothing. No CLI projection: only integrations send it.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "reply": {
+              "description": "The agent's last reply before this prompt; recorded on the newest\nprompt it answered.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "source": {
+              "type": "string"
+            },
+            "text": {
+              "description": "The prompt as the agent received it (a guest prompt with the guest's\nlabel), matched against logged prompts in order: the oldest one no\nearlier report named. Absent: the oldest queued prompt.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "pane_id",
+            "source",
+            "agent"
           ],
           "type": "object"
         },
@@ -4757,8 +5534,44 @@
           ],
           "type": "object"
         },
+        "PaneSendBracketedTextParams": {
+          "description": "`pane.send_bracketed_text`: `text` as one bracketed paste (`ESC[200~` …\n`ESC[201~`, every `ESC[201~` inside it removed), so a shell runs none of\nits lines. Refused with `bracketed_paste_unavailable`, writing nothing,\nwhile the pane's program has not turned bracketed paste on (DECSET 2004).\nA method of its own, not a `pane.send_text` field, so a server that\npredates it answers `unknown_method` instead of writing the text raw.",
+          "properties": {
+            "input_source": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/request/$defs/InputSource"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "pane_id",
+            "text"
+          ],
+          "type": "object"
+        },
         "PaneSendInputParams": {
           "properties": {
+            "input_source": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/request/$defs/InputSource"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "keys": {
               "items": {
                 "type": "string"
@@ -4779,6 +5592,16 @@
         },
         "PaneSendKeysParams": {
           "properties": {
+            "input_source": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/request/$defs/InputSource"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "keys": {
               "items": {
                 "type": "string"
@@ -4797,6 +5620,20 @@
         },
         "PaneSendTextParams": {
           "properties": {
+            "bracketed": {
+              "description": "Write the text as one bracketed paste (`ESC[200~` … `ESC[201~`),\nso a shell runs none of its lines. Refused with\n`bracketed_paste_unavailable`, writing nothing, while the pane's\nprogram has not turned bracketed paste on (DECSET 2004).\n\nDeprecated: use `pane.send_bracketed_text`, which a server that\npredates it refuses instead of writing the text raw.",
+              "type": "boolean"
+            },
+            "input_source": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/request/$defs/InputSource"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "pane_id": {
               "type": "string"
             },
@@ -5520,6 +6357,68 @@
           ],
           "type": "object"
         },
+        "PromptLogListParams": {
+          "description": "`prompt_log.list`: list recorded prompts newest first.",
+          "properties": {
+            "before_id": {
+              "description": "Return only entries strictly older than this entry id. It must be an\nentry in the same listed set, else the call answers `invalid_params`\n(restart from the newest page).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "include_guests": {
+              "default": false,
+              "description": "Include guest-authored prompts. Default: false.",
+              "type": "boolean"
+            },
+            "limit": {
+              "description": "Maximum entries to return (1 to 500). Default: 200.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "machine": {
+              "description": "Saved SSH machine alias to route this call to (coordinator only).",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "PromptLogMarkReadParams": {
+          "description": "`prompt_log.mark_read`: mark finished prompt log entries as read.",
+          "properties": {
+            "all": {
+              "default": false,
+              "description": "Mark all finished entries read.",
+              "type": "boolean"
+            },
+            "ids": {
+              "description": "Specific entry ids to mark read.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "machine": {
+              "description": "Saved SSH machine alias to route this call to (coordinator only).",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "ReadFormat": {
           "enum": [
             "text",
@@ -5991,6 +6890,32 @@
               "properties": {
                 "type": {
                   "const": "layout.updated",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "An omp agent's topic changed (servers advertising `agent_topics`).",
+              "properties": {
+                "type": {
+                  "const": "agent.topics.changed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The server's prompt log changed (servers advertising `prompt_log`).",
+              "properties": {
+                "type": {
+                  "const": "prompt_log.changed",
                   "type": "string"
                 }
               },
@@ -7035,11 +7960,190 @@
         {
           "properties": {
             "method": {
+              "const": "guest.remove_device",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/GuestRemoveDeviceParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "guest.audit",
               "type": "string"
             },
             "params": {
               "$ref": "#/schemas/request/$defs/GuestAuditParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Owner only: the owner's browsers allowed on this machine (owner\ngrants). Never reachable by guests, federation peers or fenced callers.",
+          "properties": {
+            "method": {
+              "const": "owner_access.info",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/OwnerAccessInfoParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "owner_access.list",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/OwnerAccessListParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "owner_access.add",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/OwnerAccessAddParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "owner_access.renew",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/OwnerAccessRenewParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "owner_access.remove",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/OwnerAccessRemoveParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Owner only: device keys in this machine's `authorized_keys`. Never\nreachable by guests, owner browsers, federation peers or fenced callers.",
+          "properties": {
+            "method": {
+              "const": "pair.add_key",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PairAddKeyParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "pair.keys.list",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PairKeysListParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "pair.keys.remove",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PairKeysRemoveParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Owner only: prompt history log (`prompt_log.list`, `prompt_log.mark_read`).",
+          "properties": {
+            "method": {
+              "const": "prompt_log.list",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PromptLogListParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "prompt_log.mark_read",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PromptLogMarkReadParams"
             }
           },
           "required": [
@@ -7513,6 +8617,23 @@
           "type": "object"
         },
         {
+          "description": "How the pane fence treats a pane and, optionally, one path. Local only.",
+          "properties": {
+            "method": {
+              "const": "fence.explain",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/FenceExplainParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "method": {
               "const": "agent.send_keys",
@@ -7760,6 +8881,38 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/AgentAnswerParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.answer_form",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentAnswerFormParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.dismiss_ask",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentDismissAskParams"
             }
           },
           "required": [
@@ -8411,6 +9564,22 @@
         {
           "properties": {
             "method": {
+              "const": "pane.send_bracketed_text",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneSendBracketedTextParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "pane.send_keys",
               "type": "string"
             },
@@ -8855,6 +10024,204 @@
             "params"
           ],
           "type": "object"
+        },
+        {
+          "description": "The omp integration hands over the control socket its agent offers\n(or clears it). Herdr keeps it in memory only.",
+          "properties": {
+            "method": {
+              "const": "pane.report_agent_control",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneReportAgentControlParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The agent integration saw a user prompt enter the running conversation;\nHerdr advances the pane's prompt log.",
+          "properties": {
+            "method": {
+              "const": "pane.report_agent_prompt",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/PaneReportAgentPromptParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An omp agent's topics, live from the agent (`capabilities.agent_topics`).",
+          "properties": {
+            "method": {
+              "const": "agent.topics.list",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentTarget"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.topics.new",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentTopicsNewParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.topics.send",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentTopicsSendParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.topics.close",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentTopicTarget"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.topics.reopen",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentTopicTarget"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.topics.rename",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentTopicsRenameParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Restart an omp agent on the topics build or the stock omp, resuming the\nsame session (`capabilities.agent_topics_switch`). Owner only.",
+          "properties": {
+            "method": {
+              "const": "agent.topics.set_enabled",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentTopicsSetEnabledParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Start the topic an omp agent suggested (`capabilities.agent_topic_suggestions`).",
+          "properties": {
+            "method": {
+              "const": "agent.topics.accept_suggestion",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentTopicSuggestionTarget"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "agent.topics.dismiss_suggestion",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentTopicSuggestionTarget"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Ask an omp agent to review its main conversation and suggest topics.",
+          "properties": {
+            "method": {
+              "const": "agent.topics.organise",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentTopicsOrganiseParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
         }
       ],
       "properties": {
@@ -9121,6 +10488,17 @@
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
+            },
+            "turn_origin": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/subscription_event/$defs/TurnOrigin"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "`mine` when the owner started or joined the turn, `other` otherwise;\nomitted when unknown."
             }
           },
           "required": [
@@ -9296,6 +10674,7 @@
               "type": "string"
             },
             "restore_error": {
+              "description": "Why this pane could not be brought back after a restore. While it is set and\nnothing runs in the pane, `agent_status` is `unknown` and `pane.process_info`\nfails with `pane_unavailable`.",
               "type": [
                 "string",
                 "null"
@@ -9532,6 +10911,17 @@
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
+            },
+            "turn_origin": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/subscription_event/$defs/TurnOrigin"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "`mine` when the owner started or joined the turn, `other` otherwise;\nomitted when unknown."
             }
           },
           "required": [
@@ -9581,6 +10971,14 @@
             "pane.agent_status_changed",
             "pane.turn_completed",
             "pane.scroll_changed"
+          ],
+          "type": "string"
+        },
+        "TurnOrigin": {
+          "description": "Who started a turn: the owner (a HerdrUp client sending `input_source:\n\"app\"`, or typing in an attached herdr terminal), or anyone else (scripts,\nthe CLI, gitmoot, other agents, guests). Unknown origins are left `None`.",
+          "enum": [
+            "mine",
+            "other"
           ],
           "type": "string"
         },
@@ -9656,6 +11054,57 @@
             "unknown"
           ],
           "type": "string"
+        },
+        "AgentTopicChangeReason": {
+          "description": "Why a topic changed (`agent.topics.changed`).",
+          "oneOf": [
+            {
+              "enum": [
+                "spawned",
+                "turn_started",
+                "turn_settled",
+                "closed",
+                "reopened",
+                "retitled"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "restored",
+              "description": "The agent restored the topic with its session (startup, session switch).",
+              "type": "string"
+            },
+            {
+              "const": "suggested",
+              "description": "The agent suggested a topic: `suggestion_id` names it and `topic_id`\nis empty. The suggestion is in `agent.topics.list` at once; its\n`agent.transcript` entry appears once the agent's current turn ends.",
+              "type": "string"
+            },
+            {
+              "const": "suggestion_accepted",
+              "description": "Suggestion `suggestion_id` was accepted; `topic_id` is empty (the\ntopic's id is in the accept reply and the transcript entry).",
+              "type": "string"
+            },
+            {
+              "const": "suggestion_dismissed",
+              "description": "Suggestion `suggestion_id` was dismissed; `topic_id` is empty.",
+              "type": "string"
+            },
+            {
+              "const": "start_failed",
+              "description": "Topic `topic_id` ended before its first turn, so it never started:\n`code` says why (`seed_too_large`: the messages copied from the\nsuggestion did not fit its model). For a topic accepted from a\nsuggestion, `suggestion_id` names it: it stays open, and the agent's\nInbox note about it is in `agent.transcript`.",
+              "type": "string"
+            },
+            {
+              "const": "listed",
+              "description": "Herdr's list of the agent's topics changed: a refresh behind an\n`agent.topics.list` answer, or after a change the agent streamed,\nfound it different. `topic_id` is empty; list again.",
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "description": "A reason this server does not know yet.",
+              "type": "string"
+            }
+          ]
         },
         "ComposerAuthor": {
           "oneOf": [
@@ -10484,6 +11933,17 @@
                   "minimum": 0,
                   "type": "integer"
                 },
+                "turn_origin": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/subscription_stream_event/$defs/TurnOrigin"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "`mine` when the owner started or joined the turn, `other`\notherwise; omitted when unknown."
+                },
                 "type": {
                   "const": "pane_turn_completed",
                   "type": "string"
@@ -10512,6 +11972,74 @@
               "required": [
                 "type",
                 "layout"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "One of an omp agent's topics changed (`agent.topics.changed`), or one\nof its topic suggestions was accepted or dismissed (`suggestion_id`).",
+              "properties": {
+                "agent": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "code": {
+                  "description": "Why the topic failed to start (`start_failed`), e.g.\n`seed_too_large`.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "pane_id": {
+                  "type": "string"
+                },
+                "reason": {
+                  "$ref": "#/schemas/subscription_stream_event/$defs/AgentTopicChangeReason"
+                },
+                "suggestion_id": {
+                  "description": "The suggestion whose state changed (`suggestion_accepted`,\n`suggestion_dismissed`), or that `topic_id` was accepted from\n(`start_failed`).",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "topic_id": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "agent_topics_changed",
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "pane_id",
+                "workspace_id",
+                "topic_id",
+                "reason"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The server's prompt log changed (`prompt_log.changed`).",
+              "properties": {
+                "revision": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "prompt_log_changed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "revision"
               ],
               "type": "object"
             }
@@ -10560,7 +12088,9 @@
             "pane_agent_detected",
             "pane_agent_status_changed",
             "pane_turn_completed",
-            "layout_updated"
+            "layout_updated",
+            "agent_topics_changed",
+            "prompt_log_changed"
           ],
           "type": "string"
         },
@@ -10591,6 +12121,17 @@
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
+            },
+            "turn_origin": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/subscription_stream_event/$defs/TurnOrigin"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "`mine` when the owner started or joined the turn, `other` otherwise;\nomitted when unknown."
             }
           },
           "required": [
@@ -10766,6 +12307,7 @@
               "type": "string"
             },
             "restore_error": {
+              "description": "Why this pane could not be brought back after a restore. While it is set and\nnothing runs in the pane, `agent_status` is `unknown` and `pane.process_info`\nfails with `pane_unavailable`.",
               "type": [
                 "string",
                 "null"
@@ -11121,6 +12663,17 @@
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
+            },
+            "turn_origin": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/subscription_stream_event/$defs/TurnOrigin"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "`mine` when the owner started or joined the turn, `other` otherwise;\nomitted when unknown."
             }
           },
           "required": [
@@ -11274,6 +12827,14 @@
             "agent_status"
           ],
           "type": "object"
+        },
+        "TurnOrigin": {
+          "description": "Who started a turn: the owner (a HerdrUp client sending `input_source:\n\"app\"`, or typing in an attached herdr terminal), or anyone else (scripts,\nthe CLI, gitmoot, other agents, guests). Unknown origins are left `None`.",
+          "enum": [
+            "mine",
+            "other"
+          ],
+          "type": "string"
         },
         "TurnOutcome": {
           "oneOf": [
@@ -11867,6 +13428,13 @@
                 "null"
               ]
             },
+            "gram_reachable": {
+              "description": "Federation, coordinator `agent.list` only: whether `gram.post` may name\nthis agent in `to`, that is whether this daemon's Gram relay policy\nallows the agent's machine. Read from the live policy per response, so it\nfollows `server.reload_config`. A post also needs the peer `reachable`.\n`None` for a local agent, which a post can always name. Servers that set\nit advertise `capabilities.gram_reachable`.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "input_pending": {
               "type": "boolean"
             },
@@ -11967,6 +13535,13 @@
               ],
               "description": "Federation: reachability of the remote peer as of the last poll. `None`\nfor a local agent."
             },
+            "restore_error": {
+              "description": "Why this agent's pane could not be brought back after a restore, such as a saved\ndirectory that no longer exists or a shell that failed to start. The same value as\n`restore_error` on the pane's `PaneInfo`. While it is set and nothing runs in the\npane, `agent_status` is `unknown`, and prompts and process queries fail.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "revision": {
               "format": "uint64",
               "minimum": 0,
@@ -12044,6 +13619,27 @@
                 "pattern": "^[A-Za-z0-9_-]{1,32}$"
               },
               "type": "object"
+            },
+            "topic_sessions": {
+              "description": "An omp agent's topic transcripts in its current session, read from the\nsession file on disk; listed whether or not the agent can be reached\n(`agent.list`, `agent.get` on servers advertising `agent_topics`).\nExternal consumer: workspace-janitor protects every `path` here plus\n`agent_session.value` from cleanup; tell it before changing either shape.",
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/AgentTopicSession"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "topics_enabled": {
+              "description": "An omp agent runs with topics: the owner switched it onto the topics\nbuild (`agent.topics.set_enabled`), or it offers a topics control right\nnow. Absent for other agents.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "topics_switch_pending": {
+              "description": "A `when_idle` Topics switch waits for this busy omp agent's next idle\ntransition (`agent.topics.set_enabled`). Absent when none is pending.",
+              "type": "boolean"
             },
             "turn": {
               "description": "Advisory hint only; use `pane.turns` replay as the completeness authority.",
@@ -12339,6 +13935,461 @@
             "unknown"
           ],
           "type": "string"
+        },
+        "AgentTopicChangeReason": {
+          "description": "Why a topic changed (`agent.topics.changed`).",
+          "oneOf": [
+            {
+              "enum": [
+                "spawned",
+                "turn_started",
+                "turn_settled",
+                "closed",
+                "reopened",
+                "retitled"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "restored",
+              "description": "The agent restored the topic with its session (startup, session switch).",
+              "type": "string"
+            },
+            {
+              "const": "suggested",
+              "description": "The agent suggested a topic: `suggestion_id` names it and `topic_id`\nis empty. The suggestion is in `agent.topics.list` at once; its\n`agent.transcript` entry appears once the agent's current turn ends.",
+              "type": "string"
+            },
+            {
+              "const": "suggestion_accepted",
+              "description": "Suggestion `suggestion_id` was accepted; `topic_id` is empty (the\ntopic's id is in the accept reply and the transcript entry).",
+              "type": "string"
+            },
+            {
+              "const": "suggestion_dismissed",
+              "description": "Suggestion `suggestion_id` was dismissed; `topic_id` is empty.",
+              "type": "string"
+            },
+            {
+              "const": "start_failed",
+              "description": "Topic `topic_id` ended before its first turn, so it never started:\n`code` says why (`seed_too_large`: the messages copied from the\nsuggestion did not fit its model). For a topic accepted from a\nsuggestion, `suggestion_id` names it: it stays open, and the agent's\nInbox note about it is in `agent.transcript`.",
+              "type": "string"
+            },
+            {
+              "const": "listed",
+              "description": "Herdr's list of the agent's topics changed: a refresh behind an\n`agent.topics.list` answer, or after a change the agent streamed,\nfound it different. `topic_id` is empty; list again.",
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "description": "A reason this server does not know yet.",
+              "type": "string"
+            }
+          ]
+        },
+        "AgentTopicInfo": {
+          "description": "One topic as `agent.topics.list` reports it.",
+          "properties": {
+            "created_unix_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "last_activity": {
+              "description": "The topic's newest step, in the agent's words.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "last_activity_unix_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "queued": {
+              "description": "Messages waiting for the topic's current turn to end.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "state": {
+              "$ref": "#/schemas/success_response/$defs/AgentTopicState"
+            },
+            "title": {
+              "type": "string"
+            },
+            "topic_id": {
+              "type": "string"
+            },
+            "turns": {
+              "description": "Turns the topic has run.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "topic_id",
+            "title",
+            "state",
+            "turns",
+            "queued",
+            "created_unix_ms",
+            "last_activity_unix_ms"
+          ],
+          "type": "object"
+        },
+        "AgentTopicSendMode": {
+          "description": "How `agent.topics.send` delivered a message.",
+          "oneOf": [
+            {
+              "const": "steered",
+              "description": "Steered into the topic's running turn.",
+              "type": "string"
+            },
+            {
+              "const": "queued",
+              "description": "Queued behind the topic's running turn.",
+              "type": "string"
+            },
+            {
+              "const": "turn",
+              "description": "Started a new turn.",
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "description": "A delivery this server does not know yet.",
+              "type": "string"
+            }
+          ]
+        },
+        "AgentTopicSession": {
+          "description": "One topic transcript of an omp agent's current session, read from the\nsession file on disk (`agent.list`, `agent.get`): it is listed whether or\nnot the agent can be reached.",
+          "properties": {
+            "created_unix_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "path": {
+              "description": "The topic's own session file: the agent's `agent_session` path without\n`.jsonl`, then `<topic_id>.jsonl`. External consumer: workspace-janitor\nprotects these files from cleanup; tell it before changing this shape.",
+              "type": "string"
+            },
+            "title": {
+              "description": "The newest owner-facing title the session file records.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "topic_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "topic_id",
+            "path"
+          ],
+          "type": "object"
+        },
+        "AgentTopicState": {
+          "description": "Where a topic's worker is.",
+          "oneOf": [
+            {
+              "enum": [
+                "starting",
+                "running",
+                "idle",
+                "dead",
+                "closed"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "description": "A state this server does not know yet, or a topic read from the\nsession file before the agent answered (`stale` lists).",
+              "type": "string"
+            }
+          ]
+        },
+        "AgentTopicSuggestionInfo": {
+          "description": "One open topic suggestion, as `agent.topics.list` reports it: the agent\nproposes moving these messages of its main conversation into a new topic.",
+          "properties": {
+            "created_unix_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "message_ids": {
+              "description": "The main conversation's entries (`agent.transcript` ids) the topic\nwould start with.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "reason": {
+              "description": "Why the agent suggests it, in its words.",
+              "type": "string"
+            },
+            "suggestion_id": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "suggestion_id",
+            "title",
+            "reason",
+            "message_ids",
+            "created_unix_ms"
+          ],
+          "type": "object"
+        },
+        "AskForm": {
+          "description": "An omp (≥ 18.18.3) `ask` HTML form, reduced the way omp's terminal form\ndraws it (upstream `packages/tui/src/html-form/parse.ts`). Hidden inputs\nare left out: omp submits them itself.",
+          "properties": {
+            "fields": {
+              "description": "The answerable fields in document (and terminal focus) order.",
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/AskFormField"
+              },
+              "type": "array"
+            },
+            "intro": {
+              "default": null,
+              "description": "Plain text of the context blocks before the first section or field;\nparagraphs are separated by a blank line.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "intro_markdown": {
+              "description": "The same context blocks as `intro`, as Markdown: inline bold, italic\nand code, lists, GFM pipe tables and fenced code; present exactly\nwhen `intro` is.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "fields"
+          ],
+          "type": "object"
+        },
+        "AskFormAnswer": {
+          "description": "One answered field, copied from the ask result's `details.answers`.",
+          "properties": {
+            "answer": {
+              "description": "The chosen label, `Other: <text>`, comma-joined labels, or the text.",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "question": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "question",
+            "answer"
+          ],
+          "type": "object"
+        },
+        "AskFormField": {
+          "description": "One field of an [`AskForm`].",
+          "properties": {
+            "description": {
+              "default": null,
+              "description": "Plain text of the context blocks in this field's section before it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "description_markdown": {
+              "description": "The same context blocks as `description`, as Markdown (like the form's\n`intro_markdown`); present exactly when `description` is.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "input_type": {
+              "default": null,
+              "description": "Text fields only: the `<input type>` (`text`, `number`, `email`, …) or\n`textarea`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "$ref": "#/schemas/success_response/$defs/AskFormFieldKind"
+            },
+            "max": {
+              "default": null,
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "maxlength": {
+              "default": null,
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "min": {
+              "default": null,
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "minlength": {
+              "default": null,
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "multi": {
+              "default": false,
+              "description": "A checkbox group or `<select multiple>`.",
+              "type": "boolean"
+            },
+            "name": {
+              "description": "The control `name`; the key of this field in `agent.answer_form` values.",
+              "type": "string"
+            },
+            "options": {
+              "default": [],
+              "description": "Choice fields only; empty for text fields.",
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/AskFormOption"
+              },
+              "type": "array"
+            },
+            "other": {
+              "default": false,
+              "description": "omp adds a free-text \"Other: type your own\" answer to this group.",
+              "type": "boolean"
+            },
+            "pattern": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "placeholder": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "required": {
+              "default": false,
+              "type": "boolean"
+            },
+            "select": {
+              "default": false,
+              "description": "Drawn from a `<select>` (never has Other).",
+              "type": "boolean"
+            },
+            "title": {
+              "default": null,
+              "description": "The section `<legend>`, else the field's own label, else null.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "value": {
+              "default": null,
+              "description": "Text fields only: the prefilled text (the default answer).",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "name",
+            "kind"
+          ],
+          "type": "object"
+        },
+        "AskFormFieldKind": {
+          "oneOf": [
+            {
+              "const": "choice",
+              "description": "A radio group, checkbox group or `<select>`.",
+              "type": "string"
+            },
+            {
+              "const": "text",
+              "description": "A text `<input>` or `<textarea>`.",
+              "type": "string"
+            }
+          ]
+        },
+        "AskFormOption": {
+          "description": "One option of a choice field. `checked` marks the agent's recommendation,\nwhich is also the default.",
+          "properties": {
+            "checked": {
+              "default": false,
+              "type": "boolean"
+            },
+            "disabled": {
+              "default": false,
+              "type": "boolean"
+            },
+            "label": {
+              "type": "string"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "value",
+            "label"
+          ],
+          "type": "object"
+        },
+        "AskFormStatus": {
+          "oneOf": [
+            {
+              "enum": [
+                "answered"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "timed_out",
+              "description": "The form timed out (`details.timedOut`); omp submitted the defaults.",
+              "type": "string"
+            },
+            {
+              "const": "cancelled",
+              "description": "The ask failed or was cancelled (an error result or empty details).",
+              "type": "string"
+            }
+          ]
         },
         "AskQuestion": {
           "description": "One question of an omp `ask` tool call.",
@@ -13362,6 +15413,17 @@
                   "minimum": 0,
                   "type": "integer"
                 },
+                "turn_origin": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/success_response/$defs/TurnOrigin"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "`mine` when the owner started or joined the turn, `other`\notherwise; omitted when unknown."
+                },
                 "type": {
                   "const": "pane_turn_completed",
                   "type": "string"
@@ -13390,6 +15452,74 @@
               "required": [
                 "type",
                 "layout"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "One of an omp agent's topics changed (`agent.topics.changed`), or one\nof its topic suggestions was accepted or dismissed (`suggestion_id`).",
+              "properties": {
+                "agent": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "code": {
+                  "description": "Why the topic failed to start (`start_failed`), e.g.\n`seed_too_large`.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "pane_id": {
+                  "type": "string"
+                },
+                "reason": {
+                  "$ref": "#/schemas/success_response/$defs/AgentTopicChangeReason"
+                },
+                "suggestion_id": {
+                  "description": "The suggestion whose state changed (`suggestion_accepted`,\n`suggestion_dismissed`), or that `topic_id` was accepted from\n(`start_failed`).",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "topic_id": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "agent_topics_changed",
+                  "type": "string"
+                },
+                "workspace_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "pane_id",
+                "workspace_id",
+                "topic_id",
+                "reason"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The server's prompt log changed (`prompt_log.changed`).",
+              "properties": {
+                "revision": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "prompt_log_changed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "revision"
               ],
               "type": "object"
             }
@@ -13438,7 +15568,9 @@
             "pane_agent_detected",
             "pane_agent_status_changed",
             "pane_turn_completed",
-            "layout_updated"
+            "layout_updated",
+            "agent_topics_changed",
+            "prompt_log_changed"
           ],
           "type": "string"
         },
@@ -13482,6 +15614,116 @@
           "required": [
             "source",
             "id"
+          ],
+          "type": "object"
+        },
+        "FenceAccess": {
+          "oneOf": [
+            {
+              "enum": [
+                "writable",
+                "read_only"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "masked",
+              "description": "A socket hidden behind an empty read-only file.",
+              "type": "string"
+            }
+          ]
+        },
+        "FenceExplanation": {
+          "properties": {
+            "agent": {
+              "description": "The `[fence.agents]` name the pane is fenced as; absent for a plain pane.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "config_fences": {
+              "description": "Whether the current config fences this pane when it next starts.",
+              "type": "boolean"
+            },
+            "deny_count": {
+              "description": "Read-only paths in the current config's plan, when it fences this pane.",
+              "format": "uint",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "missing": {
+              "description": "Configured entries that match nothing on this host.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "path": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/FencePathExplanation"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "running_fenced": {
+              "description": "Whether the pane's process runs inside a fence now. Absent when it cannot be\ninspected.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "pane_id",
+            "config_fences"
+          ],
+          "type": "object"
+        },
+        "FencePathExplanation": {
+          "properties": {
+            "access": {
+              "$ref": "#/schemas/success_response/$defs/FenceAccess",
+              "description": "Access under the current config."
+            },
+            "enforced_read_only": {
+              "description": "Whether the running pane's mount table makes the path read-only. Absent when\nit cannot be read.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "path": {
+              "type": "string"
+            },
+            "pinned": {
+              "description": "The path is a mount point inside the fence, so it cannot be deleted or renamed.",
+              "type": "boolean"
+            },
+            "resolved": {
+              "description": "The path after `~` expansion and symlink resolution on the host.",
+              "type": "string"
+            },
+            "rule": {
+              "description": "The rule that decides `access`, such as `deny /etc` or `not denied`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path",
+            "resolved",
+            "access",
+            "rule",
+            "pinned"
           ],
           "type": "object"
         },
@@ -14009,6 +16251,41 @@
               "const": "gram_file",
               "description": "The guest opened a shared Gram's file.",
               "type": "string"
+            },
+            {
+              "const": "device_added",
+              "description": "The person added a device to an account-bound share (`text` is its\nname, `fingerprint` the device's).",
+              "type": "string"
+            },
+            {
+              "const": "device_removed",
+              "description": "The owner removed a device from an account-bound share.",
+              "type": "string"
+            },
+            {
+              "const": "owner_added",
+              "description": "The owner allowed a browser (`owner_access.add`). Owner events carry\nthe grant id in `guest_id`, the browser's name in `name`, its\nfingerprint, and an empty `pane`; `text` is the approving device.",
+              "type": "string"
+            },
+            {
+              "const": "owner_renewed",
+              "description": "The owner renewed a browser's grant (`text` is its scope).",
+              "type": "string"
+            },
+            {
+              "const": "owner_removed",
+              "description": "The owner removed a browser, or a newer grant for the same key\nreplaced it (`text` is `replaced`).",
+              "type": "string"
+            },
+            {
+              "const": "owner_connected",
+              "description": "An owner browser connected (at most one entry per grant per 10\nminutes).",
+              "type": "string"
+            },
+            {
+              "const": "owner_denied",
+              "description": "The owner gate refused a browser's request (`method`; at most one\nentry per grant and method per minute).",
+              "type": "string"
             }
           ]
         },
@@ -14030,6 +16307,41 @@
             "name",
             "size",
             "sha256"
+          ],
+          "type": "object"
+        },
+        "GuestDeviceInfo": {
+          "description": "One more device of an account-bound share.",
+          "properties": {
+            "added_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "device": {
+              "type": "string"
+            },
+            "fingerprint": {
+              "type": "string"
+            },
+            "last_seen_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "removed": {
+              "description": "The owner removed it (`guest.remove_device`); it is refused for good.",
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "fingerprint",
+            "device",
+            "added_ms",
+            "removed"
           ],
           "type": "object"
         },
@@ -14064,6 +16376,11 @@
         },
         "GuestInfo": {
           "properties": {
+            "account_bound": {
+              "default": false,
+              "description": "The guest bound this share to their HerdrUp account, so each of their\ndevices may use it (\"on all my devices\").",
+              "type": "boolean"
+            },
             "created_ms": {
               "format": "uint64",
               "minimum": 0,
@@ -14071,6 +16388,14 @@
             },
             "device": {
               "type": "string"
+            },
+            "devices": {
+              "default": [],
+              "description": "Devices the person added to an account-bound share after the one\nthat accepted (`fingerprint`, `device`), including removed ones.",
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/GuestDeviceInfo"
+              },
+              "type": "array"
             },
             "fingerprint": {
               "description": "`SHA256:` plus the first 8 bytes of SHA-256(device key), for example\n`SHA256:9f3a·e71c·04bd·c21e`.",
@@ -14090,7 +16415,24 @@
                 "null"
               ]
             },
+            "machine_label": {
+              "default": "",
+              "description": "This machine's name as the guest sees it (`guest.update`).",
+              "type": "string"
+            },
+            "machine_label_rev": {
+              "default": 0,
+              "description": "Revision of `machine_label` (`guest.update`); 0 when never given.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
             "name": {
+              "type": "string"
+            },
+            "person": {
+              "default": "",
+              "description": "Who the share belongs to, for grouping and `guest.revoke {person}`:\nthe account's id on this host when account-bound, else `fingerprint`.",
               "type": "string"
             },
             "revoked": {
@@ -14133,6 +16475,13 @@
             },
             "machine_label": {
               "type": "string"
+            },
+            "machine_label_rev": {
+              "default": 0,
+              "description": "Revision of `machine_label` (`guest.update`); 0 when never given.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
             },
             "name": {
               "type": "string"
@@ -14401,6 +16750,17 @@
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
+            },
+            "turn_origin": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/TurnOrigin"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "`mine` when the owner started or joined the turn, `other` otherwise;\nomitted when unknown."
             }
           },
           "required": [
@@ -14561,6 +16921,111 @@
               "type": "string"
             }
           ]
+        },
+        "OwnerGrantInfo": {
+          "description": "One owner grant. The account it is bound to is never shown.",
+          "properties": {
+            "approved_by": {
+              "type": "string"
+            },
+            "created_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "device": {
+              "type": "string"
+            },
+            "device_pub": {
+              "description": "The browser's key, unpadded base64url.",
+              "type": "string"
+            },
+            "expires_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "fingerprint": {
+              "description": "`SHA256:` plus the first 8 bytes of SHA-256(device key), as for guests.",
+              "type": "string"
+            },
+            "grant_id": {
+              "type": "string"
+            },
+            "last_seen_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "renewed_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "revoked": {
+              "description": "Removed (`owner_access.remove`) or replaced by a newer grant for the\nsame key. A revoked grant is never renewed.",
+              "type": "boolean"
+            },
+            "scope": {
+              "$ref": "#/schemas/success_response/$defs/OwnerScope"
+            }
+          },
+          "required": [
+            "grant_id",
+            "device_pub",
+            "fingerprint",
+            "device",
+            "scope",
+            "approved_by",
+            "created_ms",
+            "expires_ms",
+            "revoked"
+          ],
+          "type": "object"
+        },
+        "OwnerScope": {
+          "description": "What a granted browser may do on this machine.",
+          "oneOf": [
+            {
+              "const": "chat",
+              "description": "Agents only: read and talk to local agents.",
+              "type": "string"
+            },
+            {
+              "const": "terminal",
+              "description": "Agents and their terminals. A terminal is a shell on this machine.",
+              "type": "string"
+            }
+          ]
+        },
+        "PairKeyInfo": {
+          "description": "One `herdr-pair` line of `authorized_keys`.",
+          "properties": {
+            "comment": {
+              "description": "Everything after the key material.",
+              "type": "string"
+            },
+            "fingerprint": {
+              "description": "`SHA256:…`, as `ssh-keygen -l` shows it.",
+              "type": "string"
+            },
+            "label": {
+              "description": "The text after `herdr-pair:`; empty for a bare marker.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "fingerprint",
+            "label",
+            "comment"
+          ],
+          "type": "object"
         },
         "PaneDirection": {
           "enum": [
@@ -14735,6 +17200,7 @@
               "type": "string"
             },
             "restore_error": {
+              "description": "Why this pane could not be brought back after a restore. While it is set and\nnothing runs in the pane, `agent_status` is `unknown` and `pane.process_info`\nfails with `pane_unavailable`.",
               "type": [
                 "string",
                 "null"
@@ -15096,6 +17562,7 @@
           "type": "object"
         },
         "PaneProcessInfo": {
+          "description": "`pane.process_info` result. A pane that exists but has no running process (a failed\nrestore, or an agent still waiting to resume) fails with error code\n`pane_unavailable` instead; `pane_not_found` means the pane does not exist.",
           "properties": {
             "foreground_process_group_id": {
               "format": "uint32",
@@ -15402,6 +17869,17 @@
               "format": "uint64",
               "minimum": 0,
               "type": "integer"
+            },
+            "turn_origin": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/TurnOrigin"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "`mine` when the owner started or joined the turn, `other` otherwise;\nomitted when unknown."
             }
           },
           "required": [
@@ -15504,7 +17982,28 @@
           "description": "The newest `ask` still waiting for an answer.",
           "properties": {
             "answerable": {
-              "description": "One single-select question with at least one option, and a caller that\nmay answer it (guests never may).",
+              "description": "One single-select question with at least one option, and a caller that\nmay answer it. Always false for an HTML form ask.",
+              "type": "boolean"
+            },
+            "dismissable": {
+              "default": false,
+              "description": "This caller may close the ask as cancelled with `agent.dismiss_ask`\n(omp cancels a plain ask and an HTML form alike on Esc). Clients\ngate their Dismiss button on it.",
+              "type": "boolean"
+            },
+            "form": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/AskForm"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "An HTML form ask (omp ≥ 18.18.3); `questions` then lists one\ncompatibility entry per choice field."
+            },
+            "form_answerable": {
+              "default": false,
+              "description": "herdr can drive this form through `agent.answer_form` for this caller.",
               "type": "boolean"
             },
             "id": {
@@ -16091,6 +18590,147 @@
             }
           ]
         },
+        "PromptLogAuthor": {
+          "description": "Who authored a logged prompt.",
+          "enum": [
+            "owner",
+            "guest"
+          ],
+          "type": "string"
+        },
+        "PromptLogGuest": {
+          "description": "Guest attribution on a `guest`-authored prompt log entry.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "name"
+          ],
+          "type": "object"
+        },
+        "PromptLogListEntry": {
+          "description": "One entry in `prompt_log.list`, adding the live non-persisted `needs_you`\nflag (true when the pane is blocked or has input pending and this is the\npane's oldest open entry).",
+          "properties": {
+            "agent": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "agent_name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "author": {
+              "$ref": "#/schemas/success_response/$defs/PromptLogAuthor"
+            },
+            "created_unix_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "guest": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/PromptLogGuest"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "id": {
+              "description": "Server-unique id (`pl-<unix_ms hex>-<seq hex>`).",
+              "type": "string"
+            },
+            "needs_you": {
+              "type": "boolean"
+            },
+            "pane_id": {
+              "description": "Public pane id at creation.",
+              "type": "string"
+            },
+            "read": {
+              "default": false,
+              "description": "Owner marked this finished entry read.",
+              "type": "boolean"
+            },
+            "replied_unix_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "reply": {
+              "description": "Turn message preview (at most 512 bytes) when the agent reports one.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "state": {
+              "$ref": "#/schemas/success_response/$defs/PromptLogState"
+            },
+            "terminal_id": {
+              "description": "Stable terminal identity (survives restore and live handoff).",
+              "type": "string"
+            },
+            "text": {
+              "description": "Prompt text (`None` until resolved from transcript for terminal prompts);\ntruncated to at most 4 KiB.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "text_truncated": {
+              "default": false,
+              "type": "boolean"
+            },
+            "via": {
+              "$ref": "#/schemas/success_response/$defs/PromptLogVia"
+            }
+          },
+          "required": [
+            "id",
+            "created_unix_ms",
+            "pane_id",
+            "terminal_id",
+            "author",
+            "via",
+            "state",
+            "needs_you"
+          ],
+          "type": "object"
+        },
+        "PromptLogState": {
+          "description": "Lifecycle state of a prompt log entry.",
+          "enum": [
+            "queued",
+            "working",
+            "replied",
+            "stopped",
+            "gone"
+          ],
+          "type": "string"
+        },
+        "PromptLogVia": {
+          "description": "How a prompt reached the agent.",
+          "enum": [
+            "chat",
+            "terminal"
+          ],
+          "type": "string"
+        },
         "PushMode": {
           "description": "Delivery path for remote push. `Auto` prefers direct APNs when the key config\nis complete and otherwise uses the relay for capability-bearing devices.",
           "enum": [
@@ -16487,6 +19127,47 @@
               "required": [
                 "type",
                 "status"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`agent.answer_form`: `answered` once the tool result matched the\ntyped answers; `answers` is the result's `details.answers` (empty when\nno result arrived in time).",
+              "properties": {
+                "answers": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/AskFormAnswer"
+                  },
+                  "type": "array"
+                },
+                "status": {
+                  "$ref": "#/schemas/success_response/$defs/AgentAnswerStatus"
+                },
+                "type": {
+                  "const": "ask_form_answered",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "status",
+                "answers"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`agent.dismiss_ask`: the ask's tool result reads cancelled.",
+              "properties": {
+                "dismissed": {
+                  "type": "boolean"
+                },
+                "type": {
+                  "const": "ask_dismissed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "dismissed"
               ],
               "type": "object"
             },
@@ -17179,6 +19860,20 @@
                     }
                   ]
                 },
+                "relay_entries": {
+                  "description": "The page shows the handovers between the agent's Inbox and its\ntopics as `relay` entries: asked with `relay_entries`, and the\nsession's topics could be read. Absent when the page shows them\nas `user`/`note` entries (not asked, a subagent's page, an\nunreadable topic list, a server or peer without relays).",
+                  "type": "boolean"
+                },
+                "resent": {
+                  "description": "On an `after` page: the ids of the entries re-sent from before the\ncursor (origin-mark replays and changed steps), in page order. Every\nother entry was appended since. Absent on newest and `before` pages.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
                 "session_id": {
                   "type": "string"
                 },
@@ -17214,6 +19909,251 @@
                 "session_id",
                 "entries",
                 "after"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`agent.topics.list`: the agent's topics, as Herdr last heard them from\nthe agent (or, before the agent first answers, as the session file\nrecords them: `stale`, every `state` `unknown`). Herdr answers at once\nand asks the agent behind the answer; `agent.topics.changed` with\nreason `listed` follows when that changes the list. Empty when the\nagent has none; an agent that never answered is an error instead.",
+              "properties": {
+                "agent": {
+                  "type": "string"
+                },
+                "as_of_unix_ms": {
+                  "default": 0,
+                  "description": "When the agent gave this list (unix ms), or when it was read from\nthe session file.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "pane_id": {
+                  "type": "string"
+                },
+                "stale": {
+                  "default": false,
+                  "description": "Not the agent's own latest answer: read from the session file,\nchanged since (a refresh is under way), or the agent did not\nanswer the last refresh. Keep showing it.",
+                  "type": "boolean"
+                },
+                "suggestions": {
+                  "description": "The agent's open topic suggestions, oldest first. Present only when\nthe agent's omp serves suggestions\n(`agent.topics.accept_suggestion`); absent for an omp without them.",
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/AgentTopicSuggestionInfo"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
+                "topics": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/AgentTopicInfo"
+                  },
+                  "type": "array"
+                },
+                "type": {
+                  "const": "agent_topics",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "agent",
+                "pane_id",
+                "topics"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`agent.topics.new`: the topic the agent started.",
+              "properties": {
+                "agent": {
+                  "type": "string"
+                },
+                "pane_id": {
+                  "type": "string"
+                },
+                "topic_id": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "agent_topic_created",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "agent",
+                "pane_id",
+                "topic_id"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`agent.topics.send`: how the agent took the message.",
+              "properties": {
+                "agent": {
+                  "type": "string"
+                },
+                "mode": {
+                  "$ref": "#/schemas/success_response/$defs/AgentTopicSendMode"
+                },
+                "pane_id": {
+                  "type": "string"
+                },
+                "topic_id": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "agent_topic_sent",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "agent",
+                "pane_id",
+                "topic_id",
+                "mode"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`agent.topics.set_enabled`: the agent's state after the switch.\n`changed` is false when the agent was already in the requested state,\nand then nothing was restarted. `scheduled` is true when a `when_idle`\nswitch waits for the busy agent's next idle transition; `topics_enabled`\nis then still the build the agent runs now.",
+              "properties": {
+                "agent": {
+                  "$ref": "#/schemas/success_response/$defs/AgentInfo"
+                },
+                "changed": {
+                  "type": "boolean"
+                },
+                "scheduled": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "topics_enabled": {
+                  "type": "boolean"
+                },
+                "type": {
+                  "const": "agent_topics_switched",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "agent",
+                "changed",
+                "topics_enabled"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`agent.topics.close`, `agent.topics.reopen`, `agent.topics.rename`.",
+              "properties": {
+                "agent": {
+                  "type": "string"
+                },
+                "pane_id": {
+                  "type": "string"
+                },
+                "topic_id": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "agent_topic_updated",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "agent",
+                "pane_id",
+                "topic_id"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`agent.topics.accept_suggestion`: the topic started from the\nsuggestion. A suggestion accepted before answers the same `topic_id`\nwith `already_accepted: true`. Refused with `seed_too_large` when the\nmessages the agent picked cannot fit the topic's model even trimmed:\nno topic started and the suggestion stays open, so it can be accepted\nagain.",
+              "properties": {
+                "agent": {
+                  "type": "string"
+                },
+                "already_accepted": {
+                  "type": "boolean"
+                },
+                "pane_id": {
+                  "type": "string"
+                },
+                "suggestion_id": {
+                  "type": "string"
+                },
+                "topic_id": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "agent_topic_suggestion_accepted",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "agent",
+                "pane_id",
+                "suggestion_id",
+                "topic_id",
+                "already_accepted"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`agent.topics.dismiss_suggestion`; `already_dismissed` when it was\ndismissed before.",
+              "properties": {
+                "agent": {
+                  "type": "string"
+                },
+                "already_dismissed": {
+                  "type": "boolean"
+                },
+                "pane_id": {
+                  "type": "string"
+                },
+                "suggestion_id": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "agent_topic_suggestion_dismissed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "agent",
+                "pane_id",
+                "suggestion_id",
+                "already_dismissed"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`agent.topics.organise`: the review turn was started, or `queued`\nbehind the agent's running turn. Its suggestions arrive as\n`topic_suggestion` entries of `agent.transcript`.",
+              "properties": {
+                "agent": {
+                  "type": "string"
+                },
+                "pane_id": {
+                  "type": "string"
+                },
+                "queued": {
+                  "type": "boolean"
+                },
+                "type": {
+                  "const": "agent_topics_organise_started",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "agent",
+                "pane_id",
+                "queued"
               ],
               "type": "object"
             },
@@ -17392,6 +20332,22 @@
             },
             {
               "properties": {
+                "explain": {
+                  "$ref": "#/schemas/success_response/$defs/FenceExplanation"
+                },
+                "type": {
+                  "const": "fence_explain",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "explain"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
                 "rejected": {
                   "description": "Entries an `events_v2` request skipped because their pane does not\nexist. Omitted when every entry was subscribed.",
                   "items": {
@@ -17553,6 +20509,12 @@
                     "null"
                   ]
                 },
+                "person": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "type": {
                   "const": "guest_revoked",
                   "type": "string"
@@ -17582,6 +20544,57 @@
               "type": "object"
             },
             {
+              "description": "`guest.update` with `machine_label` and no `guest_id`: the guests and\npending invites relabeled.",
+              "properties": {
+                "guests": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/GuestInfo"
+                  },
+                  "type": "array"
+                },
+                "invites": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/GuestInviteInfo"
+                  },
+                  "type": "array"
+                },
+                "type": {
+                  "const": "guest_relabeled",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "guests",
+                "invites"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The share after `guest.remove_device`.",
+              "properties": {
+                "closed_streams": {
+                  "description": "Live guest streams of that device closed by the removal.",
+                  "format": "uint",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "guest": {
+                  "$ref": "#/schemas/success_response/$defs/GuestInfo"
+                },
+                "type": {
+                  "const": "guest_device_removed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "guest",
+                "closed_streams"
+              ],
+              "type": "object"
+            },
+            {
               "properties": {
                 "entries": {
                   "items": {
@@ -17597,6 +20610,279 @@
               "required": [
                 "type",
                 "entries"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "entries": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/PromptLogListEntry"
+                  },
+                  "type": "array"
+                },
+                "next_before_id": {
+                  "description": "`before_id` for the next (older) page; absent on the last page.\nPages are bounded by entry count and by encoded size.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "open": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "revision": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "prompt_log_list",
+                  "type": "string"
+                },
+                "unread": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "type",
+                "entries",
+                "open",
+                "unread",
+                "revision"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "marked": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "revision": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "prompt_log_marked_read",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "marked",
+                "revision"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "This machine's relay identity for owner access. Never includes\nsecrets.",
+              "properties": {
+                "host_id": {
+                  "description": "The relay's id for this machine, unpadded base64url of 16 bytes.",
+                  "type": "string"
+                },
+                "link": {
+                  "$ref": "#/schemas/success_response/$defs/GuestLinkInfo"
+                },
+                "max_ttl_secs": {
+                  "description": "The longest grant `owner_access.add` and `owner_access.renew` accept.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "node_pub": {
+                  "description": "This machine's X25519 Noise key, unpadded base64url of 32 bytes.",
+                  "type": "string"
+                },
+                "protocol": {
+                  "description": "Owner access protocol: 1 stores grants (`owner_access.*`); 2 also\nadmits owner browsers (owner hello and gate). Approve a browser\nonly on machines reporting 2 or more.",
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "relay_url": {
+                  "type": "string"
+                },
+                "scopes": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/OwnerScope"
+                  },
+                  "type": "array"
+                },
+                "type": {
+                  "const": "owner_access_info",
+                  "type": "string"
+                },
+                "version": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "protocol",
+                "host_id",
+                "node_pub",
+                "relay_url",
+                "link",
+                "max_ttl_secs",
+                "scopes",
+                "version"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "grants": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/OwnerGrantInfo"
+                  },
+                  "type": "array"
+                },
+                "type": {
+                  "const": "owner_access_list",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "grants"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "grant": {
+                  "$ref": "#/schemas/success_response/$defs/OwnerGrantInfo"
+                },
+                "replaced": {
+                  "description": "Grants for the same key that this one replaced (now revoked).",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "type": {
+                  "const": "owner_access_added",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "grant",
+                "replaced"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "grant": {
+                  "$ref": "#/schemas/success_response/$defs/OwnerGrantInfo"
+                },
+                "type": {
+                  "const": "owner_access_renewed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "grant"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "removed": {
+                  "description": "Grants this call revoked; `[]` when none matched.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "type": {
+                  "const": "owner_access_removed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "removed"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "added": {
+                  "description": "False when the key's material was already in `authorized_keys`.",
+                  "type": "boolean"
+                },
+                "already": {
+                  "description": "True when nothing was written because the key was already there.",
+                  "type": "boolean"
+                },
+                "fingerprint": {
+                  "type": "string"
+                },
+                "label": {
+                  "description": "The label as stored, after sanitising.",
+                  "type": "string"
+                },
+                "type": {
+                  "const": "pair_key_added",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "added",
+                "already",
+                "fingerprint",
+                "label"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "keys": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/PairKeyInfo"
+                  },
+                  "type": "array"
+                },
+                "type": {
+                  "const": "pair_keys_list",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "keys"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "removed": {
+                  "description": "The lines this call removed; `[]` when none matched.",
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/PairKeyInfo"
+                  },
+                  "type": "array"
+                },
+                "type": {
+                  "const": "pair_keys_removed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "removed"
               ],
               "type": "object"
             },
@@ -18205,6 +21491,59 @@
               "type": "object"
             },
             {
+              "description": "`gram.get_file` with `thumbnail`: a JPEG preview of the attachment,\nupright, its longer edge at most `max_px`. `name`, `size`, `mime` and\n`sha256` describe the attachment itself; the preview is\n`width`x`height`, `thumbnail_size` bytes of `image/jpeg`.",
+              "properties": {
+                "data_base64": {
+                  "type": "string"
+                },
+                "height": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "mime": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "sha256": {
+                  "type": "string"
+                },
+                "size": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "thumbnail_size": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "gram_file_thumbnail",
+                  "type": "string"
+                },
+                "width": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "type",
+                "name",
+                "mime",
+                "size",
+                "sha256",
+                "width",
+                "height",
+                "thumbnail_size",
+                "data_base64"
+              ],
+              "type": "object"
+            },
+            {
               "description": "One bounded range of an attachment. `sha256` and `size` describe the\ncomplete committed file, so a downloader can reject truncation/corruption.",
               "properties": {
                 "data_base64": {
@@ -18444,14 +21783,59 @@
               },
               "type": "array"
             },
+            "agent_topic_suggestions": {
+              "default": false,
+              "description": "Serves `agent.topics.accept_suggestion`, `agent.topics.dismiss_suggestion`\nand `agent.topics.organise`, `suggestions` on `agent.topics.list` and\n`topic_suggestion` entries on `agent.transcript`. Whether one agent's\nomp has suggestions shows per agent: its `agent.topics.list` carries\n`suggestions` only then, and an omp without them answers these\nmethods `topics_unsupported`.",
+              "type": "boolean"
+            },
+            "agent_topics": {
+              "default": false,
+              "description": "Serves `agent.topics.*`, the `agent.topics.changed` event and\n`topic_sessions` on `agent.list`/`agent.get`.",
+              "type": "boolean"
+            },
+            "agent_topics_switch": {
+              "default": false,
+              "description": "Serves `agent.topics.set_enabled` and reports `topics_enabled` on\n`agent.list`/`agent.get`: `[topics] omp_binary` is configured.",
+              "type": "boolean"
+            },
+            "agent_topics_switch_when_idle": {
+              "default": false,
+              "description": "`agent.topics.set_enabled` honours `when_idle` (a busy agent switches at\nits next idle transition) and `agent.list`/`agent.get` report\n`topics_switch_pending`. A server without it ignores `when_idle` and\nrestarts the agent at once, so clients must not send it there.",
+              "type": "boolean"
+            },
             "agent_transcript": {
               "default": false,
               "description": "Serves `agent.transcript`: an omp agent's conversation as chat entries.",
               "type": "boolean"
             },
+            "agent_transcript_topic": {
+              "default": false,
+              "description": "`agent.transcript` honours `topic` (pages a topic's own conversation).\nA server without it ignores the field and pages the agent's main\nconversation, so clients must not send `topic` to it.",
+              "type": "boolean"
+            },
+            "api_bridge_frames": {
+              "default": false,
+              "description": "`api-bridge --multi` answers `bridge.hello {frames: true}` and then\nwrites replies as interleaved frames, and answers `bridge.cancel {id}`.\nThe bridge's own `bridge.hello` reply is authoritative; this flag only\nsays the daemon's binary ships that bridge.",
+              "type": "boolean"
+            },
             "api_bridge_multi": {
               "default": false,
               "description": "`herdr api-bridge --multi` forwards newline-delimited requests over one\nlong-lived bridge process instead of one process per request.",
+              "type": "boolean"
+            },
+            "ask_dismiss": {
+              "default": false,
+              "description": "Serves `agent.dismiss_ask`: closes a pending omp ask (plain or form)\nas cancelled.",
+              "type": "boolean"
+            },
+            "ask_form": {
+              "default": false,
+              "description": "Parses omp HTML form asks (`form` on transcript asks and `pending_ask`)\nand serves `agent.answer_form`.",
+              "type": "boolean"
+            },
+            "compressed_replies": {
+              "default": false,
+              "description": "`api-bridge --multi` answers `bridge.hello {frames: true, compress:\n\"gzip\"}` with `compress: \"gzip\"` and then gzips large replies, each\nframe of one marked `\"enc\":\"gzip\"`. The hello reply is authoritative.",
               "type": "boolean"
             },
             "detached_server_daemon": {
@@ -18472,9 +21856,29 @@
               "description": "`events.subscribe` accepts `events_v2: true` (sequence-numbered lines,\n`lagged` and `heartbeat` control lines, per-entry `pane_not_found`\nrejection) and all-pane `pane.agent_status_changed` and\n`pane.turn_completed` entries without a `pane_id`.",
               "type": "boolean"
             },
+            "gram_reachable": {
+              "default": false,
+              "description": "`agent.list` marks each remote agent with `gram_reachable`, whether\n`gram.post` may name it. Without this, a client cannot tell and should\nkeep offering every live agent.",
+              "type": "boolean"
+            },
+            "gram_thumbnails": {
+              "default": false,
+              "description": "`gram.get_file` accepts `thumbnail: {max_px}` and answers it with a\nsmall JPEG (`gram_file_thumbnail`). Older servers ignore the field and\nsend the whole file.",
+              "type": "boolean"
+            },
             "gram_upload_stream": {
               "default": false,
               "description": "The daemon serves `gram.upload.stream`, uploading a whole file over one\nconnection instead of one connection per chunk. Clients feature-detect this\nand otherwise fall back to per-chunk `gram.upload_chunk`.",
+              "type": "boolean"
+            },
+            "guest_relabel": {
+              "default": false,
+              "description": "`guest.update` takes `machine_label` (scoped by `guest_id`,\n`invite_id` or neither). Older servers refuse a call without\n`guest_id` and `share_gram`.",
+              "type": "boolean"
+            },
+            "guest_relabel_rev": {
+              "default": false,
+              "description": "`guest.update` and `guest.invite.create` take `machine_label_rev`:\na relabel lands only on records holding a lower revision, so one\nheld across a reconnect never reverts a newer one. Older servers\nignore the field and overwrite unconditionally.",
               "type": "boolean"
             },
             "health_check": {
@@ -18485,6 +21889,16 @@
             "live_handoff": {
               "type": "boolean"
             },
+            "owner_browser_origin": {
+              "default": false,
+              "description": "Writes from an owner browser (`agent.prompt`, pane input) are recorded\nas the owner's: they start turns with origin `mine`, as if they had\nsent `\"input_source\": \"app\"`.",
+              "type": "boolean"
+            },
+            "pair_add_key": {
+              "default": false,
+              "description": "`pair.add_key`, `pair.keys.list` and `pair.keys.remove` manage device\nkeys in `authorized_keys` (macOS and Linux). Owner's own connection\nonly; an owner browser's `ping` never reports it.",
+              "type": "boolean"
+            },
             "pane_history": {
               "default": false,
               "description": "`pane.stream` reset keyframes carry `history_cursor` and `pane.history`\npages older scrollback above it.",
@@ -18493,6 +21907,31 @@
             "pane_input_stream": {
               "default": false,
               "description": "The daemon serves the persistent `pane.input.stream` write channel\n(issue #62). Clients feature-detect this before using it and otherwise\nfall back to per-call `pane.send_text` / `pane.send_input`.",
+              "type": "boolean"
+            },
+            "pane_send_bracketed_text": {
+              "default": false,
+              "description": "`pane.send_bracketed_text` is served: the text goes out as one\nbracketed paste, or is refused with `bracketed_paste_unavailable`,\nwriting nothing, while the pane's program has bracketed paste off.\nOlder servers answer the method with `unknown_method`, never writing.",
+              "type": "boolean"
+            },
+            "pane_send_text_bracketed": {
+              "default": false,
+              "description": "Deprecated: use `pane.send_bracketed_text` (`pane_send_bracketed_text`).\n`pane.send_text` honours `bracketed`: the text goes out as one bracketed\npaste, or is refused with `bracketed_paste_unavailable` while the pane's\nprogram has bracketed paste off. Older servers ignore the field and\nwrite the text as it is, so a shell would run its lines, and a client\nthat checked this flag can still reach an older server on its next\nconnection.",
+              "type": "boolean"
+            },
+            "pane_stream_resync": {
+              "default": false,
+              "description": "`pane.stream` waits out a slow reader (60 s without progress instead of\n5 s), sends a reader that falls behind a `lagged` keyframe instead of\nthe backlog, and ends with a `stream_stalled` or `stream_failed` error\nline instead of closing without a word.",
+              "type": "boolean"
+            },
+            "prompt_log": {
+              "default": false,
+              "description": "Serves `prompt_log.list`, `prompt_log.mark_read`, and the\n`prompt_log.changed` subscription event.",
+              "type": "boolean"
+            },
+            "rename_preconditions": {
+              "default": false,
+              "description": "`agent.rename` enforces `expected_name` and `expect_inactive`. Older\nservers ignore both fields and rename unconditionally, so a caller must\nsee this before relying on them.",
               "type": "boolean"
             },
             "server_update": {
@@ -18508,6 +21947,26 @@
             "surface_interest": {
               "default": false,
               "description": "Whether this server supports explicit client-shell surface interest.",
+              "type": "boolean"
+            },
+            "transcript_agy": {
+              "default": false,
+              "description": "`agent.transcript` also serves Antigravity CLI (`agy`) agents by reading\ntheir SQLite conversation database. Clients offer Chat for `agy` only\nwhen this is true.",
+              "type": "boolean"
+            },
+            "transcript_max_bytes": {
+              "default": false,
+              "description": "`agent.transcript` honours `max_bytes`: a newest or `before` page keeps\nonly its newest entries whose JSON fits. Older servers ignore the param\nand page by turns alone.",
+              "type": "boolean"
+            },
+            "transcript_relay_entries": {
+              "default": false,
+              "description": "`agent.transcript` honours `relay_entries`: with it, the messages omp\nhands between an agent's Inbox and its topics are `relay` entries.\nOlder servers ignore the field and send them as `user`/`note`.",
+              "type": "boolean"
+            },
+            "turn_origin": {
+              "default": false,
+              "description": "Tracks who started each turn: `input_source` on owner writes,\n`turn_origin` on completed turns, `notify_finishes_mine_only` on\ndevice registration and `origin` on transcript user entries.",
               "type": "boolean"
             }
           },
@@ -18692,6 +22151,23 @@
           ],
           "type": "object"
         },
+        "TopicSuggestionState": {
+          "description": "Where a topic suggestion stands (`agent.transcript` `topic_suggestion`).",
+          "oneOf": [
+            {
+              "enum": [
+                "open",
+                "dismissed"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "accepted",
+              "description": "A topic was started from it (`topic_id`).",
+              "type": "string"
+            }
+          ]
+        },
         "TranscriptAuthor": {
           "description": "Who wrote a `user` entry: the owner at the terminal, or a guest whose prompt\narrived through HerdrUp with the `<name> (via HerdrUp): ` prefix.",
           "enum": [
@@ -18721,6 +22197,17 @@
                   "const": "user",
                   "type": "string"
                 },
+                "origin": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/success_response/$defs/TurnOrigin"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "`other` when herdr brokered this prompt for someone other than the\nowner (a script, the CLI, gitmoot, another agent or a guest);\nomitted for the owner's turns and when unknown."
+                },
                 "text": {
                   "type": "string"
                 },
@@ -18736,6 +22223,47 @@
                 "ts_ms",
                 "text",
                 "author"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "A message omp handed between an agent's Inbox and one of its topics\n(or between two topics), not one the owner typed. `from` is `Inbox`\nor the sending topic's title, and `topic_id` the sending topic's id\n(absent when the Inbox sent it). `text` is the message alone, without\nomp's `<irc>` wrapper, its header line and its reply instructions.\nOlder servers send these as `user` or `note` entries, one `user`\nentry for a turn that carried several.",
+              "properties": {
+                "direction": {
+                  "$ref": "#/schemas/success_response/$defs/TranscriptRelayDirection"
+                },
+                "from": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "relay",
+                  "type": "string"
+                },
+                "text": {
+                  "type": "string"
+                },
+                "topic_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "ts_ms": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "kind",
+                "id",
+                "ts_ms",
+                "from",
+                "direction",
+                "text"
               ],
               "type": "object"
             },
@@ -18909,7 +22437,7 @@
               "type": "object"
             },
             {
-              "description": "An `ask` tool call; `id` is the tool call id, `answer` the selection once made.",
+              "description": "An `ask` tool call; `id` is the tool call id, `answer` the selection once made.\nFor an HTML form ask, `form` holds the form, `questions`/`answer` stay as a\ncompatibility view and `form_answer`/`form_status` arrive with the result.\nA plain ask that ended without a selection has `form_status: cancelled`.",
               "properties": {
                 "answer": {
                   "items": {
@@ -18918,6 +22446,35 @@
                   "type": [
                     "array",
                     "null"
+                  ]
+                },
+                "form": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/success_response/$defs/AskForm"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "form_answer": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/AskFormAnswer"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
+                "form_status": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/schemas/success_response/$defs/AskFormStatus"
+                    },
+                    {
+                      "type": "null"
+                    }
                   ]
                 },
                 "id": {
@@ -19005,11 +22562,81 @@
                 "text"
               ],
               "type": "object"
+            },
+            {
+              "description": "A topic the agent suggests starting from some of its messages (omp\nwith topics). `id` is the suggestion id `agent.topics.accept_suggestion`\nand `agent.topics.dismiss_suggestion` take. Its newest state wins: an\n`after` page re-sends the entry under the same id when it changes.",
+              "properties": {
+                "by": {
+                  "description": "Who accepted or dismissed it: `owner`, or the guest's name as\nthe owner's share names them.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "id": {
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "topic_suggestion",
+                  "type": "string"
+                },
+                "message_count": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "message_ids": {
+                  "description": "The entries of this conversation the topic would start with.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "state": {
+                  "$ref": "#/schemas/success_response/$defs/TopicSuggestionState"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "topic_id": {
+                  "description": "The topic started from it, once `accepted`.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "ts_ms": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "kind",
+                "id",
+                "ts_ms",
+                "title",
+                "reason",
+                "message_ids",
+                "message_count",
+                "state"
+              ],
+              "type": "object"
             }
           ]
         },
         "TranscriptModel": {
           "properties": {
+            "harness": {
+              "description": "The agent harness running this session (`\"omp\"`, `\"agy\"`, etc.).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "id": {
               "type": "string"
             },
@@ -19021,7 +22648,7 @@
               "type": "boolean"
             },
             "thinking_level": {
-              "description": "The effort omp runs the model at: minimal, low, medium, high, xhigh or\nmax. Absent when thinking is off or the level is unknown.",
+              "description": "The effort the agent runs the model at: minimal, low, medium, high,\nxhigh or max. Absent when thinking is off or the level is unknown.",
               "type": [
                 "string",
                 "null"
@@ -19088,6 +22715,14 @@
             "text"
           ],
           "type": "object"
+        },
+        "TranscriptRelayDirection": {
+          "description": "Which way a `relay` entry went: into the topic whose page shows it, or\nfrom a topic into the Inbox.",
+          "enum": [
+            "to_topic",
+            "to_inbox"
+          ],
+          "type": "string"
         },
         "TranscriptStepStatus": {
           "enum": [
@@ -19224,6 +22859,14 @@
             "since_ms"
           ],
           "type": "object"
+        },
+        "TurnOrigin": {
+          "description": "Who started a turn: the owner (a HerdrUp client sending `input_source:\n\"app\"`, or typing in an attached herdr terminal), or anyone else (scripts,\nthe CLI, gitmoot, other agents, guests). Unknown origins are left `None`.",
+          "enum": [
+            "mine",
+            "other"
+          ],
+          "type": "string"
         },
         "TurnOutcome": {
           "oneOf": [

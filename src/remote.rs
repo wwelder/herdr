@@ -1,5 +1,9 @@
+mod api_bridge;
+mod api_bridge_outbox;
 #[cfg(unix)]
 mod api_bridge_unix;
+#[cfg(windows)]
+mod api_bridge_windows;
 mod args;
 mod attach;
 mod host;
@@ -9,8 +13,9 @@ mod saved;
 #[cfg(unix)]
 mod ssh_agent;
 
-#[cfg(unix)]
-pub(crate) use api_bridge_unix::run_api_client_bridge;
+pub(crate) use api_bridge::run_api_client_bridge;
+#[cfg(all(test, unix))]
+pub(crate) use api_bridge::run_multi_bridge;
 pub(crate) use args::*;
 pub(crate) use attach::*;
 pub(crate) use host::run_remote_client_bridge;
@@ -27,8 +32,19 @@ pub(crate) const API_BRIDGE_MULTI_MAX_IN_FLIGHT: usize = 16;
 /// It matches the server's own initial-request cap, which would refuse
 /// anything longer. Longer lines are drained and answered with
 /// `invalid_request`.
-#[cfg(unix)]
 pub(crate) const API_BRIDGE_MULTI_MAX_REQUEST_LINE_BYTES: usize = 1024 * 1024;
+
+/// Largest reply slice an `api-bridge --multi` bridge writes in one frame once
+/// the client asked for frames (`bridge.hello`). The writer takes turns
+/// between waiting replies a frame at a time, so a small reply waits for at
+/// most one frame of each bigger reply ahead of it rather than for all of it.
+pub(crate) const API_BRIDGE_FRAME_BYTES: usize = 16 * 1024;
+
+/// Smallest reply line a gzip session (`bridge.hello {compress: "gzip"}`)
+/// compresses. Below this the gzip header and trailer (18 bytes) and a frame
+/// header's `"enc"` eat most of what deflate saves, and the client pays a
+/// decode for nothing.
+pub(crate) const API_BRIDGE_COMPRESS_MIN_BYTES: usize = 1024;
 
 /// Methods that keep their connection open after the first response line.
 /// `api-bridge --multi` gives each request one connection and answers it from
@@ -40,14 +56,6 @@ pub(crate) const API_BRIDGE_MULTI_STREAMING_METHODS: &[&str] = &[
     "gram.upload.stream",
     "server.ssh_agent.register",
 ];
-
-#[cfg(windows)]
-pub(crate) fn run_api_client_bridge(_args: &[String]) -> std::io::Result<()> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "api-bridge is only supported on Unix remote hosts",
-    ))
-}
 
 pub(crate) fn run_remote_api_bridge(args: &[String]) -> std::io::Result<()> {
     match args {

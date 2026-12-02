@@ -308,7 +308,7 @@ fn peers(dir: &Path) -> Vec<(u32, PathBuf)> {
 
 #[cfg(unix)]
 fn alive(pid: u32) -> bool {
-    crate::update::state::process_alive(pid)
+    crate::platform::process_alive(pid)
 }
 
 #[cfg(not(unix))]

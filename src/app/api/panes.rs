@@ -9,13 +9,13 @@ use crate::api::schema::{
     PaneLayoutSnapshot, PaneLayoutSplit, PaneListParams, PaneMoveDestination, PaneMoveParams,
     PaneMoveReason, PaneMoveResult, PaneNeighborParams, PaneNeighborResult, PaneProcessInfo,
     PaneProcessInfoParams, PaneProcessInfoProcess, PaneReadParams, PaneReadResult,
-    PaneReleaseAgentParams, PaneRenameParams, PaneReportAgentParams, PaneReportAgentSessionParams,
-    PaneReportMetadataParams, PaneResizeParams, PaneResizeReason, PaneResizeResult,
-    PaneScrollParams, PaneSelectionReadParams, PaneSendInputParams, PaneSendKeysParams,
-    PaneSendTextParams, PaneSetPtySizeParams, PaneSplitParams, PaneStreamParams, PaneSwapParams,
-    PaneSwapReason, PaneSwapResult, PaneTarget, PaneTextPoint, PaneTextRange, PaneTurnRecord,
-    PaneTurnsParams, PaneTurnsResult, PaneZoomMode, PaneZoomParams, PaneZoomReason, PaneZoomResult,
-    ResponseResult,
+    PaneReleaseAgentParams, PaneRenameParams, PaneReportAgentParams, PaneReportAgentPromptParams,
+    PaneReportAgentSessionParams, PaneReportMetadataParams, PaneResizeParams, PaneResizeReason,
+    PaneResizeResult, PaneScrollParams, PaneSelectionReadParams, PaneSendInputParams,
+    PaneSendKeysParams, PaneSendTextParams, PaneSetPtySizeParams, PaneSplitParams,
+    PaneStreamParams, PaneSwapParams, PaneSwapReason, PaneSwapResult, PaneTarget, PaneTextPoint,
+    PaneTextRange, PaneTurnRecord, PaneTurnsParams, PaneTurnsResult, PaneZoomMode, PaneZoomParams,
+    PaneZoomReason, PaneZoomResult, ResponseResult,
 };
 use crate::app::actions::{PaneZoomCommand, PaneZoomNoopReason};
 use crate::app::App;
@@ -72,7 +72,7 @@ impl App {
         let default_shell = self.state.default_shell.clone();
         let scrollback_limit_bytes = self.state.pane_scrollback_limit_bytes;
         let host_terminal_theme = self.state.host_terminal_theme;
-        let host_terminal_appearance = self.state.host_terminal_appearance;
+        let host_terminal_appearance = self.pane_host_terminal_appearance();
         let previous_focus = self.state.current_pane_focus_target();
         let Some(ws) = self.state.workspaces.get_mut(ws_idx) else {
             return encode_error(id, "pane_not_found", "pane not found");
@@ -214,6 +214,7 @@ impl App {
             .records
             .into_iter()
             .map(|record| PaneTurnRecord {
+                turn_origin: record.turn_origin,
                 turn: record.turn,
                 turn_epoch: record.turn_epoch,
                 outcome: record.outcome,
@@ -595,7 +596,10 @@ impl App {
             return encode_error(id, "pane_not_found", "pane not found");
         };
         let Some((runtime, _workspace_id)) = self.lookup_runtime(ws_idx, pane_id) else {
-            return encode_error(id, "pane_not_found", "pane not found");
+            // The pane exists — `pane.get`, `pane.list` and `agent.list` all report it — but
+            // no process runs in it, e.g. its restore failed. `pane_not_found` would
+            // contradict those APIs and read as "retry later" to callers.
+            return self.pane_unavailable_error(id, ws_idx, pane_id);
         };
         let Some(public_pane_id) = self.public_pane_id(ws_idx, pane_id) else {
             return encode_error(id, "pane_not_found", "pane not found");
@@ -632,6 +636,34 @@ impl App {
                 },
             },
         )
+    }
+
+    /// `pane_unavailable`: the pane exists but nothing runs in it. The message carries
+    /// the restore failure when there is one, so a caller can tell a pane that will never
+    /// answer from one whose agent is still waiting to resume.
+    fn pane_unavailable_error(
+        &self,
+        id: String,
+        ws_idx: usize,
+        pane_id: crate::layout::PaneId,
+    ) -> String {
+        let public_pane_id = self
+            .public_pane_id(ws_idx, pane_id)
+            .unwrap_or_else(|| pane_id.raw().to_string());
+        let terminal = self.state.workspaces[ws_idx]
+            .pane_state(pane_id)
+            .and_then(|pane| self.state.terminals.get(&pane.attached_terminal_id));
+        let message = match terminal {
+            Some(terminal) if self.terminal_restore_failed(terminal) => format!(
+                "pane {public_pane_id} has no running process: {}",
+                terminal.restore_error.as_deref().unwrap_or_default()
+            ),
+            Some(terminal) if terminal.pending_agent_resume_plan.is_some() => format!(
+                "pane {public_pane_id} has no running process yet: its agent is waiting to resume"
+            ),
+            _ => format!("pane {public_pane_id} has no running process"),
+        };
+        encode_error(id, "pane_unavailable", message)
     }
 
     pub(super) fn handle_pane_neighbor(
@@ -911,34 +943,42 @@ impl App {
             self.reconcile_pty_lease_size(ws_idx, pane_id, &terminal_id, now, true);
         } else {
             // Release only this viewer's lease.
-            self.state.remove_pty_width_lease(&terminal_id, &viewer);
-            if self
-                .state
-                .pty_width_leases
-                .get(&terminal_id)
-                .is_some_and(|viewers| !viewers.is_empty())
-            {
-                // Other viewers remain: apply the widest remaining immediately. A
-                // narrow viewer releasing must NOT shrink a pane a wider viewer
-                // still holds (the arbiter keeps the widest).
-                self.reconcile_pty_lease_size(ws_idx, pane_id, &terminal_id, now, true);
-            } else {
-                // No lease remains: apply the caller's requested size once as the
-                // parting handoff and report it. No lock persists, so the TUI
-                // reclaims the layout width via the render gate on the next frame
-                // (this is not an orphan pin). Clear any pending shrink first.
-                self.state.pty_pending_shrinks.remove(&terminal_id);
-                if let Some(runtime) = self.state.runtime_for_pane_in_workspace(
-                    &self.terminal_runtimes,
-                    ws_idx,
-                    pane_id,
-                ) {
-                    runtime.resize(
-                        params.rows,
-                        params.cols,
-                        params.cell_width_px.unwrap_or(0),
-                        params.cell_height_px.unwrap_or(0),
-                    );
+            let released_lease = self.state.remove_pty_width_lease(&terminal_id, &viewer);
+            // A stream-gated viewer (such as a guest) with neither an open
+            // stream nor a lease to release must not trigger a parting resize
+            // or disrupt another viewer's debounced shrink.
+            let skip_parting = params.require_stream
+                && !released_lease
+                && !self.state.has_stream_viewer(&terminal_id, &viewer);
+            if !skip_parting {
+                if self
+                    .state
+                    .pty_width_leases
+                    .get(&terminal_id)
+                    .is_some_and(|viewers| !viewers.is_empty())
+                {
+                    // Other viewers remain: apply the widest remaining immediately. A
+                    // narrow viewer releasing must NOT shrink a pane a wider viewer
+                    // still holds (the arbiter keeps the widest).
+                    self.reconcile_pty_lease_size(ws_idx, pane_id, &terminal_id, now, true);
+                } else {
+                    // No lease remains: apply the caller's requested size once as the
+                    // parting handoff and report it. No lock persists, so the TUI
+                    // reclaims the layout width via the render gate on the next frame
+                    // (this is not an orphan pin). Clear any pending shrink first.
+                    self.state.pty_pending_shrinks.remove(&terminal_id);
+                    if let Some(runtime) = self.state.runtime_for_pane_in_workspace(
+                        &self.terminal_runtimes,
+                        ws_idx,
+                        pane_id,
+                    ) {
+                        runtime.resize(
+                            params.rows,
+                            params.cols,
+                            params.cell_width_px.unwrap_or(0),
+                            params.cell_height_px.unwrap_or(0),
+                        );
+                    }
                 }
             }
         }
@@ -980,6 +1020,9 @@ impl App {
         let Some(public_pane_id) = self.public_pane_id(ws_idx, pane_id) else {
             return pane_not_found(id, &params.pane_id);
         };
+        let Some(terminal_id) = self.state.terminal_id_for_pane(ws_idx, pane_id) else {
+            return pane_not_found(id, &public_pane_id);
+        };
         let Some(runtime) =
             self.state
                 .runtime_for_pane_in_workspace(&self.terminal_runtimes, ws_idx, pane_id)
@@ -988,16 +1031,25 @@ impl App {
         };
         let ring = runtime.attach_output_stream(crate::pane::OUTPUT_RING_CAPACITY_BYTES);
         crate::api::output_registry::register(&params.pane_id, &ring);
+        if let Some(attachment_id) = params.stream_attachment_id {
+            crate::api::output_registry::register_attachment(attachment_id, &ring);
+            self.state.pty_stream_attachments.insert(
+                attachment_id,
+                crate::app::state::PtyStreamAttachment {
+                    pane_id_key: params.pane_id.clone(),
+                    terminal_id: terminal_id.clone(),
+                    ring: std::sync::Arc::downgrade(&ring),
+                    viewer_id: params.viewer_id.clone(),
+                },
+            );
+        }
         // No width-lease state is created at open: a lease is only minted by
         // `pane.set_pty_size`. The viewer's identity (`params.viewer_id`) is
         // carried through to the matching close (see the stream server), which is
         // where the lease liveness tie is honoured by dropping that viewer's lease
         // once its last stream closes (#137).
         if let Some(viewer_id) = params.viewer_id.as_deref() {
-            if let Some(terminal_id) = self.state.terminal_id_for_pane(ws_idx, pane_id) {
-                self.state
-                    .open_stream_viewer(&params.pane_id, viewer_id, terminal_id);
-            }
+            self.state.open_stream_viewer(terminal_id, viewer_id);
         }
         encode_success(id, ResponseResult::Ok {})
     }
@@ -1005,19 +1057,65 @@ impl App {
     /// Internal close for `pane.stream`: detaches one viewer and, once the last
     /// leaves, unpublishes the ring (which also stops the read hot-path tap).
     /// When the close carries a `viewer_id` (threaded from the open, #137) and
-    /// is that viewer's last open stream on the pane, it also drops the viewer's
-    /// width lease — the PRIMARY liveness signal — and re-runs the arbiter so the
-    /// pane shrinks (debounced) to the next-widest viewer, or the TUI reclaims
-    /// the layout width once the last lease is gone.
+    /// is that viewer's last open stream on the terminal, it also drops the
+    /// viewer's width lease — the PRIMARY liveness signal — and re-runs the
+    /// arbiter so the pane shrinks (debounced) to the next-widest viewer, or
+    /// the TUI reclaims the layout width once the last lease is gone.
     pub(super) fn handle_pane_stream_close(
         &mut self,
         id: String,
         params: PaneStreamParams,
     ) -> String {
-        let last_viewer_stream = params
-            .viewer_id
-            .as_deref()
-            .map(|viewer_id| self.state.close_stream_viewer(&params.pane_id, viewer_id));
+        if let Some(attachment_id) = params.stream_attachment_id {
+            crate::api::output_registry::unregister_attachment(attachment_id);
+            let Some(attachment) = self.state.pty_stream_attachments.remove(&attachment_id) else {
+                // Open never attached (e.g. pane_not_found), so close is a no-op
+                // and must never disturb another stream using the same spelling.
+                return encode_success(id, ResponseResult::Ok {});
+            };
+            let location = self
+                .state
+                .pane_location_for_terminal(&attachment.terminal_id);
+            let remaining = location
+                .and_then(|(ws_idx, pane_id)| {
+                    self.state.runtime_for_pane_in_workspace(
+                        &self.terminal_runtimes,
+                        ws_idx,
+                        pane_id,
+                    )
+                })
+                .or_else(|| self.terminal_runtimes.get(&attachment.terminal_id))
+                .map(|runtime| runtime.detach_output_stream());
+            if remaining.is_none_or(|count| count == 0) {
+                crate::api::output_registry::unregister_if_same(
+                    &attachment.pane_id_key,
+                    &attachment.ring,
+                );
+            }
+            if let Some(viewer_id) = attachment.viewer_id.as_deref() {
+                if self
+                    .state
+                    .close_stream_viewer(&attachment.terminal_id, viewer_id)
+                    && self
+                        .state
+                        .remove_pty_width_lease(&attachment.terminal_id, viewer_id)
+                {
+                    if let Some((ws_idx, pane_id)) = location {
+                        // A viewer leaving is a lease DROP: the shrink to the
+                        // next-widest viewer is debounced, not immediate.
+                        self.reconcile_pty_lease_size(
+                            ws_idx,
+                            pane_id,
+                            &attachment.terminal_id,
+                            std::time::Instant::now(),
+                            false,
+                        );
+                    }
+                }
+            }
+            return encode_success(id, ResponseResult::Ok {});
+        }
+
         match self.parse_pane_id(&params.pane_id) {
             Some((ws_idx, pane_id)) => {
                 let remaining = self
@@ -1029,11 +1127,11 @@ impl App {
                 if remaining.is_none_or(|count| count == 0) {
                     crate::api::output_registry::unregister(&params.pane_id);
                 }
-                if let (Some(viewer_id), Some(true)) =
-                    (params.viewer_id.as_deref(), last_viewer_stream)
-                {
+                if let Some(viewer_id) = params.viewer_id.as_deref() {
                     if let Some(terminal_id) = self.state.terminal_id_for_pane(ws_idx, pane_id) {
-                        if self.state.remove_pty_width_lease(&terminal_id, viewer_id) {
+                        if self.state.close_stream_viewer(&terminal_id, viewer_id)
+                            && self.state.remove_pty_width_lease(&terminal_id, viewer_id)
+                        {
                             // A viewer leaving is a lease DROP: the shrink to the
                             // next-widest viewer is debounced, not immediate.
                             self.reconcile_pty_lease_size(
@@ -1945,6 +2043,8 @@ impl App {
             message: params.message,
             seq: params.seq,
         });
+        #[cfg(unix)]
+        self.reconcile_agent_control(ws_idx, pane_id);
         let applied =
             report_is_newer && self.session_report_applied(ws_idx, pane_id, session_ref.as_ref());
         self.report_agent_resume(
@@ -2006,6 +2106,8 @@ impl App {
                 ),
             },
         );
+        #[cfg(unix)]
+        self.reconcile_agent_control(ws_idx, pane_id);
         let applied =
             report_is_newer && self.session_report_applied(ws_idx, pane_id, session_ref.as_ref());
         self.report_agent_resume(
@@ -2286,6 +2388,48 @@ impl App {
         encode_success(id, ResponseResult::Ok {})
     }
 
+    /// `pane.report_agent_prompt`: advance the pane's prompt log
+    /// ([`crate::persist::prompt_log::PromptLog::advance_consumed`]) when the
+    /// integration holding the pane's hook authority saw a user prompt enter
+    /// the running conversation. The request id tells a new report from a
+    /// transport retry. A report from any other source changes nothing, so a
+    /// stale or foreign integration cannot close prompts.
+    pub(super) fn handle_pane_report_agent_prompt(
+        &mut self,
+        id: String,
+        params: PaneReportAgentPromptParams,
+    ) -> String {
+        let Some((ws_idx, pane_id)) = self.parse_pane_id(&params.pane_id) else {
+            return pane_not_found(id, &params.pane_id);
+        };
+        let Some(agent_label) = normalize_reported_agent_label(&params.agent) else {
+            return invalid_agent(id);
+        };
+        let Some(terminal) = self.pane_terminal(ws_idx, pane_id) else {
+            return pane_not_found(id, &params.pane_id);
+        };
+        let holds_authority = terminal.hook_authority.as_ref().is_some_and(|authority| {
+            authority.source == params.source && authority.agent_label == agent_label
+        });
+        if !holds_authority {
+            tracing::debug!(
+                pane_id = %params.pane_id,
+                source = %params.source,
+                "ignoring agent prompt report from a source without the pane's hook authority"
+            );
+            return encode_success(id, ResponseResult::Ok {});
+        }
+        let terminal_id = terminal.id.as_str().to_owned();
+        self.state.prompt_log.advance_consumed(
+            &terminal_id,
+            &id,
+            params.text.as_deref(),
+            params.reply.as_deref(),
+            crate::app::actions::current_unix_ms(),
+        );
+        encode_success(id, ResponseResult::Ok {})
+    }
+
     pub(super) fn handle_pane_send_text(
         &mut self,
         id: String,
@@ -2297,9 +2441,27 @@ impl App {
         let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
             return pane_not_found(id, &params.pane_id);
         };
+        if params.bracketed && !runtime.bracketed_paste_enabled() {
+            return encode_error(
+                id,
+                "bracketed_paste_unavailable",
+                format!(
+                    "the program in pane {} has not turned on bracketed paste; nothing was written",
+                    params.pane_id
+                ),
+            );
+        }
         let composer_baseline = runtime.detection_content_seq();
-        let aborts_turn = super::super::api_helpers::api_text_aborts_turn(&params.text);
-        if let Err(err) = runtime.try_send_bytes(Bytes::from(params.text)) {
+        // Control bytes inside a paste are pasted text, not keys.
+        let aborts_turn =
+            !params.bracketed && super::super::api_helpers::api_text_aborts_turn(&params.text);
+        let wrote_input = !params.text.is_empty();
+        let bytes = if params.bracketed {
+            Bytes::from(super::super::api_helpers::bracketed_paste(&params.text))
+        } else {
+            Bytes::from(params.text)
+        };
+        if let Err(err) = runtime.try_send_bytes(bytes) {
             return encode_error(id, "pane_send_failed", err.to_string());
         }
         self.record_pane_composer_write(
@@ -2310,6 +2472,9 @@ impl App {
             true,
             false,
         );
+        if wrote_input {
+            self.record_pane_input_source(ws_idx, pane_id, params.input_source);
+        }
         if aborts_turn {
             let terminal_id = self
                 .state
@@ -2353,6 +2518,7 @@ impl App {
         if let Err(err) = runtime.validate_input_submission(&bytes) {
             return encode_error(id, "pane_send_failed", err.to_string());
         }
+        let wrote_input = !bytes.is_empty();
         if let Err(err) = runtime.try_send_bytes(Bytes::from(bytes)) {
             return encode_error(id, "pane_send_failed", err.to_string());
         }
@@ -2364,6 +2530,9 @@ impl App {
             !params.text.is_empty(),
             false,
         );
+        if wrote_input {
+            self.record_pane_input_source(ws_idx, pane_id, params.input_source);
+        }
         if aborts_turn {
             let terminal_id = self
                 .state
@@ -2474,10 +2643,17 @@ impl App {
             Ok(encoded_keys) => encoded_keys,
             Err(key) => return encode_error(id, "invalid_key", format!("unsupported key {key}")),
         };
+        // Attribution follows the keys the pane accepted: none for a request
+        // that wrote nothing, and the accepted ones even when a later key fails.
+        let mut wrote_input = false;
         for bytes in encoded_keys.into_iter().filter(|bytes| !bytes.is_empty()) {
             if let Err(err) = runtime.try_send_bytes(Bytes::from(bytes)) {
+                if wrote_input {
+                    self.record_pane_input_source(ws_idx, pane_id, params.input_source);
+                }
                 return encode_error(id, "pane_send_failed", err.to_string());
             }
+            wrote_input = true;
         }
         self.record_pane_composer_write(
             ws_idx,
@@ -2487,6 +2663,9 @@ impl App {
             false,
             false,
         );
+        if wrote_input {
+            self.record_pane_input_source(ws_idx, pane_id, params.input_source);
+        }
         if super::super::api_helpers::api_keys_abort_turn(&params.keys) {
             let terminal_id = self
                 .state
@@ -3065,7 +3244,18 @@ mod tests {
             max_frame_bytes: None,
             scrollback_lines: None,
             viewer_id: viewer_id.map(str::to_string),
+            stream_attachment_id: None,
         }
+    }
+
+    fn stream_params_attached(
+        public_pane_id: &str,
+        viewer_id: Option<&str>,
+        attachment_id: u64,
+    ) -> PaneStreamParams {
+        let mut params = stream_params(public_pane_id, viewer_id);
+        params.stream_attachment_id = Some(attachment_id);
+        params
     }
 
     fn pty_size(app: &App, pane_id: PaneId) -> (u16, u16) {
@@ -3380,6 +3570,146 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pty_stream_viewers_shares_count_across_pane_id_spellings() {
+        let (mut app, public_pane_id, _rx) = app_with_send_key_runtime(64);
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.terminal_id_for_pane(0, pane_id).unwrap();
+        let alt_spelling = format!("p_{}", pane_id.raw());
+        assert_ne!(alt_spelling, public_pane_id);
+
+        // Viewer A opens two concurrent streams on the SAME pane under two
+        // different pane-id spellings, and holds a width lease.
+        app.handle_pane_stream_open("open-1".into(), stream_params(&public_pane_id, Some("A")));
+        app.handle_pane_stream_open("open-2".into(), stream_params(&alt_spelling, Some("A")));
+        app.handle_pane_set_pty_size(
+            "lease-a".into(),
+            set_pty_params(&public_pane_id, 130, 42, true, Some("A")),
+        );
+        assert!(app.state.pty_geometry_externally_owned(&terminal_id));
+
+        // Closing the stream under the first spelling must NOT drop the lease
+        // while the second spelling's stream still watches the same terminal.
+        app.handle_pane_stream_close("close-1".into(), stream_params(&public_pane_id, Some("A")));
+        assert!(app.state.has_stream_viewer(&terminal_id, "A"));
+        assert!(app.state.pty_geometry_externally_owned(&terminal_id));
+
+        // Closing the second stream drops the viewer's last stream and its lease.
+        app.handle_pane_stream_close("close-2".into(), stream_params(&alt_spelling, Some("A")));
+        assert!(!app.state.has_stream_viewer(&terminal_id, "A"));
+        assert!(!app.state.pty_geometry_externally_owned(&terminal_id));
+    }
+
+    #[tokio::test]
+    async fn pty_stream_close_after_workspace_reorder_releases_original_terminal() {
+        let (mut app, _pane_a_public, _rx_a) = app_with_send_key_runtime(64);
+        let mut ws_b = crate::workspace::Workspace::test_new("ws-b");
+        let pane_b = ws_b.tabs[0].root_pane;
+        let (runtime_b, _rx_b) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        ws_b.test_runtimes.insert(pane_b, runtime_b);
+        app.state.workspaces.push(ws_b);
+        app.state.ensure_test_terminals();
+
+        let pane_a = app.state.workspaces[0].tabs[0].root_pane;
+        let tid_a = app.state.terminal_id_for_pane(0, pane_a).unwrap();
+        let tid_b = app.state.terminal_id_for_pane(1, pane_b).unwrap();
+        assert_ne!(tid_a, tid_b);
+        assert_eq!(app.parse_pane_id("1-1"), Some((0, pane_a)));
+        assert_eq!(app.parse_pane_id("2-1"), Some((1, pane_b)));
+
+        // Viewer A opens a stream via ordinal `1-1` (terminal A) and acquires a lease on A.
+        app.handle_pane_stream_open(
+            "open-a".into(),
+            stream_params_attached("1-1", Some("A"), 101),
+        );
+        app.handle_pane_set_pty_size(
+            "lease-a".into(),
+            set_pty_params("1-1", 130, 40, true, Some("A")),
+        );
+        assert!(app.state.has_stream_viewer(&tid_a, "A"));
+        assert!(app.state.pty_geometry_externally_owned(&tid_a));
+
+        // Reorder workspaces so workspace B moves to index 0: ordinal `1-1` now resolves to B!
+        let ws_b_id = app.state.workspaces[1].id.clone();
+        let move_resp = app.handle_workspace_move(
+            "move-b".into(),
+            crate::api::schema::WorkspaceMoveParams {
+                workspace_id: ws_b_id,
+                insert_index: 0,
+            },
+        );
+        let _: SuccessResponse = serde_json::from_str(&move_resp).expect("workspace.move succeeds");
+        assert_eq!(app.parse_pane_id("1-1"), Some((0, pane_b)));
+        assert_eq!(app.parse_pane_id("2-1"), Some((1, pane_a)));
+
+        // Viewer A opens a second stream via ordinal `1-1` (now terminal B) and acquires a lease on B.
+        app.handle_pane_stream_open(
+            "open-b".into(),
+            stream_params_attached("1-1", Some("A"), 102),
+        );
+        app.handle_pane_set_pty_size(
+            "lease-b".into(),
+            set_pty_params("1-1", 140, 44, true, Some("A")),
+        );
+        assert!(app.state.has_stream_viewer(&tid_b, "A"));
+        assert!(app.state.pty_geometry_externally_owned(&tid_b));
+
+        // Closing the FIRST stream (opened when `1-1` meant A) must release A
+        // and leave B's viewer count, width lease, and live output ring intact.
+        app.handle_pane_stream_close(
+            "close-a".into(),
+            stream_params_attached("1-1", Some("A"), 101),
+        );
+        assert!(!app.state.has_stream_viewer(&tid_a, "A"));
+        assert!(!app.state.pty_geometry_externally_owned(&tid_a));
+        assert!(
+            app.state.has_stream_viewer(&tid_b, "A"),
+            "closing A's stream must not decrement B's viewer count"
+        );
+        assert!(
+            app.state.pty_geometry_externally_owned(&tid_b),
+            "closing A's stream must not release B's width lease"
+        );
+        assert!(
+            crate::api::output_registry::lookup_attachment(102).is_some(),
+            "B's attachment ring must remain live"
+        );
+        assert!(
+            crate::api::output_registry::lookup("1-1").is_some(),
+            "closing A's stream must not unpublish B's live ring under 1-1"
+        );
+
+        // Closing the second stream finally releases B.
+        app.handle_pane_stream_close(
+            "close-b".into(),
+            stream_params_attached("1-1", Some("A"), 102),
+        );
+        assert!(!app.state.has_stream_viewer(&tid_b, "A"));
+        assert!(!app.state.pty_geometry_externally_owned(&tid_b));
+        assert!(crate::api::output_registry::lookup_attachment(102).is_none());
+    }
+
+    #[tokio::test]
+    async fn require_stream_unlock_without_lease_or_stream_skips_parting_resize() {
+        let (mut app, public_pane_id, _rx) = app_with_send_key_runtime(64);
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let initial = pty_size(&app, pane_id);
+
+        let mut params = set_pty_params(&public_pane_id, 120, 40, false, Some("guest-1"));
+        params.require_stream = true;
+        let response = app.handle_pane_set_pty_size("guest-unlock".into(), params);
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        let ResponseResult::PanePtySize {
+            cols, rows, locked, ..
+        } = success.result
+        else {
+            panic!("expected pane pty size response");
+        };
+        assert_eq!((rows, cols), initial);
+        assert!(!locked);
+        assert_eq!(pty_size(&app, pane_id), initial);
+    }
+
+    #[tokio::test]
     async fn pty_size_lease_ttl_expiry_evicts_dead_viewer_on_tick() {
         let (mut app, public_pane_id, _rx) = app_with_send_key_runtime(64);
         let pane_id = app.state.workspaces[0].tabs[0].root_pane;
@@ -3547,6 +3877,7 @@ mod tests {
         let response = app.handle_api_request(crate::api::schema::Request {
             id: "req".into(),
             method: crate::api::schema::Method::PaneSendKeys(PaneSendKeysParams {
+                input_source: None,
                 pane_id,
                 keys: vec![
                     "ctrl+h".into(),
@@ -3574,6 +3905,7 @@ mod tests {
         let response = app.handle_api_request(crate::api::schema::Request {
             id: "req".into(),
             method: crate::api::schema::Method::PaneSendKeys(PaneSendKeysParams {
+                input_source: None,
                 pane_id,
                 keys: vec!["shift+tab".into()],
             }),
@@ -3937,6 +4269,7 @@ mod tests {
         let response = app.handle_api_request(crate::api::schema::Request {
             id: "req".into(),
             method: crate::api::schema::Method::PaneSendKeys(PaneSendKeysParams {
+                input_source: None,
                 pane_id,
                 keys: vec!["C-c".into(), "c-c".into(), "ctrl+c".into()],
             }),
@@ -3965,6 +4298,7 @@ mod tests {
         let response = app.handle_api_request(crate::api::schema::Request {
             id: "req".into(),
             method: crate::api::schema::Method::PaneSendKeys(PaneSendKeysParams {
+                input_source: None,
                 pane_id,
                 keys: vec!["cmd+c".into()],
             }),
@@ -3994,6 +4328,7 @@ mod tests {
         let response = app.handle_api_request(crate::api::schema::Request {
             id: "req".into(),
             method: crate::api::schema::Method::PaneSendKeys(PaneSendKeysParams {
+                input_source: None,
                 pane_id,
                 keys: vec!["cmd+c".into()],
             }),
@@ -4014,6 +4349,7 @@ mod tests {
         let response = app.handle_api_request(crate::api::schema::Request {
             id: "req".into(),
             method: crate::api::schema::Method::PaneSendKeys(PaneSendKeysParams {
+                input_source: None,
                 pane_id,
                 keys: vec!["+".into()],
             }),
@@ -4043,6 +4379,7 @@ mod tests {
         let response = app.handle_api_request(crate::api::schema::Request {
             id: "req".into(),
             method: crate::api::schema::Method::PaneSendKeys(PaneSendKeysParams {
+                input_source: None,
                 pane_id,
                 keys: vec!["shift+?".into()],
             }),
@@ -4066,6 +4403,7 @@ mod tests {
         let response = app.handle_api_request(crate::api::schema::Request {
             id: "req".into(),
             method: crate::api::schema::Method::PaneSendInput(PaneSendInputParams {
+                input_source: None,
                 pane_id,
                 text: "A != B".into(),
                 keys: vec!["Enter".into()],
@@ -4081,6 +4419,121 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
+    /// A `pane.send_text` request as a client sends it.
+    fn send_text_request(
+        pane_id: &str,
+        text: &str,
+        bracketed: bool,
+    ) -> crate::api::schema::Request {
+        serde_json::from_value(serde_json::json!({
+            "id": "req",
+            "method": "pane.send_text",
+            "params": {"pane_id": pane_id, "text": text, "bracketed": bracketed},
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn api_pane_send_text_bracketed_wraps_when_the_program_enabled_bracketed_paste() {
+        let (mut app, pane_id, mut rx) = app_with_send_key_runtime(1);
+        let internal_pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        app.lookup_runtime_sender(0, internal_pane_id)
+            .unwrap()
+            .test_process_pty_bytes(b"\x1b[?2004h");
+
+        let response =
+            app.handle_api_request(send_text_request(&pane_id, "echo one\necho two\n", true));
+
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(success.result, ResponseResult::Ok {});
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            bytes::Bytes::from_static(b"\x1b[200~echo one\necho two\n\x1b[201~")
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn api_pane_send_text_bracketed_is_refused_and_writes_nothing_without_bracketed_paste() {
+        let (mut app, pane_id, mut rx) = app_with_send_key_runtime(1);
+
+        let response = app.handle_api_request(send_text_request(&pane_id, "rm -rf ~\n", true));
+
+        let error: ErrorResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(error.error.code, "bracketed_paste_unavailable");
+        assert!(rx.try_recv().is_err(), "nothing reaches the pane");
+
+        // Without `bracketed` the text is written as it is, as before.
+        let response = app.handle_api_request(send_text_request(&pane_id, "ls\n", false));
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(success.result, ResponseResult::Ok {});
+        assert_eq!(rx.try_recv().unwrap(), bytes::Bytes::from_static(b"ls\n"));
+    }
+
+    #[tokio::test]
+    async fn api_pane_send_text_bracketed_neutralises_an_embedded_paste_end() {
+        let (mut app, pane_id, mut rx) = app_with_send_key_runtime(1);
+        let internal_pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        app.lookup_runtime_sender(0, internal_pane_id)
+            .unwrap()
+            .test_process_pty_bytes(b"\x1b[?2004h");
+        // Removing the inner end marker of the second one joins its halves
+        // into another end marker, which must go too.
+        let text = "a\x1b[201~b\x1b[20\x1b[201~1~c\n";
+
+        let response = app.handle_api_request(send_text_request(&pane_id, text, true));
+
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(success.result, ResponseResult::Ok {});
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            bytes::Bytes::from_static(b"\x1b[200~abc\n\x1b[201~")
+        );
+    }
+
+    /// A `pane.send_bracketed_text` request as a client sends it.
+    fn send_bracketed_text_request(pane_id: &str, text: &str) -> crate::api::schema::Request {
+        serde_json::from_value(serde_json::json!({
+            "id": "req",
+            "method": "pane.send_bracketed_text",
+            "params": {"pane_id": pane_id, "text": text},
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn api_pane_send_bracketed_text_wraps_when_the_program_enabled_bracketed_paste() {
+        let (mut app, pane_id, mut rx) = app_with_send_key_runtime(1);
+        let internal_pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        app.lookup_runtime_sender(0, internal_pane_id)
+            .unwrap()
+            .test_process_pty_bytes(b"\x1b[?2004h");
+
+        let response = app.handle_api_request(send_bracketed_text_request(
+            &pane_id,
+            "echo one\x1b[201~\necho two\n",
+        ));
+
+        let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(success.result, ResponseResult::Ok {});
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            bytes::Bytes::from_static(b"\x1b[200~echo one\necho two\n\x1b[201~")
+        );
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn api_pane_send_bracketed_text_is_refused_and_writes_nothing_without_bracketed_paste() {
+        let (mut app, pane_id, mut rx) = app_with_send_key_runtime(1);
+
+        let response = app.handle_api_request(send_bracketed_text_request(&pane_id, "rm -rf ~\n"));
+
+        let error: ErrorResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(error.error.code, "bracketed_paste_unavailable");
+        assert!(rx.try_recv().is_err(), "nothing reaches the pane");
+    }
+
     #[tokio::test]
     async fn api_pane_send_input_keys_accept_key_combo_chords() {
         let (mut app, pane_id, mut rx) = app_with_send_key_runtime(1);
@@ -4088,6 +4541,7 @@ mod tests {
         let response = app.handle_api_request(crate::api::schema::Request {
             id: "req".into(),
             method: crate::api::schema::Method::PaneSendInput(PaneSendInputParams {
+                input_source: None,
                 pane_id,
                 text: String::new(),
                 keys: vec!["ctrl+j".into()],
@@ -4115,6 +4569,7 @@ mod tests {
         let response = app.handle_api_request(crate::api::schema::Request {
             id: "req".into(),
             method: crate::api::schema::Method::PaneSendInput(PaneSendInputParams {
+                input_source: None,
                 pane_id,
                 text: "\x03".into(),
                 keys: Vec::new(),
@@ -4138,6 +4593,7 @@ mod tests {
         let response = app.handle_api_request(crate::api::schema::Request {
             id: "req".into(),
             method: crate::api::schema::Method::PaneSendKeys(PaneSendKeysParams {
+                input_source: None,
                 pane_id,
                 keys: vec!["ctrl+h".into(), "not-a-key".into()],
             }),
@@ -4157,6 +4613,7 @@ mod tests {
         let response = app.handle_api_request(crate::api::schema::Request {
             id: "req".into(),
             method: crate::api::schema::Method::PaneSendInput(PaneSendInputParams {
+                input_source: None,
                 pane_id,
                 text: "hello".into(),
                 keys: vec!["ctrl+h".into(), raw_key.clone()],

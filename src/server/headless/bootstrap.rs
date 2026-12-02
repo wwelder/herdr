@@ -2,6 +2,9 @@ use super::*;
 
 /// Run the headless server. This is the entry point called from main.rs.
 pub fn run_server() -> io::Result<()> {
+    // Before any thread starts or child spawns: only this process may notify systemd.
+    #[cfg(unix)]
+    crate::server::supervision::take_systemd_environment();
     let launcher_warning = crate::platform::leave_launcher_job();
     crate::platform::ignore_server_hangup();
     let args: Vec<String> = std::env::args().collect();
@@ -103,12 +106,21 @@ pub fn run_server() -> io::Result<()> {
             Err(err) => return Err(err),
         };
 
+        // Both sockets are bound: this build now serves, so a `restart_later`
+        // update for it has finished. Settling any earlier would record
+        // success for a start that then fails (or loses to a running server).
+        #[cfg(unix)]
+        crate::update::state::settle_restart_later_on_start();
+
         info!(
             api_socket = %api::socket_path().display(),
             client_socket = %client_socket_path().display(),
             "herdr server started"
         );
         print_ready_message(&api::socket_path(), &client_socket_path());
+        // A `Type=notify` unit counts as started only now, with both sockets bound.
+        #[cfg(unix)]
+        crate::server::supervision::notify_ready();
         #[cfg(unix)]
         server.start_guest_link();
         server.app.run_plugin_startup_hooks();
@@ -160,6 +172,10 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
     let loaded_config = config::Config::load();
     let mut received = crate::server::handoff::receive(socket_path, token)?;
     crate::server::handoff::log_import_result(received.manifest.panes.len());
+    // The server that handed off, should this process have to give the unit's main
+    // pid back to it.
+    let predecessor = crate::platform::unix_stream_peer_pid(&received.stream);
+    let commit_lost = std::cell::Cell::new(false);
 
     let (api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
     let event_hub = api::EventHub::default();
@@ -226,8 +242,40 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
         server
             .host_shutdown_intent
             .set(received.manifest.host_shutdown_intent);
-        crate::server::handoff::report_ready(&mut received.stream)?;
-        crate::server::handoff::wait_committed(&mut received.stream)?;
+        // Test fault: answer like a build without lost-commit recovery.
+        let main_pid_recovery = crate::server::supervision::is_main_pid_successor()
+            && std::env::var_os("HERDR_TEST_HANDOFF_NO_MAIN_PID_RECOVERY").is_none();
+        crate::server::handoff::report_ready(&mut received.stream, main_pid_recovery)?;
+        let committed =
+            if std::env::var("HERDR_TEST_HANDOFF_IMPORT_FAIL").as_deref() == Ok("commit_unread") {
+                // Test fault: block until `committed` is queued, then give up without
+                // reading it, as import servers did when a signal cut this wait short.
+                use std::os::fd::AsRawFd as _;
+                let mut byte = 0u8;
+                // SAFETY: a valid socket fd and a one-byte buffer this frame owns;
+                // MSG_PEEK leaves the byte queued.
+                unsafe {
+                    libc::recv(
+                        received.stream.as_raw_fd(),
+                        (&raw mut byte).cast(),
+                        1,
+                        libc::MSG_PEEK,
+                    )
+                };
+                Err(io::Error::other(
+                    "test: the handoff commit was dropped unread",
+                ))
+            } else {
+                crate::server::handoff::wait_committed(
+                    &mut received.stream,
+                    crate::server::handoff::COMMIT_TIMEOUT,
+                )
+            };
+        if let Err(err) = committed {
+            warn!(err = %err, "the handoff did not commit; giving the panes up");
+            commit_lost.set(true);
+            return Err(err);
+        }
         server.app.assume_handoff_ownership();
         // Before commit a stop signal still kills this importer so the old
         // server rolls back; once it owns the panes, stop cleanly instead.
@@ -250,6 +298,14 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
     });
 
     rt.shutdown_timeout(Duration::from_millis(100));
+    if commit_lost.get() {
+        // Serving nothing by now: the server and every runtime were dropped above.
+        drop(received.stream);
+        crate::server::supervision::release_main_pid_before_exit_after_lost_commit(predecessor);
+    }
+    if let Err(err) = &result {
+        warn!(err = %err, "handoff import server failed");
+    }
     crate::logging::shutdown("server");
     result
 }

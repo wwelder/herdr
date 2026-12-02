@@ -135,6 +135,7 @@ fn clear_integration_path_env() {
     std::env::remove_var(CODEX_HOME_ENV_VAR);
     std::env::remove_var(COPILOT_HOME_ENV_VAR);
     std::env::remove_var(KIMI_CODE_HOME_ENV_VAR);
+    std::env::remove_var("OPENCODE_CONFIG_DIR");
     std::env::remove_var("XDG_CONFIG_HOME");
     std::env::remove_var("XDG_STATE_HOME");
     #[cfg(windows)]
@@ -182,6 +183,10 @@ fn assert_kimi_hook(
 
 fn unique_base() -> PathBuf {
     clear_integration_path_env();
+    unique_base_without_clearing_env()
+}
+
+fn unique_base_without_clearing_env() -> PathBuf {
     std::env::temp_dir().join(format!(
         "herdr-integration-install-test-{}-{}",
         std::process::id(),
@@ -2456,6 +2461,137 @@ fn install_droid_errors_when_config_dir_missing() {
     let _ = fs::remove_dir_all(base);
 }
 
+struct ConfigPathEnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+impl ConfigPathEnvGuard {
+    fn new() -> Self {
+        Self(
+            [
+                "HOME",
+                "OPENCODE_CONFIG_DIR",
+                "XDG_CONFIG_HOME",
+                "XDG_STATE_HOME",
+            ]
+            .into_iter()
+            .map(|key| (key, std::env::var_os(key)))
+            .collect(),
+        )
+    }
+}
+
+impl Drop for ConfigPathEnvGuard {
+    fn drop(&mut self) {
+        for (key, value) in &self.0 {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
+
+#[test]
+fn config_dirs_follow_xdg_and_opencode_override_precedence() {
+    let _lock = integration_env_lock();
+    let _env = ConfigPathEnvGuard::new();
+    let base = unique_base_without_clearing_env();
+    std::env::remove_var("OPENCODE_CONFIG_DIR");
+    std::env::remove_var("XDG_CONFIG_HOME");
+    let home = base.join("home");
+    let xdg = base.join("xdg");
+    let custom = base.join("custom");
+    std::env::set_var("HOME", &home);
+
+    assert_eq!(opencode_dir().unwrap(), home.join(".config/opencode"));
+    assert_eq!(kilo_dir().unwrap(), home.join(".config/kilo"));
+
+    std::env::set_var("XDG_CONFIG_HOME", "");
+    std::env::set_var("OPENCODE_CONFIG_DIR", "");
+    assert_eq!(opencode_dir().unwrap(), home.join(".config/opencode"));
+    assert_eq!(kilo_dir().unwrap(), home.join(".config/kilo"));
+
+    std::env::set_var("XDG_CONFIG_HOME", &xdg);
+    assert_eq!(opencode_dir().unwrap(), xdg.join("opencode"));
+    assert_eq!(kilo_dir().unwrap(), xdg.join("kilo"));
+
+    std::env::set_var("OPENCODE_CONFIG_DIR", &custom);
+    assert_eq!(opencode_dir().unwrap(), custom);
+    assert_eq!(kilo_dir().unwrap(), xdg.join("kilo"));
+
+    std::env::remove_var("XDG_CONFIG_HOME");
+    assert_eq!(opencode_dir().unwrap(), custom);
+
+    std::env::set_var("OPENCODE_CONFIG_DIR", "~/literal-opencode");
+    assert_eq!(opencode_dir().unwrap(), PathBuf::from("~/literal-opencode"));
+
+    std::env::remove_var("OPENCODE_CONFIG_DIR");
+    std::env::set_var("XDG_CONFIG_HOME", "~/literal-xdg");
+    assert_eq!(
+        opencode_dir().unwrap(),
+        PathBuf::from("~/literal-xdg/opencode")
+    );
+    assert_eq!(kilo_dir().unwrap(), PathBuf::from("~/literal-xdg/kilo"));
+}
+
+#[test]
+fn install_opencode_and_kilo_use_xdg_config_home() {
+    let _lock = integration_env_lock();
+    let _env = ConfigPathEnvGuard::new();
+    let base = unique_base_without_clearing_env();
+    std::env::remove_var("OPENCODE_CONFIG_DIR");
+    let home = base.join("home");
+    let xdg = base.join("xdg");
+    fs::create_dir_all(xdg.join("opencode")).unwrap();
+    fs::create_dir_all(xdg.join("kilo")).unwrap();
+    std::env::set_var("HOME", &home);
+    std::env::set_var("XDG_CONFIG_HOME", &xdg);
+    std::env::set_var("XDG_STATE_HOME", base.join("state"));
+
+    let opencode = install_opencode().unwrap();
+    let kilo = install_kilo().unwrap();
+    assert_eq!(
+        opencode.plugin_path,
+        xdg.join("opencode/plugins")
+            .join(OPENCODE_PLUGIN_INSTALL_NAME)
+    );
+    assert_eq!(
+        kilo.plugin_path,
+        xdg.join("kilo/plugin").join(KILO_PLUGIN_INSTALL_NAME)
+    );
+    assert!(opencode.plugin_path.is_file());
+    assert!(opencode.tui_plugin_path.is_file());
+    assert!(kilo.plugin_path.is_file());
+    assert!(!home.join(".config").exists());
+
+    let statuses = installed_integration_statuses();
+    for (target, path) in [
+        (
+            crate::api::schema::IntegrationTarget::Opencode,
+            &opencode.plugin_path,
+        ),
+        (
+            crate::api::schema::IntegrationTarget::Kilo,
+            &kilo.plugin_path,
+        ),
+    ] {
+        let status = statuses
+            .iter()
+            .find(|status| status.target == target)
+            .unwrap();
+        assert_eq!(&status.path, path);
+        assert_eq!(status.state, IntegrationStatusKind::Current);
+    }
+
+    let removed_opencode = uninstall_opencode().unwrap();
+    let removed_kilo = uninstall_kilo().unwrap();
+    assert_eq!(removed_opencode.plugin_path, opencode.plugin_path);
+    assert_eq!(removed_kilo.plugin_path, kilo.plugin_path);
+    assert!(removed_opencode.removed_plugin);
+    assert!(removed_kilo.removed_plugin);
+
+    let _ = fs::remove_dir_all(base);
+}
+
 #[test]
 fn install_opencode_writes_server_and_tui_plugins() {
     let _lock = integration_env_lock();
@@ -3662,6 +3798,9 @@ fn bundled_integration_assets_report_session_refs() {
     assert!(OMP_EXTENSION_ASSET.contains("pi.on(\"agent_start\""));
     assert!(OMP_EXTENSION_ASSET.contains("pi.on(\"agent_end\""));
     assert!(OMP_EXTENSION_ASSET.contains("pi.on(\"session_shutdown\""));
+    assert!(OMP_EXTENSION_ASSET.contains("pane.report_agent_control"));
+    assert!(OMP_EXTENSION_ASSET.contains("pi.events.on(\"topics:control\""));
+    assert!(OMP_EXTENSION_ASSET.contains("const TOPICS_CONTROL_GETTER = \"currentTopicsControl\""));
     assert!(
         CLAUDE_HOOK_ASSET.contains("agent_session_id")
             || CLAUDE_HOOK_ASSET.contains("--agent-session-id")
@@ -5104,8 +5243,334 @@ fn install_antigravity_cli_writes_hook_and_updates_hooks_json() {
     let _ = fs::remove_dir_all(base);
 }
 
+/// A restored pane must run agy the way it was launched, for example still
+/// with `--dangerously-skip-permissions`, so the hook reports a resume command
+/// built from the running agy's own session flags.
+#[cfg(unix)]
 #[test]
-fn antigravity_cli_v3_install_is_outdated_until_reinstalled() {
+fn antigravity_cli_hook_resume_command_keeps_agy_session_flags() {
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    use std::process::Command;
+
+    let base = unique_base_without_clearing_env();
+    fs::create_dir_all(&base).unwrap();
+    let hook = base.join(ANTIGRAVITY_CLI_HOOK_INSTALL_NAME);
+    fs::write(&hook, ANTIGRAVITY_CLI_HOOK_ASSET).unwrap();
+    let payload = base.join("payload.json");
+    // agy runs its hooks as child processes, so this stand-in runs the hook as
+    // its child too; the kernel starts it as `sh <dir>/agy <flags>`.
+    let fake_agy = base.join("agy");
+    fs::write(
+        &fake_agy,
+        "#!/bin/sh\nsh \"$HOOK\" session < \"$PAYLOAD\" > /dev/null\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_agy, fs::Permissions::from_mode(0o755)).unwrap();
+    // macOS temp dirs are too long for a Unix socket path, so reuse the
+    // unique `<pid>-<nanos>` suffix under /tmp.
+    let unique = base.file_name().unwrap().to_string_lossy().into_owned();
+    let socket = PathBuf::from(format!(
+        "/tmp/herdr-agy-{}.sock",
+        unique.trim_start_matches("herdr-integration-install-test-")
+    ));
+    let listener = UnixListener::bind(&socket).unwrap();
+
+    // `launch` is agy's argv after the command name; None runs the hook with no
+    // agy among its ancestors.
+    let report = |launch: Option<&[&str]>, conversation_id: &str| -> Value {
+        fs::write(
+            &payload,
+            json!({ "conversationId": conversation_id }).to_string(),
+        )
+        .unwrap();
+        let mut command = match launch {
+            Some(args) => {
+                let mut command = Command::new(&fake_agy);
+                command.args(args);
+                command
+            }
+            None => {
+                let mut command = Command::new("sh");
+                command
+                    .arg(&hook)
+                    .arg("session")
+                    .stdin(fs::File::open(&payload).unwrap())
+                    .stdout(std::process::Stdio::null());
+                command
+            }
+        };
+        let mut child = command
+            .env("HOOK", &hook)
+            .env("PAYLOAD", &payload)
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "w1:p2")
+            .env("HERDR_SOCKET_PATH", &socket)
+            .spawn()
+            .unwrap();
+
+        // Read while the hook runs, as Herdr does: a report larger than the
+        // socket buffer (8 KiB on macOS) blocks the hook until it is read.
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(err) => panic!("the hook did not report the session: {err}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        let mut request = String::new();
+        stream.read_to_string(&mut request).unwrap();
+        assert!(child.wait().unwrap().success());
+        let request: Value = serde_json::from_str(request.trim()).unwrap();
+        assert_eq!(request["method"], "pane.report_agent_session");
+        assert_eq!(request["params"]["agent_session_id"], conversation_id);
+        request
+    };
+
+    // The old conversation, the project and the prompts are not session
+    // flags, even a prompt that looks like a flag; a value Herdr cannot carry
+    // is dropped, and flags after the first non-flag argument are not agy's.
+    let request = report(
+        Some(&[
+            "--dangerously-skip-permissions",
+            "--model",
+            "gemini-x",
+            "--effort=high",
+            "--conversation=old-id",
+            "--project",
+            "p1",
+            "-i",
+            "--sandbox",
+            "--mode",
+            "it's",
+            "first-prompt",
+            "--sandbox",
+        ]),
+        "conv-123",
+    );
+    assert_eq!(
+        request["params"]["resume_argv"],
+        json!([
+            "agy",
+            "--dangerously-skip-permissions",
+            "--model",
+            "gemini-x",
+            "--effort",
+            "high",
+            "--conversation",
+            "conv-123"
+        ])
+    );
+
+    // Without agy's own argv the command is unknown, so none is reported and
+    // an earlier one is kept.
+    let request = report(None, "conv-123");
+    assert!(request["params"].get("resume_argv").is_none());
+
+    assert_agy_resume_boundaries(|flags, conversation_id| {
+        report(Some(flags), conversation_id)["params"]
+            .get("resume_argv")
+            .map(|argv| serde_json::from_value(argv.clone()).unwrap())
+    });
+
+    let _ = fs::remove_file(&socket);
+    let _ = fs::remove_dir_all(base);
+}
+
+/// Both agy hooks carry exactly the commands Herdr's validator accepts, and
+/// still report the session when they leave the command out. `report` runs a
+/// hook under an agy launched with `flags` and returns the reported command.
+fn assert_agy_resume_boundaries(mut report: impl FnMut(&[&str], &str) -> Option<Vec<String>>) {
+    // A command carrying every flag the hook keeps restores the conversation
+    // once, together with Herdr's own restore of it. The flags come from the
+    // hook's own declaration, so a newly kept flag is tested here too.
+    let kept = |declaration: &str| -> Vec<String> {
+        let lines: Vec<&str> = ANTIGRAVITY_CLI_HOOK_ASSET.lines().collect();
+        let start = lines
+            .iter()
+            .position(|line| {
+                line.trim_start()
+                    .trim_start_matches('$')
+                    .replace('_', "")
+                    .to_ascii_lowercase()
+                    .starts_with(declaration)
+            })
+            .unwrap_or_else(|| panic!("the hook declares {declaration}"));
+        // The list runs to its closing bracket, which may be on a later line.
+        let rest = lines[start..].join("\n");
+        let open = rest
+            .find(['{', '('])
+            .unwrap_or_else(|| panic!("{declaration} is a bracketed list"));
+        let close = rest[open..]
+            .find(['}', ')'])
+            .map(|offset| open + offset)
+            .unwrap_or_else(|| panic!("{declaration} closes its list"));
+        let names: Vec<String> = rest[open + 1..close]
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(|item| {
+                item.strip_prefix('"')
+                    .and_then(|item| item.strip_suffix('"'))
+                    .filter(|name| !name.contains('"'))
+                    .unwrap_or_else(|| panic!("{declaration} lists quoted names, not {item:?}"))
+                    .to_owned()
+            })
+            .collect();
+        assert!(!names.is_empty(), "{declaration}");
+        names
+    };
+    let mut every_kept_flag: Vec<String> = kept("keepswitches")
+        .into_iter()
+        .map(|name| format!("--{name}"))
+        .collect();
+    for name in kept("keepvalues") {
+        every_kept_flag.extend([format!("--{name}"), format!("{name}-value")]);
+    }
+    let every_kept_flag: Vec<&str> = every_kept_flag.iter().map(String::as_str).collect();
+    let argv = report(&every_kept_flag, "conv-1").expect("the hook reports the command");
+    let expected: Vec<String> = std::iter::once("agy")
+        .chain(every_kept_flag.iter().copied())
+        .chain(["--conversation", "conv-1"])
+        .map(String::from)
+        .collect();
+    assert_eq!(argv, expected);
+    let resume = crate::agent_resume::ReportedAgentResume {
+        source: "herdr:antigravity_cli".into(),
+        agent: "agy".into(),
+        argv,
+    };
+    assert_eq!(
+        resume.plan(Path::new("/project")).dedupe_key,
+        crate::agent_resume::dedupe_key(
+            "herdr:antigravity_cli",
+            "agy",
+            &crate::agent_resume::AgentSessionRef::id("conv-1").unwrap()
+        ),
+        "{:?}",
+        resume.argv
+    );
+
+    let sandboxes = |count: usize| vec!["--sandbox"; count];
+    let long_id = |len: usize| "c".repeat(len);
+    let cases: Vec<(Vec<&str>, String)> = vec![
+        (sandboxes(61), "conv-1".into()),
+        (sandboxes(62), "conv-1".into()),
+        (Vec::new(), long_id(8192 - "agy--conversation".len())),
+        (Vec::new(), long_id(8193 - "agy--conversation".len())),
+        (Vec::new(), "conv-it's".into()),
+        (Vec::new(), "conv\u{7}1".into()),
+        (Vec::new(), "conv\u{85}1".into()),
+    ];
+    let mut accepted = 0;
+    for (flags, conversation_id) in &cases {
+        let expected: Vec<String> = std::iter::once("agy")
+            .chain(flags.iter().copied())
+            .chain(["--conversation", conversation_id.as_str()])
+            .map(String::from)
+            .collect();
+        let reported = report(flags, conversation_id);
+        if crate::agent_resume::validate_resume_argv(&expected).is_ok() {
+            accepted += 1;
+            assert_eq!(reported, Some(expected));
+        } else {
+            assert_eq!(
+                reported,
+                None,
+                "{} flags, id {conversation_id:?}",
+                flags.len()
+            );
+        }
+    }
+    assert_eq!(
+        accepted, 2,
+        "each limit has one accepted and one refused case"
+    );
+}
+
+/// The PowerShell hook finds agy's command line through CIM; a stand-in
+/// `Get-CimInstance` hands it a fixed agy command line.
+#[cfg(windows)]
+#[test]
+fn antigravity_cli_windows_hook_resume_command_follows_the_validator() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let base = unique_base_without_clearing_env();
+    fs::create_dir_all(&base).unwrap();
+    let hook = base.join(ANTIGRAVITY_CLI_HOOK_INSTALL_NAME);
+    fs::write(&hook, ANTIGRAVITY_CLI_HOOK_ASSET).unwrap();
+    let wrapper = base.join("under-agy.ps1");
+    fs::write(
+        &wrapper,
+        "function Get-CimInstance { [pscustomobject]@{ CommandLine = $env:HERDR_TEST_AGY_COMMAND_LINE; ParentProcessId = 0 } }\n& $env:HERDR_TEST_HOOK session\n",
+    )
+    .unwrap();
+    let capture = base.join("args.json");
+    let fake_herdr = base.join("herdr-capture.ps1");
+    fs::write(
+        &fake_herdr,
+        "[System.IO.File]::WriteAllText($env:HERDR_TEST_CAPTURE, (ConvertTo-Json -InputObject @($args) -Compress), [System.Text.UTF8Encoding]::new($false))\n",
+    )
+    .unwrap();
+
+    assert_agy_resume_boundaries(|flags, conversation_id| {
+        let _ = fs::remove_file(&capture);
+        let mut child = Command::new("powershell")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(&wrapper)
+            .env("HERDR_TEST_HOOK", &hook)
+            .env(
+                "HERDR_TEST_AGY_COMMAND_LINE",
+                format!("C:\\tools\\agy.exe {}", flags.join(" ")),
+            )
+            .env("HERDR_ENV", "1")
+            .env("HERDR_PANE_ID", "w1:p2")
+            .env("HERDR_BIN_PATH", &fake_herdr)
+            .env("HERDR_TEST_CAPTURE", &capture)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(
+                json!({ "conversationId": conversation_id })
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "hook failed: stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let args: Vec<String> =
+            serde_json::from_str(&fs::read_to_string(&capture).unwrap()).unwrap();
+        assert!(args.contains(&"report-agent-session".to_string()));
+        assert!(args.contains(&conversation_id.to_string()));
+        let separator = args.iter().position(|arg| arg == "--")?;
+        Some(args[separator + 1..].to_vec())
+    });
+
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn antigravity_cli_v4_install_is_outdated_until_reinstalled() {
     let _lock = integration_env_lock();
     let base = unique_base();
     let agy_dir = base.join(".gemini").join("config");
@@ -5114,7 +5579,7 @@ fn antigravity_cli_v3_install_is_outdated_until_reinstalled() {
     fs::write(
         hook_dir.join(ANTIGRAVITY_CLI_HOOK_INSTALL_NAME),
         ANTIGRAVITY_CLI_HOOK_ASSET
-            .replace("HERDR_INTEGRATION_VERSION=4", "HERDR_INTEGRATION_VERSION=3"),
+            .replace("HERDR_INTEGRATION_VERSION=5", "HERDR_INTEGRATION_VERSION=4"),
     )
     .unwrap();
     std::env::set_var(ANTIGRAVITY_CLI_CONFIG_DIR_ENV_VAR, &agy_dir);
@@ -5127,8 +5592,8 @@ fn antigravity_cli_v3_install_is_outdated_until_reinstalled() {
     };
     let outdated = status();
     assert_eq!(outdated.state, IntegrationStatusKind::Outdated);
-    assert_eq!(outdated.installed_version, Some(3));
-    assert_eq!(outdated.expected_version, 4);
+    assert_eq!(outdated.installed_version, Some(4));
+    assert_eq!(outdated.expected_version, 5);
 
     install_antigravity_cli().unwrap();
     assert_eq!(status().state, IntegrationStatusKind::Current);

@@ -147,6 +147,34 @@ pub struct PaneSnapshot {
     /// simply restores to the default, which is the old behaviour.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_account: Option<String>,
+    /// The omp agent runs on the topics build (`agent.topics.set_enabled`), so a
+    /// restore resumes it there. Additive: an old snapshot restores on stock omp.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_topics_enabled: bool,
+    /// A `when_idle` Topics switch still waiting for the agent's next idle
+    /// transition: the choice it relaunches on then. Kept through a live update
+    /// or a restart; absent when none is pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topics_switch_pending: Option<bool>,
+    /// Who this pane's processes are fenced as (`[fence.agents]`). Kept apart from
+    /// `agent_name` so a renamed agent restores under the fence it started with.
+    /// Additive: an old snapshot falls back to `agent_name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fence: Option<crate::fence::FenceIdentity>,
+    /// Digests of the last brokered prompts that were not the owner's, oldest
+    /// first, so `agent.transcript` keeps marking their turns after a restart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub other_prompts: Vec<crate::agent_transcript::OtherPrompt>,
+}
+
+impl PaneSnapshot {
+    /// Who this pane is fenced as on restore. A snapshot written before the field
+    /// existed falls back to the agent name.
+    pub(crate) fn fence_identity(&self) -> crate::fence::FenceIdentity {
+        self.fence.clone().unwrap_or_else(|| {
+            crate::fence::FenceIdentity::from_agent_name(self.agent_name.clone())
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -214,6 +242,26 @@ pub struct ArchivedAgentSnapshot {
     /// The pane's user-facing label at archive time (what `pane.rename` sets).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pane_label: Option<String>,
+    /// Who the agent was fenced as, so an unarchive restores the same fence even
+    /// after a rename. Absent in older records, which fall back to `name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fence: Option<crate::fence::FenceIdentity>,
+    /// The omp agent ran on the topics build (`agent.topics.set_enabled`), so an
+    /// unarchive resumes it there.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub topics_enabled: bool,
+    /// A `when_idle` Topics switch still pending when the agent was archived: the
+    /// unarchive's launch resolves it. Absent when none was pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topics_switch_pending: Option<bool>,
+}
+
+impl ArchivedAgentSnapshot {
+    pub(crate) fn fence_identity(&self) -> crate::fence::FenceIdentity {
+        self.fence
+            .clone()
+            .unwrap_or_else(|| crate::fence::FenceIdentity::from_agent_name(self.name.clone()))
+    }
 }
 
 /// The `archived { at, by, reason }` provenance block on an [`ArchivedAgentSnapshot`].
@@ -442,8 +490,9 @@ fn capture_tab(
             .or_else(|| terminal.map(|terminal| terminal.cwd.clone()))
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| "/".into()));
         let label = terminal.and_then(|terminal| terminal.manual_label.clone());
+        // The name and kind are saved during an `agent.start` launch window too:
+        // a daemon restart in that window must not forget which seat this is.
         let (mut agent_name, mut managed_agent_kind) = terminal
-            .filter(|terminal| !terminal.managed_agent_launch_pending())
             .map(|terminal| {
                 (
                     terminal.agent_name.clone(),
@@ -527,6 +576,13 @@ fn capture_tab(
                     .map(|terminal| terminal.occupant_generation)
                     .unwrap_or(0),
                 agent_account,
+                agent_topics_enabled: terminal
+                    .is_some_and(|terminal| terminal.agent_topics_enabled),
+                topics_switch_pending: terminal.and_then(|terminal| terminal.topics_switch_pending),
+                fence: terminal.map(|terminal| terminal.fence_identity.clone()),
+                other_prompts: terminal
+                    .map(|terminal| terminal.other_prompts.delivered())
+                    .unwrap_or_default(),
             },
         );
     }
@@ -735,7 +791,7 @@ mod tests {
     }
 
     #[test]
-    fn managed_agent_snapshot_omits_pending_and_persists_active_ownership() {
+    fn managed_agent_snapshot_keeps_the_name_during_and_after_its_launch() {
         let mut state = state_with_workspaces(&["managed-snapshot"]);
         let root = state.workspaces[0].tabs[0].root_pane;
         let terminal_id = state.workspaces[0].tabs[0].panes[&root]
@@ -756,8 +812,8 @@ mod tests {
 
         let pending = capture_from_state(&state);
         let pending_pane = &pending.workspaces[0].tabs[0].panes[&root.raw()];
-        assert_eq!(pending_pane.agent_name, None);
-        assert_eq!(pending_pane.managed_agent_kind, None);
+        assert_eq!(pending_pane.agent_name.as_deref(), Some("reviewer"));
+        assert_eq!(pending_pane.managed_agent_kind.as_deref(), Some("pi"));
 
         let terminal = state.terminals.get_mut(&terminal_id).unwrap();
         terminal.set_detected_state(
@@ -915,6 +971,53 @@ mod tests {
         );
     }
 
+    /// The Topics switch (`agent.topics.set_enabled`) is captured from the terminal and
+    /// survives the wire, so a restore resumes the agent on the same omp build.
+    #[test]
+    fn the_topics_switch_is_captured_and_round_trips() {
+        let mut state = AppState::test_new();
+        state.workspaces = vec![Workspace::test_new("agent")];
+        state.ensure_test_terminals();
+        let pane_id = state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        state
+            .terminals
+            .get_mut(&terminal_id)
+            .expect("terminal")
+            .agent_topics_enabled = true;
+
+        let json = serde_json::to_string(&capture_from_state(&state)).expect("serialize");
+        let back: SessionSnapshot = serde_json::from_str(&json).expect("deserialize");
+        assert!(back.workspaces[0].tabs[0].panes[&pane_id.raw()].agent_topics_enabled);
+    }
+
+    /// A `when_idle` Topics switch still waiting for the agent to go idle survives
+    /// the wire, so a live update or a restart keeps it pending.
+    #[test]
+    fn a_pending_topics_switch_is_captured_and_round_trips() {
+        let mut state = AppState::test_new();
+        state.workspaces = vec![Workspace::test_new("agent")];
+        state.ensure_test_terminals();
+        let pane_id = state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        state
+            .terminals
+            .get_mut(&terminal_id)
+            .expect("terminal")
+            .topics_switch_pending = Some(true);
+
+        let json = serde_json::to_string(&capture_from_state(&state)).expect("serialize");
+        let back: SessionSnapshot = serde_json::from_str(&json).expect("deserialize");
+        let pane = &back.workspaces[0].tabs[0].panes[&pane_id.raw()];
+        assert_eq!(pane.topics_switch_pending, Some(true));
+        // Requested, not applied: the saved choice is still the running build.
+        assert!(!pane.agent_topics_enabled);
+    }
+
     /// A pane written before routing was persisted must still load, with no account — which
     /// restores to the default, i.e. exactly the old behaviour.
     #[test]
@@ -962,6 +1065,9 @@ mod tests {
                 origin_workspace_id: Some("w1".into()),
                 origin_tab_id: Some("w1:t2".into()),
                 pane_label: Some("reviewer".into()),
+                fence: None,
+                topics_enabled: false,
+                topics_switch_pending: None,
             }],
         };
         let json = serde_json::to_string(&snap).unwrap();
@@ -973,6 +1079,29 @@ mod tests {
         assert_eq!(record.agent_session.value, "sess-123");
         assert_eq!(record.archived.by, "tester");
         assert_eq!(record.parked_work, vec![serde_json::json!({"pr": 42})]);
+    }
+
+    /// Snapshots written before `fence` existed (the first restart onto a fence-aware
+    /// server) restore the agent under its name, so `[fence.agents]` applies to it.
+    #[test]
+    fn pane_snapshot_without_fence_falls_back_to_the_agent_name() {
+        use crate::fence::FenceIdentity;
+        let legacy: PaneSnapshot =
+            serde_json::from_str(r#"{"cwd":"/w","agent_name":"real-estate"}"#).unwrap();
+        assert_eq!(
+            legacy.fence_identity(),
+            FenceIdentity::Agent("real-estate".into())
+        );
+        let plain: PaneSnapshot = serde_json::from_str(r#"{"cwd":"/w"}"#).unwrap();
+        assert_eq!(plain.fence_identity(), FenceIdentity::Anonymous);
+        let pinned: PaneSnapshot = serde_json::from_str(
+            r#"{"cwd":"/w","agent_name":"exempt","fence":{"agent":"reviewer"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            pinned.fence_identity(),
+            FenceIdentity::Agent("reviewer".into())
+        );
     }
 
     #[test]
@@ -1003,6 +1132,7 @@ mod tests {
         panes.insert(
             0,
             PaneSnapshot {
+                other_prompts: Vec::new(),
                 cwd: PathBuf::from("/home/can/Projects/herdr"),
                 label: None,
                 agent_name: None,
@@ -1013,11 +1143,15 @@ mod tests {
                 terminal_id: None,
                 occupant_generation: 0,
                 agent_account: None,
+                agent_topics_enabled: false,
+                topics_switch_pending: None,
+                fence: None,
             },
         );
         panes.insert(
             1,
             PaneSnapshot {
+                other_prompts: Vec::new(),
                 cwd: PathBuf::from("/home/can/Projects/website"),
                 label: Some("website".into()),
                 agent_name: None,
@@ -1028,6 +1162,9 @@ mod tests {
                 terminal_id: None,
                 occupant_generation: 0,
                 agent_account: None,
+                agent_topics_enabled: false,
+                topics_switch_pending: None,
+                fence: None,
             },
         );
 
@@ -1980,6 +2117,7 @@ mod tests {
         panes.insert(
             0,
             PaneSnapshot {
+                other_prompts: Vec::new(),
                 cwd: PathBuf::from("/tmp/this-directory-does-not-exist-for-herdr-test"),
                 label: None,
                 agent_name: None,
@@ -1990,11 +2128,15 @@ mod tests {
                 terminal_id: None,
                 occupant_generation: 0,
                 agent_account: None,
+                agent_topics_enabled: false,
+                topics_switch_pending: None,
+                fence: None,
             },
         );
         panes.insert(
             1,
             PaneSnapshot {
+                other_prompts: Vec::new(),
                 cwd: std::env::var("HOME")
                     .map(PathBuf::from)
                     .unwrap_or_else(|_| PathBuf::from("/tmp")),
@@ -2007,6 +2149,9 @@ mod tests {
                 terminal_id: None,
                 occupant_generation: 0,
                 agent_account: None,
+                agent_topics_enabled: false,
+                topics_switch_pending: None,
+                fence: None,
             },
         );
 

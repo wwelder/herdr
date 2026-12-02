@@ -5,6 +5,7 @@
 
 pub(crate) mod actions;
 mod agent_resume;
+pub(crate) use agent_resume::AgentResumeStart;
 #[cfg(test)]
 mod agent_suspend_tests;
 pub(crate) mod agent_view;
@@ -81,6 +82,10 @@ pub(crate) struct AppPolicy {
     pub(crate) persist_session: bool,
     pub(crate) persist_plugin_registry: bool,
     pub(crate) background_updates: bool,
+    /// The agent processes of the previous server keep running under this one
+    /// (a live handoff), so state that tracks their turns, such as open prompt
+    /// log entries, stays valid. False for every fresh start.
+    pub(crate) inherits_live_agents: bool,
 }
 
 impl AppPolicy {
@@ -89,6 +94,7 @@ impl AppPolicy {
         persist_session: true,
         persist_plugin_registry: true,
         background_updates: true,
+        inherits_live_agents: false,
     };
 
     #[cfg(test)]
@@ -97,6 +103,7 @@ impl AppPolicy {
         persist_session: false,
         persist_plugin_registry: false,
         background_updates: false,
+        inherits_live_agents: false,
     };
 
     #[cfg(unix)]
@@ -105,6 +112,7 @@ impl AppPolicy {
         persist_session: true,
         persist_plugin_registry: true,
         background_updates: true,
+        inherits_live_agents: true,
     };
 }
 
@@ -140,6 +148,11 @@ pub struct App {
     pub(crate) event_hub: crate::api::EventHub,
     pub(crate) last_focus: Option<(usize, crate::layout::PaneId)>,
     pub(crate) policy: AppPolicy,
+    /// The control sockets omp agents offered their panes, by terminal
+    /// (`pane.report_agent_control`). Memory only: never persisted, exported
+    /// in a handoff, or returned by the API; a new process starts empty.
+    #[cfg(unix)]
+    pub(crate) agent_controls: crate::agent_topics::AgentControls,
     /// Agent profile pictures by terminal id (`agent.avatar.*`). Under the
     /// config dir when the session persists; a throwaway temp root otherwise
     /// (tests), so a test never touches the real store.
@@ -188,14 +201,48 @@ pub struct App {
     /// Configured credential/config-home accounts, refreshed on config reload.
     /// Holds only directory paths and labels — never a credential value.
     pub(crate) loaded_accounts: Vec<crate::config::AccountConfig>,
+    /// `[topics]`: the topics-enabled omp build behind `agent.topics.set_enabled`.
+    pub(crate) topics_config: crate::config::TopicsConfig,
+    /// `when_idle` Topics switches armed at their agent's idle transition: when,
+    /// and the pane's user input mark then. Applied after `TOPICS_SWITCH_QUIET`
+    /// only if that mark has not moved.
+    pub(crate) topics_switch_armed:
+        std::collections::HashMap<crate::terminal::TerminalId, (Instant, (u64, u64))>,
+    /// Each agent's user input mark when it was last reported working or blocked:
+    /// input past it was typed after its turn began and may sit unsent.
+    pub(crate) topics_busy_input_mark:
+        std::collections::HashMap<crate::terminal::TerminalId, (u64, u64)>,
     pub(crate) agent_metadata_deadline: Option<Instant>,
     pub(crate) pending_agent_resume_deadline: Option<Instant>,
+    pub(crate) pending_host_appearance_deadline: Option<Instant>,
+    pane_host_appearance: Option<crate::terminal_theme::HostAppearance>,
     startup_per_agent_delay: Duration,
     next_agent_resume_at: Option<Instant>,
+    /// How long an agent resume waits for a missing saved directory (issue #477). A
+    /// field, not a constant, so tests can shorten it.
+    pub(crate) missing_dir_wait_window: Duration,
     pub(crate) session_save_deadline: Option<Instant>,
     pub(crate) session_save_thread: Option<std::thread::JoinHandle<()>>,
+    /// The pending save deadline was set only for a dirty prompt log.
+    prompt_log_only_save: bool,
     session_writer: Arc<std::sync::Mutex<crate::persist::SessionWriter>>,
+    /// Directory holding `prompt-log.json`: the session data dir, like `session.json`.
+    prompt_log_dir: std::path::PathBuf,
+    /// Revisions the save thread committed or failed to write.
+    prompt_log_save_status: Arc<session::PromptLogSaveStatus>,
+    /// Revision last announced by `prompt_log.changed`.
+    last_emitted_prompt_log_revision: u64,
+    /// Cheap signature of the live needs-you terminals, to skip recomputing
+    /// the `needs_you` projection when nothing it reads changed.
+    prompt_log_needs_you_signature: u64,
+    /// Hash of the last announced `needs_you` projection.
+    prompt_log_needs_you_projection: u64,
+    /// Transcript text lookups for terminal-typed entries, bound at creation.
+    prompt_log_text_lookups: HashMap<String, api::prompt_log::PromptLogTextLookup>,
+    /// Next prompt log expiry or text lookup retry.
+    prompt_log_deadline: Option<Instant>,
     pane_exit_checkpoint_pending: bool,
+    server_hangup_probe: fn() -> bool,
     pub(crate) detached_process_children: Vec<std::process::Child>,
     tab_bar_status_generation: u64,
     tab_bar_datetimes: Vec<tab_bar_status::TabBarDatetimeRuntime>,
@@ -444,6 +491,9 @@ impl App {
     ) -> std::io::Result<Self> {
         let prefix_keys = config.prefix_keys();
         crate::kitty_graphics::set_enabled(config.kitty_graphics_enabled());
+        // Before session restore below spawns any pane.
+        crate::fence::set_startup_config(&config.fence);
+        crate::api::set_topics_switch_configured(config.topics.usable_omp_binary().is_some());
         let (event_tx, event_rx) = mpsc::channel::<AppEvent>(APP_EVENT_CHANNEL_CAPACITY);
         let render_notify = Arc::new(Notify::new());
         let render_dirty = Arc::new(crate::render_signal::RenderSignal::new());
@@ -544,11 +594,28 @@ impl App {
         let theme_runtime = theme_runtime_config(config, true);
         let (theme_palette, theme_name) = resolve_effective_theme(&theme_runtime, None);
 
+        let prompt_log_dir = crate::session::data_dir();
+        let prompt_log = if policy.persist_session {
+            let now_ms = actions::current_unix_ms();
+            let mut prompt_log = crate::persist::prompt_log::load_in(&prompt_log_dir, now_ms);
+            // Any start that does not inherit the previous server's running
+            // agents runs new agent processes: the turns and queued input of
+            // its open entries are gone. A live handoff keeps them.
+            if !policy.inherits_live_agents {
+                prompt_log.mark_open_entries_gone(now_ms);
+            }
+            prompt_log
+        } else {
+            crate::persist::prompt_log::PromptLog::default()
+        };
+        let last_emitted_prompt_log_revision = prompt_log.revision();
+
         let mut state = AppState {
             terminals: std::collections::HashMap::new(),
             direct_attach_resize_locks: std::collections::HashSet::new(),
             pty_width_leases: std::collections::HashMap::new(),
             pty_stream_viewers: std::collections::HashMap::new(),
+            pty_stream_attachments: std::collections::HashMap::new(),
             pty_pending_shrinks: std::collections::HashMap::new(),
             pane_id_aliases: std::collections::HashMap::new(),
             public_pane_id_aliases: std::collections::HashMap::new(),
@@ -631,7 +698,12 @@ impl App {
             host_terminal_theme: crate::terminal_theme::TerminalTheme::default(),
             host_cell_size: crate::kitty_graphics::HostCellSize::default(),
             session_dirty: false,
+            prompt_log,
+            // Restored or handed-over agents: grants whose terminal did not
+            // come back follow them on the first scheduled pass.
+            agents_changed: true,
             terminal_runtime_shutdowns: Vec::new(),
+            retaken_agent_names: Vec::new(),
             archived_agents: restored_archived_agents,
         };
 
@@ -724,16 +796,37 @@ impl App {
             update_manifest_check_enabled: config.update.manifest_check,
             loaded_host_cursor: config.ui.host_cursor,
             loaded_accounts: config.accounts.clone(),
+            topics_config: config.topics.clone(),
+            topics_switch_armed: std::collections::HashMap::new(),
+            topics_busy_input_mark: std::collections::HashMap::new(),
             agent_metadata_deadline: None,
             pending_agent_resume_deadline: None,
+            pending_host_appearance_deadline: None,
+            pane_host_appearance: None,
             startup_per_agent_delay: Duration::from_millis(
                 config.session.startup_per_agent_delay_ms.into(),
             ),
             next_agent_resume_at: None,
+            missing_dir_wait_window: Duration::from_millis(
+                config.session.restore_missing_dir_timeout_ms.into(),
+            ),
             session_save_deadline: None,
             session_save_thread: None,
+            prompt_log_only_save: false,
             session_writer,
+            prompt_log_dir,
+            prompt_log_save_status: Arc::default(),
+            last_emitted_prompt_log_revision,
+            prompt_log_needs_you_signature: 0,
+            prompt_log_needs_you_projection: 0,
+            prompt_log_text_lookups: HashMap::new(),
+            prompt_log_deadline: None,
             pane_exit_checkpoint_pending: false,
+            #[cfg(not(test))]
+            server_hangup_probe: crate::platform::server_hangup_is_recent,
+            // Real SIGHUP evidence is process-global; tests opt in per App.
+            #[cfg(test)]
+            server_hangup_probe: || false,
             detached_process_children: Vec::new(),
             tab_bar_status_generation: 0,
             tab_bar_datetimes: Vec::new(),
@@ -746,6 +839,8 @@ impl App {
             api_rx,
             event_hub,
             last_focus,
+            #[cfg(unix)]
+            agent_controls: Default::default(),
             agent_avatars: crate::persist::agent_avatars::AgentAvatarStore::open(
                 if policy.persist_session {
                     crate::persist::agent_avatars::AgentAvatarStore::default_root()
@@ -1097,6 +1192,10 @@ impl App {
             }
         }
 
+        if !invalid_section("session") {
+            self.missing_dir_wait_window =
+                Duration::from_millis(config.session.restore_missing_dir_timeout_ms.into());
+        }
         if !invalid_section("session")
             && Duration::from_millis(config.session.startup_per_agent_delay_ms.into())
                 != self.startup_per_agent_delay
@@ -1121,6 +1220,16 @@ impl App {
             self.state.push_config = config.push.clone();
             crate::push::fleet::set_card_pushes(
                 !self.no_session && crate::push::may_deliver(&self.state.push_config),
+            );
+        }
+        // Applies to panes started from now on; running panes keep their fence.
+        if !invalid_section("fence") {
+            crate::fence::set_config(&config.fence);
+        }
+        if !invalid_section("topics") {
+            self.topics_config = config.topics.clone();
+            crate::api::set_topics_switch_configured(
+                self.topics_config.usable_omp_binary().is_some(),
             );
         }
 
@@ -3268,6 +3377,8 @@ mod tests {
                 crate::api::schema::AgentRenameParams {
                     target: pane_id,
                     name: Some("replacement".into()),
+                    expected_name: None,
+                    expect_inactive: None,
                 },
             ),
         });
@@ -3517,7 +3628,7 @@ mod tests {
     }
 
     #[test]
-    fn normal_autosave_replaces_a_signaled_exit_checkpoint() {
+    fn normal_autosave_preserves_a_signaled_exit_checkpoint() {
         let _guard = crate::config::test_config_env_lock().lock().unwrap();
         let config_home = unique_temp_path("signaled-pane-autosave");
         std::env::set_var("XDG_CONFIG_HOME", &config_home);
@@ -3544,7 +3655,80 @@ mod tests {
         }
         app.save_session_on_shutdown();
 
+        assert!(crate::persist::load().is_some());
+
+        std::env::remove_var("XDG_CONFIG_HOME");
+        let _ = std::fs::remove_dir_all(config_home);
+    }
+
+    #[test]
+    fn normal_last_pane_exit_clears_saved_session() {
+        let _guard = crate::config::test_config_env_lock().lock().unwrap();
+        let config_home = unique_temp_path("normal-last-pane-exit");
+        std::env::set_var("XDG_CONFIG_HOME", &config_home);
+        std::env::remove_var(crate::session::SESSION_ENV_VAR);
+
+        let mut app = test_app();
+        app.policy.persist_session = true;
+        let workspace = Workspace::test_new("closed");
+        let pane_id = workspace.tabs[0].root_pane;
+        app.state.workspaces = vec![workspace];
+        app.state.active = Some(0);
+        app.state.ensure_test_terminals();
+        app.save_session_now();
+
+        app.handle_internal_event(AppEvent::PaneDied {
+            pane_id,
+            exit_reason: crate::platform::ChildExitReason::Exited,
+            runtime_epoch: None,
+        });
+        app.start_background_session_save();
+        if let Some(thread) = app.session_save_thread.take() {
+            thread.join().unwrap();
+        }
+        app.save_session_on_shutdown();
         assert!(crate::persist::load().is_none());
+
+        std::env::remove_var("XDG_CONFIG_HOME");
+        let _ = std::fs::remove_dir_all(config_home);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn server_hangup_preserves_unsignaled_pane_exit_checkpoint() {
+        let _guard = crate::config::test_config_env_lock().lock().unwrap();
+        let config_home = unique_temp_path("hangup-unsignaled-pane-exit");
+        std::env::set_var("XDG_CONFIG_HOME", &config_home);
+        std::env::remove_var(crate::session::SESSION_ENV_VAR);
+
+        let mut app = test_app();
+        app.policy.persist_session = true;
+        let mut workspace = Workspace::test_new("preserved");
+        let first_pane = workspace.tabs[0].root_pane;
+        let second_pane = workspace.test_split(ratatui::layout::Direction::Horizontal);
+        app.state.workspaces = vec![workspace];
+        app.state.active = Some(0);
+        app.state.ensure_test_terminals();
+        app.save_session_now();
+
+        app.server_hangup_probe = || true;
+        for pane_id in [first_pane, second_pane] {
+            app.handle_internal_event(AppEvent::PaneDied {
+                pane_id,
+                exit_reason: crate::platform::ChildExitReason::Exited,
+                runtime_epoch: None,
+            });
+        }
+        assert!(app.state.workspaces.is_empty());
+        app.start_background_session_save();
+        if let Some(thread) = app.session_save_thread.take() {
+            thread.join().unwrap();
+        }
+        app.save_session_on_shutdown();
+
+        let snapshot = crate::persist::load().expect("hangup checkpoint must survive autosave");
+        assert_eq!(snapshot.workspaces.len(), 1);
+        assert_eq!(snapshot.workspaces[0].tabs[0].panes.len(), 2);
 
         std::env::remove_var("XDG_CONFIG_HOME");
         let _ = std::fs::remove_dir_all(config_home);

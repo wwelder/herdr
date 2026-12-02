@@ -175,6 +175,11 @@ impl App {
                 workspace_id,
                 ..
             }
+            | EventData::AgentTopicsChanged {
+                pane_id,
+                workspace_id,
+                ..
+            }
             | EventData::PaneAgentStatusChanged {
                 pane_id,
                 workspace_id,
@@ -188,6 +193,7 @@ impl App {
                     context.focused_pane_id = Some(pane_id.clone());
                     context
                 }),
+            EventData::PromptLogChanged { .. } => empty_plugin_context(correlation_id),
         }
     }
 

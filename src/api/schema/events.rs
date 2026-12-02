@@ -105,6 +105,12 @@ pub enum Subscription {
     PaneScrollChanged { pane_id: String },
     #[serde(rename = "layout.updated")]
     LayoutUpdated {},
+    /// An omp agent's topic changed (servers advertising `agent_topics`).
+    #[serde(rename = "agent.topics.changed")]
+    AgentTopicsChanged {},
+    /// The server's prompt log changed (servers advertising `prompt_log`).
+    #[serde(rename = "prompt_log.changed")]
+    PromptLogChanged {},
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -242,6 +248,8 @@ pub enum EventKind {
     PaneAgentStatusChanged,
     PaneTurnCompleted,
     LayoutUpdated,
+    AgentTopicsChanged,
+    PromptLogChanged,
 }
 
 impl EventKind {
@@ -274,6 +282,8 @@ impl EventKind {
             EventKind::PaneAgentStatusChanged => "pane.agent_status_changed",
             EventKind::PaneTurnCompleted => "pane.turn_completed",
             EventKind::LayoutUpdated => "layout.updated",
+            EventKind::AgentTopicsChanged => "agent.topics.changed",
+            EventKind::PromptLogChanged => "prompt_log.changed",
         }
     }
 }
@@ -307,6 +317,8 @@ pub const KNOWN_EVENT_KINDS: &[EventKind] = &[
     EventKind::PaneAgentStatusChanged,
     EventKind::PaneTurnCompleted,
     EventKind::LayoutUpdated,
+    EventKind::AgentTopicsChanged,
+    EventKind::PromptLogChanged,
 ];
 
 pub const PLUGIN_HOOK_EVENT_KINDS: &[EventKind] = &[
@@ -514,6 +526,10 @@ pub struct PaneTurnCompletedEvent {
     pub agent_session_path: Option<String>,
     /// Unix timestamp in milliseconds.
     pub completed_unix_ms: u64,
+    /// `mine` when the owner started or joined the turn, `other` otherwise;
+    /// omitted when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_origin: Option<crate::terminal::TurnOrigin>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -681,8 +697,35 @@ pub enum EventData {
         agent_session_path: Option<String>,
         /// Unix timestamp in milliseconds.
         completed_unix_ms: u64,
+        /// `mine` when the owner started or joined the turn, `other`
+        /// otherwise; omitted when unknown.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_origin: Option<crate::terminal::TurnOrigin>,
     },
     LayoutUpdated {
         layout: super::panes::PaneLayoutSnapshot,
+    },
+    /// One of an omp agent's topics changed (`agent.topics.changed`), or one
+    /// of its topic suggestions was accepted or dismissed (`suggestion_id`).
+    AgentTopicsChanged {
+        pane_id: String,
+        workspace_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
+        topic_id: String,
+        reason: super::topics::AgentTopicChangeReason,
+        /// The suggestion whose state changed (`suggestion_accepted`,
+        /// `suggestion_dismissed`), or that `topic_id` was accepted from
+        /// (`start_failed`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        suggestion_id: Option<String>,
+        /// Why the topic failed to start (`start_failed`), e.g.
+        /// `seed_too_large`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+    },
+    /// The server's prompt log changed (`prompt_log.changed`).
+    PromptLogChanged {
+        revision: u64,
     },
 }

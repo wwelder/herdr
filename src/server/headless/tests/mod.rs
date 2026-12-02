@@ -141,6 +141,7 @@ fn test_headless_server_with_event_hub(event_hub: api::EventHub) -> HeadlessServ
         server_stop,
         server_event_rx,
         server_event_tx,
+        topics_switch_fences: TopicsSwitchBacklogFences::default(),
     }
 }
 
@@ -186,6 +187,173 @@ fn completed_handoff_disables_only_old_server_session_persistence() {
     assert!(server.app.policy.restore_session);
     assert!(server.app.policy.persist_plugin_registry);
     assert!(server.app.policy.background_updates);
+}
+
+#[cfg(unix)]
+struct RestoreEnv([(&'static str, Option<std::ffi::OsString>); 2]);
+
+#[cfg(unix)]
+impl Drop for RestoreEnv {
+    fn drop(&mut self) {
+        for (key, previous) in &self.0 {
+            match previous {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+}
+
+/// A headless server whose prompt log persists into a throwaway config home
+/// and holds one acknowledged chat prompt that is not saved yet.
+#[cfg(unix)]
+struct HandoffPromptLogFixture {
+    server: HeadlessServer,
+    config_home: std::path::PathBuf,
+    id: String,
+    now_ms: u64,
+    _env: RestoreEnv,
+    _guard: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(unix)]
+impl HandoffPromptLogFixture {
+    fn new() -> Self {
+        let guard = crate::config::test_config_env_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let env = RestoreEnv(
+            ["XDG_CONFIG_HOME", crate::session::SESSION_ENV_VAR]
+                .map(|key| (key, std::env::var_os(key))),
+        );
+        // Under /tmp rather than TMPDIR: the handoff socket in the session data
+        // dir must fit SUN_LEN, and a macOS TMPDIR alone takes ~50 bytes.
+        let config_home = std::path::Path::new("/tmp").join(format!(
+            "hpl{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos(),
+        ));
+        std::env::set_var("XDG_CONFIG_HOME", &config_home);
+        // A named session keeps off the guest link a failed handoff restarts.
+        std::env::set_var(crate::session::SESSION_ENV_VAR, "ho");
+        // The handoff socket lives in the session data dir a server already has.
+        fs::create_dir_all(crate::session::data_dir()).unwrap();
+
+        let mut server = test_headless_server();
+        server.app.policy.persist_session = true;
+        let now_ms = u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
+        let id = server.app.state.prompt_log.record_chat_prompt(
+            now_ms,
+            "w1:p1".into(),
+            "term-1".into(),
+            None,
+            None,
+            crate::api::schema::PromptLogAuthor::Owner,
+            None,
+            "not saved yet",
+            true,
+        );
+        assert!(server
+            .app
+            .state
+            .prompt_log
+            .settle_chat_prompt(&id, true, now_ms));
+        assert!(server.app.state.prompt_log.is_dirty());
+        Self {
+            server,
+            config_home,
+            id,
+            now_ms,
+            _env: env,
+            _guard: guard,
+        }
+    }
+
+    /// A handoff whose replacement cannot start, so it fails at the spawn at
+    /// the latest.
+    fn hand_off(&mut self) -> io::Error {
+        let import_exe = self.config_home.join("missing-herdr");
+        self.server
+            .perform_supervised_live_handoff(
+                crate::api::schema::ServerLiveHandoffParams {
+                    import_exe: Some(import_exe.to_string_lossy().into_owned()),
+                    expected_protocol: None,
+                    expected_version: None,
+                },
+                crate::server::supervision::Supervision::None,
+            )
+            .unwrap_err()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for HandoffPromptLogFixture {
+    fn drop(&mut self) {
+        // Nothing may write into the config home once it is gone.
+        self.server.app.policy.persist_session = false;
+        let _ = std::fs::remove_dir_all(&self.config_home);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn live_handoff_saves_the_prompt_log_before_spawning_the_replacement() {
+    let mut fixture = HandoffPromptLogFixture::new();
+    let err = fixture.hand_off();
+    assert!(
+        err.to_string()
+            .contains("failed to spawn handoff import server"),
+        "{err}"
+    );
+    // By the spawn, the log a replacement would load is already on disk.
+    let log = &fixture.server.app.state.prompt_log;
+    assert!(!log.is_dirty());
+    let loaded = crate::persist::prompt_log::load_in(&crate::session::data_dir(), fixture.now_ms);
+    assert_eq!(loaded.revision(), log.revision());
+    assert_eq!(
+        loaded
+            .entries()
+            .iter()
+            .find(|entry| entry.id == fixture.id)
+            .map(|entry| entry.state),
+        Some(crate::api::schema::PromptLogState::Queued)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn live_handoff_stops_before_handing_over_when_the_prompt_log_cannot_be_saved() {
+    let mut fixture = HandoffPromptLogFixture::new();
+    // A non-empty directory where the log file goes makes the replace fail,
+    // even for root.
+    fs::create_dir_all(
+        crate::session::data_dir()
+            .join("prompt-log.json")
+            .join("blocker"),
+    )
+    .unwrap();
+    let err = fixture.hand_off();
+    assert!(
+        err.to_string()
+            .contains("can't save the prompt log before the handoff"),
+        "{err}"
+    );
+    // The save error is wrapped as Other, not passed through with its own
+    // kind (here EISDIR): Unsupported is reserved for supervision refusals
+    // (handoff_refused_supervised).
+    assert_eq!(err.kind(), io::ErrorKind::Other);
+    assert!(fixture.server.app.state.prompt_log.is_dirty());
+    assert!(!fixture.server.handoff_in_progress);
+    assert!(!crate::server::handoff::handoff_socket_path().exists());
 }
 
 #[test]
@@ -4022,6 +4190,101 @@ fn client_shell_host_theme_follows_foreground_client() {
         Some(crate::terminal_theme::HostAppearance::Light)
     );
     assert!(!server.app.state.host_terminal_appearance_explicit);
+}
+
+#[tokio::test]
+async fn foreground_switch_coalesces_pending_appearance_before_releasing_colors() {
+    use crate::terminal::{TerminalId, TerminalRuntime};
+    use crate::terminal_theme::{HostAppearance, RgbColor, TerminalTheme};
+
+    for incoming in [Some(HostAppearance::Dark), None] {
+        let mut server = test_headless_server();
+        server.app.set_host_terminal_theme(TerminalTheme {
+            background: Some(RgbColor {
+                r: 17,
+                g: 17,
+                b: 17,
+            }),
+            ..Default::default()
+        });
+        server
+            .app
+            .set_host_terminal_appearance_state(Some(HostAppearance::Dark), true);
+        let (runtime, mut rx) = TerminalRuntime::test_with_channel(80, 24);
+        runtime.apply_host_terminal_theme(server.app.state.host_terminal_theme);
+        runtime.apply_host_terminal_appearance(Some(HostAppearance::Dark));
+        runtime.test_process_pty_bytes(b"\x1b[?2031h");
+        let id = TerminalId::alloc();
+        server.app.terminal_runtimes.insert(id.clone(), runtime);
+        server
+            .app
+            .set_host_terminal_appearance_state(Some(HostAppearance::Light), true);
+        assert!(rx.try_recv().is_err());
+
+        let mut client = ClientConnection::new(
+            (80, 24),
+            crate::kitty_graphics::HostCellSize::default(),
+            2,
+            RenderEncoding::SemanticFrame,
+            None,
+        );
+        client.host_terminal_theme.background = Some(RgbColor {
+            r: 255,
+            g: 255,
+            b: 255,
+        });
+        client.host_terminal_appearance = incoming;
+        client.host_terminal_appearance_explicit = incoming.is_some();
+        server.clients.insert(2, client);
+        server.foreground_client_id = Some(2);
+        server.sync_foreground_client_state();
+        assert!(
+            rx.try_recv().is_err(),
+            "must not announce outgoing client A Light"
+        );
+        let expected =
+            incoming.map(|appearance| bytes::Bytes::from_static(appearance.color_scheme_report()));
+        assert_eq!(
+            server
+                .app
+                .terminal_runtimes
+                .get(&id)
+                .unwrap()
+                .test_process_pty_bytes(b"\x1b[?996n"),
+            expected.into_iter().collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn pending_host_appearance_is_released_by_headless_deadline() {
+    use crate::terminal_theme::{HostAppearance, RgbColor, TerminalTheme};
+
+    let mut server = test_headless_server();
+    server.app.set_host_terminal_theme(TerminalTheme {
+        background: Some(RgbColor {
+            r: 17,
+            g: 17,
+            b: 17,
+        }),
+        ..Default::default()
+    });
+    server
+        .app
+        .set_host_terminal_appearance_state(Some(HostAppearance::Dark), true);
+    server
+        .app
+        .set_host_terminal_appearance_state(Some(HostAppearance::Light), true);
+    let deadline = server.app.pending_host_appearance_deadline.unwrap();
+    assert!(
+        server
+            .app
+            .next_headless_loop_deadline_with_git_refresh(Instant::now(), false, false)
+            .unwrap()
+            <= deadline
+    );
+    server.handle_scheduled_tasks_headless(deadline, false);
+    assert!(server.app.pending_host_appearance_deadline.is_none());
 }
 
 #[test]
@@ -8413,4 +8676,48 @@ fn a_worker_in_its_callers_workspace_sends_clients_no_notification() {
         caller_notifications.contains(&NeedsAttention),
         "{caller_notifications:?}"
     );
+}
+
+#[tokio::test]
+async fn pasting_through_an_attached_client_makes_the_turn_the_owners() {
+    let mut server = test_headless_server();
+    let mut workspace = crate::workspace::Workspace::test_new("paste-origin");
+    let pane = workspace.tabs[0].root_pane;
+    let (runtime, mut input) =
+        crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(80, 24, 0, b"", 4);
+    workspace.insert_test_runtime(pane, runtime);
+    server.app.state.workspaces = vec![workspace];
+    server.app.state.ensure_test_terminals();
+    server.app.state.active = Some(0);
+    server.app.state.selected = 0;
+    server.app.state.mode = crate::app::Mode::Terminal;
+    let pane_id = server.app.public_pane_id(0, pane).unwrap();
+    let terminal_id = server.app.state.workspaces[0].tabs[0].panes[&pane]
+        .attached_terminal_id
+        .clone();
+    {
+        // A script started the turn that is now running.
+        let terminal = server.app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.record_input_origin(crate::terminal::TurnOrigin::Other);
+        terminal.set_detected_state(
+            Some(crate::detect::Agent::Codex),
+            crate::detect::AgentState::Working,
+        );
+    }
+
+    let (control, _render) = connect_test_shell(&mut server, 31, 100, 30);
+    let _ = control.recv().expect("snapshot");
+    server.handle_server_event(ServerEvent::ClientShellPaneInput {
+        client_id: 31,
+        pane_id,
+        events: vec![crate::protocol::ClientPaneInputEvent::Paste(
+            "look at this".into(),
+        )],
+    });
+    assert!(input.try_recv().is_ok(), "the paste reached the pane");
+    assert_eq!(
+        server.app.state.terminals[&terminal_id].turn_origin,
+        Some(crate::terminal::TurnOrigin::Mine)
+    );
+    shutdown_test_runtimes(&mut server);
 }

@@ -8,9 +8,9 @@ use crossterm::event::KeyModifiers;
 use serde::{de, Deserialize, Deserializer, Serialize};
 
 use super::{
-    ActionKeybinds, BindingConfig, CommandKeybindConfig, IndexedKeybind, Keybinds, SidebarConfig,
-    SoundConfig, TabBarRightEntryConfig, ThemeConfig, DEFAULT_MOBILE_WIDTH_THRESHOLD,
-    DEFAULT_MOUSE_SCROLL_LINES, DEFAULT_SCROLLBACK_LIMIT_BYTES,
+    fence::FenceConfig, ActionKeybinds, BindingConfig, CommandKeybindConfig, IndexedKeybind,
+    Keybinds, SidebarConfig, SoundConfig, TabBarRightEntryConfig, ThemeConfig,
+    DEFAULT_MOBILE_WIDTH_THRESHOLD, DEFAULT_MOUSE_SCROLL_LINES, DEFAULT_SCROLLBACK_LIMIT_BYTES,
 };
 
 pub const MAX_TOAST_DELAY_SECONDS: u64 = 3600;
@@ -45,7 +45,8 @@ impl Default for UpdateConfig {
         Self {
             channel: default_update_channel(),
             version_check: true,
-            manifest_check: true,
+            // Fork: off by default; it fetches upstream's herdr.dev catalog.
+            manifest_check: false,
         }
     }
 }
@@ -277,6 +278,10 @@ pub struct SessionConfig {
     pub resume_agents_on_restore: bool,
     /// Milliseconds between automatic agent restores. Zero disables spacing.
     pub startup_per_agent_delay_ms: u32,
+    /// Milliseconds an agent resume (restore, `agent.restart`, unarchive) keeps
+    /// re-checking a missing saved directory (a mount not up yet) before failing. Zero
+    /// fails at once.
+    pub restore_missing_dir_timeout_ms: u32,
 }
 
 impl Default for SessionConfig {
@@ -284,6 +289,7 @@ impl Default for SessionConfig {
         Self {
             resume_agents_on_restore: true,
             startup_per_agent_delay_ms: 100,
+            restore_missing_dir_timeout_ms: 300_000,
         }
     }
 }
@@ -335,6 +341,94 @@ pub struct Config {
     pub gram_relay: GramRelayConfig,
     pub guest: GuestConfig,
     pub accounts: Vec<AccountConfig>,
+    pub fence: FenceConfig,
+    pub topics: TopicsConfig,
+}
+
+/// `[topics]`: the topics-enabled omp build behind the per-agent Topics switch
+/// (`agent.topics.set_enabled`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct TopicsConfig {
+    /// Path to the topics-enabled omp binary. The per-agent Topics switch is
+    /// offered only while this is set and executable; switching an agent on
+    /// restarts it on this binary, resuming the same session.
+    pub omp_binary: Option<std::path::PathBuf>,
+    /// Config file passed to the topics build as `--config <path>`. Optional.
+    pub omp_config: Option<std::path::PathBuf>,
+}
+
+impl TopicsConfig {
+    /// The topics build, when it is configured and executable.
+    pub fn usable_omp_binary(&self) -> Option<&std::path::Path> {
+        let binary = self.omp_binary.as_deref()?;
+        is_executable_file(binary).then_some(binary)
+    }
+
+    /// An omp resume argv relaunched on the build the agent's Topics switch
+    /// selects: the topics build (plus `--config <omp_config>`) when `enabled` and
+    /// the build is usable, else the stock `omp`. Idempotent. Any `--config
+    /// <omp_config>` already in `argv` is dropped whatever form its program takes
+    /// (a reported resume names a bare `omp`); any other `--config` is the user's
+    /// own and stays.
+    pub fn omp_launch_argv(&self, argv: &[String], enabled: bool) -> Vec<String> {
+        let topics_config = self
+            .omp_config
+            .as_deref()
+            .map(|config| config.to_string_lossy());
+        let mut args = Vec::with_capacity(argv.len() + 2);
+        let mut rest = argv.iter().skip(1);
+        while let Some(arg) = rest.next() {
+            if arg == "--config" {
+                if let Some(value) = rest.next() {
+                    if topics_config.as_deref() != Some(value.as_str()) {
+                        args.push(arg.clone());
+                        args.push(value.clone());
+                    }
+                    continue;
+                }
+            }
+            args.push(arg.clone());
+        }
+        let mut launch = Vec::with_capacity(args.len() + 3);
+        match self.usable_omp_binary().filter(|_| enabled) {
+            Some(binary) => {
+                launch.push(binary.to_string_lossy().into_owned());
+                if let Some(config) = topics_config {
+                    launch.push("--config".into());
+                    launch.push(config.into_owned());
+                }
+            }
+            None => {
+                let program = argv.first().map(String::as_str).unwrap_or("omp");
+                let on_topics_build = self
+                    .omp_binary
+                    .as_deref()
+                    .is_some_and(|binary| binary.as_os_str() == program);
+                launch.push(if on_topics_build { "omp" } else { program }.to_string());
+            }
+        }
+        launch.extend(args);
+        launch
+    }
+}
+
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 /// A per-harness credential/config-home account.
@@ -1319,7 +1413,8 @@ pub struct PushConfig {
     pub sandbox: bool,
 }
 
-pub const DEFAULT_PUSH_RELAY_URL: &str = "https://push.herdrup.themartian.app";
+// Fork: no third-party relay unless configured; our hosts push direct to APNs.
+pub const DEFAULT_PUSH_RELAY_URL: &str = "";
 
 /// `[guest]`: guest access through the HerdrUp guest relay (unix only).
 #[derive(Debug, Clone, Deserialize)]
@@ -1329,14 +1424,29 @@ pub struct GuestConfig {
     /// links to it only while a guest or an unexpired invite exists.
     #[cfg_attr(not(unix), allow(dead_code))] // Guest access is unix only.
     pub relay_url: String,
+    /// Let guests bind a share to their HerdrUp account, so they can use it
+    /// from each of their devices (invites advertise `acct:1`). Guests then
+    /// prove every connection with a short-lived statement from
+    /// `account_issuer`. Plain shares never depend on it. `false` stops
+    /// offering account binding and suspends account-bound shares.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub accounts: bool,
+    /// The HerdrUp account service whose device statements this host trusts.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub account_issuer: String,
 }
 
-pub const DEFAULT_GUEST_RELAY_URL: &str = "https://guest.herdrup.themartian.app";
+// Fork: guest sharing and HerdrUp accounts stay off (never dial upstream's
+// relay or account service) unless `[guest]` names a relay and an issuer.
+pub const DEFAULT_GUEST_RELAY_URL: &str = "";
+pub const DEFAULT_GUEST_ACCOUNT_ISSUER: &str = "";
 
 impl Default for GuestConfig {
     fn default() -> Self {
         Self {
             relay_url: DEFAULT_GUEST_RELAY_URL.to_string(),
+            accounts: false,
+            account_issuer: DEFAULT_GUEST_ACCOUNT_ISSUER.to_string(),
         }
     }
 }
@@ -2376,7 +2486,7 @@ config_dir = "/home/x/.claude-personal"
         let default_config = Config::default();
         assert_eq!(default_config.update.channel, default_update_channel());
         assert!(default_config.update.version_check);
-        assert!(default_config.update.manifest_check);
+        assert!(!default_config.update.manifest_check);
 
         let toml = r#"
 [update]

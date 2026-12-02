@@ -12,6 +12,8 @@ const NESTED_HERDR_MESSAGES: [&str; 6] = [
 ];
 
 mod agent_resume;
+#[cfg(unix)]
+mod agent_topics;
 mod agent_transcript;
 mod agent_view_eval;
 mod api;
@@ -24,6 +26,8 @@ mod config;
 mod copy_mode;
 mod detect;
 mod events;
+mod fence;
+mod gram_thumbnail;
 use ghostty_vt as ghostty;
 #[cfg(unix)]
 mod guest;
@@ -136,8 +140,9 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # Check the HerdrUp release manifest for new builds in the background.
 # version_check = true
 
-# Check herdr.dev for remote agent-detection manifest updates in the background.
-# manifest_check = true
+# Check upstream's herdr.dev for agent-detection manifest updates in the background.
+# Off by default: HerdrUp makes no third-party requests unless asked.
+# manifest_check = false
 
 [keys]
 # Prefix key to enter prefix mode (default: "ctrl+b")
@@ -407,6 +412,9 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # resume_agents_on_restore = true
 # Milliseconds between automatic agent restores; 0 starts them without spacing.
 # startup_per_agent_delay_ms = 100
+# Milliseconds a restored agent waits for a missing saved directory (for example
+# a mount that is not up yet) before failing; 0 fails at once.
+# restore_missing_dir_timeout_ms = 300000
 
 [remote]
 # Whether herdr manages the ssh config used for `herdr --remote`.
@@ -516,6 +524,15 @@ fn finish_cli(outcome: io::Result<cli::CommandOutcome>) -> io::Result<()> {
 }
 
 fn main() -> io::Result<()> {
+    // The pane fence helper runs in a pane's child process before the pane command;
+    // it must not touch config, logging or sessions (docs/next/design/pane-fence.md).
+    {
+        let mut args_os = std::env::args_os().skip(1);
+        if args_os.next().as_deref() == Some(std::ffi::OsStr::new(fence::FENCE_EXEC_SUBCOMMAND)) {
+            let rest: Vec<std::ffi::OsString> = args_os.collect();
+            fence::run_fence_exec(&rest);
+        }
+    }
     let raw_args: Vec<String> = match args_as_utf8(std::env::args_os()) {
         Ok(args) => args,
         Err(err) => {

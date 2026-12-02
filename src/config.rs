@@ -1,5 +1,6 @@
 use crossterm::event::{KeyCode, KeyModifiers};
 
+mod fence;
 mod io;
 mod keybinds;
 mod model;
@@ -11,6 +12,7 @@ mod window_title;
 mod write;
 
 pub use self::{
+    fence::{FenceConfig, FenceProfile, FenceScope},
     io::{
         append_accounts_block, config_diagnostic_summary, config_dir, config_path,
         load_live_config, remove_accounts_block, remove_keybinding_config_sections,
@@ -29,7 +31,7 @@ pub use self::{
         GramRelayConfig, HostCursorModeConfig, NewTerminalCwdConfig, PaneBordersConfig, PushConfig,
         PushMode, ShellModeConfig, SidebarCollapsedModeConfig, StatusIndicatorStyle,
         TabBarPositionConfig, ToastClipboardPosition, ToastConfig, ToastDelivery,
-        ToastHerdrPosition, UpdateChannelConfig, MAX_TOAST_DELAY_SECONDS,
+        ToastHerdrPosition, TopicsConfig, UpdateChannelConfig, MAX_TOAST_DELAY_SECONDS,
     },
     sidebar::{
         AgentSidebarToken, AgentsSidebarConfig, SidebarConfig, SidebarTokenStyle,

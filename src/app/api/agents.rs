@@ -5,13 +5,18 @@ use bytes::Bytes;
 use crate::api::schema::{
     AgentArchiveParams, AgentForgetParams, AgentListParams, AgentPromptDelivery, AgentPromptParams,
     AgentRenameParams, AgentRestartParams, AgentSendKeysParams, AgentStartParams, AgentTarget,
-    AgentUnarchiveParams, PaneReadResult, ResponseResult,
+    AgentTopicsSetEnabledParams, AgentUnarchiveParams, PaneReadResult, ResponseResult,
 };
 use crate::app::App;
 
 use super::responses::{encode_error, encode_error_body, encode_success};
 
 const AGENT_PROMPT_SUBMIT_DELAY: Duration = Duration::from_millis(300);
+/// How long an armed `when_idle` Topics switch waits after the agent's idle
+/// transition before it may relaunch: well past [`AGENT_PROMPT_SUBMIT_DELAY`], so
+/// input arriving around a stale idle report moves the pane's input mark (or the
+/// agent reports working) first, and the relaunch is called off.
+const TOPICS_SWITCH_QUIET: Duration = Duration::from_millis(1500);
 fn input_kind_suffix(kind: Option<crate::detect::InputPromptKind>) -> &'static str {
     match kind {
         Some(crate::detect::InputPromptKind::Confirm) => " (confirm)",
@@ -46,13 +51,27 @@ impl App {
         // Local agents first. Ordinary callers also receive the coordinator's
         // cached remote directory, while federation pollers explicitly request
         // local-only state so peers cannot recursively re-export aggregates.
+        self.refresh_missing_agy_agent_sessions();
         let mut agents = self.collect_agent_infos();
+        for agent in &mut agents {
+            self.fill_topic_sessions(agent);
+        }
         if !params.local_only {
             let store = self
                 .federation
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            agents.extend(store.merged_agents());
+            // Stamped from the live relay policy at response time so a reload
+            // takes effect on the next list; `gram.post` asks the same policy.
+            agents.extend(store.merged_agents().into_iter().map(|mut agent| {
+                agent.gram_reachable = Some(
+                    agent
+                        .machine_id
+                        .as_deref()
+                        .is_some_and(crate::api::gram_relay::gram_reachable),
+                );
+                agent
+            }));
         }
         encode_success(
             id,
@@ -62,7 +81,10 @@ impl App {
                 origin_boot_id: Some(crate::api::server_boot_id().to_owned()),
                 origin_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
                 origin_protocol: Some(crate::protocol::PROTOCOL_VERSION),
-                origin_capabilities: crate::api::default_capabilities(),
+                origin_capabilities: crate::api::advertise_topics_switch(
+                    crate::api::default_capabilities(),
+                    self.topics_config.usable_omp_binary().is_some(),
+                ),
             },
         )
     }
@@ -93,6 +115,7 @@ impl App {
         let Some(pane_id) = self.public_pane_id(resolved.ws_idx, resolved.pane_id) else {
             return agent_not_found(id, &label);
         };
+        self.refresh_agy_agent_session(resolved.ws_idx, resolved.pane_id, true);
         let agent = self.agent_info(resolved.ws_idx, resolved.pane_id);
         let running =
             agent.is_some() && self.agent_pane_runs_agent(resolved.ws_idx, resolved.pane_id);
@@ -133,11 +156,16 @@ impl App {
 
     pub(super) fn handle_agent_get(&mut self, id: String, target: AgentTarget) -> String {
         self.reconcile_managed_agent_target(&target.target);
+        if let Ok(resolved) = self.resolve_agent_target(&target.target) {
+            self.refresh_agy_agent_session(resolved.ws_idx, resolved.pane_id, false);
+        }
         let agent = match self.agent_info_for_target(&target.target) {
             Ok(agent) => agent,
             Err(err) => return encode_error_body(id, self.agent_target_error_body(err)),
         };
 
+        let mut agent = agent;
+        self.fill_topic_sessions(&mut agent);
         encode_success(id, ResponseResult::AgentInfo { agent })
     }
 
@@ -151,7 +179,7 @@ impl App {
     }
 
     pub(super) fn handle_agent_rename(&mut self, id: String, params: AgentRenameParams) -> String {
-        let agent = match self.rename_agent_target(&params.target, params.name) {
+        let agent = match self.rename_agent_target(params) {
             Ok(agent) => agent,
             Err(err) => return encode_error_body(id, self.agent_rename_error_body(err)),
         };
@@ -407,17 +435,32 @@ impl App {
         };
         // Start the completion waiter before submitting, so a refused thread
         // fails the request while nothing has been sent yet.
-        let (handoff_tx, handoff_rx) = std::sync::mpsc::channel::<(
-            String,
-            crate::api::schema::AgentInfo,
-            std::sync::mpsc::Receiver<std::io::Result<()>>,
-        )>();
+        let (handoff_tx, handoff_rx) = std::sync::mpsc::channel::<PromptSubmission>();
         let waiter_respond_to = respond_to.clone();
+        let event_tx = self.event_tx.clone();
         let spawned = crate::thread_spawn::spawn_named("herdr-agent-prompt", move || {
-            let Ok((id, agent, completion)) = handoff_rx.recv() else {
+            let Ok((id, agent, completion, outcome, prompt_log_entry)) = handoff_rx.recv() else {
                 return;
             };
-            let response = match completion.recv() {
+            let result = completion.recv();
+            // The completion is the submission's own report: Ok once Enter was
+            // written. Anything else drops the handle, which reports failure.
+            // Either way the record is resolved before the caller hears back.
+            let delivered = matches!(result, Ok(Ok(())));
+            match (outcome, delivered) {
+                (Some(outcome), true) => outcome.delivered(),
+                (outcome, _) => drop(outcome),
+            }
+            if let Some(entry_id) = prompt_log_entry {
+                let settled = crate::events::AppEvent::PromptLogSubmissionSettled {
+                    entry_id,
+                    delivered,
+                };
+                if event_tx.blocking_send(settled).is_err() {
+                    tracing::debug!("app event channel closed before a prompt log entry settled");
+                }
+            }
+            let response = match result {
                 Ok(Ok(())) => encode_success(
                     id,
                     ResponseResult::AgentPrompted {
@@ -444,7 +487,16 @@ impl App {
         }
         match self.submit_agent_prompt(validated, &params) {
             Ok(submission) => {
-                let _ = handoff_tx.send(submission);
+                if let Err(std::sync::mpsc::SendError(submission)) = handoff_tx.send(submission) {
+                    // The waiter is gone: nobody will report this submission.
+                    if let Some(entry_id) = submission.4 {
+                        self.state.prompt_log.settle_chat_prompt(
+                            &entry_id,
+                            false,
+                            crate::app::actions::current_unix_ms(),
+                        );
+                    }
+                }
             }
             Err(response) => {
                 let _ = respond_to.send(response);
@@ -465,9 +517,25 @@ impl App {
         id: String,
         params: AgentRestartParams,
     ) -> String {
+        match self.restart_agent(id.clone(), params, None) {
+            Ok(agent) => encode_success(id, ResponseResult::AgentInfo { agent }),
+            Err(response) => response,
+        }
+    }
+
+    /// `agent.restart`, and the relaunch behind `agent.topics.set_enabled`:
+    /// `topics` is the Topics switch to apply (persisted on the terminal before
+    /// the relaunch); `None` keeps the agent's current choice. Returns the agent
+    /// as it was before the kill, or the encoded error response.
+    fn restart_agent(
+        &mut self,
+        id: String,
+        params: AgentRestartParams,
+        topics: Option<bool>,
+    ) -> Result<crate::api::schema::AgentInfo, String> {
         let resolved = match self.resolve_agent_target(&params.target) {
             Ok(resolved) => resolved,
-            Err(err) => return encode_error_body(id, self.agent_target_error_body(err)),
+            Err(err) => return Err(encode_error_body(id, self.agent_target_error_body(err))),
         };
         let Some(terminal_id) = self
             .state
@@ -476,28 +544,48 @@ impl App {
             .and_then(|workspace| workspace.terminal_id(resolved.pane_id))
             .cloned()
         else {
-            return agent_not_found(id, &params.target);
+            return Err(agent_not_found(id, &params.target));
         };
 
-        let Some((source, agent, session_ref)) = self
-            .state
-            .terminals
-            .get(&terminal_id)
-            .and_then(Self::terminal_resume_source)
+        // The agent's own resume command keeps its launch flags (agy's
+        // `--dangerously-skip-permissions`, #569), as restore does, but only when it
+        // names the very session being restarted.
+        let Some((source, agent, session_ref, reported_plan)) =
+            self.state.terminals.get(&terminal_id).and_then(|terminal| {
+                let ((source, agent, session_ref), reported) = terminal.current_session_resume()?;
+                Some((
+                    source.to_string(),
+                    agent.to_string(),
+                    session_ref.clone(),
+                    reported.map(|resume| resume.plan(&terminal.cwd)),
+                ))
+            })
         else {
-            return encode_error(
+            return Err(encode_error(
                 id,
                 "no_resumable_session",
                 "agent has no resumable session — not a herdr-launched agent, or no session was reported",
-            );
+            ));
         };
-        let Some(plan) = crate::agent_resume::plan(&source, &agent, &session_ref) else {
-            return encode_error(
+        // FAIL LOUD before tearing anything down (#477): the agent resumes in its
+        // directory, so a missing one (a mount that dropped) would turn a live agent into
+        // a pane waiting on a directory. Refuse and leave the agent running instead.
+        if let Some(cwd) = self
+            .state
+            .terminals
+            .get(&terminal_id)
+            .map(|terminal| terminal.cwd.clone())
+            .filter(|cwd| !cwd.is_dir())
+        {
+            return Err(encode_error(
                 id,
-                "no_resumable_session",
-                "agent has no resumable session for its harness",
-            );
-        };
+                "agent_directory_unavailable",
+                format!(
+                    "the agent's directory {} is missing; the agent was left running — restart it once the directory is back",
+                    cwd.display()
+                ),
+            ));
+        }
 
         // Resolve which account to resume under: an explicit `account` param is a
         // swap; absent, default to the account this agent already runs under so a
@@ -511,9 +599,25 @@ impl App {
         let account_env = match selected_account.as_deref() {
             Some(account_id) => match self.resolve_account_launch_env(account_id, &agent) {
                 Ok(env) => Some((account_id.to_string(), env)),
-                Err(err) => return encode_error_body(id, err.into_error_body()),
+                Err(err) => return Err(encode_error_body(id, err.into_error_body())),
             },
             None => None,
+        };
+
+        // Herdr's own launch choices beat the reported command: the account it routes
+        // the restart through (the command may pin a config home the account no longer
+        // uses), and the omp build the Topics switch selects.
+        let reported_plan = reported_plan.filter(|_| {
+            account_env.is_none() && !crate::app::agent_resume::topics_selects_build(&agent)
+        });
+        let Some(plan) =
+            reported_plan.or_else(|| crate::agent_resume::plan(&source, &agent, &session_ref))
+        else {
+            return Err(encode_error(
+                id,
+                "no_resumable_session",
+                "agent has no resumable session for its harness",
+            ));
         };
 
         // FAIL CLOSED on a logged-out target: when this restart swaps to a DIFFERENT account, verify that
@@ -540,7 +644,11 @@ impl App {
                         if let Some(blocker) =
                             claude_account_launch_blocker(&account.config_dir, cwd.as_deref())
                         {
-                            return encode_error(id, blocker.code(), blocker.message(account_id));
+                            return Err(encode_error(
+                                id,
+                                blocker.code(),
+                                blocker.message(account_id),
+                            ));
                         }
                     }
                 }
@@ -560,20 +668,20 @@ impl App {
                 remembered_account.as_deref(),
                 selected_account.as_deref(),
             ) {
-                return encode_error(
+                return Err(encode_error(
                     id,
                     "session_migrate_failed",
                     format!(
                         "couldn't move this agent's session to the new account: {reason}; the agent was left on its current account"
                     ),
-                );
+                ));
             }
         }
 
         // Snapshot the agent info to return before the process is killed.
-        let agent_info = match self.agent_info_for_target(&params.target) {
+        let mut agent_info = match self.agent_info_for_target(&params.target) {
             Ok(agent) => agent,
-            Err(err) => return encode_error_body(id, self.agent_target_error_body(err)),
+            Err(err) => return Err(encode_error_body(id, self.agent_target_error_body(err))),
         };
 
         // Arm the resume plan and guarantee the imminent PaneDied respawns the
@@ -581,9 +689,18 @@ impl App {
         // PaneDied drives one resume relaunch via the resume-aware respawn path.
         // The account env (if any) rides on `pending_launch_env`, read at that
         // relaunch's fresh-shell spawn; `agent_account` remembers the choice so a
-        // later plain restart keeps it.
+        // later plain restart keeps it. The Topics choice goes through the launch-time
+        // resolver: `topics` is an immediate switch, and a pending `when_idle` switch
+        // applies here too, since a relaunch is what it was waiting for.
+        let topics_enabled = self.resolve_launch_topics(&terminal_id, topics);
+        // Report the build this relaunch runs on, not the one being killed.
+        if agent_info.topics_enabled.is_some() {
+            agent_info.topics_enabled = Some(topics_enabled);
+        }
+        agent_info.topics_switch_pending = false;
+        let plan = self.topics_build_plan(plan, topics_enabled);
         if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
-            terminal.pending_agent_resume_plan = Some(plan);
+            terminal.arm_restart(plan);
             terminal.respawn_shell_on_exit = true;
             match account_env {
                 Some((account_id, env)) => {
@@ -597,7 +714,471 @@ impl App {
             }
         }
         self.shutdown_terminal_runtime(terminal_id);
-        encode_success(id, ResponseResult::AgentInfo { agent: agent_info })
+        Ok(agent_info)
+    }
+
+    /// `agent.topics.set_enabled`: relaunch one omp agent on the topics build
+    /// (`[topics] omp_binary`, plus `--config <omp_config>`) or back on the stock
+    /// omp, resuming the same session through `agent.restart`. The choice is
+    /// recorded on the terminal and persisted, so every later relaunch keeps it.
+    /// With `when_idle`, a working or blocked agent keeps its turn: the choice
+    /// waits as `topics_switch_pending`; [`Self::arm_idle_topics_switches`] arms it
+    /// at the agent's next idle transition and [`Self::apply_due_topics_switches`]
+    /// relaunches it once that stays quiet. Every call replaces a
+    /// pending switch, and one asking for the state the agent runs now cancels it.
+    pub(super) fn handle_agent_topics_set_enabled(
+        &mut self,
+        id: String,
+        params: AgentTopicsSetEnabledParams,
+    ) -> String {
+        if params.enabled && self.topics_config.usable_omp_binary().is_none() {
+            let detail = match self.topics_config.omp_binary.as_deref() {
+                Some(binary) => format!("the topics build {} is not executable", binary.display()),
+                None => "no topics build is configured ([topics] omp_binary)".to_string(),
+            };
+            return encode_error(id, "topics_build_missing", detail);
+        }
+        let resolved = match self.resolve_agent_target(&params.target) {
+            Ok(resolved) => resolved,
+            Err(err) => return encode_error_body(id, self.agent_target_error_body(err)),
+        };
+        let Some(terminal) = self
+            .state
+            .workspaces
+            .get(resolved.ws_idx)
+            .and_then(|workspace| workspace.terminal_id(resolved.pane_id))
+            .and_then(|terminal_id| self.state.terminals.get(terminal_id))
+        else {
+            return agent_not_found(id, &params.target);
+        };
+        // `running` is what the agent runs now: switched on, or offering a topics
+        // control. The saved choice is what every later relaunch follows.
+        let Some(running) = self.agent_topics_enabled(terminal) else {
+            return encode_error(id, "not_omp", "only omp agents have a Topics switch");
+        };
+        let saved = terminal.agent_topics_enabled;
+        let pending = terminal.topics_switch_pending;
+        // Mid-turn by the busy/idle signal agent status reports (working or blocked),
+        // a prompt still being submitted, or input typed since its turn began.
+        let busy = !self.topics_switch_quiet(terminal);
+        let terminal_id = terminal.id.clone();
+        if params.enabled == saved && params.enabled == running {
+            // Already there: a pending switch away from it is cancelled.
+            if pending.is_some() {
+                self.set_topics_switch_pending(&terminal_id, None);
+            }
+            return self.topics_switched(id, &params.target, false, running, false);
+        }
+        if params.enabled && running {
+            // Already on a topics build, never switched on: record the choice so a
+            // later restart, restore or unarchive stays there. No relaunch needed.
+            if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
+                terminal.agent_topics_enabled = true;
+            }
+            self.set_topics_switch_pending(&terminal_id, None);
+            return self.topics_switched(id, &params.target, true, true, false);
+        }
+        if params.when_idle && busy {
+            // Never cut a running turn (Inbox or active topic worker): relaunch
+            // once the agent and its topics are idle and quiet.
+            self.set_topics_switch_pending(&terminal_id, Some(params.enabled));
+            #[cfg(unix)]
+            self.ensure_following_topic_changes(terminal_id.as_str());
+            return self.topics_switched(id, &params.target, true, running, true);
+        }
+        let restart = AgentRestartParams {
+            target: params.target,
+            account: None,
+        };
+        match self.restart_agent(id.clone(), restart, Some(params.enabled)) {
+            Ok(agent) => {
+                self.schedule_session_save();
+                encode_success(
+                    id,
+                    ResponseResult::AgentTopicsSwitched {
+                        agent,
+                        changed: true,
+                        topics_enabled: params.enabled,
+                        scheduled: false,
+                    },
+                )
+            }
+            Err(response) => response,
+        }
+    }
+
+    /// Record (or clear) a `when_idle` Topics switch, save it, and announce the
+    /// agent's new `topics_switch_pending` with `pane.updated`. Any change disarms
+    /// it: a switch is armed only at the agent's next idle transition.
+    fn set_topics_switch_pending(
+        &mut self,
+        terminal_id: &crate::terminal::TerminalId,
+        pending: Option<bool>,
+    ) {
+        let Some(terminal) = self.state.terminals.get_mut(terminal_id) else {
+            return;
+        };
+        let changed = terminal.topics_switch_pending != pending;
+        terminal.topics_switch_pending = pending;
+        self.topics_switch_armed.remove(terminal_id);
+        self.schedule_session_save();
+        if changed {
+            if let Some(target) = self.terminal_target_for_terminal_id(terminal_id.as_str()) {
+                self.emit_pane_updated(target.ws_idx, target.pane_id);
+            }
+        }
+    }
+
+    /// The launch-time resolver behind every agent launch (`agent.restart`, a
+    /// `when_idle` switch, a restore, an unarchive): `requested` is an immediate
+    /// switch, otherwise a pending `when_idle` switch applies. Either way a pending
+    /// switch is gone afterwards, so its end is saved and announced with
+    /// `pane.updated`. Returns the build to run.
+    pub(in crate::app) fn resolve_launch_topics(
+        &mut self,
+        terminal_id: &crate::terminal::TerminalId,
+        requested: Option<bool>,
+    ) -> bool {
+        self.topics_switch_armed.remove(terminal_id);
+        self.topics_busy_input_mark.remove(terminal_id);
+        let Some(terminal) = self.state.terminals.get_mut(terminal_id) else {
+            return requested.unwrap_or(false);
+        };
+        let had_pending = terminal.topics_switch_pending.is_some();
+        let (topics_enabled, _) = terminal.resolve_launch_topics(requested);
+        if had_pending {
+            self.state.mark_session_dirty();
+            if let Some(target) = self.terminal_target_for_terminal_id(terminal_id.as_str()) {
+                self.emit_pane_updated(target.ws_idx, target.pane_id);
+            }
+        }
+        topics_enabled
+    }
+
+    /// The agent's pane input mark now (see [`TerminalRuntime::user_input_mark`]):
+    /// every user or API write to its PTY moves it, whichever path wrote it.
+    ///
+    /// [`TerminalRuntime::user_input_mark`]: crate::terminal::TerminalRuntime::user_input_mark
+    fn topics_input_mark(&self, terminal_id: &crate::terminal::TerminalId) -> Option<(u64, u64)> {
+        let target = self.terminal_target_for_terminal_id(terminal_id.as_str())?;
+        self.state
+            .runtime_for_pane_in_workspace(&self.terminal_runtimes, target.ws_idx, target.pane_id)
+            .map(crate::terminal::TerminalRuntime::user_input_mark)
+    }
+
+    /// Whether any cached topic worker for `terminal_id` is currently starting
+    /// or running a turn.
+    fn has_active_topic_workers(&self, terminal_id: &crate::terminal::TerminalId) -> bool {
+        #[cfg(unix)]
+        {
+            self.agent_controls.has_active_topics(terminal_id.as_str())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = terminal_id;
+            false
+        }
+    }
+
+    /// Whether a Topics relaunch would cut nothing now: the agent reports idle, no
+    /// prompt submission is unresolved (an `agent.prompt` whose delayed Enter is
+    /// pending, or a brokered prompt), no cached topic worker is starting or
+    /// running, and nothing was written to its pane since it was last reported
+    /// working or blocked. Such input may be a prompt the agent has not picked up
+    /// yet, or text sitting unsent in its composer; either way the switch waits
+    /// for the turn after it.
+    pub(in crate::app) fn topics_switch_quiet(
+        &self,
+        terminal: &crate::terminal::TerminalState,
+    ) -> bool {
+        let submit_in_flight = terminal
+            .prompt_submit_abandoned
+            .as_ref()
+            .is_some_and(|watch| {
+                !watch.abandoned.load(std::sync::atomic::Ordering::SeqCst)
+                    && !watch.submitted.load(std::sync::atomic::Ordering::SeqCst)
+            });
+        let input_mark = self.topics_input_mark(&terminal.id);
+        // Never reported busy on this runtime: quiet only if nothing was ever written.
+        let busy_mark = self
+            .topics_busy_input_mark
+            .get(&terminal.id)
+            .copied()
+            .or(input_mark.map(|(epoch, _)| (epoch, 0)));
+        self.reported_agent_state(terminal) == crate::detect::AgentState::Idle
+            && !submit_in_flight
+            && !terminal.other_prompts.has_pending()
+            && !self.has_active_topic_workers(&terminal.id)
+            && input_mark == busy_mark
+    }
+
+    /// Reconcile a pending `when_idle` Topics switch after a topic change on
+    /// `terminal_id`: a spawned/started topic (or any cached active topic)
+    /// disarms an armed switch; once no topic is starting or running and the
+    /// agent is otherwise quiet, a pending switch is armed (without resetting
+    /// an already-armed quiet window).
+    #[cfg(unix)]
+    pub(in crate::app) fn sync_topics_switch_for_topic_change(
+        &mut self,
+        terminal_id: &str,
+        reason: crate::api::schema::AgentTopicChangeReason,
+    ) {
+        let Some(terminal_id) = self
+            .state
+            .terminals
+            .get(terminal_id)
+            .map(|terminal| terminal.id.clone())
+        else {
+            return;
+        };
+        if matches!(
+            reason,
+            crate::api::schema::AgentTopicChangeReason::Spawned
+                | crate::api::schema::AgentTopicChangeReason::TurnStarted
+        ) || self.has_active_topic_workers(&terminal_id)
+        {
+            self.topics_switch_armed.remove(&terminal_id);
+            return;
+        }
+        self.arm_pending_topics_switch_if_quiet(&terminal_id);
+    }
+
+    /// Arm a pending `when_idle` Topics switch on `terminal_id` when the agent
+    /// is quiet and the switch is not already armed.
+    #[cfg(unix)]
+    pub(in crate::app) fn arm_pending_topics_switch_if_quiet(
+        &mut self,
+        terminal_id: &crate::terminal::TerminalId,
+    ) {
+        if self.topics_switch_armed.contains_key(terminal_id) {
+            return;
+        }
+        let Some(terminal) = self.state.terminals.get(terminal_id) else {
+            return;
+        };
+        if terminal.topics_switch_pending.is_none() || !self.topics_switch_quiet(terminal) {
+            return;
+        }
+        if let Some(mark) = self.topics_input_mark(terminal_id) {
+            self.topics_switch_armed
+                .insert(terminal_id.clone(), (std::time::Instant::now(), mark));
+        }
+    }
+
+    /// Track the agents in `updates`: one reported working or blocked records its
+    /// pane input mark and loses any armed Topics switch; one that just went to
+    /// idle (from working, blocked, or initial startup) with a `when_idle` switch
+    /// waiting arms it, with the input mark of that moment, if
+    /// [`Self::topics_switch_quiet`]. A prompt accepted before a stale idle report
+    /// was processed moved the mark, so it arms nothing. An armed switch applies
+    /// only after [`TOPICS_SWITCH_QUIET`] ([`Self::apply_due_topics_switches`]),
+    /// never in this handler.
+    pub(in crate::app) fn arm_idle_topics_switches(
+        &mut self,
+        updates: &[crate::app::actions::PaneStateUpdate],
+    ) {
+        let now = std::time::Instant::now();
+        for update in updates {
+            let Some(terminal_id) = self
+                .state
+                .workspaces
+                .get(update.ws_idx)
+                .and_then(|workspace| workspace.terminal_id(update.pane_id))
+                .cloned()
+            else {
+                continue;
+            };
+            let busy = |state| {
+                matches!(
+                    state,
+                    crate::detect::AgentState::Working | crate::detect::AgentState::Blocked
+                )
+            };
+            if busy(update.state) {
+                self.topics_switch_armed.remove(&terminal_id);
+                if let Some(mark) = self.topics_input_mark(&terminal_id) {
+                    self.topics_busy_input_mark.insert(terminal_id, mark);
+                }
+                continue;
+            }
+            if update.state != crate::detect::AgentState::Idle {
+                self.topics_switch_armed.remove(&terminal_id);
+                continue;
+            }
+            if update.previous_state == crate::detect::AgentState::Idle {
+                continue;
+            }
+            // Initial idle after boot (`Unknown -> Idle`) on a runtime with no
+            // recorded busy mark yet: pre-boot shell input (such as typing `omp`)
+            // is not unsent composer input.
+            if update.previous_state == crate::detect::AgentState::Unknown {
+                if let Some(mark) = self.topics_input_mark(&terminal_id) {
+                    let same_epoch = self
+                        .topics_busy_input_mark
+                        .get(&terminal_id)
+                        .is_some_and(|(epoch, _)| *epoch == mark.0);
+                    let has_pending_submission = self
+                        .state
+                        .terminals
+                        .get(&terminal_id)
+                        .is_some_and(|terminal| {
+                            terminal.other_prompts.has_pending()
+                                || terminal
+                                    .prompt_submit_abandoned
+                                    .as_ref()
+                                    .is_some_and(|watch| {
+                                        !watch.abandoned.load(std::sync::atomic::Ordering::SeqCst)
+                                            && !watch
+                                                .submitted
+                                                .load(std::sync::atomic::Ordering::SeqCst)
+                                    })
+                        });
+                    if !same_epoch && !has_pending_submission {
+                        self.topics_busy_input_mark
+                            .insert(terminal_id.clone(), mark);
+                    }
+                }
+            }
+            let Some(terminal) = self.state.terminals.get(&terminal_id) else {
+                continue;
+            };
+            if terminal.topics_switch_pending.is_none() || !self.topics_switch_quiet(terminal) {
+                continue;
+            }
+            if let Some(mark) = self.topics_input_mark(&terminal_id) {
+                self.topics_switch_armed.insert(terminal_id, (now, mark));
+            }
+        }
+    }
+
+    /// When the next armed Topics switch is due.
+    pub(crate) fn next_topics_switch_deadline(&self) -> Option<std::time::Instant> {
+        self.topics_switch_armed
+            .values()
+            .map(|(armed, _)| *armed)
+            .min()
+            .map(|armed| armed + TOPICS_SWITCH_QUIET)
+    }
+
+    /// Armed `when_idle` Topics switches whose quiet window has elapsed at `now`,
+    /// paired with the instant each was armed.
+    pub(crate) fn due_topics_switches(
+        &self,
+        now: std::time::Instant,
+    ) -> Vec<(crate::terminal::TerminalId, std::time::Instant)> {
+        self.topics_switch_armed
+            .iter()
+            .filter(|(_, (armed, _))| now >= *armed + TOPICS_SWITCH_QUIET)
+            .map(|(terminal_id, (armed, _))| (terminal_id.clone(), *armed))
+            .collect()
+    }
+
+    /// Relaunch every agent whose armed `when_idle` Topics switch has been quiet
+    /// for [`TOPICS_SWITCH_QUIET`]. Just before, it checks again that nothing would
+    /// be cut: the agent still reports idle, no prompt submission is unresolved,
+    /// and its pane input mark has not moved since the arm. Any of that failing
+    /// drops the arm; the switch stays pending until the next transition from
+    /// working or blocked to idle (never re-armed on a timer, so text left unsent
+    /// in the composer is never lost). A relaunch that fails leaves it pending too.
+    /// Returns whether any relaunched.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn apply_due_topics_switches(&mut self, now: std::time::Instant) -> bool {
+        self.apply_due_topics_switches_matching(now, |_| true)
+    }
+
+    /// [`Self::apply_due_topics_switches`] restricted to terminals in `ready`.
+    /// Used by the headless loop so a due switch waits until pre-deadline queued
+    /// work beyond one bounded batch has been drained before checking input marks.
+    pub(crate) fn apply_due_topics_switches_for(
+        &mut self,
+        now: std::time::Instant,
+        ready: &std::collections::HashSet<crate::terminal::TerminalId>,
+    ) -> bool {
+        if ready.is_empty() {
+            return false;
+        }
+        self.apply_due_topics_switches_matching(now, |terminal_id| ready.contains(terminal_id))
+    }
+
+    fn apply_due_topics_switches_matching(
+        &mut self,
+        now: std::time::Instant,
+        mut allow: impl FnMut(&crate::terminal::TerminalId) -> bool,
+    ) -> bool {
+        let due: Vec<_> = self
+            .topics_switch_armed
+            .iter()
+            .filter(|(terminal_id, (armed, _))| {
+                now >= *armed + TOPICS_SWITCH_QUIET && allow(terminal_id)
+            })
+            .map(|(terminal_id, (_, mark))| (terminal_id.clone(), *mark))
+            .collect();
+        let mut relaunched = false;
+        for (terminal_id, armed_mark) in due {
+            self.topics_switch_armed.remove(&terminal_id);
+            let Some(terminal) = self.state.terminals.get(&terminal_id) else {
+                continue;
+            };
+            let Some(enabled) = terminal.topics_switch_pending else {
+                continue;
+            };
+            if self.topics_input_mark(&terminal_id) != Some(armed_mark)
+                || !self.topics_switch_quiet(terminal)
+            {
+                continue;
+            }
+            if enabled && self.topics_config.usable_omp_binary().is_none() {
+                tracing::warn!(
+                    terminal = %terminal_id,
+                    "pending Topics switch waits: no usable topics build ([topics] omp_binary)"
+                );
+                continue;
+            }
+            let Some(target) = self
+                .terminal_target_for_terminal_id(terminal_id.as_str())
+                .and_then(|target| self.public_pane_id(target.ws_idx, target.pane_id))
+            else {
+                continue;
+            };
+            let restart = AgentRestartParams {
+                target,
+                account: None,
+            };
+            match self.restart_agent("topics-when-idle".into(), restart, None) {
+                Ok(_) => {
+                    self.schedule_session_save();
+                    relaunched = true;
+                }
+                Err(response) => tracing::warn!(
+                    terminal = %terminal_id,
+                    %response,
+                    "pending Topics switch could not relaunch the agent; it stays pending"
+                ),
+            }
+        }
+        relaunched
+    }
+
+    fn topics_switched(
+        &self,
+        id: String,
+        target: &str,
+        changed: bool,
+        topics_enabled: bool,
+        scheduled: bool,
+    ) -> String {
+        match self.agent_info_for_target(target) {
+            Ok(agent) => encode_success(
+                id,
+                ResponseResult::AgentTopicsSwitched {
+                    agent,
+                    changed,
+                    topics_enabled,
+                    scheduled,
+                },
+            ),
+            Err(err) => encode_error_body(id, self.agent_target_error_body(err)),
+        }
     }
 
     /// The `(source, agent, session_ref)` needed to resume a terminal's agent,
@@ -605,22 +1186,11 @@ impl App {
     pub(in crate::app) fn terminal_resume_source(
         terminal: &crate::terminal::TerminalState,
     ) -> Option<(String, String, crate::agent_resume::AgentSessionRef)> {
-        if let Some(authority) = terminal.hook_authority.as_ref() {
-            if let Some(session_ref) = authority.session_ref.as_ref() {
-                return Some((
-                    authority.source.clone(),
-                    authority.agent_label.clone(),
-                    session_ref.clone(),
-                ));
-            }
-        }
-        terminal.persisted_agent_session.as_ref().map(|session| {
-            (
-                session.source.clone(),
-                session.agent.clone(),
-                session.session_ref.clone(),
-            )
-        })
+        terminal
+            .current_session()
+            .map(|(source, agent, session_ref)| {
+                (source.to_string(), agent.to_string(), session_ref.clone())
+            })
     }
 
     /// Runs every check that can reject a prompt without touching the pane.
@@ -652,6 +1222,21 @@ impl App {
         let Some(terminal) = self.state.terminals.get(&terminal_id) else {
             return Err(agent_not_found(id, &params.target));
         };
+        if self.terminal_restore_failed(terminal) {
+            // Listed by `agent.list`, so "not found" alone reads as a transient miss, and
+            // the readiness guards below would answer `agent_not_ready` for a cold restore
+            // that never detected the agent. Say why nothing can take the prompt; the code
+            // stays `agent_not_found`, which callers already treat as "nothing was sent".
+            return Err(encode_error(
+                id,
+                "agent_not_found",
+                format!(
+                    "agent target {} has no running process: {}",
+                    params.target,
+                    terminal.restore_error.as_deref().unwrap_or_default()
+                ),
+            ));
+        }
         if terminal.state == crate::detect::AgentState::Blocked {
             return Err(encode_error(
                 id,
@@ -707,14 +1292,7 @@ impl App {
         &mut self,
         validated: ValidatedAgentPrompt,
         params: &AgentPromptParams,
-    ) -> Result<
-        (
-            String,
-            crate::api::schema::AgentInfo,
-            std::sync::mpsc::Receiver<std::io::Result<()>>,
-        ),
-        String,
-    > {
+    ) -> Result<PromptSubmission, String> {
         let ValidatedAgentPrompt {
             id,
             ws_idx,
@@ -722,6 +1300,23 @@ impl App {
             expected_agent,
             agent,
         } = validated;
+        // A non-owner prompt is recorded before anything is written, and its
+        // record resolves from this submission's own outcome: delivered by the
+        // completion waiter, failed if the handle is dropped on any other path.
+        let outcome = if params.input_source.is_none() {
+            match self.admit_pane_other_prompt(ws_idx, pane_id, &params.text) {
+                Ok(outcome) => outcome,
+                Err(crate::agent_transcript::TooManyPendingPrompts) => {
+                    return Err(encode_error(
+                        id,
+                        "too_many_pending_prompts",
+                        "too many prompts to this agent are still being submitted; retry once they finish",
+                    ));
+                }
+            }
+        } else {
+            None
+        };
         let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
             return Err(agent_not_found(id, &params.target));
         };
@@ -786,11 +1381,51 @@ impl App {
             true,
             true,
         );
+        let agent_was_working = self
+            .state
+            .workspaces
+            .get(ws_idx)
+            .and_then(|workspace| workspace.terminal_id(pane_id))
+            .and_then(|terminal_id| self.state.terminals.get(terminal_id))
+            .is_some_and(|terminal| terminal.state == crate::detect::AgentState::Working);
+        self.record_pane_input_source(ws_idx, pane_id, params.input_source);
         // Report the agent as it stands after the composer write was recorded;
         // the validated snapshot only covers a pane that vanished meanwhile, so
         // no error is returned once bytes have been queued.
         let agent = self.agent_info(ws_idx, pane_id).unwrap_or(agent);
-        Ok((id, agent, completion))
+        // The entry stays pending until the waiter reports whether Enter
+        // reached the agent (`AppEvent::PromptLogSubmissionSettled`).
+        let prompt_log_entry = if let Some(guest) = params.guest_prompt.as_ref() {
+            Some(self.state.prompt_log.record_chat_prompt(
+                crate::app::actions::current_unix_ms(),
+                agent.pane_id.clone(),
+                agent.terminal_id.clone(),
+                agent.agent.clone(),
+                agent.name.clone(),
+                crate::api::schema::PromptLogAuthor::Guest,
+                Some(crate::api::schema::PromptLogGuest {
+                    id: guest.id.clone(),
+                    name: guest.name.clone(),
+                }),
+                &guest.raw_text,
+                agent_was_working,
+            ))
+        } else if params.input_source == Some(crate::api::schema::InputSource::App) {
+            Some(self.state.prompt_log.record_chat_prompt(
+                crate::app::actions::current_unix_ms(),
+                agent.pane_id.clone(),
+                agent.terminal_id.clone(),
+                agent.agent.clone(),
+                agent.name.clone(),
+                crate::api::schema::PromptLogAuthor::Owner,
+                None,
+                &params.text,
+                agent_was_working,
+            ))
+        } else {
+            None
+        };
+        Ok((id, agent, completion, outcome, prompt_log_entry))
     }
 
     pub(super) fn handle_agent_read(
@@ -898,6 +1533,60 @@ impl App {
         encode_success(id, ResponseResult::AgentExplain { explain: value })
     }
 
+    /// `fence.explain`: the pane's fence identity, whether its process runs fenced,
+    /// what the current config would give it, and the rule for one path.
+    pub(super) fn handle_fence_explain(
+        &mut self,
+        id: String,
+        params: crate::api::schema::FenceExplainParams,
+    ) -> String {
+        let resolved = match self.resolve_terminal_target(&params.target) {
+            Ok(resolved) => resolved,
+            Err(err) => return encode_error_body(id, self.agent_target_error_body(err)),
+        };
+        let Some(terminal) = self.state.terminals.get(resolved.terminal_id.as_str()) else {
+            return agent_not_found(id, &params.target);
+        };
+        let pid = self
+            .terminal_runtimes
+            .get(&terminal.id)
+            .and_then(|runtime| runtime.child_pid());
+        let explain =
+            match crate::fence::explain(&terminal.fence_identity, pid, params.path.as_deref()) {
+                Ok(explain) => explain,
+                Err(err) if err.kind() == std::io::ErrorKind::InvalidInput => {
+                    return encode_error(id, "invalid_fence_path", err.to_string())
+                }
+                Err(err) => return encode_error(id, "fence_explain_failed", err.to_string()),
+            };
+        let Some(pane_id) = self.public_pane_id(resolved.ws_idx, resolved.pane_id) else {
+            return agent_not_found(id, &params.target);
+        };
+        let explain = crate::api::schema::FenceExplanation {
+            pane_id,
+            agent: explain.agent,
+            running_fenced: explain.running_fenced,
+            config_fences: explain.config_fences,
+            deny_count: explain.deny_count,
+            missing: explain.missing,
+            path: explain
+                .path
+                .map(|path| crate::api::schema::FencePathExplanation {
+                    path: path.path,
+                    resolved: path.resolved.display().to_string(),
+                    access: match path.access {
+                        crate::fence::Access::Writable => crate::api::schema::FenceAccess::Writable,
+                        crate::fence::Access::ReadOnly => crate::api::schema::FenceAccess::ReadOnly,
+                        crate::fence::Access::Masked => crate::api::schema::FenceAccess::Masked,
+                    },
+                    rule: path.rule,
+                    pinned: path.pinned,
+                    enforced_read_only: path.enforced_read_only,
+                }),
+        };
+        encode_success(id, ResponseResult::FenceExplain { explain })
+    }
+
     pub(super) fn handle_agent_send_keys(
         &mut self,
         id: String,
@@ -938,6 +1627,7 @@ impl App {
         };
         let bytes: Vec<u8> = encoded.into_iter().flatten().collect();
         let composer_baseline = runtime.detection_content_seq();
+        let wrote_input = !bytes.is_empty();
         if let Err(err) = runtime.try_send_bytes(Bytes::from(bytes)) {
             return encode_error(id, "agent_send_keys_failed", err.to_string());
         }
@@ -949,6 +1639,9 @@ impl App {
             false,
             false,
         );
+        if wrote_input {
+            self.record_pane_input_source(resolved.ws_idx, resolved.pane_id, params.input_source);
+        }
         if super::super::api_helpers::api_keys_abort_turn(&params.keys) {
             if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
                 terminal.mark_turn_aborted();
@@ -958,6 +1651,18 @@ impl App {
         encode_success(id, ResponseResult::Ok {})
     }
 }
+
+/// An accepted `agent.prompt` handed to its completion waiter: the request
+/// id, the agent as reported, the submission's completion, and the handle
+/// that resolves a non-owner prompt's record.
+type PromptSubmission = (
+    String,
+    crate::api::schema::AgentInfo,
+    std::sync::mpsc::Receiver<std::io::Result<()>>,
+    Option<crate::agent_transcript::PromptOutcome>,
+    // The pending prompt log entry this submission settles.
+    Option<String>,
+);
 
 struct ValidatedAgentPrompt {
     id: String,
@@ -1839,6 +2544,8 @@ mod tests {
                 target: "reviewer".into(),
                 text: "A != B".into(),
                 wait: None,
+                input_source: None,
+                guest_prompt: None,
             },
         );
         let success: SuccessResponse = serde_json::from_str(&response).unwrap();
@@ -1939,6 +2646,8 @@ mod tests {
             &mut app,
             "req",
             AgentPromptParams {
+                input_source: None,
+                guest_prompt: None,
                 target: public_pane_id,
                 text: "A != B".into(),
                 wait: None,
@@ -1982,6 +2691,8 @@ mod tests {
             &mut app,
             "req-raw",
             AgentPromptParams {
+                input_source: None,
+                guest_prompt: None,
                 target: "reviewer".into(),
                 text: "A != B".into(),
                 wait: None,
@@ -2005,6 +2716,8 @@ mod tests {
             &mut app,
             "req-label",
             AgentPromptParams {
+                input_source: None,
+                guest_prompt: None,
                 target: "opencode".into(),
                 text: "wrong target".into(),
                 wait: None,
@@ -2191,6 +2904,8 @@ mod tests {
             &mut app,
             "req",
             AgentPromptParams {
+                input_source: None,
+                guest_prompt: None,
                 target,
                 text: "api prompt".into(),
                 wait: None,
@@ -2270,6 +2985,8 @@ mod tests {
             &mut app,
             "req-a",
             AgentPromptParams {
+                input_source: None,
+                guest_prompt: None,
                 target: target.clone(),
                 text: "prompt a".into(),
                 wait: None,
@@ -2291,6 +3008,8 @@ mod tests {
             &mut app,
             "req-b",
             AgentPromptParams {
+                input_source: None,
+                guest_prompt: None,
                 target,
                 text: "prompt b".into(),
                 wait: None,
@@ -2342,6 +3061,8 @@ mod tests {
             &mut app,
             "req",
             AgentPromptParams {
+                input_source: None,
+                guest_prompt: None,
                 target,
                 text: "stranded text".into(),
                 wait: None,
@@ -2405,6 +3126,8 @@ mod tests {
             &mut app,
             "req",
             AgentPromptParams {
+                input_source: None,
+                guest_prompt: None,
                 target: "reviewer".into(),
                 text: "hello".into(),
                 wait: None,
@@ -2439,6 +3162,8 @@ mod tests {
                 &mut app,
                 "req",
                 AgentPromptParams {
+                    input_source: None,
+                    guest_prompt: None,
                     target: target.into(),
                     text: text.into(),
                     wait: None,
@@ -2472,6 +3197,8 @@ mod tests {
             &mut app,
             "req",
             AgentPromptParams {
+                input_source: None,
+                guest_prompt: None,
                 target: "reviewer".into(),
                 text: "unrelated prompt".into(),
                 wait: None,
@@ -2512,6 +3239,8 @@ mod tests {
             &mut app,
             "req",
             AgentPromptParams {
+                input_source: None,
+                guest_prompt: None,
                 target: "reviewer".into(),
                 text: "A != B".into(),
                 wait: None,
@@ -2546,6 +3275,7 @@ mod tests {
         let rejected = app.handle_agent_send_keys(
             "req-invalid".into(),
             AgentSendKeysParams {
+                input_source: None,
                 target: "reviewer".into(),
                 keys: vec!["enter".into(), "not-a-key".into()],
             },
@@ -2557,6 +3287,7 @@ mod tests {
         let sent = app.handle_agent_send_keys(
             "req-valid".into(),
             AgentSendKeysParams {
+                input_source: None,
                 target: "reviewer".into(),
                 keys: vec!["up".into(), "enter".into()],
             },
@@ -2591,6 +3322,8 @@ mod tests {
             &mut app,
             "req-pending",
             AgentPromptParams {
+                input_source: None,
+                guest_prompt: None,
                 target: "reviewer".into(),
                 text: "A != B".into(),
                 wait: None,
@@ -2681,6 +3414,8 @@ mod tests {
                 AgentRenameParams {
                     target: target.clone(),
                     name,
+                    expected_name: None,
+                    expect_inactive: None,
                 },
             );
             let success: SuccessResponse = serde_json::from_str(&response).unwrap();
@@ -2690,6 +3425,359 @@ mod tests {
                 Some("shell-pane")
             );
         }
+    }
+
+    fn rename(app: &mut App, target: &str, name: Option<&str>) -> serde_json::Value {
+        serde_json::from_str(&app.handle_agent_rename(
+            "req".into(),
+            AgentRenameParams {
+                target: target.into(),
+                name: name.map(str::to_string),
+                expected_name: None,
+                expect_inactive: None,
+            },
+        ))
+        .unwrap()
+    }
+
+    /// Restart Herdr: capture the session the way a save does, round-trip it
+    /// through JSON and restore it into a fresh app. The receiver keeps the
+    /// restored shells' event channel open.
+    #[cfg(unix)]
+    fn restart(
+        app: &App,
+        resume_agents_on_restore: bool,
+    ) -> (App, tokio::sync::mpsc::Receiver<crate::events::AppEvent>) {
+        let snapshot = crate::persist::capture(
+            &app.state.workspaces,
+            &app.state.terminals,
+            &app.terminal_runtimes,
+            app.state.active,
+            app.state.selected,
+            &app.state.archived_agents,
+        );
+        let json = serde_json::to_string(&snapshot).unwrap();
+        let reloaded: crate::persist::SessionSnapshot = serde_json::from_str(&json).unwrap();
+        let (events, event_rx) = tokio::sync::mpsc::channel(4);
+        let (workspaces, terminals, runtimes) = crate::persist::restore(
+            &reloaded,
+            None,
+            24,
+            80,
+            0,
+            "/bin/sh",
+            crate::config::ShellModeConfig::NonLogin,
+            resume_agents_on_restore,
+            events,
+            std::sync::Arc::new(tokio::sync::Notify::new()),
+            std::sync::Arc::new(crate::render_signal::RenderSignal::new()),
+        );
+        let mut restarted = app_with_agent();
+        restarted.state.workspaces = workspaces;
+        restarted.state.terminals = terminals;
+        restarted.terminal_runtimes = runtimes.into();
+        (restarted, event_rx)
+    }
+
+    fn root_terminal(app: &App, ws_idx: usize) -> &crate::terminal::TerminalState {
+        let tab = &app.state.workspaces[ws_idx].tabs[0];
+        &app.state.terminals[&tab.panes[&tab.root_pane].attached_terminal_id]
+    }
+
+    /// Forge's manager `deimos` (OMP) comes back from a restart without
+    /// resume as a shell that still holds its name and session. The owner can
+    /// move that name so a fresh agent takes it, and a clear frees the pane
+    /// for good: a restart with resume does not bring the old agent back.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agent_rename_moves_and_clears_a_name_an_agent_left_behind() {
+        let mut app = app_with_agent();
+        {
+            let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+            let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+                .attached_terminal_id
+                .clone();
+            let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+            terminal.set_agent_name("deimos".into());
+            terminal.set_detected_state(Some(Agent::Omp), AgentState::Idle);
+            terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                source: "herdr:omp".into(),
+                agent: "omp".into(),
+                session_ref: crate::agent_resume::AgentSessionRef::id("omp-session").unwrap(),
+            });
+        }
+        let (mut app, _events) = restart(&app, false);
+        let held = root_terminal(&app, 0);
+        assert_eq!(held.agent_name.as_deref(), Some("deimos"));
+        assert!(held.persisted_agent_session.is_some());
+        assert_eq!(held.effective_agent_label(), None, "no agent runs there");
+        {
+            // Unchanged, that pane would resume the old agent.
+            let (resumed, _events) = restart(&app, true);
+            assert!(root_terminal(&resumed, 0)
+                .pending_agent_resume_plan
+                .is_some());
+        }
+        let held_pane = app
+            .public_pane_id(0, app.state.workspaces[0].tabs[0].root_pane)
+            .unwrap();
+        app.state.workspaces.push(Workspace::test_new("second"));
+        app.state.ensure_test_terminals();
+        arm_resumable_claude_in(&mut app, 1, "deimos-2");
+        groups_set(
+            &mut app,
+            0,
+            serde_json::json!([{"id": "f1", "name": "Managers", "order": 0, "members": ["deimos"]}]),
+            serde_json::json!(["deimos"]),
+        );
+
+        let taken = rename(&mut app, "deimos-2", Some("deimos"));
+        assert_eq!(taken["error"]["code"], "agent_name_taken", "{taken}");
+        let invalid = rename(&mut app, "deimos", Some("Deimos Old"));
+        assert_eq!(invalid["error"]["code"], "invalid_agent_name", "{invalid}");
+        let duplicate = rename(&mut app, "deimos", Some("deimos-2"));
+        assert_eq!(
+            duplicate["error"]["code"], "agent_name_taken",
+            "{duplicate}"
+        );
+
+        let moved = rename(&mut app, "deimos", Some("deimos-old"));
+        assert_eq!(moved["result"]["agent"]["name"], "deimos-old", "{moved}");
+        assert_eq!(moved["result"]["agent"]["pane_id"], held_pane.as_str());
+        assert_eq!(
+            moved["result"]["agent"]["agent_session"]["value"],
+            "omp-session"
+        );
+        let groups = groups_get(&mut app);
+        assert_eq!(
+            groups["folders"][0]["members"],
+            serde_json::json!(["deimos-old"])
+        );
+        assert_eq!(groups["stars"], serde_json::json!(["deimos-old"]));
+
+        let fresh = rename(&mut app, "deimos-2", Some("deimos"));
+        assert_eq!(fresh["result"]["agent"]["name"], "deimos", "{fresh}");
+
+        let cleared = rename(&mut app, &held_pane, None);
+        assert_eq!(cleared["result"]["type"], "agent_info", "{cleared}");
+        assert!(
+            cleared["result"]["agent"].get("name").is_none(),
+            "{cleared}"
+        );
+        assert!(
+            cleared["result"]["agent"].get("agent_session").is_none(),
+            "{cleared}"
+        );
+        let freed = root_terminal(&app, 0);
+        assert_eq!(freed.agent_name, None);
+        assert_eq!(freed.persisted_agent_session, None);
+        assert!(freed.reported_resume().is_none());
+        assert_eq!(
+            groups_get(&mut app),
+            groups,
+            "a clear keeps folder and star"
+        );
+        let gone = rename(&mut app, &held_pane, Some("deimos-old"));
+        assert_eq!(gone["error"]["code"], "agent_not_found", "{gone}");
+
+        let (resumed, _events) = restart(&app, true);
+        let freed = root_terminal(&resumed, 0);
+        assert!(freed.pending_agent_resume_plan.is_none());
+        assert_eq!(freed.persisted_agent_session, None);
+        assert_eq!(freed.agent_name, None);
+        assert_eq!(
+            root_terminal(&resumed, 1).agent_name.as_deref(),
+            Some("deimos")
+        );
+    }
+
+    /// A pane restored with only a session, no name, can be named by pane id;
+    /// not while a restart is about to relaunch its agent.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agent_rename_names_a_session_an_agent_left_behind() {
+        let mut app = app_with_agent();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                source: "herdr:omp".into(),
+                agent: "omp".into(),
+                session_ref: crate::agent_resume::AgentSessionRef::id("omp-session").unwrap(),
+            });
+        let (mut app, _events) = restart(&app, false);
+        let pane = app
+            .public_pane_id(0, app.state.workspaces[0].tabs[0].root_pane)
+            .unwrap();
+        let terminal_id = app.state.workspaces[0].tabs[0].panes
+            [&app.state.workspaces[0].tabs[0].root_pane]
+            .attached_terminal_id
+            .clone();
+
+        let plan = crate::agent_resume::plan(
+            "herdr:omp",
+            "omp",
+            &crate::agent_resume::AgentSessionRef::id("omp-session").unwrap(),
+        );
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .pending_agent_resume_plan = plan;
+        let pending = rename(&mut app, &pane, Some("deimos-old"));
+        assert_eq!(
+            pending["error"]["code"], "agent_launch_pending",
+            "{pending}"
+        );
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .pending_agent_resume_plan = None;
+
+        let named = rename(&mut app, &pane, Some("deimos-old"));
+        assert_eq!(named["result"]["agent"]["name"], "deimos-old", "{named}");
+        assert_eq!(
+            app.state.terminals[&terminal_id]
+                .persisted_agent_session
+                .as_ref()
+                .map(|session| session.session_ref.value.as_str()),
+            Some("omp-session"),
+            "naming keeps the session"
+        );
+    }
+
+    #[test]
+    fn agent_rename_refuses_a_pane_that_holds_no_agent() {
+        let mut app = app_with_agent();
+        let pane = app
+            .public_pane_id(0, app.state.workspaces[0].tabs[0].root_pane)
+            .unwrap();
+        for name in [Some("deimos"), None] {
+            let refused = rename(&mut app, &pane, name);
+            assert_eq!(refused["error"]["code"], "agent_not_found", "{refused}");
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_rename_clear_of_a_live_agent_keeps_its_session() {
+        let mut app = app_with_agent();
+        arm_resumable_claude(&mut app, "reviewer", AgentState::Idle);
+
+        let cleared = rename(&mut app, "reviewer", None);
+        assert_eq!(cleared["result"]["agent"]["agent"], "claude", "{cleared}");
+        let terminal = root_terminal(&app, 0);
+        assert_eq!(terminal.agent_name, None);
+        assert!(terminal.persisted_agent_session.is_some());
+    }
+
+    fn rename_expecting(
+        app: &mut App,
+        target: &str,
+        name: Option<&str>,
+        expected_name: Option<&str>,
+        expect_inactive: Option<bool>,
+    ) -> serde_json::Value {
+        serde_json::from_str(&app.handle_agent_rename(
+            "req".into(),
+            AgentRenameParams {
+                target: target.into(),
+                name: name.map(str::to_string),
+                expected_name: expected_name.map(str::to_string),
+                expect_inactive,
+            },
+        ))
+        .unwrap()
+    }
+
+    /// #377: Forge reads `agent.list`, then clears an old name. A rename that
+    /// landed in between must not be wiped: `expected_name` refuses it, names
+    /// the current name, and changes nothing.
+    #[tokio::test]
+    async fn agent_rename_applies_only_while_the_expected_name_holds() {
+        let mut app = app_with_agent();
+        arm_resumable_claude(&mut app, "customer", AgentState::Idle);
+
+        for (name, expected) in [(None, "deimos"), (Some("worker"), "deimos"), (None, "")] {
+            let refused = rename_expecting(&mut app, "customer", name, Some(expected), None);
+            assert_eq!(refused["error"]["code"], "agent_name_changed", "{refused}");
+            let message = refused["error"]["message"].as_str().unwrap();
+            assert!(message.contains("\"customer\""), "{message}");
+            assert_eq!(
+                root_terminal(&app, 0).agent_name.as_deref(),
+                Some("customer")
+            );
+        }
+
+        let renamed = rename_expecting(
+            &mut app,
+            "customer",
+            Some("customer-2"),
+            Some("customer"),
+            None,
+        );
+        assert_eq!(
+            renamed["result"]["agent"]["name"], "customer-2",
+            "{renamed}"
+        );
+        let cleared = rename_expecting(&mut app, "customer-2", None, Some("customer-2"), None);
+        assert_eq!(cleared["result"]["type"], "agent_info", "{cleared}");
+        assert_eq!(root_terminal(&app, 0).agent_name, None);
+
+        let pane = app
+            .public_pane_id(0, app.state.workspaces[0].tabs[0].root_pane)
+            .unwrap();
+        let unset = rename_expecting(&mut app, &pane, Some("late"), Some("customer-2"), None);
+        assert_eq!(unset["error"]["code"], "agent_name_changed", "{unset}");
+        assert!(
+            unset["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("unset"),
+            "{unset}"
+        );
+        assert_eq!(root_terminal(&app, 0).agent_name, None);
+        let named = rename_expecting(&mut app, &pane, Some("customer"), Some(""), None);
+        assert_eq!(named["result"]["agent"]["name"], "customer", "{named}");
+    }
+
+    /// #377: `expect_inactive` clears only a name an agent left behind (the
+    /// #364 inactive claim), never a live agent's; without it a live agent
+    /// renames as before.
+    #[tokio::test]
+    async fn agent_rename_expecting_inactive_refuses_a_live_agent() {
+        let mut app = app_with_agent();
+        arm_resumable_claude(&mut app, "customer", AgentState::Idle);
+        for name in [None, Some("deimos")] {
+            let refused = rename_expecting(&mut app, "customer", name, None, Some(true));
+            assert_eq!(refused["error"]["code"], "agent_active", "{refused}");
+            assert_eq!(
+                root_terminal(&app, 0).agent_name.as_deref(),
+                Some("customer")
+            );
+        }
+        let renamed = rename_expecting(&mut app, "customer", Some("worker"), None, Some(false));
+        assert_eq!(renamed["result"]["agent"]["name"], "worker", "{renamed}");
+
+        app.state.workspaces.push(Workspace::test_new("second"));
+        app.state.ensure_test_terminals();
+        let tab = &app.state.workspaces[1].tabs[0];
+        let left = tab.panes[&tab.root_pane].attached_terminal_id.clone();
+        app.state
+            .terminals
+            .get_mut(&left)
+            .unwrap()
+            .set_agent_name("deimos".into());
+        assert!(app.state.terminals[&left].holds_inactive_agent_claim());
+
+        let cleared = rename_expecting(&mut app, "deimos", None, Some("deimos"), Some(true));
+        assert_eq!(cleared["result"]["type"], "agent_info", "{cleared}");
+        assert_eq!(app.state.terminals[&left].agent_name, None);
     }
 
     #[tokio::test]
@@ -2738,6 +3826,168 @@ mod tests {
         // The imminent PaneDied must respawn the pane (with resume), not close it.
         assert!(terminal.respawn_shell_on_exit);
         super::super::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    /// Arms an agent holding `session` of `source`/`agent` with the reported
+    /// resume command `argv`, restarts it (swapping to `account` if given), and
+    /// returns the argv the restart armed.
+    fn restart_with_reported_resume(
+        app: &mut App,
+        (source, agent, detected): (&str, &str, Agent),
+        session: crate::agent_resume::AgentSessionRef,
+        argv: &[&str],
+        account: Option<&str>,
+    ) -> Vec<String> {
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        {
+            let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+            terminal.set_agent_name("seat".into());
+            terminal.set_detected_state(Some(detected), AgentState::Idle);
+            terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                source: source.into(),
+                agent: agent.into(),
+                session_ref: session,
+            });
+            terminal.restore_reported_resume(crate::agent_resume::ReportedAgentResume {
+                source: source.into(),
+                agent: agent.into(),
+                argv: argv.iter().map(|arg| arg.to_string()).collect(),
+            });
+        }
+        let (runtime, _rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        app.state.insert_test_runtime(pane_id, runtime);
+
+        let response = app.handle_agent_restart(
+            "req".into(),
+            AgentRestartParams {
+                target: "seat".into(),
+                account: account.map(str::to_string),
+            },
+        );
+        assert!(response.contains("\"agent_info\""), "{response}");
+        let argv = armed_argv(app, &terminal_id);
+        super::super::test_support::shutdown_test_runtimes(app);
+        argv
+    }
+
+    const AGY: (&str, &str, Agent) = ("herdr:antigravity_cli", "agy", Agent::Antigravity);
+
+    /// A restart relaunches the agent with the resume command it reported, so the
+    /// launch flags in it survive (idle-recycle dropped agy's permission mode, #569).
+    #[tokio::test]
+    async fn agent_restart_resumes_with_the_reported_resume_command() {
+        let reported = [
+            "agy",
+            "--dangerously-skip-permissions",
+            "--conversation",
+            "conv-1",
+        ];
+        let argv = restart_with_reported_resume(
+            &mut app_with_agent(),
+            AGY,
+            crate::agent_resume::AgentSessionRef::id("conv-1").unwrap(),
+            &reported,
+            None,
+        );
+        assert_eq!(argv, reported);
+    }
+
+    /// A command that opens another session than the one the pane holds is
+    /// stale: the restart resumes the pane's session natively instead.
+    #[tokio::test]
+    async fn agent_restart_ignores_a_reported_command_for_another_session() {
+        let argv = restart_with_reported_resume(
+            &mut app_with_agent(),
+            AGY,
+            crate::agent_resume::AgentSessionRef::id("conv-new").unwrap(),
+            &[
+                "agy",
+                "--dangerously-skip-permissions",
+                "--conversation",
+                "conv-old",
+            ],
+            None,
+        );
+        assert_eq!(argv, ["agy", "--conversation", "conv-new"]);
+    }
+
+    /// A command naming no session (`claude --continue`) reopened the pane's
+    /// session when reported, but may open another one by the time the agent
+    /// restarts: the restart resumes the pane's session natively instead.
+    #[tokio::test]
+    async fn agent_restart_ignores_a_reported_command_naming_no_session() {
+        let argv = restart_with_reported_resume(
+            &mut app_with_agent(),
+            ("herdr:claude", "claude", Agent::Claude),
+            crate::agent_resume::AgentSessionRef::id("claude-sess").unwrap(),
+            &["claude", "--continue"],
+            None,
+        );
+        assert_eq!(argv, ["claude", "--resume", "claude-sess"]);
+    }
+
+    /// Herdr routes a restart under an account through that account's config
+    /// home, which a reported command can override (and which a config reload
+    /// can move under an unchanged ID): a restart that resolves an account,
+    /// swapped or remembered, resumes natively.
+    #[tokio::test]
+    async fn agent_restart_under_an_account_ignores_the_reported_command() {
+        let pinned = ["env", "CODEX_HOME=/source", "codex", "resume", "codex-sess"];
+        for (remembered, requested) in [
+            (None, Some("work")),
+            (Some("work"), None),
+            (Some("work"), Some("work")),
+        ] {
+            let mut app = app_with_agent();
+            app.loaded_accounts = vec![crate::config::AccountConfig {
+                id: "work".into(),
+                kind: "codex".into(),
+                label: "Work".into(),
+                config_dir: "/home/x/.codex-rotated".into(),
+            }];
+            let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+            let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+                .attached_terminal_id
+                .clone();
+            app.state
+                .terminals
+                .get_mut(&terminal_id)
+                .unwrap()
+                .agent_account = remembered.map(str::to_string);
+            let argv = restart_with_reported_resume(
+                &mut app,
+                ("herdr:codex", "codex", Agent::Codex),
+                crate::agent_resume::AgentSessionRef::id("codex-sess").unwrap(),
+                &pinned,
+                requested,
+            );
+            assert_eq!(
+                argv,
+                ["codex", "resume", "codex-sess"],
+                "remembered {remembered:?}, requested {requested:?}"
+            );
+        }
+    }
+
+    /// Herdr picks omp's executable (the Topics build), so a reported omp command
+    /// never decides which build a restart runs.
+    #[tokio::test]
+    async fn agent_restart_of_omp_ignores_a_reported_build() {
+        let session_path = absolute_session_path("omp-sess.jsonl");
+        let argv = restart_with_reported_resume(
+            &mut app_with_agent(),
+            ("herdr:omp", "omp", Agent::Omp),
+            crate::agent_resume::AgentSessionRef::path(session_path.clone()).unwrap(),
+            &["omp-topics", &format!("--resume={session_path}")],
+            None,
+        );
+        assert_eq!(
+            argv,
+            ["omp".to_string(), format!("--resume={session_path}")]
+        );
     }
 
     /// Characterize the identity/persistence boundary a same-pane replacement relies on.
@@ -4218,6 +5468,1124 @@ mod tests {
         super::super::test_support::shutdown_test_runtimes(&mut app);
     }
 
+    /// A fake topics build: an executable file and a config path. On Windows any
+    /// regular file counts as executable, so only Unix needs the mode bits.
+    fn topics_build(name: &str) -> (crate::config::TopicsConfig, String, String) {
+        let dir =
+            std::env::temp_dir().join(format!("herdr-topics-build-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let binary = dir.join("omp");
+        std::fs::write(&binary, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let config = dir.join("topics.yml");
+        let topics = crate::config::TopicsConfig {
+            omp_binary: Some(binary.clone()),
+            omp_config: Some(config.clone()),
+        };
+        (
+            topics,
+            binary.display().to_string(),
+            config.display().to_string(),
+        )
+    }
+
+    fn arm_omp_agent(app: &mut App, name: &str) -> crate::terminal::TerminalId {
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        {
+            let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+            terminal.set_agent_name(name.into());
+            terminal.set_detected_state(Some(Agent::Omp), AgentState::Working);
+            terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                source: "herdr:omp".into(),
+                agent: "omp".into(),
+                session_ref: crate::agent_resume::AgentSessionRef::path(absolute_session_path(
+                    "omp-topics-sess.jsonl",
+                ))
+                .unwrap(),
+            });
+        }
+        let (runtime, _rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        app.state.insert_test_runtime(pane_id, runtime);
+        terminal_id
+    }
+
+    fn set_topics(app: &mut App, target: &str, enabled: bool) -> String {
+        app.handle_agent_topics_set_enabled(
+            "req".into(),
+            AgentTopicsSetEnabledParams {
+                target: target.into(),
+                enabled,
+                when_idle: false,
+            },
+        )
+    }
+
+    fn set_topics_when_idle(app: &mut App, target: &str, enabled: bool) -> String {
+        app.handle_agent_topics_set_enabled(
+            "req".into(),
+            AgentTopicsSetEnabledParams {
+                target: target.into(),
+                enabled,
+                when_idle: true,
+            },
+        )
+    }
+
+    /// `(changed, topics_enabled, agent)` of a switch done now (or not needed).
+    fn switched(response: &str) -> (bool, bool, crate::api::schema::AgentInfo) {
+        let (changed, topics_enabled, scheduled, agent) = topics_switched(response);
+        assert!(!scheduled, "{response}");
+        (changed, topics_enabled, agent)
+    }
+
+    /// `(changed, topics_enabled, agent)` of a switch left for the next idle transition.
+    fn scheduled_switch(response: &str) -> (bool, bool, crate::api::schema::AgentInfo) {
+        let (changed, topics_enabled, scheduled, agent) = topics_switched(response);
+        assert!(scheduled, "{response}");
+        (changed, topics_enabled, agent)
+    }
+
+    fn topics_switched(response: &str) -> (bool, bool, bool, crate::api::schema::AgentInfo) {
+        let success: SuccessResponse = serde_json::from_str(response).expect(response);
+        let ResponseResult::AgentTopicsSwitched {
+            agent,
+            changed,
+            topics_enabled,
+            scheduled,
+        } = success.result
+        else {
+            panic!("{response}");
+        };
+        (changed, topics_enabled, scheduled, agent)
+    }
+
+    /// The detector reports the omp agent in the root pane as `state`.
+    fn report_omp_state(app: &mut App, state: AgentState) {
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        app.handle_internal_event(crate::events::AppEvent::StateChanged {
+            pane_id,
+            runtime_epoch: None,
+            agent: Some(Agent::Omp),
+            state,
+            visible_blocker: false,
+            visible_working: state == AgentState::Working,
+            process_exited: false,
+            observed_at: std::time::Instant::now(),
+        });
+    }
+
+    fn listed_topics_switch_pending(app: &mut App) -> bool {
+        let list: SuccessResponse = serde_json::from_str(
+            &app.handle_agent_list("list".into(), AgentListParams { local_only: true }),
+        )
+        .expect("agent.list response");
+        let ResponseResult::AgentList { agents, .. } = list.result else {
+            panic!("expected an agent list");
+        };
+        agents
+            .iter()
+            .find(|agent| agent.name.as_deref() == Some("ordinals"))
+            .expect("ordinals is listed")
+            .topics_switch_pending
+    }
+
+    fn error_code(response: &str) -> String {
+        let error: crate::api::schema::ErrorResponse =
+            serde_json::from_str(response).expect(response);
+        error.error.code
+    }
+
+    fn armed_argv(app: &App, terminal_id: &crate::terminal::TerminalId) -> Vec<String> {
+        app.state.terminals[terminal_id]
+            .pending_agent_resume_plan
+            .as_ref()
+            .expect("the switch arms a resume plan")
+            .argv
+            .clone()
+    }
+
+    fn omp_resume_arg() -> String {
+        format!(
+            "--resume={}",
+            absolute_session_path("omp-topics-sess.jsonl")
+        )
+    }
+
+    #[tokio::test]
+    async fn topics_enable_relaunches_on_the_topics_build_resuming_the_same_session() {
+        let mut app = app_with_agent();
+        let (topics, binary, config) = topics_build("enable");
+        app.topics_config = topics;
+        let terminal_id = arm_omp_agent(&mut app, "ordinals");
+
+        let (changed, enabled, _) = switched(&set_topics(&mut app, "ordinals", true));
+
+        assert!(changed && enabled);
+        assert_eq!(
+            armed_argv(&app, &terminal_id),
+            vec![binary, "--config".into(), config, omp_resume_arg()]
+        );
+        let terminal = &app.state.terminals[&terminal_id];
+        assert!(terminal.agent_topics_enabled);
+        // The same seat comes back: the name is kept and the restart is in flight,
+        // so the relaunch on the same session reclaims it (#485).
+        assert_eq!(terminal.agent_name.as_deref(), Some("ordinals"));
+        assert!(terminal.restart_in_flight_for_test());
+        super::super::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    #[tokio::test]
+    async fn topics_disable_relaunches_on_the_stock_omp() {
+        let mut app = app_with_agent();
+        app.topics_config = topics_build("disable").0;
+        let terminal_id = arm_omp_agent(&mut app, "ordinals");
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .agent_topics_enabled = true;
+
+        let (changed, enabled, agent) = switched(&set_topics(&mut app, "ordinals", false));
+
+        assert!(changed && !enabled);
+        assert_eq!(agent.topics_enabled, Some(false));
+        assert_eq!(
+            armed_argv(&app, &terminal_id),
+            vec!["omp".to_string(), omp_resume_arg()]
+        );
+        assert!(!app.state.terminals[&terminal_id].agent_topics_enabled);
+        assert_eq!(
+            app.state.terminals[&terminal_id].agent_name.as_deref(),
+            Some("ordinals")
+        );
+        super::super::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    #[tokio::test]
+    async fn a_plain_restart_keeps_the_topics_build_the_switch_chose() {
+        let mut app = app_with_agent();
+        let (topics, binary, config) = topics_build("restart");
+        app.topics_config = topics;
+        let terminal_id = arm_omp_agent(&mut app, "ordinals");
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .agent_topics_enabled = true;
+
+        let response = app.handle_agent_restart(
+            "req".into(),
+            AgentRestartParams {
+                target: "ordinals".into(),
+                account: None,
+            },
+        );
+
+        assert!(response.contains("\"agent_info\""), "{response}");
+        assert_eq!(
+            armed_argv(&app, &terminal_id),
+            vec![binary, "--config".into(), config, omp_resume_arg()]
+        );
+        assert!(app.state.terminals[&terminal_id].agent_topics_enabled);
+        super::super::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    #[tokio::test]
+    async fn a_resume_after_restore_runs_on_the_build_the_terminal_records() {
+        let mut app = app_with_agent();
+        let (topics, binary, config) = topics_build("restore");
+        app.topics_config = topics;
+        let plan = crate::agent_resume::plan(
+            "herdr:omp",
+            "omp",
+            &crate::agent_resume::AgentSessionRef::path(absolute_session_path(
+                "omp-topics-sess.jsonl",
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            app.topics_build_plan(plan.clone(), true).argv,
+            vec![binary.clone(), "--config".into(), config, omp_resume_arg()]
+        );
+        // Switched off again: a plan that a topics-build agent reported comes back on stock omp.
+        let on_build = app.topics_build_plan(plan.clone(), true);
+        assert_eq!(
+            app.topics_build_plan(on_build, false).argv,
+            vec!["omp".to_string(), omp_resume_arg()]
+        );
+        assert_eq!(app.topics_build_plan(plan.clone(), false), plan);
+    }
+
+    #[tokio::test]
+    async fn agent_list_advertises_the_topics_switch_from_the_live_config() {
+        let mut app = app_with_agent();
+        let advertised = |app: &mut App| {
+            let list: serde_json::Value = serde_json::from_str(
+                &app.handle_agent_list("list".into(), AgentListParams { local_only: true }),
+            )
+            .unwrap();
+            list["result"]["origin_capabilities"]["agent_topics_switch"].clone()
+        };
+        assert_eq!(advertised(&mut app), serde_json::json!(false));
+        // Federation polls agent.list, not ping: a peer with the build configured
+        // must say so here, or every forwarded switch is refused at home.
+        app.topics_config = topics_build("advertise").0;
+        assert_eq!(advertised(&mut app), serde_json::json!(true));
+    }
+
+    #[tokio::test]
+    async fn switching_off_drops_the_topics_config_from_a_bare_name_reported_argv() {
+        let mut app = app_with_agent();
+        let (topics, _, config) = topics_build("bare-name");
+        app.topics_config = topics;
+        let reported = crate::agent_resume::AgentResumePlan {
+            agent: "omp".into(),
+            argv: vec![
+                "omp".into(),
+                "--config".into(),
+                config.clone(),
+                omp_resume_arg(),
+            ],
+            dedupe_key: "omp-bare".into(),
+        };
+        assert_eq!(
+            app.topics_build_plan(reported.clone(), false).argv,
+            vec!["omp".to_string(), omp_resume_arg()]
+        );
+        // A config of the user's own is not the topics one, and stays.
+        let own = crate::agent_resume::AgentResumePlan {
+            argv: vec![
+                "omp".into(),
+                "--config".into(),
+                "/etc/omp/mine.yml".into(),
+                omp_resume_arg(),
+            ],
+            ..reported
+        };
+        assert_eq!(app.topics_build_plan(own.clone(), false), own);
+    }
+
+    #[tokio::test]
+    async fn switching_to_the_state_the_agent_is_in_restarts_nothing() {
+        let mut app = app_with_agent();
+        app.topics_config = topics_build("noop").0;
+        let terminal_id = arm_omp_agent(&mut app, "ordinals");
+
+        let (changed, enabled, agent) = switched(&set_topics(&mut app, "ordinals", false));
+        assert!(!changed && !enabled);
+        assert_eq!(agent.topics_enabled, Some(false));
+        assert!(app.state.terminals[&terminal_id]
+            .pending_agent_resume_plan
+            .is_none());
+
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .agent_topics_enabled = true;
+        let (changed, enabled, _) = switched(&set_topics(&mut app, "ordinals", true));
+        assert!(!changed && enabled);
+        assert!(app.state.terminals[&terminal_id]
+            .pending_agent_resume_plan
+            .is_none());
+        super::super::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    #[tokio::test]
+    async fn when_idle_on_an_idle_agent_switches_now() {
+        let mut app = app_with_agent();
+        let (topics, binary, config) = topics_build("when-idle-now");
+        app.topics_config = topics;
+        let terminal_id = arm_omp_agent(&mut app, "ordinals");
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .set_detected_state(Some(Agent::Omp), AgentState::Idle);
+
+        let (changed, enabled, agent) = switched(&set_topics_when_idle(&mut app, "ordinals", true));
+
+        assert!(changed && enabled);
+        assert!(!agent.topics_switch_pending);
+        assert_eq!(
+            armed_argv(&app, &terminal_id),
+            vec![binary, "--config".into(), config, omp_resume_arg()]
+        );
+        let terminal = &app.state.terminals[&terminal_id];
+        assert!(terminal.agent_topics_enabled);
+        assert_eq!(terminal.topics_switch_pending, None);
+        assert!(terminal.restart_in_flight_for_test());
+        super::super::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    #[tokio::test]
+    async fn when_idle_on_a_busy_agent_switches_at_its_next_idle_transition_only() {
+        let mut app = app_with_agent();
+        let (topics, binary, config) = topics_build("when-idle-busy");
+        app.topics_config = topics;
+        // `arm_omp_agent` leaves the agent working, mid-turn.
+        let terminal_id = arm_omp_agent(&mut app, "ordinals");
+        let baseline = app
+            .event_hub
+            .events_after(0)
+            .last()
+            .map_or(0, |(sequence, _)| *sequence);
+
+        let (changed, enabled, agent) =
+            scheduled_switch(&set_topics_when_idle(&mut app, "ordinals", true));
+
+        // Scheduled, not applied: the agent still runs the stock omp and keeps its turn.
+        assert!(changed && !enabled);
+        assert!(agent.topics_switch_pending);
+        assert_eq!(agent.topics_enabled, Some(false));
+        let terminal = &app.state.terminals[&terminal_id];
+        assert!(terminal.pending_agent_resume_plan.is_none());
+        assert!(!terminal.restart_in_flight_for_test());
+        assert!(!terminal.agent_topics_enabled);
+        assert_eq!(terminal.topics_switch_pending, Some(true));
+        assert!(app
+            .event_hub
+            .events_after(baseline)
+            .iter()
+            .any(|(_, event)| { event.event == crate::api::schema::EventKind::PaneUpdated }));
+
+        // Still working: nothing happens.
+        report_omp_state(&mut app, AgentState::Working);
+        assert!(app.state.terminals[&terminal_id]
+            .pending_agent_resume_plan
+            .is_none());
+        assert_eq!(
+            app.state.terminals[&terminal_id].topics_switch_pending,
+            Some(true)
+        );
+
+        // The turn ends: the switch is armed, not applied in the idle handler itself.
+        report_omp_state(&mut app, AgentState::Idle);
+        assert!(app.state.terminals[&terminal_id]
+            .pending_agent_resume_plan
+            .is_none());
+        assert!(!app.apply_due_topics_switches(std::time::Instant::now()));
+        assert!(app.state.terminals[&terminal_id]
+            .pending_agent_resume_plan
+            .is_none());
+
+        // Quiet past the window: the switch applies on the same session.
+        assert!(app.apply_due_topics_switches(std::time::Instant::now() + QUIET_ELAPSED));
+        assert_eq!(
+            armed_argv(&app, &terminal_id),
+            vec![binary, "--config".into(), config, omp_resume_arg()]
+        );
+        let terminal = &app.state.terminals[&terminal_id];
+        assert!(terminal.agent_topics_enabled);
+        assert_eq!(terminal.topics_switch_pending, None);
+        assert!(terminal.restart_in_flight_for_test());
+        assert_eq!(terminal.agent_name.as_deref(), Some("ordinals"));
+        assert!(
+            !app.agent_info_for_target("ordinals")
+                .unwrap()
+                .topics_switch_pending
+        );
+        super::super::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    /// Comfortably past `TOPICS_SWITCH_QUIET`.
+    const QUIET_ELAPSED: Duration = Duration::from_secs(10);
+
+    /// Every byte the agent's pty was sent so far.
+    fn written(rx: &mut tokio::sync::mpsc::Receiver<Bytes>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        while let Ok(chunk) = rx.try_recv() {
+            bytes.extend_from_slice(&chunk);
+        }
+        bytes
+    }
+
+    /// A busy agent with a `when_idle` switch to topics on, and a pty to watch.
+    fn busy_agent_with_pending_switch(
+        app: &mut App,
+        name: &str,
+    ) -> (
+        crate::terminal::TerminalId,
+        tokio::sync::mpsc::Receiver<Bytes>,
+    ) {
+        app.topics_config = topics_build(name).0;
+        let terminal_id = arm_omp_agent(app, "ordinals");
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let (runtime, rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        app.state.insert_test_runtime(pane_id, runtime);
+        scheduled_switch(&set_topics_when_idle(app, "ordinals", true));
+        (terminal_id, rx)
+    }
+
+    /// The switch is still waiting, nothing relaunched, and it comes back at the
+    /// next idle transition.
+    fn assert_switch_waits_for_the_next_idle(
+        app: &mut App,
+        terminal_id: &crate::terminal::TerminalId,
+    ) {
+        assert!(!app.apply_due_topics_switches(std::time::Instant::now() + QUIET_ELAPSED));
+        let terminal = &app.state.terminals[terminal_id];
+        assert!(terminal.pending_agent_resume_plan.is_none());
+        assert!(!terminal.restart_in_flight_for_test());
+        assert_eq!(terminal.topics_switch_pending, Some(true));
+
+        report_omp_state(app, AgentState::Working);
+        report_omp_state(app, AgentState::Idle);
+        assert!(app.apply_due_topics_switches(std::time::Instant::now() + QUIET_ELAPSED));
+        let terminal = &app.state.terminals[terminal_id];
+        assert!(terminal.pending_agent_resume_plan.is_some());
+        assert!(terminal.agent_topics_enabled);
+        assert_eq!(terminal.topics_switch_pending, None);
+    }
+
+    #[tokio::test]
+    async fn an_agent_prompt_after_the_idle_report_is_submitted_and_defers_the_switch() {
+        let mut app = app_with_agent();
+        let (terminal_id, mut rx) = busy_agent_with_pending_switch(&mut app, "when-idle-prompt");
+
+        // The turn ends, and a prompt arrives before the agent reports working again.
+        report_omp_state(&mut app, AgentState::Idle);
+        let response = start_deferred_agent_prompt(
+            &mut app,
+            "prompt",
+            AgentPromptParams {
+                target: "ordinals".into(),
+                text: "publish the next lenscale build".into(),
+                wait: None,
+                input_source: None,
+                guest_prompt: None,
+            },
+        )
+        .recv_timeout(Duration::from_secs(2))
+        .expect("agent prompt responds after submission");
+
+        let success: SuccessResponse = serde_json::from_str(&response).expect(&response);
+        assert!(
+            matches!(success.result, ResponseResult::AgentPrompted { .. }),
+            "{response}"
+        );
+        let written = written(&mut rx);
+        assert!(
+            written.starts_with(b"publish the next lenscale build") && written.ends_with(b"\r"),
+            "the prompt and its Enter reach the agent: {:?}",
+            String::from_utf8_lossy(&written)
+        );
+        assert_switch_waits_for_the_next_idle(&mut app, &terminal_id);
+        super::super::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    #[tokio::test]
+    async fn pane_input_after_the_idle_report_defers_the_switch() {
+        let mut app = app_with_agent();
+        let (terminal_id, mut rx) = busy_agent_with_pending_switch(&mut app, "when-idle-input");
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let public_pane_id = app.public_pane_id(0, pane_id).expect("public pane id");
+
+        report_omp_state(&mut app, AgentState::Idle);
+        let response = app.handle_pane_send_text(
+            "input".into(),
+            crate::api::schema::PaneSendTextParams {
+                pane_id: public_pane_id,
+                text: "and then the docs".into(),
+                input_source: None,
+                bracketed: false,
+            },
+        );
+
+        assert!(response.contains("\"result\""), "{response}");
+        assert_eq!(written(&mut rx), b"and then the docs");
+        assert_switch_waits_for_the_next_idle(&mut app, &terminal_id);
+        super::super::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    /// Deliver `events` the way `ClientShellPaneInput` does for an attached
+    /// client: straight to the pane runtime, with no API handler in between.
+    fn client_shell_pane_input(app: &App, events: &[crate::protocol::ClientPaneInputEvent]) {
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let runtime = app
+            .state
+            .runtime_for_pane_in_workspace(&app.terminal_runtimes, 0, pane_id)
+            .expect("agent runtime");
+        crate::server::pane_input::test_apply_client_pane_input_events(runtime, events)
+            .expect("client input applies");
+    }
+
+    #[tokio::test]
+    async fn client_keystrokes_after_the_idle_report_defer_the_switch() {
+        let mut app = app_with_agent();
+        let (terminal_id, mut rx) = busy_agent_with_pending_switch(&mut app, "when-idle-keys");
+
+        report_omp_state(&mut app, AgentState::Idle);
+        client_shell_pane_input(
+            &app,
+            &[
+                crate::protocol::ClientPaneInputEvent::Key {
+                    code: crate::protocol::ClientKeyCode::Char('y'),
+                    modifiers: 0,
+                    kind: crate::protocol::ClientKeyKind::Press,
+                    repeat_count: 1,
+                    shifted_codepoint: None,
+                    generated_text: Some("y".into()),
+                    tracks_release: false,
+                    physical_key_id: None,
+                    windows_record: None,
+                },
+                crate::protocol::ClientPaneInputEvent::TextCommit("es, ship it".into()),
+            ],
+        );
+
+        assert_eq!(written(&mut rx), b"yes, ship it");
+        assert_switch_waits_for_the_next_idle(&mut app, &terminal_id);
+        super::super::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    #[tokio::test]
+    async fn a_client_paste_after_the_idle_report_defers_the_switch() {
+        let mut app = app_with_agent();
+        let (terminal_id, mut rx) = busy_agent_with_pending_switch(&mut app, "when-idle-paste");
+
+        report_omp_state(&mut app, AgentState::Idle);
+        client_shell_pane_input(
+            &app,
+            &[crate::protocol::ClientPaneInputEvent::Paste(
+                "the release notes".into(),
+            )],
+        );
+
+        let written = written(&mut rx);
+        assert!(
+            String::from_utf8_lossy(&written).contains("the release notes"),
+            "the paste reaches the agent: {:?}",
+            String::from_utf8_lossy(&written)
+        );
+        assert_switch_waits_for_the_next_idle(&mut app, &terminal_id);
+        super::super::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    #[tokio::test]
+    async fn a_prompt_accepted_before_a_queued_idle_report_arms_nothing() {
+        let mut app = app_with_agent();
+        let (terminal_id, mut rx) = busy_agent_with_pending_switch(&mut app, "when-idle-stale");
+        report_omp_state(&mut app, AgentState::Working);
+
+        // The prompt is accepted and fully written (Enter included) while the
+        // agent's idle report from the end of the last turn still waits in the
+        // queue; the agent has not reported the new turn yet.
+        let response = run_deferred_agent_prompt(
+            &mut app,
+            "prompt",
+            AgentPromptParams {
+                target: "ordinals".into(),
+                text: "now the changelog".into(),
+                wait: None,
+                input_source: None,
+                guest_prompt: None,
+            },
+        );
+        assert!(response.contains("\"result\""), "{response}");
+        assert!(written(&mut rx).ends_with(b"\r"));
+        report_omp_state(&mut app, AgentState::Idle);
+
+        assert!(!app.topics_switch_armed.contains_key(&terminal_id));
+        assert_switch_waits_for_the_next_idle(&mut app, &terminal_id);
+        super::super::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    #[tokio::test]
+    async fn an_immediate_switch_over_a_pending_one_announces_it() {
+        let mut app = app_with_agent();
+        app.topics_config = topics_build("when-idle-takeover").0;
+        let terminal_id = arm_omp_agent(&mut app, "ordinals");
+        scheduled_switch(&set_topics_when_idle(&mut app, "ordinals", true));
+        let baseline = app
+            .event_hub
+            .events_after(0)
+            .last()
+            .map_or(0, |(sequence, _)| *sequence);
+
+        let (changed, enabled, agent) = switched(&set_topics(&mut app, "ordinals", true));
+
+        assert!(changed && enabled && !agent.topics_switch_pending);
+        assert_eq!(
+            app.state.terminals[&terminal_id].topics_switch_pending,
+            None
+        );
+        assert!(app
+            .event_hub
+            .events_after(baseline)
+            .iter()
+            .any(|(_, event)| event.event == crate::api::schema::EventKind::PaneUpdated));
+        super::super::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    #[tokio::test]
+    async fn unarchive_keeps_a_pending_switch_until_the_relaunch_applies_it() {
+        let mut app = app_with_agent();
+        app.topics_config = topics_build("when-idle-archive").0;
+        let terminal_id = arm_omp_agent(&mut app, "ordinals");
+        // Unarchive resumes only a session file that still exists.
+        let session =
+            absolute_session_path(&format!("omp-topics-archive-{}.jsonl", std::process::id()));
+        std::fs::write(&session, "").expect("session file");
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                source: "herdr:omp".into(),
+                agent: "omp".into(),
+                session_ref: crate::agent_resume::AgentSessionRef::path(session.clone()).unwrap(),
+            });
+        scheduled_switch(&set_topics_when_idle(&mut app, "ordinals", true));
+        let archived = app.handle_agent_archive(
+            "archive".into(),
+            AgentArchiveParams {
+                target: "ordinals".into(),
+                reason: None,
+                by: None,
+                parked_work: Vec::new(),
+                force: true,
+            },
+        );
+        assert!(archived.contains("\"result\""), "{archived}");
+
+        // Archived, the agent still runs (and reports) the build it ran, with the
+        // switch waiting.
+        let record = &app.state.archived_agents[0];
+        assert!(!record.topics_enabled);
+        assert_eq!(record.topics_switch_pending, Some(true));
+        assert!(listed_topics_switch_pending(&mut app));
+
+        let unarchived = app.handle_agent_unarchive(
+            "unarchive".into(),
+            AgentUnarchiveParams {
+                target: "ordinals".into(),
+                fresh: false,
+            },
+        );
+        assert!(unarchived.contains("\"result\""), "{unarchived}");
+
+        // The relaunch is the launch the switch waited for.
+        let terminal = &app.state.terminals[&terminal_id];
+        assert!(terminal.agent_topics_enabled);
+        assert_eq!(terminal.topics_switch_pending, None);
+        super::super::test_support::shutdown_test_runtimes(&mut app);
+        let _ = std::fs::remove_file(&session);
+    }
+
+    #[tokio::test]
+    async fn agent_list_and_get_report_a_pending_topics_switch() {
+        let mut app = app_with_agent();
+        app.topics_config = topics_build("when-idle-listed").0;
+        arm_omp_agent(&mut app, "ordinals");
+        assert!(!listed_topics_switch_pending(&mut app));
+
+        scheduled_switch(&set_topics_when_idle(&mut app, "ordinals", true));
+
+        assert!(listed_topics_switch_pending(&mut app));
+        let got: serde_json::Value = serde_json::from_str(&app.handle_agent_get(
+            "get".into(),
+            AgentTarget {
+                target: "ordinals".into(),
+            },
+        ))
+        .unwrap();
+        assert_eq!(
+            got["result"]["agent"]["topics_switch_pending"],
+            serde_json::json!(true),
+            "{got}"
+        );
+        super::super::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    #[tokio::test]
+    async fn a_newer_topics_call_replaces_or_cancels_a_pending_switch() {
+        let mut app = app_with_agent();
+        let (topics, binary, config) = topics_build("when-idle-replace");
+        app.topics_config = topics;
+        let terminal_id = arm_omp_agent(&mut app, "ordinals");
+
+        // Asking for the build the agent runs now cancels the pending switch.
+        scheduled_switch(&set_topics_when_idle(&mut app, "ordinals", true));
+        let (changed, enabled, agent) = switched(&set_topics(&mut app, "ordinals", false));
+        assert!(!changed && !enabled);
+        assert!(!agent.topics_switch_pending);
+        assert_eq!(
+            app.state.terminals[&terminal_id].topics_switch_pending,
+            None
+        );
+        // A `when_idle` call back to the current state cancels it too.
+        scheduled_switch(&set_topics_when_idle(&mut app, "ordinals", true));
+        let (changed, _, _) = switched(&set_topics_when_idle(&mut app, "ordinals", false));
+        assert!(!changed);
+        assert_eq!(
+            app.state.terminals[&terminal_id].topics_switch_pending,
+            None
+        );
+        // Cancelled for good: the next idle transition relaunches nothing.
+        report_omp_state(&mut app, AgentState::Idle);
+        assert!(app.state.terminals[&terminal_id]
+            .pending_agent_resume_plan
+            .is_none());
+        assert!(!app.state.terminals[&terminal_id].agent_topics_enabled);
+
+        // An immediate call replaces a pending switch: it relaunches now.
+        report_omp_state(&mut app, AgentState::Working);
+        scheduled_switch(&set_topics_when_idle(&mut app, "ordinals", true));
+        let (changed, enabled, _) = switched(&set_topics(&mut app, "ordinals", true));
+        assert!(changed && enabled);
+        assert_eq!(
+            armed_argv(&app, &terminal_id),
+            vec![binary, "--config".into(), config, omp_resume_arg()]
+        );
+        assert_eq!(
+            app.state.terminals[&terminal_id].topics_switch_pending,
+            None
+        );
+        super::super::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    #[tokio::test]
+    async fn a_plain_restart_before_the_idle_transition_applies_the_pending_switch() {
+        let mut app = app_with_agent();
+        let (topics, binary, config) = topics_build("when-idle-restart");
+        app.topics_config = topics;
+        let terminal_id = arm_omp_agent(&mut app, "ordinals");
+        scheduled_switch(&set_topics_when_idle(&mut app, "ordinals", true));
+
+        let baseline = app
+            .event_hub
+            .events_after(0)
+            .last()
+            .map_or(0, |(sequence, _)| *sequence);
+
+        let response = app.handle_agent_restart(
+            "req".into(),
+            AgentRestartParams {
+                target: "ordinals".into(),
+                account: None,
+            },
+        );
+
+        // The response describes the relaunch: switched, nothing pending any more.
+        let success: SuccessResponse = serde_json::from_str(&response).expect(&response);
+        let ResponseResult::AgentInfo { agent } = success.result else {
+            panic!("{response}");
+        };
+        assert_eq!(agent.topics_enabled, Some(true));
+        assert!(!agent.topics_switch_pending);
+        assert!(app
+            .event_hub
+            .events_after(baseline)
+            .iter()
+            .any(|(_, event)| event.event == crate::api::schema::EventKind::PaneUpdated));
+        assert_eq!(
+            armed_argv(&app, &terminal_id),
+            vec![binary, "--config".into(), config, omp_resume_arg()]
+        );
+        let terminal = &app.state.terminals[&terminal_id];
+        assert!(terminal.agent_topics_enabled);
+        assert_eq!(terminal.topics_switch_pending, None);
+        super::super::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    #[tokio::test]
+    async fn only_omp_agents_have_a_topics_switch() {
+        let mut app = app_with_agent();
+        app.topics_config = topics_build("not-omp").0;
+        let terminal_id = arm_codex_agent(&mut app, "builder");
+
+        for enabled in [true, false] {
+            assert_eq!(
+                error_code(&set_topics(&mut app, "builder", enabled)),
+                "not_omp"
+            );
+        }
+        assert!(app.state.terminals[&terminal_id]
+            .pending_agent_resume_plan
+            .is_none());
+        assert_eq!(
+            app.agent_info_for_target("builder").unwrap().topics_enabled,
+            None
+        );
+        super::super::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    #[tokio::test]
+    async fn enabling_topics_without_a_usable_topics_build_is_refused() {
+        let mut app = app_with_agent();
+        let terminal_id = arm_omp_agent(&mut app, "ordinals");
+
+        assert_eq!(
+            error_code(&set_topics(&mut app, "ordinals", true)),
+            "topics_build_missing"
+        );
+        // Configured, but not executable.
+        let (mut topics, _, config) = topics_build("not-executable");
+        topics.omp_binary = Some(config.into());
+        app.topics_config = topics;
+        assert_eq!(
+            error_code(&set_topics(&mut app, "ordinals", true)),
+            "topics_build_missing"
+        );
+        assert!(app.state.terminals[&terminal_id]
+            .pending_agent_resume_plan
+            .is_none());
+        super::super::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    #[tokio::test]
+    async fn the_topics_switch_refuses_a_missing_directory_like_restart() {
+        let mut app = app_with_agent();
+        app.topics_config = topics_build("missing-dir").0;
+        let terminal_id = arm_omp_agent(&mut app, "ordinals");
+        app.state.terminals.get_mut(&terminal_id).unwrap().cwd =
+            std::env::temp_dir().join("herdr-topics-switch-gone");
+
+        assert_eq!(
+            error_code(&set_topics(&mut app, "ordinals", true)),
+            "agent_directory_unavailable"
+        );
+        assert!(!app.state.terminals[&terminal_id].agent_topics_enabled);
+        super::super::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    #[tokio::test]
+    async fn omp_agents_report_whether_topics_are_enabled() {
+        let mut app = app_with_agent();
+        let terminal_id = arm_omp_agent(&mut app, "ordinals");
+        assert_eq!(
+            app.agent_info_for_target("ordinals")
+                .unwrap()
+                .topics_enabled,
+            Some(false)
+        );
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .agent_topics_enabled = true;
+        let agent = app.agent_info_for_target("ordinals").unwrap();
+        assert_eq!(agent.topics_enabled, Some(true));
+        assert_eq!(
+            serde_json::to_value(&agent).unwrap()["topics_enabled"],
+            serde_json::json!(true)
+        );
+        super::super::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn when_idle_defers_while_cached_topic_is_running_or_starting_and_applies_once_settled() {
+        use crate::agent_topics::control::TopicChange;
+        use crate::agent_topics::{ControlEndpoint, TopicList};
+        use crate::api::schema::{
+            AgentControlToken, AgentTopicChangeReason, AgentTopicInfo, AgentTopicState,
+        };
+
+        let mut app = app_with_agent();
+        app.topics_config = topics_build("when-idle-active-topic").0;
+        let terminal_id = arm_omp_agent(&mut app, "ordinals");
+        {
+            let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+            terminal.agent_topics_enabled = true;
+            terminal.set_detected_state(Some(Agent::Omp), AgentState::Idle);
+        }
+        // Register a control handle with a cached active topic while Inbox is Idle.
+        app.agent_controls.register(
+            terminal_id.clone(),
+            ControlEndpoint {
+                socket_path: std::env::temp_dir().join("herdr-test-active-topic.sock"),
+                token: AgentControlToken::new("t".repeat(32)),
+                pid: std::process::id(),
+            },
+        );
+        let control = app.agent_controls.handle(terminal_id.as_str()).unwrap();
+        let make_topic = |id: &str, state: AgentTopicState| AgentTopicInfo {
+            topic_id: id.into(),
+            title: id.into(),
+            state,
+            turns: 1,
+            queued: 0,
+            created_unix_ms: 1,
+            last_activity_unix_ms: 2,
+            last_activity: None,
+        };
+        let ticket = control.list.ticket();
+        control.list.store(
+            ticket,
+            TopicList {
+                topics: vec![
+                    make_topic("WorkerA", AgentTopicState::Running),
+                    make_topic("WorkerB", AgentTopicState::Starting),
+                ],
+                suggestions: None,
+                as_of_unix_ms: 1,
+                stale: false,
+            },
+        );
+
+        // Inbox is Idle, but topics are Running/Starting: must defer, not restart!
+        let (changed, enabled, agent) =
+            scheduled_switch(&set_topics_when_idle(&mut app, "ordinals", false));
+        assert!(changed && enabled);
+        assert!(agent.topics_switch_pending);
+        assert!(app.state.terminals[&terminal_id]
+            .pending_agent_resume_plan
+            .is_none());
+        assert!(!app.topics_switch_armed.contains_key(&terminal_id));
+        assert!(!app.apply_due_topics_switches(std::time::Instant::now() + QUIET_ELAPSED));
+
+        // WorkerA settles, but WorkerB is still Starting: stays disarmed.
+        control
+            .list
+            .apply_change("WorkerA", AgentTopicChangeReason::TurnSettled);
+        app.handle_agent_topics_changed(
+            terminal_id.as_str(),
+            control.generation,
+            TopicChange {
+                topic_id: "WorkerA".into(),
+                reason: AgentTopicChangeReason::TurnSettled,
+                suggestion_id: None,
+                code: None,
+            },
+        );
+        assert!(!app.topics_switch_armed.contains_key(&terminal_id));
+        assert!(!app.apply_due_topics_switches(std::time::Instant::now() + QUIET_ELAPSED));
+
+        // WorkerB settles to Idle (via refreshed list): now all topics are quiet -> arms!
+        let ticket = control.list.ticket();
+        control.list.store(
+            ticket,
+            TopicList {
+                topics: vec![
+                    make_topic("WorkerA", AgentTopicState::Idle),
+                    make_topic("WorkerB", AgentTopicState::Closed),
+                ],
+                suggestions: None,
+                as_of_unix_ms: 2,
+                stale: false,
+            },
+        );
+        app.handle_agent_topics_changed(
+            terminal_id.as_str(),
+            control.generation,
+            TopicChange {
+                topic_id: String::new(),
+                reason: AgentTopicChangeReason::Listed,
+                suggestion_id: None,
+                code: None,
+            },
+        );
+        assert!(app.topics_switch_armed.contains_key(&terminal_id));
+
+        // If a topic starts running during the quiet window, the arm is cancelled.
+        control
+            .list
+            .apply_change("WorkerA", AgentTopicChangeReason::TurnStarted);
+        app.handle_agent_topics_changed(
+            terminal_id.as_str(),
+            control.generation,
+            TopicChange {
+                topic_id: "WorkerA".into(),
+                reason: AgentTopicChangeReason::TurnStarted,
+                suggestion_id: None,
+                code: None,
+            },
+        );
+        assert!(!app.topics_switch_armed.contains_key(&terminal_id));
+        assert!(!app.apply_due_topics_switches(std::time::Instant::now() + QUIET_ELAPSED));
+
+        // WorkerA settles again: re-arms and applies once the quiet window elapses.
+        control
+            .list
+            .apply_change("WorkerA", AgentTopicChangeReason::TurnSettled);
+        app.handle_agent_topics_changed(
+            terminal_id.as_str(),
+            control.generation,
+            TopicChange {
+                topic_id: "WorkerA".into(),
+                reason: AgentTopicChangeReason::TurnSettled,
+                suggestion_id: None,
+                code: None,
+            },
+        );
+        assert!(app.topics_switch_armed.contains_key(&terminal_id));
+        assert!(!app.apply_due_topics_switches(std::time::Instant::now()));
+        assert!(app.apply_due_topics_switches(std::time::Instant::now() + QUIET_ELAPSED));
+        let terminal = &app.state.terminals[&terminal_id];
+        assert!(!terminal.agent_topics_enabled);
+        assert_eq!(terminal.topics_switch_pending, None);
+        assert!(terminal.pending_agent_resume_plan.is_some());
+        super::super::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    #[tokio::test]
+    async fn when_idle_after_pre_boot_shell_input_does_not_stall_on_already_idle_omp() {
+        let mut app = app_with_agent();
+        app.topics_config = topics_build("when-idle-boot-mark").0;
+        let terminal_id = arm_omp_agent(&mut app, "ordinals");
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        // Start in Unknown (before omp has reported Idle), with shell input
+        // written to the PTY to launch `omp` (moving `user_input_seq` to 1).
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .set_detected_state(Some(Agent::Omp), AgentState::Unknown);
+        let (runtime, _rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        runtime
+            .try_send_bytes(Bytes::from_static(b"omp\r"))
+            .unwrap();
+        app.state.insert_test_runtime(pane_id, runtime);
+
+        // Requesting `when_idle` while still Unknown schedules it.
+        scheduled_switch(&set_topics_when_idle(&mut app, "ordinals", true));
+
+        // Boot completes (`Unknown -> Idle`): pre-boot shell input must not
+        // stall the pending switch forever.
+        report_omp_state(&mut app, AgentState::Idle);
+        assert!(app.topics_switch_armed.contains_key(&terminal_id));
+        assert!(app.apply_due_topics_switches(std::time::Instant::now() + QUIET_ELAPSED));
+        let terminal = &app.state.terminals[&terminal_id];
+        assert!(terminal.agent_topics_enabled);
+        assert_eq!(terminal.topics_switch_pending, None);
+        assert!(terminal.pending_agent_resume_plan.is_some());
+        super::super::test_support::shutdown_test_runtimes(&mut app);
+
+        // Also when `when_idle` is called *after* `Unknown -> Idle` on an
+        // already-idle agent with pre-boot shell input, it switches immediately
+        // instead of stalling, while post-idle unsent composer input still defers.
+        let mut app = app_with_agent();
+        app.topics_config = topics_build("when-idle-boot-now").0;
+        let terminal_id = arm_omp_agent(&mut app, "ordinals");
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        app.state
+            .terminals
+            .get_mut(&terminal_id)
+            .unwrap()
+            .set_detected_state(Some(Agent::Omp), AgentState::Unknown);
+        let (runtime, _rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        runtime
+            .try_send_bytes(Bytes::from_static(b"omp\r"))
+            .unwrap();
+        app.state.insert_test_runtime(pane_id, runtime);
+        report_omp_state(&mut app, AgentState::Idle);
+
+        let (changed, enabled, agent) = switched(&set_topics_when_idle(&mut app, "ordinals", true));
+        assert!(changed && enabled && !agent.topics_switch_pending);
+        assert!(app.state.terminals[&terminal_id].agent_topics_enabled);
+        super::super::test_support::shutdown_test_runtimes(&mut app);
+    }
+
     #[tokio::test]
     async fn agent_restart_errors_without_resumable_session() {
         let mut app = app_with_agent();
@@ -4667,6 +7035,156 @@ mod tests {
         super::super::test_support::shutdown_test_runtimes(&mut app);
     }
 
+    /// Issue #477: unarchiving an agent whose directory is missing for now (a mount not
+    /// up yet) waits for it like a restore does — no restore error, and no plain shell
+    /// standing in for the agent — and the agent starts once the directory appears.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agent_unarchive_waits_for_a_missing_directory_instead_of_a_plain_shell() {
+        let mut app = app_with_agent();
+        let terminal_id = arm_resumable_claude(&mut app, "reviewer", AgentState::Idle);
+        app.handle_agent_archive(
+            "req".into(),
+            AgentArchiveParams {
+                target: "reviewer".into(),
+                reason: None,
+                by: Some("tester".into()),
+                parked_work: Vec::new(),
+                force: false,
+            },
+        );
+        let missing =
+            std::env::temp_dir().join(format!("herdr-unarchive-dir-wait-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&missing);
+        assert_eq!(app.state.archived_agents.len(), 1);
+        app.state.archived_agents[0].cwd = missing.clone();
+        let tid = crate::terminal::TerminalId::from_persisted(terminal_id);
+
+        let response = app.handle_agent_unarchive(
+            "req".into(),
+            AgentUnarchiveParams {
+                target: "reviewer".into(),
+                fresh: false,
+            },
+        );
+        let err: crate::api::schema::ErrorResponse = serde_json::from_str(&response)
+            .unwrap_or_else(|_| panic!("a pending wait must not read as success: {response}"));
+        assert_eq!(err.error.code, "agent_waiting_for_directory");
+        assert!(
+            err.error.message.contains(&missing.display().to_string()),
+            "{response}"
+        );
+
+        assert!(
+            app.terminal_runtimes.get(&tid).is_none(),
+            "a plain shell replaced the agent that is waiting for its directory"
+        );
+        let terminal = &app.state.terminals[&tid];
+        assert!(terminal.restore_error.is_none(), "unarchive failed at once");
+        assert!(terminal.pending_agent_resume_plan.is_some());
+        assert!(terminal
+            .restore_dir_wait
+            .and_then(|wait| wait.retry_at())
+            .is_some());
+
+        std::fs::create_dir_all(&missing).unwrap();
+        let started = app.start_pending_agent_resume_for_terminal(&tid, 24, 80, true);
+        std::fs::remove_dir_all(&missing).unwrap();
+        assert_eq!(started, crate::app::AgentResumeStart::Started);
+        assert!(app.terminal_runtimes.get(&tid).is_some());
+        super::super::test_support::shutdown_test_runtimes(&mut app);
+    }
+
+    /// Issue #477: when the wait for an unarchived agent's directory runs out (here at
+    /// once), the call fails loudly with the pane's reason, and the failure stays visible
+    /// on the pane and in `agent.list`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agent_unarchive_into_a_missing_directory_fails_loudly_when_the_wait_runs_out() {
+        let mut app = app_with_agent();
+        app.missing_dir_wait_window = std::time::Duration::ZERO;
+        let terminal_id = arm_resumable_claude(&mut app, "reviewer", AgentState::Idle);
+        app.handle_agent_archive(
+            "req".into(),
+            AgentArchiveParams {
+                target: "reviewer".into(),
+                reason: None,
+                by: Some("tester".into()),
+                parked_work: Vec::new(),
+                force: false,
+            },
+        );
+        let missing =
+            std::env::temp_dir().join(format!("herdr-unarchive-dir-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&missing);
+        app.state.archived_agents[0].cwd = missing;
+        let tid = crate::terminal::TerminalId::from_persisted(terminal_id);
+
+        let response = app.handle_agent_unarchive(
+            "req".into(),
+            AgentUnarchiveParams {
+                target: "reviewer".into(),
+                fresh: false,
+            },
+        );
+
+        let reason =
+            "Saved directory is unavailable. Restore the directory and restart this session.";
+        let err: crate::api::schema::ErrorResponse = serde_json::from_str(&response)
+            .unwrap_or_else(|_| panic!("a failed resume must not read as success: {response}"));
+        assert_eq!(err.error.code, "agent_resume_failed");
+        assert!(err.error.message.ends_with(reason), "{response}");
+        assert!(
+            app.terminal_runtimes.get(&tid).is_none(),
+            "a plain shell hid the failed resume"
+        );
+        assert_eq!(
+            app.state.terminals[&tid].restore_error.as_deref(),
+            Some(reason)
+        );
+        let agent = app
+            .agent_info_for_target("reviewer")
+            .unwrap_or_else(|_| panic!("the failed agent must stay listed"));
+        assert_eq!(agent.restore_error.as_deref(), Some(reason));
+    }
+
+    /// Issue #477: restarting an agent whose directory is gone must refuse BEFORE
+    /// killing it — a restart there could only end in a pane waiting on, or failed for,
+    /// that directory — and say why.
+    #[tokio::test]
+    async fn restart_refuses_a_missing_directory_and_leaves_the_agent_running() {
+        let mut app = app_with_agent();
+        let terminal_id = arm_resumable_claude(&mut app, "reviewer", AgentState::Idle);
+        let tid = crate::terminal::TerminalId::from_persisted(terminal_id);
+        let missing =
+            std::env::temp_dir().join(format!("herdr-restart-dir-gone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&missing);
+        app.state.terminals.get_mut(&tid).unwrap().cwd = missing.clone();
+
+        let response = app.handle_agent_restart(
+            "req".into(),
+            crate::api::schema::AgentRestartParams {
+                target: "reviewer".into(),
+                account: None,
+            },
+        );
+
+        let err: crate::api::schema::ErrorResponse = serde_json::from_str(&response)
+            .unwrap_or_else(|_| panic!("a restart into a missing directory must fail: {response}"));
+        assert_eq!(err.error.code, "agent_directory_unavailable");
+        assert!(
+            err.error.message.contains(&missing.display().to_string()),
+            "{response}"
+        );
+        // Nothing armed and nothing marked for respawn: the restart arms before it
+        // kills, so the agent was never torn down.
+        let terminal = &app.state.terminals[&tid];
+        assert!(terminal.pending_agent_resume_plan.is_none());
+        assert!(!terminal.respawn_shell_on_exit);
+        assert!(terminal.restore_dir_wait.is_none());
+        super::super::test_support::shutdown_test_runtimes(&mut app);
+    }
+
     /// The `--fresh` escape hatch arms no resume plan, so the resume launcher declines —
     /// and the pane must still get a shell. A pane you cannot open is not an escape
     /// hatch. Kept separate because `fresh` takes the other branch entirely, and a test
@@ -4725,7 +7243,6 @@ mod tests {
     /// The duplicate-session tests need a SECOND agent holding the same session, and it
     /// has to exist BEFORE the archive: archiving the last agent in a workspace closes
     /// that workspace, so a stand-in armed afterwards has nowhere to live.
-    #[cfg(unix)]
     fn arm_resumable_claude_in(app: &mut App, ws_idx: usize, name: &str) -> String {
         let pane_id = app.state.workspaces[ws_idx].tabs[0].root_pane;
         let terminal_id = app.state.workspaces[ws_idx].tabs[0].panes[&pane_id]
@@ -5031,6 +7548,9 @@ mod tests {
                 origin_workspace_id: None,
                 origin_tab_id: None,
                 pane_label: None,
+                fence: None,
+                topics_enabled: false,
+                topics_switch_pending: None,
             });
     }
 
@@ -5348,7 +7868,8 @@ mod tests {
             "claude",
             crate::agent_resume::AgentSessionRefKind::Id,
             path_shaped_id,
-            "/tmp/claude",
+            // An existing directory: a missing one would make the resume wait (#477).
+            "/tmp",
         );
 
         let response = app.handle_agent_unarchive(
@@ -5425,6 +7946,9 @@ mod tests {
                 origin_workspace_id: None,
                 origin_tab_id: None,
                 pane_label: None,
+                fence: None,
+                topics_enabled: false,
+                topics_switch_pending: None,
             });
 
         let agents = app.collect_agent_infos();
@@ -5707,6 +8231,8 @@ mod tests {
                 AgentRenameParams {
                     target: target.into(),
                     name: name.map(str::to_string),
+                    expected_name: None,
+                    expect_inactive: None,
                 },
             ))
             .unwrap()
@@ -5770,6 +8296,8 @@ mod tests {
                     AgentRenameParams {
                         target: target.into(),
                         name: name.map(str::to_string),
+                        expected_name: None,
+                        expect_inactive: None,
                     },
                 ))
                 .unwrap()
@@ -5822,6 +8350,191 @@ mod tests {
         }
     }
 
+    /// #480: t1 ("ordinals", filed and starred) exits; t2 takes "ordinals"
+    /// and clears it again; t1 resumes its session and takes the name back.
+    /// Renaming t2 later must leave "ordinals"'s folder and star with t1.
+    #[tokio::test]
+    async fn agent_groups_stay_with_an_agent_that_took_its_name_back_on_resume() {
+        use crate::events::AppEvent;
+        let mut app = app_with_agent();
+        app.state.workspaces.push(Workspace::test_new("second"));
+        app.state.ensure_test_terminals();
+        let t1_root = app.state.workspaces[0].tabs[0].root_pane;
+        let t1_terminal = app.state.workspaces[0].tabs[0].panes[&t1_root]
+            .attached_terminal_id
+            .clone();
+        let (runtime, _t1_input) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        app.state.insert_test_runtime(t1_root, runtime);
+        let session = crate::agent_resume::AgentSessionRef::path(
+            std::env::current_dir()
+                .unwrap()
+                .join("ordinals-groups-omp.jsonl")
+                .display()
+                .to_string(),
+        )
+        .unwrap();
+        let detection = |app: &mut App, agent: Option<Agent>, process_exited: bool| {
+            app.handle_internal_event(AppEvent::StateChanged {
+                pane_id: t1_root,
+                runtime_epoch: None,
+                agent,
+                state: AgentState::Idle,
+                visible_blocker: false,
+                visible_working: false,
+                process_exited,
+                observed_at: std::time::Instant::now(),
+            });
+        };
+        let omp_starts = |app: &mut App, pid: u32, seq: u64| {
+            app.handle_internal_event(AppEvent::AgentSessionReported {
+                pane_id: t1_root,
+                source: "herdr:omp".into(),
+                agent_label: "omp".into(),
+                seq: Some(seq),
+                session_ref: Some(session.clone()),
+                session_path: None,
+                session_cursor: None,
+                process_pid: Some(pid),
+                session_start_source: Some("startup".into()),
+            });
+            app.handle_internal_event(AppEvent::HookStateReported {
+                pane_id: t1_root,
+                source: "herdr:omp".into(),
+                agent_label: "omp".into(),
+                state: AgentState::Idle,
+                message: None,
+                seq: Some(seq + 1),
+                session_ref: Some(session.clone()),
+                session_cursor: None,
+                process_pid: Some(pid),
+            });
+        };
+        let rename = |app: &mut App, target: &str, name: Option<&str>| -> serde_json::Value {
+            serde_json::from_str(&app.handle_agent_rename(
+                "req".into(),
+                AgentRenameParams {
+                    target: target.into(),
+                    name: name.map(str::to_string),
+                    expected_name: None,
+                    expect_inactive: None,
+                },
+            ))
+            .unwrap()
+        };
+
+        detection(&mut app, Some(Agent::Omp), false);
+        omp_starts(&mut app, 1001, 100);
+        let t1_pane = app.pane_info(0, t1_root).unwrap().pane_id;
+        let named = rename(&mut app, &t1_pane, Some("ordinals"));
+        assert_eq!(named["result"]["agent"]["name"], "ordinals", "{named}");
+        groups_set(
+            &mut app,
+            0,
+            serde_json::json!([{"id": "f1", "name": "Pilot", "order": 0, "members": ["ordinals"]}]),
+            serde_json::json!(["ordinals"]),
+        );
+        detection(&mut app, Some(Agent::Omp), true);
+        detection(&mut app, None, false);
+        assert_eq!(app.state.terminals[&t1_terminal].agent_name, None);
+
+        arm_resumable_claude_in(&mut app, 1, "x");
+        let t2_pane = app
+            .pane_info(1, app.state.workspaces[1].tabs[0].root_pane)
+            .unwrap()
+            .pane_id;
+        let took = rename(&mut app, "x", Some("ordinals"));
+        assert_eq!(took["result"]["agent"]["name"], "ordinals", "{took}");
+        let cleared = rename(&mut app, &t2_pane, None);
+        assert_eq!(cleared["result"]["type"], "agent_info", "{cleared}");
+
+        detection(&mut app, Some(Agent::Omp), false);
+        omp_starts(&mut app, 2002, 200);
+        assert_eq!(
+            app.state.terminals[&t1_terminal].agent_name.as_deref(),
+            Some("ordinals")
+        );
+
+        let renamed = rename(&mut app, &t2_pane, Some("other"));
+        assert_eq!(renamed["result"]["agent"]["name"], "other", "{renamed}");
+        let groups = groups_get(&mut app);
+        assert_eq!(
+            groups["folders"][0]["members"],
+            serde_json::json!(["ordinals"])
+        );
+        assert_eq!(groups["stars"], serde_json::json!(["ordinals"]));
+    }
+
+    /// The fence follows the name an agent was STARTED as. A fenced agent may rename
+    /// itself (own-pane right), so a rename must not move it to another
+    /// `[fence.agents]` entry at its next respawn or after a save and restore.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fence_identity_is_the_started_name_through_rename_and_save() {
+        use crate::fence::FenceIdentity;
+        let mut app = app_with_agent();
+        let root = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&root]
+            .attached_terminal_id
+            .clone();
+        let (runtime, _input) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        app.terminal_runtimes.insert(terminal_id.clone(), runtime);
+        let pane_id = app.pane_info(0, root).unwrap().pane_id;
+        let started: serde_json::Value = serde_json::from_str(&app.handle_agent_start(
+            "req".into(),
+            AgentStartParams {
+                name: "reviewer".into(),
+                kind: "pi".into(),
+                pane_id: pane_id.clone(),
+                args: Vec::new(),
+                timeout_ms: Some(4_000),
+                account: None,
+            },
+        ))
+        .unwrap();
+        assert_eq!(started["result"]["type"], "agent_started", "{started}");
+        // The agent came up and went idle, so it may be renamed.
+        {
+            let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+            terminal.set_detected_state(Some(crate::detect::Agent::Pi), AgentState::Idle);
+            assert!(terminal.reconcile_managed_agent_at(
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
+                false
+            ));
+            assert!(!terminal.managed_agent_launch_pending());
+        }
+        let renamed: serde_json::Value = serde_json::from_str(&app.handle_agent_rename(
+            "req".into(),
+            AgentRenameParams {
+                target: pane_id,
+                name: Some("exempt".into()),
+                expected_name: None,
+                expect_inactive: None,
+            },
+        ))
+        .unwrap();
+        assert_eq!(renamed["result"]["agent"]["name"], "exempt", "{renamed}");
+
+        let started_as = FenceIdentity::Agent("reviewer".into());
+        assert_eq!(app.state.terminals[&terminal_id].fence_identity, started_as);
+        let snapshot = crate::persist::capture(
+            &app.state.workspaces,
+            &app.state.terminals,
+            &app.terminal_runtimes,
+            app.state.active,
+            app.state.selected,
+            &app.state.archived_agents,
+        );
+        let json = serde_json::to_string(&snapshot).unwrap();
+        let reloaded: crate::persist::SessionSnapshot = serde_json::from_str(&json).unwrap();
+        let pane = reloaded.workspaces[0].tabs[0]
+            .panes
+            .values()
+            .next()
+            .expect("pane snapshot");
+        assert_eq!(pane.agent_name.as_deref(), Some("exempt"));
+        assert_eq!(pane.fence_identity(), started_as);
+    }
+
     #[tokio::test]
     async fn agent_avatar_survives_rename_archive_unarchive_and_reload_then_forget_drops_it() {
         use crate::persist::agent_avatars::{tests::PNG, AgentAvatarStore};
@@ -5843,6 +8556,8 @@ mod tests {
             AgentRenameParams {
                 target: "reviewer".into(),
                 name: Some("critic".into()),
+                expected_name: None,
+                expect_inactive: None,
             },
         );
         assert_eq!(
@@ -5854,6 +8569,8 @@ mod tests {
             AgentRenameParams {
                 target: "critic".into(),
                 name: Some("reviewer".into()),
+                expected_name: None,
+                expect_inactive: None,
             },
         );
 
@@ -5930,5 +8647,356 @@ mod tests {
             listed_avatar(&app, &terminal_id).and_then(|avatar| avatar.mascot),
             Some("cub".to_string())
         );
+    }
+
+    /// Turn origin through the real write and hook paths, observed at the push
+    /// sink and filtered the way a registered device filters it.
+    mod turn_origin {
+        use super::*;
+        use crate::api::schema::InputSource;
+        use crate::persist::devices::RegisteredDevice;
+        use crate::push::{test_sink::Capture, PushKind, PushNotification};
+        use crate::terminal::TurnOrigin;
+
+        struct Harness {
+            app: App,
+            pane: String,
+            terminal_id: crate::terminal::TerminalId,
+            capture: Capture,
+            seq: u64,
+            _rx: tokio::sync::mpsc::Receiver<bytes::Bytes>,
+        }
+
+        fn harness() -> Harness {
+            let mut app = app_with_agent();
+            app.state.push_config = crate::config::PushConfig {
+                mode: crate::config::PushMode::Direct,
+                enabled: true,
+                key_path: Some("/tmp/AuthKey.p8".to_string()),
+                key_id: Some("ABC123DEFG".to_string()),
+                team_id: Some("TEAM123456".to_string()),
+                topic: Some("app.herdr.ios".to_string()),
+                ..crate::config::PushConfig::default()
+            };
+            let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+            let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+                .attached_terminal_id
+                .clone();
+            let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+            terminal.set_agent_name("reviewer".into());
+            terminal.set_detected_state(Some(Agent::Codex), AgentState::Idle);
+            let (runtime, rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+            app.state.insert_test_runtime(pane_id, runtime);
+            let pane = app.public_pane_id(0, pane_id).unwrap();
+            let mut harness = Harness {
+                app,
+                pane,
+                terminal_id,
+                capture: Capture::install(),
+                seq: 0,
+                _rx: rx,
+            };
+            harness.report("idle");
+            harness.capture.take();
+            harness
+        }
+
+        impl Harness {
+            fn report(&mut self, state: &str) {
+                self.seq += 1;
+                let params = serde_json::from_value(serde_json::json!({
+                    "pane_id": self.pane,
+                    "source": "custom:worker",
+                    "agent": "codex",
+                    "state": state,
+                    "seq": self.seq,
+                }))
+                .unwrap();
+                let response = self.app.handle_pane_report_agent("report".into(), params);
+                let terminal = &self.app.state.terminals[&self.terminal_id];
+                assert_eq!(
+                    crate::detect::manifest::agent_state_label(terminal.state),
+                    state,
+                    "{response}"
+                );
+            }
+
+            fn prompt(&mut self, text: &str, input_source: Option<InputSource>) {
+                let response = run_deferred_agent_prompt(
+                    &mut self.app,
+                    "prompt",
+                    AgentPromptParams {
+                        target: self.pane.clone(),
+                        text: text.into(),
+                        wait: None,
+                        input_source,
+                        guest_prompt: None,
+                    },
+                );
+                assert!(response.contains("\"result\""), "{response}");
+            }
+
+            fn send_text(&mut self, input_source: Option<InputSource>) {
+                let response = self.app.handle_pane_send_text(
+                    "send".into(),
+                    crate::api::schema::PaneSendTextParams {
+                        pane_id: self.pane.clone(),
+                        text: "also this".into(),
+                        input_source,
+                        bracketed: false,
+                    },
+                );
+                assert!(response.contains("\"result\""), "{response}");
+            }
+
+            /// Runs the turn to completion and returns the finished push.
+            fn finish(&mut self) -> PushNotification {
+                self.report("idle");
+                let mut alerts = self.capture.take().alerts;
+                alerts.retain(|alert| alert.kind == PushKind::Finished);
+                assert_eq!(alerts.len(), 1, "{alerts:?}");
+                alerts.remove(0)
+            }
+        }
+
+        fn device(mine_only: bool) -> RegisteredDevice {
+            RegisteredDevice {
+                device_token: "ab".repeat(32),
+                platform: "ios".into(),
+                notify_needs_input: true,
+                notify_dies: true,
+                notify_finishes: true,
+                notify_finishes_mine_only: mine_only,
+                notify_gram: false,
+                muted_panes: Vec::new(),
+                registered_unix_ms: 0,
+                relay_capability: None,
+            }
+        }
+
+        fn delivered(alert: &PushNotification) -> (bool, bool) {
+            (
+                crate::push::device_accepts(&device(true), alert),
+                crate::push::device_accepts(&device(false), alert),
+            )
+        }
+
+        #[tokio::test]
+        async fn an_app_prompt_turn_pushes_to_a_mine_only_device() {
+            let mut h = harness();
+            h.prompt("fix the build", Some(InputSource::App));
+            h.report("working");
+            let alert = h.finish();
+            assert_eq!(alert.turn_origin, Some(TurnOrigin::Mine));
+            assert_eq!(delivered(&alert), (true, true));
+            let turns: serde_json::Value = serde_json::from_str(&h.app.handle_pane_turns(
+                "turns".into(),
+                serde_json::from_value(serde_json::json!({"pane_id": h.pane})).unwrap(),
+            ))
+            .unwrap();
+            assert_eq!(
+                turns["result"]["turns"]["records"][0]["turn_origin"], "mine",
+                "{turns}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_sourceless_prompt_turn_skips_a_mine_only_device_only() {
+            let mut h = harness();
+            h.prompt("gitmoot: review PR 12", None);
+            h.report("working");
+            let alert = h.finish();
+            assert_eq!(alert.turn_origin, Some(TurnOrigin::Other));
+            assert_eq!(delivered(&alert), (false, true));
+            let terminal = &h.app.state.terminals[&h.terminal_id];
+            assert_eq!(terminal.other_prompts.len(), 1);
+        }
+
+        #[tokio::test]
+        async fn the_owner_joining_a_working_turn_makes_it_mine() {
+            let mut h = harness();
+            h.prompt("gitmoot: review PR 12", None);
+            h.report("working");
+            h.send_text(Some(InputSource::App));
+            assert_eq!(h.finish().turn_origin, Some(TurnOrigin::Mine));
+        }
+
+        #[tokio::test]
+        async fn other_input_during_an_owner_turn_keeps_it_mine() {
+            let mut h = harness();
+            h.prompt("fix the build", Some(InputSource::App));
+            h.report("working");
+            h.send_text(None);
+            assert_eq!(h.finish().turn_origin, Some(TurnOrigin::Mine));
+        }
+
+        #[tokio::test]
+        async fn typing_in_an_attached_terminal_counts_as_mine() {
+            let mut h = harness();
+            h.prompt("gitmoot: review PR 12", None);
+            h.report("working");
+            // What the headless server records for attached-terminal keystrokes.
+            let terminal_id = h.terminal_id.clone();
+            h.app
+                .record_terminal_input_origin(&terminal_id, TurnOrigin::Mine);
+            assert_eq!(h.finish().turn_origin, Some(TurnOrigin::Mine));
+        }
+
+        fn send_keys(h: &mut Harness, keys: &[&str]) -> String {
+            h.app.handle_pane_send_keys(
+                "keys".into(),
+                crate::api::schema::PaneSendKeysParams {
+                    pane_id: h.pane.clone(),
+                    keys: keys.iter().map(|key| (*key).to_owned()).collect(),
+                    input_source: Some(InputSource::App),
+                },
+            )
+        }
+
+        #[tokio::test]
+        async fn an_owner_request_that_writes_nothing_leaves_the_origin_alone() {
+            let mut h = harness();
+            h.prompt("gitmoot: review PR 12", None);
+            h.report("working");
+            let response = send_keys(&mut h, &[]);
+            assert!(response.contains("\"result\""), "{response}");
+            assert_eq!(h.finish().turn_origin, Some(TurnOrigin::Other));
+        }
+
+        #[tokio::test]
+        async fn accepted_owner_keys_count_even_when_a_later_key_fails() {
+            let mut h = harness();
+            h.prompt("gitmoot: review PR 12", None);
+            h.report("working");
+            // Room for one write only, so the second key is refused.
+            let pane_id = h.app.state.workspaces[0].tabs[0].root_pane;
+            let (runtime, _rx) =
+                crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
+                    80, 24, 0, b"", 1,
+                );
+            h.app.state.insert_test_runtime(pane_id, runtime);
+            let response = send_keys(&mut h, &["a", "b"]);
+            assert!(response.contains("pane_send_failed"), "{response}");
+            assert_eq!(h.finish().turn_origin, Some(TurnOrigin::Mine));
+        }
+
+        #[tokio::test]
+        async fn a_failed_automation_prompt_leaves_no_record_to_claim_the_owners() {
+            let mut h = harness();
+            let pane_id = h.app.state.workspaces[0].tabs[0].root_pane;
+            // The PTY side is gone, so the delayed write fails.
+            let (runtime, rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+            drop(rx);
+            h.app.state.insert_test_runtime(pane_id, runtime);
+            let response = run_deferred_agent_prompt(
+                &mut h.app,
+                "prompt",
+                AgentPromptParams {
+                    target: h.pane.clone(),
+                    text: "continue".into(),
+                    wait: None,
+                    input_source: None,
+                    guest_prompt: None,
+                },
+            );
+            assert!(response.contains("\"error\""), "{response}");
+            h.report("working");
+            let terminal = &h.app.state.terminals[&h.terminal_id];
+            assert_eq!(terminal.other_prompts.len(), 0, "the failed record is gone");
+
+            // The owner then sends the same text; its transcript turn stays
+            // unmarked.
+            let mut session = crate::agent_transcript::tests::Fixture::new("failed-automation");
+            session.user("continue");
+            let page = crate::agent_transcript::read_page(
+                &session.path,
+                &crate::agent_transcript::PageRequest {
+                    other_prompts: terminal.other_prompts.delivered(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(page.entries.iter().all(|entry| !matches!(
+                entry,
+                crate::api::schema::TranscriptEntry::User {
+                    origin: Some(_),
+                    ..
+                }
+            )));
+        }
+
+        #[tokio::test]
+        async fn a_delivered_automation_prompt_is_kept_and_saved() {
+            let mut h = harness();
+            h.prompt("continue", None);
+            h.report("working");
+            let terminal = &h.app.state.terminals[&h.terminal_id];
+            assert_eq!(terminal.other_prompts.len(), 1);
+            assert_eq!(terminal.other_prompts.delivered().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_non_owner_prompt_is_refused_unwritten_while_too_many_are_pending() {
+            let mut h = harness();
+            let pane_id = h.app.state.workspaces[0].tabs[0].root_pane;
+            let (runtime, mut rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+            h.app.state.insert_test_runtime(pane_id, runtime);
+            let terminal = h.app.state.terminals.get_mut(&h.terminal_id).unwrap();
+            let _in_flight: Vec<_> = (0..crate::agent_transcript::PENDING_PROMPT_LIMIT)
+                .map(|n| {
+                    terminal
+                        .other_prompts
+                        .admit(&format!("job {n}"), 1)
+                        .unwrap()
+                })
+                .collect();
+            let response = start_deferred_agent_prompt(
+                &mut h.app,
+                "prompt",
+                AgentPromptParams {
+                    target: h.pane.clone(),
+                    text: "one more".into(),
+                    wait: None,
+                    input_source: None,
+                    guest_prompt: None,
+                },
+            )
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap();
+            assert!(response.contains("too_many_pending_prompts"), "{response}");
+            assert!(rx.try_recv().is_err(), "nothing was written");
+            // The owner's own prompts are not tracked, so they still go out.
+            h.prompt("owner prompt", Some(InputSource::App));
+        }
+
+        #[tokio::test]
+        async fn an_unknown_origin_still_notifies_a_mine_only_device() {
+            let mut h = harness();
+            // No brokered input: e.g. a pane restored mid-turn.
+            h.report("working");
+            let alert = h.finish();
+            assert_eq!(alert.turn_origin, None);
+            assert_eq!(delivered(&alert), (true, true));
+        }
+
+        #[tokio::test]
+        async fn needs_input_and_exit_pushes_ignore_origin() {
+            let mut h = harness();
+            h.prompt("gitmoot: review PR 12", None);
+            h.report("working");
+            h.report("blocked");
+            let alerts = h.capture.take().alerts;
+            let needs = alerts
+                .iter()
+                .find(|alert| alert.kind == PushKind::NeedsInput)
+                .expect("needs-input push");
+            assert_eq!(delivered(needs), (true, true));
+            let died = PushNotification {
+                kind: PushKind::Died,
+                turn_origin: Some(TurnOrigin::Other),
+                ..needs.clone()
+            };
+            assert_eq!(delivered(&died), (true, true));
+        }
     }
 }

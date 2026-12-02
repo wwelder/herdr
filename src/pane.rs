@@ -152,6 +152,8 @@ pub(crate) struct PaneLaunchEnv {
     /// still needing a conflicting global token cleared.
     clear_vars: Vec<String>,
     identity: PaneLaunchIdentity,
+    /// Who the pane's processes are fenced as.
+    fence: crate::fence::FenceIdentity,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -172,6 +174,7 @@ impl PaneLaunchEnv {
             extra,
             clear_vars: Vec::new(),
             identity: PaneLaunchIdentity::Inherit,
+            fence: crate::fence::FenceIdentity::Anonymous,
         }
     }
 
@@ -182,6 +185,7 @@ impl PaneLaunchEnv {
             extra: account_env.vars,
             clear_vars: account_env.clear_vars,
             identity: PaneLaunchIdentity::Inherit,
+            fence: crate::fence::FenceIdentity::Anonymous,
         }
     }
 
@@ -201,6 +205,11 @@ impl PaneLaunchEnv {
 
     pub(crate) fn without_pane_identity(mut self) -> Self {
         self.identity = PaneLaunchIdentity::OmitPane;
+        self
+    }
+
+    pub(crate) fn with_fence_identity(mut self, fence: crate::fence::FenceIdentity) -> Self {
+        self.fence = fence;
         self
     }
 }
@@ -270,11 +279,13 @@ struct PendingAgentRelease {
     until: std::time::Instant,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct SpawnInitialState<'a> {
     detected_agent: Option<Agent>,
     history_ansi: Option<&'a str>,
     windows_powershell_prompt_cwd_reporting: bool,
+    /// Who the pane is fenced as.
+    fence: &'a crate::fence::FenceIdentity,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1020,6 +1031,18 @@ fn probe_foreground_process(pid: u32, foreground_pgid: Option<u32>) -> ProcessPr
 }
 
 #[cfg(unix)]
+/// The agent in front of the pane whose shell is `shell_pid`, and the process
+/// that identified as it: the same foreground probe the detector runs, for a
+/// caller that must not take an agent's word for its own pid.
+pub(crate) fn identified_foreground_agent(shell_pid: u32) -> Option<(Agent, u32)> {
+    let probe = probe_foreground_process(
+        shell_pid,
+        crate::detect::foreground_process_group_id(shell_pid),
+    );
+    Some((probe.agent?, probe.agent_pid?))
+}
+
+#[cfg(unix)]
 // Handoff detection needs both the write-bracketed text revision and detection epoch.
 #[allow(clippy::too_many_arguments)]
 fn spawn_basic_detection_task(
@@ -1672,6 +1695,12 @@ pub struct PaneRuntime {
     /// a reconnecting client can tell whether the runtime it last saw is still
     /// the same one (a changed epoch forces a resync).
     epoch: u64,
+    /// Bumped by every user or API write to the PTY (`try_send_bytes`, which keys,
+    /// text, pastes, mouse reports and focus events all go through, and a queued
+    /// prompt submission). Terminal query responses and resizes take other paths
+    /// and do not count. Lets a caller tell whether anything reached the agent
+    /// since a point in time without knowing which path wrote it.
+    user_input_seq: AtomicU64,
     // Task handles for deterministic shutdown
     compression: TerminalCompressionTask,
     detect_handle: Option<tokio::task::AbortHandle>,
@@ -2613,6 +2642,7 @@ impl PaneRuntime {
                 detected_agent: None,
                 history_ansi: initial_history_ansi,
                 windows_powershell_prompt_cwd_reporting,
+                fence: &launch_env.fence,
             },
             AgentDetection::Enabled,
         )
@@ -2651,7 +2681,12 @@ impl PaneRuntime {
             render_dirty,
             cmd,
             "failed to spawn command pane",
-            SpawnInitialState::default(),
+            SpawnInitialState {
+                detected_agent: None,
+                history_ansi: None,
+                windows_powershell_prompt_cwd_reporting: false,
+                fence: &launch_env.fence,
+            },
             agent_detection,
         )
     }
@@ -2698,7 +2733,12 @@ impl PaneRuntime {
             render_dirty,
             cmd,
             "failed to spawn argv command pane",
-            SpawnInitialState::default(),
+            SpawnInitialState {
+                detected_agent: None,
+                history_ansi: None,
+                windows_powershell_prompt_cwd_reporting: false,
+                fence: &launch_env.fence,
+            },
             agent_detection,
         )
     }
@@ -2761,6 +2801,9 @@ impl PaneRuntime {
         }
         let terminal = Arc::new(PaneTerminal::new(pane_terminal));
         let compression = TerminalCompressionTask::spawn(pane_id, terminal.clone());
+        // A pane adopted from the previous server may be fenced even when the fence is
+        // now off; the API must keep checking callers while it runs.
+        crate::fence::note_pane_process(child_pid);
         let child_pid = Arc::new(AtomicU32::new(child_pid));
         let reported_cwd = Arc::new(Mutex::new(None));
         let cwd_process_exited = Arc::new(AtomicBool::new(false));
@@ -2887,6 +2930,7 @@ impl PaneRuntime {
             preserve_processes_on_drop: true,
             compression,
             epoch,
+            user_input_seq: AtomicU64::new(0),
             detect_handle: Some(detect_handle),
         })
     }
@@ -2903,11 +2947,17 @@ impl PaneRuntime {
         events: mpsc::Sender<AppEvent>,
         render_notify: Arc<Notify>,
         render_dirty: Arc<RenderSignal>,
-        cmd: CommandBuilder,
+        mut cmd: CommandBuilder,
         spawn_error_message: &'static str,
         initial_state: SpawnInitialState<'_>,
         agent_detection: AgentDetection,
     ) -> std::io::Result<Self> {
+        // A pane can be laid out with a zero-height or zero-width interior (a deep split
+        // chain, borders and gaps eating the last cells). libghostty-vt refuses a 0-row or
+        // 0-col grid with GHOSTTY_INVALID_VALUE (-2), so the pane would never get a runtime.
+        // Spawn at the same floor `resize` applies; the next layout pass resizes it anyway.
+        let rows = rows.max(MIN_PANE_ROWS);
+        let cols = cols.max(MIN_PANE_COLS);
         crate::logging::pane_spawn_started(pane_id.raw(), rows, cols, scrollback_limit_bytes);
 
         let (response_tx, _response_rx) = mpsc::channel::<Bytes>(1);
@@ -2932,6 +2982,11 @@ impl PaneRuntime {
         let kitty_keyboard_flags = Arc::new(AtomicU16::new(0));
         let content_write_lock = Arc::new(Mutex::new(()));
 
+        // Every pane process starts here; with [fence] enabled the command is
+        // rewritten to run inside the fence, and a plan failure keeps the pane from
+        // starting (fail closed).
+        crate::fence::fence_pane_command(&mut cmd, initial_state.fence)
+            .inspect_err(|err| error!(pane = pane_id.raw(), err = %err, "{spawn_error_message}"))?;
         let spawned = crate::pty::backend::spawn_with_portable_pty(rows, cols, cmd)
             .inspect_err(|err| error!(pane = pane_id.raw(), err = %err, "{spawn_error_message}"))?;
 
@@ -3560,6 +3615,7 @@ impl PaneRuntime {
             preserve_processes_on_drop: false,
             compression,
             epoch,
+            user_input_seq: AtomicU64::new(0),
             detect_handle,
         })
     }
@@ -3997,7 +4053,13 @@ impl PaneRuntime {
     }
 
     pub fn try_send_bytes(&self, bytes: Bytes) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+        self.user_input_seq.fetch_add(1, Ordering::AcqRel);
         self.io.try_send_bytes(bytes)
+    }
+
+    /// How many user or API writes reached this runtime's PTY input so far.
+    pub(crate) fn user_input_seq(&self) -> u64 {
+        self.user_input_seq.load(Ordering::Acquire)
     }
 
     /// Preflight a complete API command without changing input queue semantics.
@@ -4023,6 +4085,7 @@ impl PaneRuntime {
         deadline: Option<std::time::Instant>,
         guard: Option<crate::pty::SubmissionGuard>,
     ) -> std::io::Result<std::sync::mpsc::Receiver<std::io::Result<()>>> {
+        self.user_input_seq.fetch_add(1, Ordering::AcqRel);
         self.io
             .queue_user_input_submission_guarded(text, enter, delay, deadline, guard)
     }
@@ -4347,16 +4410,17 @@ impl PaneRuntime {
         (release_tx, writer)
     }
 
-    pub(crate) fn test_process_pty_bytes(&self, bytes: &[u8]) {
+    pub(crate) fn test_process_pty_bytes(&self, bytes: &[u8]) -> Vec<Bytes> {
         let _content_write_guard = match self.content_write_lock.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
         self.content_seq.fetch_add(1, Ordering::AcqRel);
         let (tx, _rx) = mpsc::channel(1);
-        let _ = self.terminal.process_pty_bytes(self.pane_id, 0, bytes, &tx);
+        let result = self.terminal.process_pty_bytes(self.pane_id, 0, bytes, &tx);
         self.content_seq.fetch_add(1, Ordering::Release);
         self.compression.wake();
+        result.terminal_responses
     }
 
     pub(crate) fn test_with_scrollback_bytes(
@@ -4413,6 +4477,7 @@ impl PaneRuntime {
                 preserve_processes_on_drop: true,
                 compression,
                 epoch: next_pane_epoch(),
+                user_input_seq: AtomicU64::new(0),
                 detect_handle: Some(tokio::spawn(async {}).abort_handle()),
             },
             rx,
@@ -5928,6 +5993,7 @@ mod tests {
             preserve_processes_on_drop: true,
             compression,
             epoch: next_pane_epoch(),
+            user_input_seq: AtomicU64::new(0),
             detect_handle: Some(tokio::spawn(async {}).abort_handle()),
         };
 
@@ -5969,6 +6035,7 @@ mod tests {
             preserve_processes_on_drop: true,
             compression,
             epoch: next_pane_epoch(),
+            user_input_seq: AtomicU64::new(0),
             detect_handle: Some(tokio::spawn(async {}).abort_handle()),
         };
 

@@ -211,6 +211,8 @@ fn agent_start_and_prompt_requests_round_trip() {
     let prompt = Request {
         id: "prompt".into(),
         method: Method::AgentPrompt(AgentPromptParams {
+            input_source: None,
+            guest_prompt: None,
             target: "reviewer".into(),
             text: "review this".into(),
             wait: None,
@@ -226,6 +228,8 @@ fn agent_start_and_prompt_requests_round_trip() {
     let prompt_and_wait = Request {
         id: "prompt-and-wait".into(),
         method: Method::AgentPrompt(AgentPromptParams {
+            input_source: None,
+            guest_prompt: None,
             target: "reviewer".into(),
             text: "review this".into(),
             wait: Some(AgentPromptWaitOptions {
@@ -532,6 +536,105 @@ fn missing_required_params_are_rejected() {
 }
 
 #[test]
+fn owner_access_requests_parse_with_terminal_scope_by_default_and_refuse_machine() {
+    let add = serde_json::from_str::<Request>(
+        r#"{"id":"1","method":"owner_access.add","params":{"device_pub":"K","device_name":"Chrome on macOS","ttl_secs":3600,"account_statement":"a.b.c","approved_by":"iPhone"}}"#,
+    )
+    .unwrap();
+    match add.method {
+        Method::OwnerAccessAdd(params) => assert_eq!(params.scope, OwnerScope::Terminal),
+        other => panic!("{other:?}"),
+    }
+    let renew = serde_json::from_str::<Request>(
+        r#"{"id":"1","method":"owner_access.renew","params":{"grant_id":"g","ttl_secs":3600,"scope":"chat"}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        renew.method,
+        Method::OwnerAccessRenew(OwnerAccessRenewParams {
+            grant_id: "g".into(),
+            ttl_secs: 3600,
+            scope: Some(OwnerScope::Chat),
+        })
+    );
+    // No federation routing: `machine` (or any unknown field) is refused, not
+    // ignored, so a call meant for another machine never runs here.
+    for json in [
+        r#"{"id":"1","method":"owner_access.info","params":{"machine":"studio"}}"#,
+        r#"{"id":"1","method":"owner_access.list","params":{"machine":"studio"}}"#,
+        r#"{"id":"1","method":"owner_access.add","params":{"device_pub":"K","device_name":"C","ttl_secs":3600,"account_statement":"a.b.c","approved_by":"i","machine":"studio"}}"#,
+        r#"{"id":"1","method":"owner_access.renew","params":{"grant_id":"g","ttl_secs":3600,"machine":"studio"}}"#,
+        r#"{"id":"1","method":"owner_access.remove","params":{"grant_id":"g","machine":"studio"}}"#,
+        r#"{"id":"1","method":"owner_access.add","params":{"device_pub":"K","device_name":"C","scope":"admin","ttl_secs":3600,"account_statement":"a.b.c","approved_by":"i"}}"#,
+    ] {
+        assert!(serde_json::from_str::<Request>(json).is_err(), "{json}");
+    }
+}
+
+#[test]
+fn owner_access_results_keep_their_wire_shape() {
+    let grant = OwnerGrantInfo {
+        grant_id: "g".into(),
+        device_pub: "K".into(),
+        fingerprint: "SHA256:0000·0000·0000·0000".into(),
+        device: "Chrome on macOS".into(),
+        scope: OwnerScope::Terminal,
+        approved_by: "iPhone".into(),
+        created_ms: 1,
+        expires_ms: 2,
+        renewed_ms: None,
+        last_seen_ms: None,
+        revoked: false,
+    };
+    let added = serde_json::to_value(ResponseResult::OwnerAccessAdded {
+        grant,
+        replaced: vec!["old".into()],
+    })
+    .unwrap();
+    assert_eq!(
+        added,
+        serde_json::json!({
+            "type": "owner_access_added",
+            "grant": {
+                "grant_id": "g", "device_pub": "K", "fingerprint": "SHA256:0000·0000·0000·0000",
+                "device": "Chrome on macOS", "scope": "terminal", "approved_by": "iPhone",
+                "created_ms": 1, "expires_ms": 2, "renewed_ms": null, "last_seen_ms": null,
+                "revoked": false
+            },
+            "replaced": ["old"]
+        })
+    );
+    let removed =
+        serde_json::to_value(ResponseResult::OwnerAccessRemoved { removed: vec![] }).unwrap();
+    assert_eq!(
+        removed,
+        serde_json::json!({"type": "owner_access_removed", "removed": []})
+    );
+    let info = serde_json::to_value(ResponseResult::OwnerAccessInfo {
+        protocol: 1,
+        host_id: "h".into(),
+        node_pub: "n".into(),
+        relay_url: "https://guest.herdrup.app".into(),
+        link: GuestLinkInfo {
+            state: GuestLinkState::Off,
+            last_error: None,
+        },
+        max_ttl_secs: 2_592_000,
+        scopes: vec![OwnerScope::Chat, OwnerScope::Terminal],
+        version: "0.0.0".into(),
+    })
+    .unwrap();
+    assert_eq!(
+        info,
+        serde_json::json!({
+            "type": "owner_access_info", "protocol": 1, "host_id": "h", "node_pub": "n",
+            "relay_url": "https://guest.herdrup.app", "link": {"state": "off", "last_error": null},
+            "max_ttl_secs": 2_592_000, "scopes": ["chat", "terminal"], "version": "0.0.0"
+        })
+    );
+}
+
+#[test]
 fn pane_send_input_defaults_to_empty_text_and_keys() {
     let json = r#"
     {
@@ -759,6 +862,7 @@ fn pane_stream_request_round_trips_and_defaults() {
             max_frame_bytes: Some(65_536),
             scrollback_lines: Some(200),
             viewer_id: Some("viewer-1".into()),
+            stream_attachment_id: None,
         }),
     };
     let json = serde_json::to_value(&request).unwrap();
@@ -1193,6 +1297,30 @@ fn success_response_round_trips() {
                 agent_answer: false,
                 agent_transcript: false,
                 server_update: false,
+                turn_origin: false,
+                rename_preconditions: false,
+                ask_form: false,
+                ask_dismiss: false,
+                agent_topics: false,
+                agent_transcript_topic: false,
+                agent_topics_switch: false,
+                agent_topics_switch_when_idle: false,
+                agent_topic_suggestions: false,
+                owner_browser_origin: false,
+                gram_reachable: false,
+                transcript_max_bytes: false,
+                api_bridge_frames: false,
+                pane_stream_resync: false,
+                compressed_replies: false,
+                gram_thumbnails: false,
+                pane_send_text_bracketed: false,
+                pane_send_bracketed_text: false,
+                guest_relabel: false,
+                guest_relabel_rev: false,
+                pair_add_key: false,
+                transcript_relay_entries: false,
+                transcript_agy: false,
+                prompt_log: false,
             }),
         },
     };
@@ -2022,4 +2150,28 @@ fn notifications_status_response_wire_shape() {
 fn read_choices_cover_every_api_value() {
     crate::cli::projection::assert_choices_cover_api_enum(READ_SOURCES);
     crate::cli::projection::assert_choices_cover_api_enum(READ_FORMATS);
+}
+
+#[test]
+fn input_source_is_set_and_cleared_on_every_write_that_carries_it() {
+    use serde_json::json;
+    let writes = [
+        json!({"method": "agent.prompt", "params": {"target": "a", "text": "hi"}}),
+        json!({"method": "agent.send_keys", "params": {"target": "a", "keys": ["a"]}}),
+        json!({"method": "pane.send_text", "params": {"pane_id": "w1:p1", "text": "hi"}}),
+        json!({"method": "pane.send_bracketed_text", "params": {"pane_id": "w1:p1", "text": "hi"}}),
+        json!({"method": "pane.send_input", "params": {"pane_id": "w1:p1", "text": "hi"}}),
+        json!({"method": "pane.send_keys", "params": {"pane_id": "w1:p1", "keys": ["a"]}}),
+        json!({"method": "pane.input.stream", "params": {"pane_id": "w1:p1"}}),
+    ];
+    for mut write in writes {
+        write["id"] = json!("1");
+        let mut request: Request = serde_json::from_value(write.clone()).unwrap();
+        request.method.set_input_source(Some(InputSource::App));
+        let stamped = serde_json::to_value(&request).unwrap();
+        assert_eq!(stamped["params"]["input_source"], "app", "{write}");
+        request.method.clear_input_source();
+        let cleared = serde_json::to_value(&request).unwrap();
+        assert!(cleared["params"].get("input_source").is_none(), "{write}");
+    }
 }

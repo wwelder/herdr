@@ -365,6 +365,7 @@ mod tests {
             source_key: None,
             cwd: None,
             prompt: None,
+            relayed_from: None,
         }
     }
 

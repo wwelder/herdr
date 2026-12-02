@@ -20,6 +20,90 @@ fn valid_agent_name(name: &str) -> bool {
 }
 
 impl App {
+    /// Discovers and caches the live Antigravity CLI (`agy`) conversation ID as a
+    /// stable `agent_session` when an `agy` pane has not reported one via hooks.
+    /// When `force` is true (e.g. `guest.invite` / guest probe), re-inspects the
+    /// live process descriptors so switching conversations updates the session ID.
+    pub(super) fn refresh_agy_agent_session(
+        &mut self,
+        ws_idx: usize,
+        pane_id: crate::layout::PaneId,
+        force: bool,
+    ) {
+        let Some(terminal_id) = self
+            .state
+            .workspaces
+            .get(ws_idx)
+            .and_then(|ws| ws.terminal_id(pane_id))
+            .cloned()
+        else {
+            return;
+        };
+        let (is_agy, has_hook_session, has_session) = match self.state.terminals.get(&terminal_id) {
+            Some(terminal) => (
+                terminal.effective_known_agent() == Some(crate::detect::Agent::Antigravity),
+                terminal
+                    .hook_authority
+                    .as_ref()
+                    .and_then(|authority| authority.session_ref.as_ref())
+                    .is_some(),
+                super::creation::terminal_agent_session_info(terminal).is_some(),
+            ),
+            None => return,
+        };
+        if !is_agy || has_hook_session || (!force && has_session) {
+            return;
+        }
+        let shell_pid = self
+            .lookup_runtime(ws_idx, pane_id)
+            .and_then(|(runtime, _)| runtime.child_pid());
+        let Some(conv_id) =
+            crate::agent_transcript::agy::resolve_conversation_id(shell_pid, None, None)
+        else {
+            return;
+        };
+        let Some(session_ref) = crate::agent_resume::AgentSessionRef::id(conv_id) else {
+            return;
+        };
+        if let Some(terminal) = self.state.terminals.get_mut(&terminal_id) {
+            let next = crate::agent_resume::PersistedAgentSession {
+                source: "herdr:antigravity_cli".to_string(),
+                agent: "agy".to_string(),
+                session_ref,
+            };
+            if terminal.persisted_agent_session.as_ref() != Some(&next) {
+                terminal.set_persisted_agent_session(next);
+            }
+        }
+    }
+
+    /// Populates missing `agy` `agent_session` entries across all local panes before
+    /// answering `agent.list`, skipping panes that already have a session cached.
+    pub(super) fn refresh_missing_agy_agent_sessions(&mut self) {
+        let mut targets = Vec::new();
+        for (ws_idx, ws) in self.state.workspaces.iter().enumerate() {
+            for tab in &ws.tabs {
+                for pane_id in tab.layout.pane_ids() {
+                    let Some(terminal_id) = ws.terminal_id(pane_id) else {
+                        continue;
+                    };
+                    let Some(terminal) = self.state.terminals.get(terminal_id) else {
+                        continue;
+                    };
+                    let is_agy =
+                        terminal.effective_known_agent() == Some(crate::detect::Agent::Antigravity);
+                    let missing = super::creation::terminal_agent_session_info(terminal).is_none();
+                    if is_agy && missing {
+                        targets.push((ws_idx, pane_id));
+                    }
+                }
+            }
+        }
+        for (ws_idx, pane_id) in targets {
+            self.refresh_agy_agent_session(ws_idx, pane_id, false);
+        }
+    }
+
     pub(super) fn collect_agent_infos(&self) -> Vec<crate::api::schema::AgentInfo> {
         // Live agents derived from panes, then the paneless archived store. The
         // archived entries bypass the `is_agent_terminal` pane gate (they have no
@@ -99,12 +183,45 @@ impl App {
 
     pub(super) fn rename_agent_target(
         &mut self,
-        target: &str,
-        name: Option<String>,
+        params: crate::api::schema::AgentRenameParams,
     ) -> Result<crate::api::schema::AgentInfo, AgentRenameError> {
+        let guarded = params.has_preconditions();
+        let crate::api::schema::AgentRenameParams {
+            target,
+            name,
+            expected_name,
+            expect_inactive,
+        } = params;
+        let target = target.as_str();
         let resolved = self
-            .resolve_agent_target(target)
+            .resolve_agent_rename_target(target)
             .map_err(AgentRenameError::Target)?;
+        // The caller's preconditions (#377), read in the same `&mut self` call
+        // that applies the change, so a rename landing between the caller's
+        // `agent.list` and this request is refused rather than overwritten.
+        if guarded {
+            let terminal = self
+                .state
+                .terminals
+                .get(resolved.terminal_id.as_str())
+                .ok_or_else(|| {
+                    AgentRenameError::Target(TerminalTargetError::NotFound {
+                        target: target.to_string(),
+                    })
+                })?;
+            if let Some(expected) = expected_name {
+                if terminal.agent_name.as_deref().unwrap_or_default() != expected {
+                    return Err(AgentRenameError::NameChanged {
+                        expected,
+                        current: terminal.agent_name.clone(),
+                    });
+                }
+            }
+            // Live is what #364 does not take for an inactive claim.
+            if expect_inactive == Some(true) && !terminal.holds_inactive_agent_claim() {
+                return Err(AgentRenameError::Active);
+            }
+        }
         let normalized_name = match name {
             Some(name) if valid_agent_name(&name) => Some(name),
             Some(_) => return Err(AgentRenameError::InvalidName),
@@ -134,12 +251,24 @@ impl App {
         if terminal.managed_agent_launch_pending() {
             return Err(AgentRenameError::PendingLaunch);
         }
-        if terminal.effective_agent_label().is_none() {
-            return Err(AgentRenameError::NotAgent);
+        // A pane restored without its agent still holds the agent's name and
+        // session. Its owner may move the name or clear it; a clear forgets
+        // the session too. Not while a restart or a session transfer is about
+        // to relaunch the agent into it.
+        let inactive = terminal.holds_inactive_agent_claim();
+        if inactive
+            && (terminal.pending_agent_resume_plan.is_some()
+                || terminal
+                    .session_transfer
+                    .as_ref()
+                    .is_some_and(|transfer| transfer.restart_owns_source()))
+        {
+            return Err(AgentRenameError::PendingLaunch);
         }
         let previous_name = terminal.agent_name.clone();
         match normalized_name {
             Some(name) => terminal.set_agent_name(name),
+            None if inactive => terminal.forget_inactive_agent_claim(),
             None => terminal.clear_agent_name(),
         }
         let new_name = terminal.agent_name.clone();
@@ -147,29 +276,55 @@ impl App {
         self.schedule_session_save();
         // The owner's folders and stars hold names: they move to the new
         // name, also when the agent is named again after a clear (#329). A
-        // clear alone keeps them under the old name.
+        // clear alone keeps them under the old name. A clear that forgot an
+        // inactive claim remembers no name for this pane: the agent that
+        // takes the old name next gets its folder and star.
         let terminals = self.agent_groups_terminals();
-        if let Err(err) = self.agent_groups.follow_rename(
-            &resolved.terminal_id,
-            previous_name.as_deref(),
-            new_name.as_deref(),
-            |terminal_id| terminals.contains(terminal_id),
-        ) {
+        let groups = if inactive && new_name.is_none() {
+            self.agent_groups
+                .forget_terminal(&resolved.terminal_id, |terminal_id| {
+                    terminals.contains(terminal_id)
+                })
+        } else {
+            self.agent_groups
+                .follow_rename(
+                    &resolved.terminal_id,
+                    previous_name.as_deref(),
+                    new_name.as_deref(),
+                    |terminal_id| terminals.contains(terminal_id),
+                )
+                .map(drop)
+        };
+        if let Err(err) = groups {
             tracing::warn!(err = %err, "agent groups did not follow the rename");
         }
         self.emit_pane_updated(resolved.ws_idx, resolved.pane_id);
         let agent = self
-            .agent_info(resolved.ws_idx, resolved.pane_id)
+            .pane_agent_info(resolved.ws_idx, resolved.pane_id)
             .ok_or_else(|| {
                 AgentRenameError::Target(TerminalTargetError::NotFound {
                     target: target.to_string(),
                 })
             })?;
         // A guest's grant is this terminal's agent: it keeps the agent under
-        // its new name, also when the agent had no name before (#327).
+        // its new name, also when the agent had no name before (#327). An
+        // inactive agent's grants follow under the kind its claim recorded.
         #[cfg(unix)]
-        if let (Some(new), Some(kind)) = (agent.name.as_deref(), agent.agent.as_deref()) {
-            crate::guest::follow_rename(&agent.terminal_id, previous_name.as_deref(), new, kind);
+        if let Some(new) = agent.name.as_deref() {
+            let kind = agent.agent.as_deref().or_else(|| {
+                self.state
+                    .terminals
+                    .get(resolved.terminal_id.as_str())
+                    .and_then(|terminal| terminal.inactive_agent_kind())
+            });
+            if let Some(kind) = kind {
+                crate::guest::follow_rename(
+                    &agent.terminal_id,
+                    previous_name.as_deref(),
+                    new,
+                    kind,
+                );
+            }
         }
         Ok(agent)
     }
@@ -190,6 +345,74 @@ impl App {
             .collect()
     }
 
+    /// Runs [`Self::follow_recreated_guest_agents`] once after terminals,
+    /// agents or their sessions changed (and once at startup). The server
+    /// loop calls it on every pass; changes since the last pass share one run.
+    #[cfg(unix)]
+    pub(crate) fn follow_recreated_guest_agents_if_changed(&mut self) {
+        if std::mem::take(&mut self.state.agents_changed) {
+            self.follow_recreated_guest_agents();
+        }
+    }
+
+    /// A guest grant whose terminal is gone follows its agent's harness
+    /// session to the one terminal now holding it, as when the owner recreated
+    /// the agent with `herdr agent start` (see
+    /// [`crate::guest::follow_recreated_agents`]). Every terminal holding a
+    /// session counts, archived ones too; only a live local agent takes the
+    /// grant.
+    #[cfg(unix)]
+    fn follow_recreated_guest_agents(&self) {
+        let mut panes = std::collections::HashMap::new();
+        for (ws_idx, ws) in self.state.workspaces.iter().enumerate() {
+            for tab in &ws.tabs {
+                for pane_id in tab.layout.pane_ids() {
+                    if let Some(terminal_id) = tab.terminal_id(pane_id) {
+                        panes.insert(terminal_id.as_str(), (ws_idx, pane_id));
+                    }
+                }
+            }
+        }
+        let live = self
+            .state
+            .terminals
+            .iter()
+            .filter_map(|(terminal_id, terminal)| {
+                let session = super::creation::terminal_agent_session_info(terminal)?;
+                let agent = panes
+                    .get(terminal_id.as_str())
+                    .and_then(|&(ws_idx, pane_id)| self.agent_info(ws_idx, pane_id))
+                    .filter(|agent| {
+                        agent.machine_id.is_none()
+                            && agent.archived.is_none()
+                            && agent.session_transfer.is_none()
+                    });
+                Some(crate::guest::SessionHolder {
+                    terminal_id: terminal_id.to_string(),
+                    session,
+                    kind: agent.as_ref().and_then(|agent| agent.agent.clone()),
+                    name: agent.and_then(|agent| agent.name),
+                })
+            });
+        let archived =
+            self.state
+                .archived_agents
+                .iter()
+                .map(|record| crate::guest::SessionHolder {
+                    terminal_id: record.terminal_id.clone(),
+                    session: crate::api::schema::AgentSessionInfo {
+                        source: record.agent_session.source.clone(),
+                        agent: record.agent_session.agent.clone(),
+                        kind: record.agent_session.kind,
+                        value: record.agent_session.value.clone(),
+                    },
+                    kind: None,
+                    name: None,
+                });
+        let holders: Vec<_> = live.chain(archived).collect();
+        crate::guest::follow_recreated_agents(&self.agent_groups_terminals(), &holders);
+    }
+
     /// The agent in `terminal_id` took `name` without a rename (started or
     /// unarchived with it): a clear another terminal remembered for that name
     /// must not carry this agent's folder and star away.
@@ -200,6 +423,14 @@ impl App {
             .name_taken(terminal_id, name, |id| terminals.contains(id))
         {
             tracing::warn!(err = %err, "agent groups did not record the new name");
+        }
+    }
+
+    /// Record the names agents took back when they resumed their session in
+    /// their terminal (#480), as `agent start` and unarchive record theirs.
+    pub(super) fn record_retaken_agent_names(&mut self) {
+        for (terminal_id, name) in std::mem::take(&mut self.state.retaken_agent_names) {
+            self.agent_groups_name_taken(terminal_id.as_str(), &name);
         }
     }
 
@@ -296,6 +527,10 @@ impl App {
         // Fleet tooling binds a role to its pane by this label, which is why losing it
         // silently unhooks a restored agent from the channel that addresses it.
         let pane_label = terminal.manual_label.clone();
+        let fence = terminal.fence_identity.clone();
+        let topics_enabled = terminal.agent_topics_enabled;
+        // Kept pending: the unarchive's launch resolves it like any other launch.
+        let topics_switch_pending = terminal.topics_switch_pending;
         let cwd = terminal.cwd.clone();
         let occupant_generation = terminal.occupant_generation;
         let kind = terminal
@@ -325,6 +560,9 @@ impl App {
                 origin_workspace_id: Some(info.workspace_id.clone()),
                 origin_tab_id: Some(info.tab_id.clone()),
                 pane_label,
+                fence: Some(fence),
+                topics_enabled,
+                topics_switch_pending,
             });
 
         // Release the pane's process, then remove the now-empty pane. The session
@@ -463,8 +701,13 @@ impl App {
         let mut terminal =
             crate::terminal::TerminalState::new(terminal_id.clone(), record.cwd.clone())
                 .with_occupant_generation(record.occupant_generation);
+        terminal.fence_identity = record.fence_identity();
+        terminal.agent_topics_enabled = record.topics_enabled;
+        terminal.topics_switch_pending = record.topics_switch_pending;
         if let Some((persisted, plan)) = resume {
             terminal = terminal.with_pending_agent_resume_plan(plan);
+            // An unarchive waits for a missing directory like a restore does (#477).
+            terminal.restore_dir_wait = Some(crate::terminal::RestoreDirWait::default());
             terminal.set_persisted_agent_session(persisted);
         }
         match (
@@ -537,7 +780,8 @@ impl App {
                 ws_idx,
                 pane: pane_id,
             });
-        if !self.start_pending_agent_resume_for_terminal(&terminal_id, rows, cols, true) {
+        let started = self.start_pending_agent_resume_for_terminal(&terminal_id, rows, cols, true);
+        if started == super::AgentResumeStart::Declined {
             // No plan to resume (`fresh`), or the resume launcher declined. The pane
             // still has to be usable, so give it a plain shell in the archived cwd
             // rather than leave the dead pane this whole block exists to prevent.
@@ -546,6 +790,39 @@ impl App {
 
         self.state.mark_session_dirty();
         self.schedule_session_save();
+
+        // FAIL LOUD (#477): the pane is back either way, but a caller must learn when
+        // its agent did not come back with it, rather than read a plain shell, a failed
+        // pane or a pending wait as success.
+        match started {
+            super::AgentResumeStart::Started => {}
+            super::AgentResumeStart::Declined if fresh => {}
+            super::AgentResumeStart::Declined => return Err(AgentUnarchiveError::ResumeDeclined),
+            super::AgentResumeStart::Failed => {
+                let reason = self
+                    .state
+                    .terminals
+                    .get(&terminal_id)
+                    .and_then(|terminal| terminal.restore_error.clone())
+                    .unwrap_or_default();
+                return Err(AgentUnarchiveError::ResumeFailed { reason });
+            }
+            // The archived directory is missing for now: the resume scheduler starts the
+            // agent once it appears, or fails the pane with a restore error (visible on
+            // the pane, in `agent.list` and as a status event) when the wait runs out.
+            super::AgentResumeStart::Deferred => {
+                let dir = self
+                    .state
+                    .terminals
+                    .get(&terminal_id)
+                    .map(|terminal| terminal.cwd.display().to_string())
+                    .unwrap_or_default();
+                return Err(AgentUnarchiveError::WaitingForDirectory {
+                    dir,
+                    window: self.missing_dir_wait_window,
+                });
+            }
+        }
 
         self.agent_info(ws_idx, pane_id)
             .ok_or(AgentUnarchiveError::NoResumablePlan)
@@ -790,7 +1067,7 @@ impl App {
             cwd,
             self.state.pane_scrollback_limit_bytes,
             self.state.host_terminal_theme,
-            self.state.host_terminal_appearance,
+            self.pane_host_terminal_appearance(),
             crate::pane::PaneShellConfig::new(&self.state.default_shell, self.state.shell_mode),
             &launch_env,
             self.event_tx.clone(),
@@ -856,6 +1133,23 @@ impl App {
                 message: format!(
                     "pane {pane} is already running this session; retire it first, or retry with --fresh to start a clean agent"
                 ),
+            },
+            AgentUnarchiveError::WaitingForDirectory { dir, window } => {
+                crate::api::schema::ErrorBody {
+                    code: "agent_waiting_for_directory".into(),
+                    message: format!(
+                        "the pane is back, but its directory {dir} is missing; waiting up to {} s for it — the agent starts when it appears, otherwise the pane shows why it could not",
+                        window.as_secs()
+                    ),
+                }
+            }
+            AgentUnarchiveError::ResumeFailed { reason } => crate::api::schema::ErrorBody {
+                code: "agent_resume_failed".into(),
+                message: format!("the pane is back, but its agent could not be resumed: {reason}"),
+            },
+            AgentUnarchiveError::ResumeDeclined => crate::api::schema::ErrorBody {
+                code: "agent_resume_failed".into(),
+                message: "the pane is back with a plain shell, but its agent could not be resumed; see the server log".into(),
             },
         }
     }
@@ -927,6 +1221,12 @@ impl App {
             .ok_or_else(|| AgentStartError::TargetUnavailable(params.pane_id.clone()))?;
         let shell_name = available_shell_name(runtime)
             .ok_or_else(|| AgentStartError::TargetBusy(params.pane_id.clone()))?;
+        // The agent runs under its own `[fence.agents]` entry. Its command is typed into
+        // the pane's shell, so a shell outside the fence the agent needs (or inside one
+        // it is exempt from) is replaced first (docs/next/design/pane-fence.md, section 4).
+        let fence = crate::fence::FenceIdentity::Agent(name.clone());
+        let respawn_shell = crate::fence::shell_needs_respawn(runtime.child_pid(), &fence)
+            .map_err(|err| AgentStartError::Fence(err.to_string()))?;
 
         // Resolve an optional credential/config-home account for this agent. The
         // pane's shell already exists, so the account env is prepended to the
@@ -949,7 +1249,6 @@ impl App {
         );
         let command = crate::platform::interactive_shell_command(&argv, &shell_name)
             .ok_or(AgentStartError::InvalidArgument)?;
-        let bytes = crate::app::api_helpers::encode_api_submission(runtime, &command);
         let timeout = Duration::from_millis(
             params
                 .timeout_ms
@@ -959,6 +1258,14 @@ impl App {
             return Err(AgentStartError::InvalidTimeout);
         }
 
+        if respawn_shell {
+            self.respawn_shell_with_fence(pane_id, &terminal_id, fence.clone())?;
+        }
+        let runtime = self
+            .terminal_runtimes
+            .get(&terminal_id)
+            .ok_or_else(|| AgentStartError::TargetUnavailable(params.pane_id.clone()))?;
+        let bytes = crate::app::api_helpers::encode_api_submission(runtime, &command);
         runtime
             .validate_input_submission(&bytes)
             .map_err(|err| AgentStartError::InputFailed(err.to_string()))?;
@@ -970,6 +1277,7 @@ impl App {
             .get_mut(&terminal_id)
             .ok_or_else(|| AgentStartError::TargetUnavailable(params.pane_id.clone()))?;
         terminal.begin_managed_agent(name.clone(), kind, now, AGENT_START_SETTLE_DELAY, timeout);
+        terminal.fence_identity = fence;
         if let Some((account_id, _)) = &account_env {
             terminal.agent_account = Some(account_id.clone());
         }
@@ -977,9 +1285,12 @@ impl App {
             terminal.clear_agent_name();
             return Err(AgentStartError::InputFailed(err.to_string()));
         }
+        let launch_mark = runtime.user_input_mark();
         if let Some(session) = persisted_agent_session {
             terminal.set_managed_agent_launch_session(session);
         }
+        self.topics_busy_input_mark
+            .insert(terminal_id.clone(), launch_mark);
         self.state.mark_session_dirty();
         self.schedule_session_save();
         self.agent_groups_name_taken(&terminal_id.to_string(), &name);
@@ -988,6 +1299,35 @@ impl App {
             .agent_info(ws_idx, pane_id)
             .ok_or(AgentStartError::TargetUnavailable(params.pane_id))?;
         Ok((agent, argv))
+    }
+
+    /// Replace the pane's shell with one started under `fence`, and record `fence` as
+    /// the terminal's identity once the new shell runs. The old shell keeps running
+    /// until then, so a failed spawn leaves the pane and its identity as they were.
+    fn respawn_shell_with_fence(
+        &mut self,
+        pane_id: crate::layout::PaneId,
+        terminal_id: &crate::terminal::TerminalId,
+        fence: crate::fence::FenceIdentity,
+    ) -> Result<(), AgentStartError> {
+        let runtime = match self.spawn_pane_shell(pane_id, Some(fence.clone())) {
+            Some((_, _, Ok(runtime))) => runtime,
+            failed => {
+                let reason = match failed {
+                    Some((_, _, Err(err))) => err.to_string(),
+                    _ => "the pane is gone".into(),
+                };
+                return Err(AgentStartError::Fence(format!(
+                    "could not restart the pane's shell under the agent's fence: {reason}"
+                )));
+            }
+        };
+        self.shutdown_terminal_runtime(terminal_id.clone());
+        self.terminal_runtimes.insert(terminal_id.clone(), runtime);
+        if let Some(terminal) = self.state.terminals.get_mut(terminal_id) {
+            terminal.fence_identity = fence;
+        }
+        Ok(())
     }
 
     pub(super) fn agent_start_error_body(
@@ -1025,6 +1365,10 @@ impl App {
             },
             AgentStartError::InputFailed(message) => crate::api::schema::ErrorBody {
                 code: "agent_start_input_failed".into(),
+                message,
+            },
+            AgentStartError::Fence(message) => crate::api::schema::ErrorBody {
+                code: "agent_start_fence_failed".into(),
                 message,
             },
             AgentStartError::UnknownAccount(account) => crate::api::schema::ErrorBody {
@@ -1108,10 +1452,6 @@ impl App {
                 code: "invalid_agent_name".into(),
                 message: INVALID_AGENT_NAME_MESSAGE.into(),
             },
-            AgentRenameError::NotAgent => crate::api::schema::ErrorBody {
-                code: "agent_not_found".into(),
-                message: "agent target does not currently host an agent".into(),
-            },
             AgentRenameError::PendingLaunch => crate::api::schema::ErrorBody {
                 code: "agent_launch_pending".into(),
                 message: "agent name cannot change while startup is pending".into(),
@@ -1135,6 +1475,25 @@ impl App {
                         .join("; ")
                 ),
             },
+            AgentRenameError::NameChanged { expected, current } => {
+                let expected = if expected.is_empty() {
+                    "no name".to_string()
+                } else {
+                    format!("{expected:?}")
+                };
+                let current = match current {
+                    Some(current) => format!("the current name is {current:?}"),
+                    None => "the name is unset".to_string(),
+                };
+                crate::api::schema::ErrorBody {
+                    code: "agent_name_changed".into(),
+                    message: format!("agent name changed: expected {expected}, {current}"),
+                }
+            }
+            AgentRenameError::Active => crate::api::schema::ErrorBody {
+                code: "agent_active".into(),
+                message: "a live agent runs in the target pane".into(),
+            },
         }
     }
 
@@ -1149,6 +1508,19 @@ impl App {
         if !terminal.is_agent_terminal() {
             return None;
         }
+        self.pane_agent_info(ws_idx, pane_id)
+    }
+
+    /// [`Self::agent_info`] for whatever the pane hosts, agent or not. A clear
+    /// that forgot an inactive agent's claim answers with the shell it left.
+    fn pane_agent_info(
+        &self,
+        ws_idx: usize,
+        pane_id: crate::layout::PaneId,
+    ) -> Option<crate::api::schema::AgentInfo> {
+        let ws = self.state.workspaces.get(ws_idx)?;
+        let pane_state = ws.pane_state(pane_id)?;
+        let terminal = self.state.terminals.get(&pane_state.attached_terminal_id)?;
         let pane = self.pane_metadata(ws_idx, pane_id)?;
         // Account routing, read from the RECORDED account and resolved against the live
         // registry. `account_config_dir` is None either because no account is recorded or
@@ -1176,6 +1548,7 @@ impl App {
                 crate::detect::background::background_work(&runtime.visible_text())
             });
         let subagent = self.state.pane_is_subagent(ws_idx, pane_id);
+        let topics_enabled = self.agent_topics_enabled(terminal);
         Some(crate::api::schema::AgentInfo {
             terminal_id: pane.terminal_id,
             name: terminal.agent_name.clone(),
@@ -1217,6 +1590,7 @@ impl App {
             origin_machine_id: Some(crate::persist::machine::get_or_create()),
             reachability: None,
             last_known_status: None,
+            gram_reachable: None,
             // A live pane is never archived; the archived list is emitted
             // separately in `collect_agent_infos`.
             archived: None,
@@ -1224,12 +1598,49 @@ impl App {
             account,
             account_config_dir,
             account_unresolved,
+            restore_error: pane
+                .restore_error
+                .filter(|_| self.terminal_restore_failed(terminal)),
             session_transfer: terminal
                 .session_transfer
                 .as_ref()
                 .map(|transfer| transfer.info()),
             avatar,
+            // Filled from disk by `agent.list` and `agent.get` only, so the
+            // other readers of agent info never touch the session file.
+            topic_sessions: None,
+            topics_enabled,
+            topics_switch_pending: terminal.topics_switch_pending.is_some(),
         })
+    }
+
+    /// Whether this terminal's agent is an omp agent (by its live or saved identity).
+    pub(crate) fn terminal_runs_omp(terminal: &crate::terminal::TerminalState) -> bool {
+        terminal
+            .effective_agent_label()
+            .or_else(|| {
+                terminal
+                    .persisted_agent_session
+                    .as_ref()
+                    .map(|session| session.agent.as_str())
+            })
+            .is_some_and(|agent| agent == "omp")
+    }
+
+    /// `topics_enabled` for an omp agent: switched onto the topics build, or
+    /// offering a topics control right now. `None` for any other agent.
+    pub(crate) fn agent_topics_enabled(
+        &self,
+        terminal: &crate::terminal::TerminalState,
+    ) -> Option<bool> {
+        if !Self::terminal_runs_omp(terminal) {
+            return None;
+        }
+        #[cfg(unix)]
+        let offers_control = self.agent_controls.contains(terminal.id.as_str());
+        #[cfg(not(unix))]
+        let offers_control = false;
+        Some(terminal.agent_topics_enabled || offers_control)
     }
 
     fn agent_name_conflicts(
@@ -1378,6 +1789,9 @@ pub(super) enum AgentStartError {
     TargetBusy(String),
     TargetUnavailable(String),
     InputFailed(String),
+    /// `[fence]` failed to load, or the pane's shell could not be restarted under the
+    /// agent's fence. The agent is not started.
+    Fence(String),
     DuplicateName {
         name: String,
         candidates: Vec<crate::api::schema::AgentInfo>,
@@ -1412,12 +1826,18 @@ impl AgentStartError {
 pub(super) enum AgentRenameError {
     Target(TerminalTargetError),
     InvalidName,
-    NotAgent,
     PendingLaunch,
     DuplicateName {
         name: String,
         candidates: Vec<crate::api::schema::AgentInfo>,
     },
+    /// `expected_name` did not match; `current` is the name the pane has.
+    NameChanged {
+        expected: String,
+        current: Option<String>,
+    },
+    /// `expect_inactive` found a live agent in the pane.
+    Active,
 }
 
 pub(super) enum AgentArchiveError {
@@ -1436,6 +1856,19 @@ pub(super) enum AgentUnarchiveError {
     SessionInUse {
         pane: String,
     },
+    /// The pane was restored but its directory is missing for now; the resume waits
+    /// for it (#477).
+    WaitingForDirectory {
+        dir: String,
+        window: std::time::Duration,
+    },
+    /// The pane was restored but its agent failed to resume; `reason` is the pane's
+    /// restore error.
+    ResumeFailed {
+        reason: String,
+    },
+    /// The pane was restored with a plain shell because the resume launcher declined.
+    ResumeDeclined,
 }
 
 pub(super) enum AgentForgetError {
@@ -1504,6 +1937,7 @@ fn archived_agent_info(
         origin_machine_id: None,
         reachability: None,
         last_known_status: None,
+        gram_reachable: None,
         archived: Some(crate::api::schema::AgentArchivedInfo {
             at: record.archived.at.clone(),
             by: record.archived.by.clone(),
@@ -1515,8 +1949,12 @@ fn archived_agent_info(
         account: None,
         account_config_dir: None,
         account_unresolved: false,
+        restore_error: None,
         session_transfer: None,
         avatar: avatars.get(&record.terminal_id).cloned(),
+        topic_sessions: None,
+        topics_enabled: (record.kind == "omp").then_some(record.topics_enabled),
+        topics_switch_pending: record.topics_switch_pending.is_some(),
     }
 }
 

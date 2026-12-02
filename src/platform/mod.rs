@@ -59,6 +59,38 @@ fn monitor_host_power(
     None
 }
 
+// systemd stubs for the other Unix targets. Their only caller,
+// `server::supervision`, is Unix-only, so Windows has neither.
+
+/// Only Linux runs under systemd: no unit to describe.
+#[cfg(all(unix, not(target_os = "linux")))]
+pub(crate) fn show_own_systemd_unit(
+    _properties: &[&str],
+    _deadline: std::time::Instant,
+) -> Option<String> {
+    None
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub(crate) fn systemd_notify(
+    _socket: &str,
+    _message: &str,
+    _deadline: std::time::Instant,
+) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "systemd notifications are only supported on Linux",
+    ))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub(crate) fn systemd_notify_barrier(
+    socket: &str,
+    deadline: std::time::Instant,
+) -> std::io::Result<()> {
+    systemd_notify(socket, "BARRIER=1", deadline)
+}
+
 pub(crate) struct HostShutdownMonitor {
     task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -228,16 +260,37 @@ impl ChildExitReason {
 
 #[cfg(unix)]
 pub(crate) use unix_common::{
-    classify_child_exit, poll_fd_readable, read_fd, shared_ssh_control_path,
+    classify_child_exit, poll_fd_readable, process_alive, read_fd, shared_ssh_control_path,
 };
+
+// Tests inject their own probe because the recorded hangup is process-global.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn server_hangup_is_recent() -> bool {
+    #[cfg(unix)]
+    {
+        unix_common::server_hangup_is_recent()
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
 
 #[cfg(not(any(unix, windows)))]
 pub(crate) fn classify_child_exit(_status: &portable_pty::ExitStatus) -> ChildExitReason {
     ChildExitReason::Exited
 }
 
-#[cfg(not(target_os = "linux"))]
+/// The herdr executable to hand to children that can outlive this server
+/// (`HERDR_BIN_PATH` for panes, plugins and custom commands). A server that a
+/// live update started runs from `updates/<build_id>/herdr`, which the next
+/// update removes, so children get the installed binary instead.
 pub(crate) fn launch_executable() -> std::io::Result<std::path::PathBuf> {
+    running_executable().map(crate::update::state::exe_for_children)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn running_executable() -> std::io::Result<std::path::PathBuf> {
     std::env::current_exe()
 }
 
@@ -603,9 +656,9 @@ impl PtyInputGuard {
 pub(crate) mod unix_image_files;
 #[cfg(unix)]
 pub(crate) use unix_common::{
-    begin_cli_output, end_cli_output, forward_remote_bridge_stdio, ignore_server_hangup,
-    local_stream_peer_description, local_stream_peer_lineage, spawn_server_signal_monitor,
-    ChildPipe, RemoteBridgeWake,
+    begin_cli_output, current_process_descends_from, end_cli_output, forward_remote_bridge_stdio,
+    ignore_server_hangup, local_stream_peer_description, local_stream_peer_lineage,
+    spawn_server_signal_monitor, ChildPipe, RemoteBridgeWake,
 };
 
 mod client_state;
@@ -616,6 +669,91 @@ pub(crate) fn begin_cli_output() {}
 
 #[cfg(not(unix))]
 pub(crate) fn end_cli_output() {}
+
+/// The pane fence is Linux-only; elsewhere `[fence] enabled` logs a warning and
+/// panes start unfenced (docs/next/design/pane-fence.md, section 15).
+#[cfg(not(target_os = "linux"))]
+pub(crate) const FENCE_SUPPORTED: bool = false;
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) const FENCE_HELPER_PROGRAM: &str = "";
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn fence_exec(
+    _plan: &crate::fence::FencePlan,
+    _notice: &str,
+    _program: &std::ffi::OsStr,
+    _argv0: &std::ffi::OsStr,
+    _args: &[std::ffi::OsString],
+) -> std::io::Error {
+    std::io::Error::other("the pane fence is Linux-only")
+}
+
+/// The process on the other end of a herdr socket, as the pane fence sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FencePeer {
+    /// Not fenced: the owner's shell, an ssh session, a system service.
+    Unfenced,
+    /// Inside a fence; the mount namespace identifies the pane spawn it came from.
+    // Only Linux classifies a peer as fenced; elsewhere the fence does not exist.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Fenced { mount_namespace: u64 },
+    /// The process could not be inspected (already gone, or /proc unreadable).
+    // Windows peers are always unfenced; only Unix peers can be uninspectable.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Unknown,
+}
+
+/// Elsewhere nothing is fenced, so every peer is unfenced. (Windows identifies
+/// peers through named pipes and never asks.)
+#[cfg(all(unix, not(target_os = "linux")))]
+pub(crate) fn fence_peer(_pid: u32) -> FencePeer {
+    FencePeer::Unfenced
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub(crate) fn process_mount_namespace(_pid: u32) -> Option<u64> {
+    None
+}
+
+/// No pane fence exists here, so no mount table to read.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn fenced_path_read_only(_pid: u32, _path: &std::path::Path) -> Option<bool> {
+    None
+}
+
+/// Classify the peer of a connected local socket for the pane fence.
+#[cfg(unix)]
+pub(crate) fn local_stream_fence_peer(stream: &crate::ipc::LocalStream) -> FencePeer {
+    use std::os::fd::{AsFd as _, AsRawFd as _};
+
+    let crate::ipc::LocalStream::UdSocket(socket) = stream;
+    match socket_peer_pid(socket.as_fd().as_raw_fd()) {
+        Some(pid) => fence_peer(pid),
+        None => FencePeer::Unknown,
+    }
+}
+
+/// Named pipes cannot carry a fenced peer: the fence is Linux-only.
+#[cfg(not(unix))]
+pub(crate) fn local_stream_fence_peer(_stream: &crate::ipc::LocalStream) -> FencePeer {
+    FencePeer::Unfenced
+}
+
+/// The pid of the process on the other end of a connected local API socket,
+/// when the platform tells it.
+#[cfg(unix)]
+pub(crate) fn local_stream_peer_pid(stream: &crate::ipc::LocalStream) -> Option<u32> {
+    use std::os::fd::{AsFd as _, AsRawFd as _};
+
+    let crate::ipc::LocalStream::UdSocket(socket) = stream;
+    socket_peer_pid(socket.as_fd().as_raw_fd())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn local_stream_peer_pid(_stream: &crate::ipc::LocalStream) -> Option<u32> {
+    None
+}
 
 #[cfg(target_os = "linux")]
 mod linux;

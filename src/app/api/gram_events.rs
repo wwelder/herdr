@@ -183,7 +183,9 @@ impl App {
                     item.text = DIED_TEXT.to_owned();
                     jobs.push(GramJob::Event(GramEvent::Append(item)));
                 }
-                crate::push::PushKind::Gram | crate::push::PushKind::Feed => {}
+                crate::push::PushKind::Gram
+                | crate::push::PushKind::Feed
+                | crate::push::PushKind::GuestDevice => {}
             }
         }
         dispatch(jobs);
@@ -303,6 +305,7 @@ fn event_item(from: &str, pane_id: String, session: String) -> GramItem {
         origin_id: crate::persist::machine::get_or_create(),
         // No sender binding: an event entry is never a guest's to see.
         sender: None,
+        relayed_from: None,
         kind: None,
         pane_id: Some(pane_id),
         session: Some(session),

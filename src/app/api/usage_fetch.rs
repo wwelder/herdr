@@ -92,7 +92,28 @@ pub(crate) fn fetch_live_usage(kind: &str, config_dir: &str) -> Option<(AccountU
 // ponytail: ignores `config_dir`, so one agy login per user; a second Google account
 // would need agy pointed at another home.
 fn fetch_agy_live() -> Option<(AccountUsage, bool)> {
-    let mut child = std::process::Command::new("agy")
+    // A failed run is not cached, so without this every `accounts.list` poll would start
+    // the CLI again during an agy outage; wait one TTL after a failure instead.
+    static LAST_FAILURE: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    if LAST_FAILURE
+        .lock()
+        .ok()
+        .and_then(|last| *last)
+        .is_some_and(|at| at.elapsed() < USAGE_AGY_TTL)
+    {
+        return None;
+    }
+    let usage = run_agy_usage();
+    if usage.is_none() {
+        if let Ok(mut last) = LAST_FAILURE.lock() {
+            *last = Some(Instant::now());
+        }
+    }
+    usage
+}
+
+fn run_agy_usage() -> Option<(AccountUsage, bool)> {
+    let mut child = crate::noninteractive_process::command("agy")
         .args(["-p", "/usage"])
         .current_dir(std::env::temp_dir())
         .stdin(std::process::Stdio::null())
@@ -155,7 +176,15 @@ fn parse_agy_usage(text: &str) -> Option<(AccountUsage, bool)> {
     if windows.is_empty() {
         return None;
     }
-    let active = windows.iter().all(|w| w.used_percent < Some(100.0));
+    // Model groups ("gemini", "claude/gpt") are alternatives: the account stays usable
+    // while any group has every window under 100%.
+    let group = |w: &UsageWindow| w.label.rsplit_once(' ').map_or("", |(g, _)| g).to_string();
+    let active = windows.iter().any(|w| {
+        windows
+            .iter()
+            .filter(|other| group(other) == group(w))
+            .all(|other| other.used_percent < Some(100.0))
+    });
     let mut usage = AccountUsage {
         windows,
         source: Some("live".to_string()),
@@ -1124,7 +1153,11 @@ mod tests {
                 ("claude/gpt weekly", Some(100.0), None),
             ]
         );
-        assert!(!active, "a bucket at 0% left is exhausted");
+        assert!(active, "Gemini is still usable with Claude/GPT used up");
+        assert_eq!(usage.windows[2].status.as_deref(), Some("exhausted"));
+        let (_, active) =
+            parse_agy_usage("Gemini Models\tFive Hour Limit Remaining\t0%\tx\n").unwrap();
+        assert!(!active, "every group used up");
         assert_eq!(usage.source.as_deref(), Some("live"));
         assert!(parse_agy_usage("Error: /usage failed: deadline exceeded").is_none());
     }

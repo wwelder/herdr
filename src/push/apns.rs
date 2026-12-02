@@ -80,6 +80,9 @@ fn payload_body_in(notification: &PushNotification, session: &str) -> String {
         None if notification.kind == PushKind::Feed => {
             if let Some(feed) = &notification.feed {
                 payload["feed"] = serde_json::json!(feed.card);
+                // Mutable so HerdrUp's notification service hands the count to its widget.
+                payload["pending_cards"] = serde_json::json!(feed.pending);
+                payload["aps"]["mutable-content"] = serde_json::json!(1);
                 if feed.urgent {
                     payload["aps"]["interruption-level"] = serde_json::json!("time-sensitive");
                 }
@@ -528,10 +531,13 @@ mod tests {
         notification.feed = Some(super::super::PushFeed {
             card: "fleet/q-1".into(),
             urgent: false,
+            pending: 3,
         });
         let normal: serde_json::Value =
             serde_json::from_str(&payload_body_in(&notification, "default")).unwrap();
         assert_eq!(normal["feed"], "fleet/q-1");
+        assert_eq!(normal["pending_cards"], 3);
+        assert_eq!(normal["aps"]["mutable-content"], 1);
         assert!(normal["aps"].get("interruption-level").is_none());
         notification.feed.as_mut().unwrap().urgent = true;
         let payload: serde_json::Value =

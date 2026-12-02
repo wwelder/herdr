@@ -19332,6 +19332,14 @@
                   },
                   "type": "array"
                 },
+                "apm": {
+                  "description": "The machine's APM as its Live Activity shows it: this host plus what other\nmachines reported. None when no server measured it in the last minute.",
+                  "format": "double",
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                },
                 "type": {
                   "const": "accounts_list",
                   "type": "string"

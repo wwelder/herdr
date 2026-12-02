@@ -167,6 +167,10 @@ pub enum ResponseResult {
     },
     AccountsList {
         accounts: Vec<super::accounts::AccountInfo>,
+        /// The machine's APM as its Live Activity shows it: this host plus what other
+        /// machines reported. None when no server measured it in the last minute.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        apm: Option<f64>,
     },
     AgentKinds {
         kinds: Vec<AgentKindInfo>,

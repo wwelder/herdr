@@ -140,8 +140,9 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # Check the HerdrUp release manifest for new builds in the background.
 # version_check = true
 
-# Check herdr.dev for remote agent-detection manifest updates in the background.
-# manifest_check = true
+# Check upstream's herdr.dev for agent-detection manifest updates in the background.
+# Off by default: HerdrUp makes no third-party requests unless asked.
+# manifest_check = false
 
 [keys]
 # Prefix key to enter prefix mode (default: "ctrl+b")

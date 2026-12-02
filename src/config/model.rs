@@ -45,7 +45,8 @@ impl Default for UpdateConfig {
         Self {
             channel: default_update_channel(),
             version_check: true,
-            manifest_check: true,
+            // Fork: off by default; it fetches upstream's herdr.dev catalog.
+            manifest_check: false,
         }
     }
 }
@@ -2485,7 +2486,7 @@ config_dir = "/home/x/.claude-personal"
         let default_config = Config::default();
         assert_eq!(default_config.update.channel, default_update_channel());
         assert!(default_config.update.version_check);
-        assert!(default_config.update.manifest_check);
+        assert!(!default_config.update.manifest_check);
 
         let toml = r#"
 [update]

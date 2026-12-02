@@ -533,22 +533,44 @@ pub(crate) fn fence_exec(
 /// show a full bounding set again) is a different namespace. The mount namespace
 /// then names the pane spawn the caller belongs to.
 pub(crate) fn fence_peer(pid: u32) -> FencePeer {
+    let peer = pid.to_string();
     let (Some(own_user), Some(peer_user)) = (
         namespace_inode("self", "user"),
-        namespace_inode(&pid.to_string(), "user"),
+        namespace_inode(&peer, "user"),
     ) else {
         return FencePeer::Unknown;
     };
     let Some(bounding) = bounding_set(pid) else {
         return FencePeer::Unknown;
     };
-    if own_user == peer_user && bounding & (1u64 << CAP_SYS_ADMIN) != 0 {
+    classify_peer(
+        own_user == peer_user,
+        bounding & (1u64 << CAP_SYS_ADMIN) != 0,
+        namespace_inode("self", "mnt"),
+        namespace_inode(&peer, "mnt"),
+    )
+}
+
+/// [`fence_peer`] on what it read. A fence always unshares its mount namespace
+/// before it drops `CAP_SYS_ADMIN`, so a process still in the server's own mount
+/// namespace only inherited a bounding set without it (a restricted container,
+/// say) and is not fenced.
+fn classify_peer(
+    same_user: bool,
+    cap_sys_admin: bool,
+    own_mount: Option<u64>,
+    peer_mount: Option<u64>,
+) -> FencePeer {
+    if same_user && cap_sys_admin {
         return FencePeer::Unfenced;
     }
-    match namespace_inode(&pid.to_string(), "mnt") {
-        Some(mount_namespace) => FencePeer::Fenced { mount_namespace },
-        None => FencePeer::Unknown,
+    let Some(mount_namespace) = peer_mount else {
+        return FencePeer::Unknown;
+    };
+    if same_user && own_mount == Some(mount_namespace) {
+        return FencePeer::Unfenced;
     }
+    FencePeer::Fenced { mount_namespace }
 }
 
 /// The mount namespace of a process, as the inode number of `/proc/<pid>/ns/mnt`.
@@ -634,6 +656,21 @@ fn bounding_set(pid: u32) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_process_in_its_own_mount_namespace_without_sys_admin_is_fenced() {
+        let fenced = FencePeer::Fenced { mount_namespace: 9 };
+        // An ordinary child: full bounding set.
+        assert_eq!(classify_peer(true, true, Some(1), Some(1)), FencePeer::Unfenced);
+        // A child of a server whose bounding set already lacked CAP_SYS_ADMIN.
+        assert_eq!(classify_peer(true, false, Some(1), Some(1)), FencePeer::Unfenced);
+        // A fenced pane: its own mount namespace, CAP_SYS_ADMIN dropped.
+        assert_eq!(classify_peer(true, false, Some(1), Some(9)), fenced);
+        // A new user namespace shows a full bounding set but is not the server's.
+        assert_eq!(classify_peer(false, true, Some(1), Some(9)), fenced);
+        assert_eq!(classify_peer(false, false, Some(9), Some(9)), fenced);
+        assert_eq!(classify_peer(true, false, Some(1), None), FencePeer::Unknown);
+    }
 
     #[test]
     fn mountinfo_read_only_uses_the_deepest_covering_mount() {

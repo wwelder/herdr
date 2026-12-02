@@ -173,7 +173,7 @@ pub(crate) fn start(events: tokio::sync::mpsc::Sender<crate::events::AppEvent>) 
             // where pushes can go out: leaders are found by the files a pushing server writes,
             // so without push every session would measure.
             let can_push = CARD_PUSHES.load(std::sync::atomic::Ordering::Relaxed);
-            if (pushing || can_push) && is_leader(&dir()) {
+            if (pushing || can_push) && should_measure(&dir()) {
                 // A card written or answered moves no agent, so the ticker notices it.
                 // ponytail: up to one TICK late; a push from feed.ask/act would make it instant.
                 let cards = Some(pending_cards());
@@ -282,6 +282,13 @@ fn is_leader(dir: &Path) -> bool {
     peers(dir)
         .into_iter()
         .all(|(pid, _)| pid >= me || !alive(pid))
+}
+
+/// The leader measures. Anyone else does when the leader's figure is overdue: a leader on an
+/// older build measures only while an activity runs, and one with push off not at all.
+fn should_measure(dir: &Path) -> bool {
+    // Well inside the minute `read_apm` accepts, so the figure never lapses in between.
+    is_leader(dir) || fresh_apm(&dir.join("apm"), TICK * 3 / 2).is_none()
 }
 
 /// This host's APM, when a leader measured it in the last minute, plus what other machines
@@ -477,6 +484,28 @@ mod tests {
             3,
             "hidden files are reports being written"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_follower_measures_only_when_the_leaders_figure_is_overdue() {
+        let dir = std::env::temp_dir().join(format!("herdr-measure-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(should_measure(&dir), "alone, so the leader");
+        std::fs::write(dir.join("1.json"), "{}").unwrap();
+        assert!(!is_leader(&dir), "pid 1 is alive and lower");
+        assert!(should_measure(&dir), "nobody has measured");
+        std::fs::write(dir.join("apm"), "3.0").unwrap();
+        assert!(!should_measure(&dir), "the leader just measured");
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join("apm"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - TICK * 2)
+            .unwrap();
+        assert!(should_measure(&dir), "the leader missed a tick");
+        assert_eq!(read_apm(&dir), Some(3.0), "and the figure has not lapsed");
     }
 
     #[test]

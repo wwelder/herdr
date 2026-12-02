@@ -154,7 +154,10 @@ impl App {
             self.session_save_deadline = None;
             return;
         }
-        self.pane_exit_checkpoint_pending = false;
+        // A prompt-log-only save leaves a pane-exit checkpoint in place.
+        if save_session {
+            self.pane_exit_checkpoint_pending = false;
+        }
         self.session_save_deadline = None;
         let writer = self.session_writer.clone();
         match std::thread::Builder::new()
@@ -203,7 +206,6 @@ impl App {
     /// finishes first, so its older snapshot cannot land after this one. A
     /// failed write is returned so the handoff can stop before it starts a
     /// replacement that would load a stale log.
-    #[cfg(unix)]
     pub(crate) fn save_prompt_log_now(&mut self) -> std::io::Result<()> {
         if let Some(thread) = self.session_save_thread.take() {
             let _ = thread.join();
@@ -243,10 +245,11 @@ impl App {
             let _ = thread.join();
         }
         self.apply_prompt_log_save_status();
-        if self.pane_exit_checkpoint_pending
-            && !self.state.session_dirty
-            && !self.state.prompt_log.is_dirty()
-        {
+        if self.pane_exit_checkpoint_pending && !self.state.session_dirty {
+            // Keep the pane-exit checkpoint; a dirty prompt log saves on its own.
+            if let Err(err) = self.save_prompt_log_now() {
+                tracing::warn!(err = %err, "failed to save prompt log on shutdown");
+            }
             self.session_save_deadline = None;
             return;
         }
@@ -509,6 +512,34 @@ mod tests {
         app.save_session_on_shutdown();
         assert!(!app.state.prompt_log.is_dirty());
         let loaded = crate::persist::prompt_log::load_in(&app.prompt_log_dir, 2_000);
+        assert_eq!(loaded.revision(), app.state.prompt_log.revision());
+        drop(home);
+    }
+
+    #[test]
+    fn a_prompt_log_save_keeps_the_pane_exit_checkpoint() {
+        let home = ConfigHome::new("checkpoint", None);
+        let mut app = persisting_app();
+        app.checkpoint_session_before_pane_exit();
+        app.finish_checkpointed_pane_exit();
+        assert!(app.pane_exit_checkpoint_pending);
+
+        // A transcript lookup fills prompt-log text; the session is unchanged.
+        record_and_settle(&mut app, "term-1", 1_000);
+        app.sync_session_save_schedule();
+        app.start_background_session_save();
+        join_save_thread(&mut app);
+        app.reap_finished_session_save();
+        assert!(app.pane_exit_checkpoint_pending);
+
+        record_and_settle(&mut app, "term-1", 2_000);
+        app.save_session_on_shutdown();
+        assert!(
+            app.pane_exit_checkpoint_pending,
+            "shutdown kept the checkpoint"
+        );
+        assert!(!app.state.prompt_log.is_dirty(), "and still saved the log");
+        let loaded = crate::persist::prompt_log::load_in(&app.prompt_log_dir, 3_000);
         assert_eq!(loaded.revision(), app.state.prompt_log.revision());
         drop(home);
     }

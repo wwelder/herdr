@@ -19,8 +19,9 @@ use serde_json::Value;
 use super::normalize::{
     parse_iso8601_ms, truncate_chars, user_author, DETAIL_MAX_CHARS, SUMMARY_TEXT,
 };
+use super::origin::{self, OtherPrompt, UserTurn};
 use super::reply::{claude_prompt, claude_text};
-use super::{Page, PageRequest, TranscriptError, DEFAULT_TURNS, MAX_TURNS};
+use super::{json_len, Page, PageRequest, TranscriptError, DEFAULT_TURNS, MAX_TURNS};
 use crate::api::schema::{
     TranscriptEntry, TranscriptModel, TranscriptStepStatus, TranscriptTurnStatus, TranscriptWorking,
 };
@@ -163,6 +164,30 @@ impl Session {
     }
 
     /// The records on the shown branch, oldest first.
+    /// The ids of the prompts the remembered non-owner prompts produced,
+    /// matched on the text as the agent received it.
+    fn other_turns(&self, prompts: &[OtherPrompt]) -> HashSet<String> {
+        let Some(earliest_ms) = origin::earliest_turn_ms(prompts) else {
+            return HashSet::new();
+        };
+        let turns: Vec<UserTurn> = self
+            .visible()
+            .into_iter()
+            .flat_map(|record| &record.pieces)
+            .filter_map(|piece| match piece {
+                Piece::Prompt { id, ts, text } if *ts >= earliest_ms && !text.trim().is_empty() => {
+                    Some(UserTurn {
+                        id: id.clone(),
+                        ts_ms: *ts,
+                        sha256: origin::text_digest(text),
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+        origin::matched_turns(prompts, &turns)
+    }
+
     fn visible(&self) -> Vec<&Record> {
         if self.harness == Harness::Codex {
             return self.records.iter().collect();
@@ -196,7 +221,9 @@ impl Session {
             .collect()
     }
 
-    fn entries(&self) -> Vec<TranscriptEntry> {
+    /// The visible conversation; prompts `others` produced are `origin: other`.
+    fn entries(&self, others: &[OtherPrompt]) -> Vec<TranscriptEntry> {
+        let others = self.other_turns(others);
         let mut entries = Vec::new();
         let mut steps: HashMap<String, usize> = HashMap::new();
         let mut open: Vec<usize> = Vec::new();
@@ -209,13 +236,16 @@ impl Session {
             match piece.clone() {
                 Piece::Prompt { id, ts, text } => {
                     let (author, author_name, text) = user_author(&text);
+                    let origin = others
+                        .contains(&id)
+                        .then_some(crate::terminal::TurnOrigin::Other);
                     entries.push(TranscriptEntry::User {
                         id,
                         ts_ms: ts,
                         text,
                         author,
                         author_name,
-                        origin: None,
+                        origin,
                     });
                 }
                 Piece::Reply { id, ts, text, last } => entries.push(TranscriptEntry::Reply {
@@ -337,7 +367,7 @@ pub(crate) fn read_page(
         return Err(error.into());
     }
     let session_id = session.session_id();
-    let entries = session.entries();
+    let entries = session.entries(&request.other_prompts);
     let model = session.model.clone();
     drop(session);
     let mut page = page(&session_id, entries, request, limit)?;
@@ -383,13 +413,14 @@ fn page(
     limit: usize,
 ) -> Result<Page, TranscriptError> {
     let len = entries.len();
-    let (start, end, live) = match (&request.before, &request.after) {
+    // `seen`: on an `after` page, the cursor's position; entries before it are re-sent.
+    let (mut start, end, seen) = match (&request.before, &request.after) {
         (Some(token), _) => {
             let (kind, at, id) = decode(token, session_id)?;
             if kind != 'b' || id_at(&entries, at) != Some(id.as_str()) {
                 return Err(TranscriptError::CursorExpired);
             }
-            (page_start(&entries, at, limit), at, false)
+            (page_start(&entries, at, limit), at, None)
         }
         (None, Some(token)) => {
             let (kind, seen, tip) = decode(token, session_id)?;
@@ -403,10 +434,20 @@ fn page(
             let start = turn_start(&entries, seen.saturating_sub(1))
                 .max(seen.saturating_sub(RESEND))
                 .min(seen);
-            (start, len, true)
+            (start, len, Some(seen))
         }
-        (None, None) => (page_start(&entries, len, limit), len, false),
+        (None, None) => (page_start(&entries, len, limit), len, None),
     };
+    if let (Some(max_bytes), None) = (request.max_bytes, seen) {
+        start += newest_within(&entries[start..end], max_bytes as usize);
+    }
+    let live = seen.is_some();
+    let resent = seen.map(|seen| {
+        entries[start..seen]
+            .iter()
+            .map(|entry| entry_id(entry).to_owned())
+            .collect()
+    });
     let working = working(&entries);
     let before =
         (!live && start > 0).then(|| encode('b', session_id, start, entry_id(&entries[start])));
@@ -428,8 +469,7 @@ fn page(
         plan: None,
         recap: None,
         subagents: None,
-        // ponytail: Claude/Codex pages never re-send entries; the after page lists none.
-        resent: request.after.as_ref().map(|_| Vec::new()),
+        resent,
         relay_entries: false,
     })
 }
@@ -448,6 +488,18 @@ fn page_start(entries: &[TranscriptEntry], end: usize, limit: usize) -> usize {
         }
     }
     start
+}
+
+/// Where the newest entries whose JSON fits `max_bytes` start, keeping at least one.
+fn newest_within(entries: &[TranscriptEntry], max_bytes: usize) -> usize {
+    let mut total = 0;
+    for (at, entry) in entries.iter().enumerate().rev() {
+        total += json_len(entry);
+        if total > max_bytes && at + 1 < entries.len() {
+            return at + 1;
+        }
+    }
+    0
 }
 
 /// The prompt that began the turn holding `at`, else the start.
@@ -961,6 +1013,114 @@ mod tests {
             ]
         );
         assert!(next.working.is_none());
+        // The entries from before the cursor are named as re-sent; the rest are new.
+        let resent: Vec<&str> = first.entries.iter().map(TranscriptEntry::id).collect();
+        assert_eq!(
+            next.resent
+                .as_deref()
+                .map(|ids| ids.iter().map(String::as_str).collect::<Vec<_>>()),
+            Some(resent)
+        );
+        assert!(first.resent.is_none());
+    }
+
+    #[test]
+    fn a_byte_budget_keeps_the_newest_entries_and_pages_the_rest() {
+        let records = vec![
+            claude("u1", None, "user", json!("one"), None),
+            claude(
+                "a1",
+                Some("u1"),
+                "assistant",
+                json!([{"type": "text", "text": "x".repeat(400)}]),
+                Some("end_turn"),
+            ),
+            claude("u2", Some("a1"), "user", json!("two"), None),
+            claude(
+                "a2",
+                Some("u2"),
+                "assistant",
+                json!([{"type": "text", "text": "y".repeat(400)}]),
+                Some("end_turn"),
+            ),
+        ];
+        let path = file("claude-bytes", &records);
+        let full = read_page(&path, Harness::Claude, &PageRequest::default()).unwrap();
+        let newest = read_page(
+            &path,
+            Harness::Claude,
+            &PageRequest {
+                max_bytes: Some(600),
+                ..PageRequest::default()
+            },
+        )
+        .unwrap();
+        assert!(newest.entries.len() < full.entries.len());
+        assert_eq!(newest.entries.last(), full.entries.last());
+        assert!(
+            newest.entries.iter().map(json_len).sum::<usize>() <= 600 || newest.entries.len() == 1
+        );
+        // The before cursor pages the trimmed older entries.
+        let older = read_page(
+            &path,
+            Harness::Claude,
+            &PageRequest {
+                before: newest.before.clone(),
+                ..PageRequest::default()
+            },
+        )
+        .unwrap();
+        let mut joined = older.entries.clone();
+        joined.extend(newest.entries.iter().cloned());
+        assert_eq!(joined, full.entries);
+        // One entry always comes back, however small the budget.
+        let tiny = read_page(
+            &path,
+            Harness::Claude,
+            &PageRequest {
+                max_bytes: Some(1),
+                ..PageRequest::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(tiny.entries.len(), 1);
+    }
+
+    #[test]
+    fn a_remembered_non_owner_prompt_is_marked_other() {
+        let records = vec![
+            claude("u1", None, "user", json!("mine"), None),
+            claude(
+                "a1",
+                Some("u1"),
+                "assistant",
+                json!([{"type": "text", "text": "ok"}]),
+                Some("end_turn"),
+            ),
+            claude("u2", Some("a1"), "user", json!("from a script"), None),
+        ];
+        let path = file("claude-origin", &records);
+        // The fixture's records are written at 2026-11-06T01:00:00Z.
+        let request = PageRequest {
+            other_prompts: vec![OtherPrompt::new("from a script", 1_793_926_800_000 - 500)],
+            ..PageRequest::default()
+        };
+        let page = read_page(&path, Harness::Claude, &request).unwrap();
+        let origins: Vec<_> = page
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                TranscriptEntry::User { text, origin, .. } => Some((text.as_str(), *origin)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            origins,
+            [
+                ("mine", None),
+                ("from a script", Some(crate::terminal::TurnOrigin::Other))
+            ]
+        );
     }
 
     #[test]

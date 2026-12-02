@@ -472,8 +472,8 @@
         {
           "key": "update.manifest_check",
           "type": "boolean",
-          "default": "true",
-          "description": "Check herdr.dev for remote agent-detection manifest updates in the background. Bundled manifests and local overrides still apply."
+          "default": "false",
+          "description": "Check herdr.dev for remote agent-detection manifest updates in the background. Bundled manifests and local overrides still apply. Off by default in this build: set it to `true` to fetch upstream's catalog."
         }
       ]
     },
@@ -1541,20 +1541,20 @@
         {
           "key": "guest.relay_url",
           "type": "string",
-          "default": "\"https://guest.herdrup.app\"",
-          "description": "Base URL of the HerdrUp guest relay. Invites created with `herdr guest invite` carry it, and the daemon keeps a relay connection open only while at least one active guest or unexpired invite exists. The relay pipes end-to-end encrypted (Noise IK) traffic and cannot read it. Unix only."
+          "default": "\"\"",
+          "description": "Base URL of the HerdrUp guest relay. Invites created with `herdr guest invite` carry it, and the daemon keeps a relay connection open only while at least one active guest or unexpired invite exists. The relay pipes end-to-end encrypted (Noise IK) traffic and cannot read it. Unix only. Empty by default in this build, so no relay connection is made: set it to your relay's https URL to share agents with guests."
         },
         {
           "key": "guest.accounts",
           "type": "boolean",
-          "default": "true",
-          "description": "Let a guest bind a share to their HerdrUp account (\"Add to my account\") so they can use it from each of their devices. Invites then advertise it, and an account-bound guest proves every connection with a 10-minute statement from `guest.account_issuer`, whose public keys the daemon fetches and caches in the guest directory only when such a guest connects. Every device a guest adds is audited and notified. Set false to stop offering it and to suspend account-bound shares; plain shares are unaffected either way. Unix only."
+          "default": "false",
+          "description": "Let a guest bind a share to their HerdrUp account (\"Add to my account\") so they can use it from each of their devices. Invites then advertise it, and an account-bound guest proves every connection with a 10-minute statement from `guest.account_issuer`, whose public keys the daemon fetches and caches in the guest directory only when such a guest connects. Every device a guest adds is audited and notified. Set false to stop offering it and to suspend account-bound shares; plain shares are unaffected either way. Unix only. Off by default in this build."
         },
         {
           "key": "guest.account_issuer",
           "type": "string",
-          "default": "\"https://accounts.herdrup.app\"",
-          "description": "The HerdrUp account service whose device statements this host trusts for account-bound shares (see `guest.accounts`). Unix only."
+          "default": "\"\"",
+          "description": "The HerdrUp account service whose device statements this host trusts for account-bound shares (see `guest.accounts`). Unix only. Empty by default in this build: set it with `guest.accounts = true` to accept account-bound shares."
         }
       ]
     },
@@ -1645,8 +1645,8 @@
         {
           "key": "push.relay_url",
           "type": "string",
-          "default": "\"https://push.herdrup.app\"",
-          "description": "Base URL of the HerdrUp push relay used by relay mode, and by auto mode when no APNs key is configured."
+          "default": "\"\"",
+          "description": "Base URL of the HerdrUp push relay used by relay mode, and by auto mode when no APNs key is configured. Empty by default in this build: without an APNs key, set it to a relay to deliver pushes."
         },
         {
           "key": "push.enabled",

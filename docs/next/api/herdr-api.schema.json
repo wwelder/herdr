@@ -19340,15 +19340,6 @@
                     "null"
                   ]
                 },
-                "pending_cards": {
-                  "description": "Unanswered Feed cards here plus what other machines reported.",
-                  "format": "uint",
-                  "minimum": 0,
-                  "type": [
-                    "integer",
-                    "null"
-                  ]
-                },
                 "type": {
                   "const": "accounts_list",
                   "type": "string"

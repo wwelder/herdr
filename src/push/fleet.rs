@@ -80,9 +80,9 @@ pub(crate) fn merge_with_peers(own: &Value) -> Value {
     merged
 }
 
-/// What the home-screen widget shows beside usage (`accounts.list`): the pushed APM and cards.
-pub(crate) fn widget_numbers() -> (Option<f64>, usize) {
-    (read_apm(&dir()), pending_cards())
+/// The APM the Live Activity shows, for the home-screen widget (`accounts.list`).
+pub(crate) fn fleet_apm() -> Option<f64> {
+    read_apm(&dir())
 }
 
 /// Unanswered Feed cards here (the feeds dir is shared by every session) plus what the

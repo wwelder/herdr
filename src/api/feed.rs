@@ -6,13 +6,16 @@
 //! its answer goes back to the asking pane as a prompt.
 //!
 //! What the owner has dealt with is kept here too, so every device that reads this machine
-//! shows the same. It all lives in `<feeds>/.herdr/`, a folder of herdr's own that only the
-//! owner can read, whatever the sources' folders allow: `feed.mark` records the cards they
-//! have read in `read`, and an answered card is read. herdr keeps its own copy of each
-//! answered card and its answer in `answered/<source>/<id>@<n>.json` (+ `.reply.json`), so
-//! the owner can still read both after the card's script has taken the card away. A publisher
-//! does nothing for this and may delete or rewrite its card once it has read the answer. An
-//! answered card leaves the Feed [`ANSWERED_KEEP`] after its answer.
+//! shows the same. All of it lives inside the source's own folder, in the hidden
+//! `<source>/.herdr/`, beside the reply file herdr already writes there: whoever can read the
+//! source can read this, and nobody else. `feed.mark` records the cards the owner has read
+//! in `.herdr/read`, and an answered card is read. Every answer gets an id, written into its
+//! reply file, and herdr keeps the answered card and the reply under that id as hard links
+//! (`.herdr/<answer>@<id>.json` + `.reply.json`): the same files under a second name, so the
+//! owner can still read both after the card's script has taken its own names away. A
+//! publisher does nothing for this and may delete its card and reply once it has read the
+//! answer; it only leaves hidden entries alone. An answered card leaves the Feed
+//! [`ANSWERED_KEEP`] after its answer.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -41,17 +44,15 @@ const OUTPUT_MAX_CHARS: usize = 2000;
 const REPLY_SUFFIX: &str = ".reply.json";
 /// How long an answered card stays in the Feed after its answer.
 const ANSWERED_KEEP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
-/// herdr's own folder under the feeds folder. Hidden, so never a source, and outside every
-/// source's own folder, which its script may rewrite or empty. Private to the owner.
+/// herdr's own folder inside a source's folder. Hidden, so nothing in it is a card of the
+/// source, and it is exactly as private as the script made its folder.
 const STATE_DIR: &str = ".herdr";
-/// herdr's copies of answered cards, in [`STATE_DIR`].
-const ANSWERED_DIR: &str = "answered";
-/// The cards the owner has read, in [`STATE_DIR`]: one JSON `["<source>","<id>"]` a line,
-/// oldest first, so any name a folder can hold fits.
+/// The cards of a source the owner has read, in its [`STATE_DIR`]: one JSON string (the
+/// card's id) a line, oldest first, so any name a folder can hold fits.
 const READ_FILE: &str = "read";
 /// The longest name `feed.mark` takes: longer than any file name.
 const MARK_NAME_MAX: usize = 1024;
-// ponytail: the newest 3000 marks; older ones fall off and show unread again (HerdrUp kept
+// ponytail: the newest 3000 marks of a source; older ones fall off and show unread again (HerdrUp kept
 // the same number on the phone). A mark outlives its card, so an id used again starts read.
 const READ_MARKS_MAX: usize = 3000;
 /// The most cards one `feed.mark` takes: more than a whole `feed.list`.
@@ -66,22 +67,21 @@ pub(crate) fn feeds_dir() -> PathBuf {
 /// before its rename) are skipped, so a card is never read half written. A missing folder is
 /// an empty list.
 ///
-/// An answered card whose script has taken it away is served from herdr's copy, as
-/// `<id>/<n>`: no file is named that, so it is never also a script's card. `<n>` is the Unix
-/// second of the answer, or the next one free. While the script's card still carries the
-/// answer, that card is the one served and its copy is not: that is the newest copy of the
-/// id, and only if it holds the very reply the card has now. A card takes a new answer only
-/// once the last one is gone, so an older copy is always an earlier answer, however alike.
-/// Answered cards are served for [`ANSWERED_KEEP`] after the answer: herdr's copy is deleted
-/// after that (at the next answer), a script's own card is only no longer listed.
+/// An answered card whose script has taken it away is served from what herdr kept, as
+/// `<id>/<answer>`: no file is named that, so it is never also a script's card, and
+/// `<answer>` is the id the answer got when it was given. While the script's card still
+/// carries that answer (its reply file names the same id), the card is the one served.
+/// Answered cards are served for [`ANSWERED_KEEP`] after the answer: what herdr kept is
+/// deleted after that (at the next answer), a script's own card is only no longer listed.
 pub(crate) fn list(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
     let oldest = now.unix_timestamp() - ANSWERED_KEEP.as_secs() as i64;
     let mut found = scan_dated(dir);
-    let answered_live: std::collections::HashMap<(String, String), String> = found
+    // The answers the scripts' own cards carry now, by source, card and answer id.
+    let live: std::collections::HashSet<(String, String, String)> = found
         .iter()
         .filter_map(|(_, card)| {
-            let reply = card.reply.clone()?;
-            Some(((card.source.clone(), card.id.clone()), reply))
+            let answer = answer_of(card.reply.as_deref()?)?;
+            Some((card.source.clone(), card.id.clone(), answer))
         })
         .collect();
     found.retain(|(_, card)| {
@@ -90,34 +90,24 @@ pub(crate) fn list(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
             .and_then(answered_at)
             .is_none_or(|at| at > oldest)
     });
-    let kept: Vec<(SystemTime, FeedCardInfo, String, i64)> =
-        scan_dated(&dir.join(STATE_DIR).join(ANSWERED_DIR))
-            .into_iter()
-            .filter_map(|(modified, card)| {
-                let (id, at) = kept_name(&card.id)?;
-                Some((modified, card, id, at))
-            })
-            .collect();
-    let mut newest: std::collections::HashMap<(String, String), i64> =
-        std::collections::HashMap::new();
-    for (_, card, id, at) in &kept {
-        let newest = newest
-            .entry((card.source.clone(), id.clone()))
-            .or_insert(*at);
-        *newest = (*newest).max(*at);
-    }
-    for (modified, mut card, id, at) in kept {
-        let key = (card.source.clone(), id);
-        let still_live =
-            newest.get(&key) == Some(&at) && answered_live.get(&key) == card.reply.as_ref();
-        if card.reply.is_some() && at > oldest && !still_live {
-            card.id = format!("{}/{at}", key.1);
-            found.push((modified, card));
+    let mut marks = std::collections::HashSet::new();
+    for source in names(dir) {
+        let source_dir = dir.join(&source);
+        for (modified, mut card, answer) in scan_kept(&source_dir, &source) {
+            let fresh = answer_time(&answer).is_some_and(|at| at > oldest);
+            if fresh && !live.contains(&(source.clone(), card.id.clone(), answer.clone())) {
+                card.id = format!("{}/{answer}", card.id);
+                found.push((modified, card));
+            }
         }
+        marks.extend(
+            read_marks(&source_dir)
+                .into_iter()
+                .map(|id| (source.clone(), id)),
+        );
     }
     found.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
     found.truncate(MAX_CARDS);
-    let marks = read_marks(dir);
     found
         .into_iter()
         .map(|(_, mut card)| {
@@ -128,10 +118,77 @@ pub(crate) fn list(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
         .collect()
 }
 
-/// The card id and `<n>` of one of herdr's copies, from its file name `<id>@<n>`.
-fn kept_name(name: &str) -> Option<(String, i64)> {
-    let (id, at) = name.rsplit_once('@')?;
-    Some((id.to_owned(), at.parse().ok()?))
+/// The answered cards herdr kept for the source in `source_dir`, each with when its card was
+/// written and the id of its answer. One whose card or reply can no longer be read is left out.
+fn scan_kept(source_dir: &Path, source: &str) -> Vec<(SystemTime, FeedCardInfo, String)> {
+    let kept = source_dir.join(STATE_DIR);
+    let mut found = Vec::new();
+    for file in names(&kept) {
+        let Some(name) = file.strip_suffix(".json") else {
+            continue;
+        };
+        if file.ends_with(REPLY_SUFFIX) {
+            continue;
+        }
+        let Some((answer, id)) = name.split_once('@') else {
+            continue;
+        };
+        let path = kept.join(&file);
+        let (Ok(card), Ok(reply)) = (
+            read_capped(&path),
+            std::fs::read_to_string(kept.join(format!("{name}{REPLY_SUFFIX}"))),
+        ) else {
+            continue;
+        };
+        let modified = std::fs::metadata(&path)
+            .and_then(|meta| meta.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        found.push((
+            modified,
+            FeedCardInfo {
+                source: source.to_owned(),
+                id: id.to_owned(),
+                card: Some(card),
+                reply: Some(reply),
+                error: None,
+                read: true,
+            },
+            answer.to_owned(),
+        ));
+    }
+    found
+}
+
+/// A new answer's id: the Unix second it was given, then 64 random bits. It is written into
+/// the reply file and names what herdr keeps of the answer, so the two are known to be one
+/// answer without comparing names, words or times.
+fn answer_id(now: OffsetDateTime) -> String {
+    let mut random = [0u8; 8];
+    if getrandom::getrandom(&mut random).is_err() {
+        // ponytail: without system randomness the clock and the pid stand in; what is kept
+        // is created exclusively either way.
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos() as u64);
+        random = (nanos ^ (u64::from(std::process::id()) << 32)).to_le_bytes();
+    }
+    format!(
+        "{}-{:016x}",
+        now.unix_timestamp(),
+        u64::from_le_bytes(random)
+    )
+}
+
+/// When the answer with this id was given, in Unix seconds.
+fn answer_time(answer: &str) -> Option<i64> {
+    answer.rsplit_once('-')?.0.parse().ok()
+}
+
+/// The answer id a reply file carries; none in one from a herdr before answers had ids, or
+/// one a script wrote itself.
+fn answer_of(reply: &str) -> Option<String> {
+    let reply: serde_json::Value = serde_json::from_str(reply).ok()?;
+    reply["answer"].as_str().map(str::to_owned)
 }
 
 /// Every card under `dir`, newest-written first, uncapped.
@@ -190,24 +247,26 @@ fn answered_at(reply: &str) -> Option<i64> {
         .map(OffsetDateTime::unix_timestamp)
 }
 
-/// The `(source, id)` of every card the owner marked read.
-fn read_marks(dir: &Path) -> std::collections::HashSet<(String, String)> {
-    std::fs::read_to_string(dir.join(STATE_DIR).join(READ_FILE))
+/// The ids of the cards in `source_dir` the owner marked read.
+fn read_marks(source_dir: &Path) -> Vec<String> {
+    std::fs::read_to_string(source_dir.join(STATE_DIR).join(READ_FILE))
         .map(|text| text.lines().filter_map(mark_of).collect())
         .unwrap_or_default()
 }
 
-/// One line of the read file.
-fn mark_of(line: &str) -> Option<(String, String)> {
+/// One line of a read file.
+fn mark_of(line: &str) -> Option<String> {
     serde_json::from_str(line).ok()
 }
 
 /// `feed.mark`: the owner has read `cards` (or, with `read: false`, has not), on whichever
-/// device. Kept under a lock in herdr's own folder, so every device that lists the feed agrees.
+/// device. Kept under a lock in each source's own folder, so every device that lists the
+/// feed agrees.
 ///
-/// Any reference `feed.list` serves is taken, so a client can send a whole listing back: a
-/// name is only ever compared with the names listed, never opened. One of herdr's copies of
-/// an answered card (`<id>/<n>`) is always read, so a mark for it is taken and not kept.
+/// Any reference `feed.list` serves is taken, so a client can send a whole listing back. A
+/// source is only ever one of the folders that are there, so a name is never made into a
+/// path of its own; an id is only compared with the ids listed. A mark for a source that is
+/// not there is dropped, and so is one for a kept answer (`<id>/<answer>`), which is read.
 pub(crate) fn mark(dir: &Path, params: &FeedMarkParams) -> Result<(), ErrorBody> {
     if params.cards.len() > MARK_MAX_CARDS {
         return Err(error(
@@ -227,91 +286,92 @@ pub(crate) fn mark(dir: &Path, params: &FeedMarkParams) -> Result<(), ErrorBody>
         ));
     }
     // Sorted, and each card once however often it was named.
-    let keys: std::collections::BTreeSet<(String, String)> = params
-        .cards
-        .iter()
-        .filter(|card| !card.id.contains('/'))
-        .map(|card| (card.source.clone(), card.id.clone()))
-        .collect();
-    let state = dir.join(STATE_DIR);
-    with_lock(&dir.join(".herdr.lock"), || {
-        private_dir(&state)?;
-        let path = state.join(READ_FILE);
-        let mut marks: Vec<(String, String)> = match std::fs::read_to_string(&path) {
-            Ok(text) => text.lines().filter_map(mark_of).collect(),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(err) => return Err(err),
-        };
-        marks.retain(|mark| !keys.contains(mark));
-        if params.read {
-            marks.extend(keys.iter().cloned());
+    let mut by_source: std::collections::BTreeMap<String, std::collections::BTreeSet<&str>> =
+        std::collections::BTreeMap::new();
+    for source in names(dir) {
+        let ids: std::collections::BTreeSet<&str> = params
+            .cards
+            .iter()
+            .filter(|card| card.source == source && !card.id.contains('/'))
+            .map(|card| card.id.as_str())
+            .collect();
+        if !ids.is_empty() && dir.join(&source).is_dir() {
+            by_source.insert(source, ids);
         }
-        let excess = marks.len().saturating_sub(READ_MARKS_MAX);
-        marks.drain(..excess);
-        let mut text = String::new();
-        for (source, id) in &marks {
-            text.push_str(&serde_json::json!([source, id]).to_string());
-            text.push('\n');
-        }
-        write_private(&path, text.as_bytes())
-    })
-    .map_err(|write| error("feed_write_failed", write.to_string()))
+    }
+    for (source, ids) in by_source {
+        let state = dir.join(&source).join(STATE_DIR);
+        private_dir(&state)
+            .and_then(|()| {
+                with_lock(&state.join(".lock"), || {
+                    let path = state.join(READ_FILE);
+                    let mut marks: Vec<String> = match std::fs::read_to_string(&path) {
+                        Ok(text) => text.lines().filter_map(mark_of).collect(),
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                        Err(err) => return Err(err),
+                    };
+                    marks.retain(|mark| !ids.contains(mark.as_str()));
+                    if params.read {
+                        marks.extend(ids.iter().map(|id| (*id).to_owned()));
+                    }
+                    let excess = marks.len().saturating_sub(READ_MARKS_MAX);
+                    marks.drain(..excess);
+                    let mut text = String::new();
+                    for id in &marks {
+                        text.push_str(&serde_json::json!(id).to_string());
+                        text.push('\n');
+                    }
+                    write_private(&path, text.as_bytes())
+                })
+            })
+            .map_err(|write| error("feed_write_failed", write.to_string()))?;
+    }
+    Ok(())
 }
 
-/// herdr's own copy of an answered card and its answer (see [`list`]), written once the
-/// answer stands. Copies older than [`ANSWERED_KEEP`] are deleted on the way.
-///
-/// The copies are the owner's alone, whatever the source's folder allows: a publisher may
-/// have made its source private, and this folder is not its to protect.
+/// What herdr keeps of an answer (see [`list`]): a second name for the answered card and
+/// one for its reply, in the source's [`STATE_DIR`], under the answer's id. Hard links, made
+/// as soon as the reply is written: the very files the script and herdr wrote, as private as
+/// they were made, and still there when the script deletes or replaces its own. A link is
+/// only ever made new, never over another. Returns the two names, for an answer that is
+/// withdrawn. Kept answers older than [`ANSWERED_KEEP`] are deleted on the way.
 fn keep_answered(
     dir: &Path,
     params: &FeedActParams,
-    card: &str,
-    reply: &[u8],
+    answer: &str,
     now: OffsetDateTime,
-) -> std::io::Result<()> {
-    let state = dir.join(STATE_DIR);
-    let root = state.join(ANSWERED_DIR);
-    with_lock(&dir.join(".herdr.lock"), || {
-        let oldest = now.unix_timestamp() - ANSWERED_KEEP.as_secs() as i64;
-        for source in names(&root) {
-            for file in names(&root.join(&source)) {
-                let answered = file
-                    .strip_suffix(REPLY_SUFFIX)
-                    .or_else(|| file.strip_suffix(".json"))
-                    .and_then(kept_name);
-                if answered.is_some_and(|(_, at)| at <= oldest) {
-                    let _ = std::fs::remove_file(root.join(&source).join(&file));
-                }
+) -> std::io::Result<[PathBuf; 2]> {
+    let oldest = now.unix_timestamp() - ANSWERED_KEEP.as_secs() as i64;
+    for source in names(dir) {
+        let state = dir.join(&source).join(STATE_DIR);
+        for file in names(&state) {
+            let answered = file
+                .split_once('@')
+                .and_then(|(answer, _)| answer_time(answer));
+            if answered.is_some_and(|at| at <= oldest) {
+                let _ = std::fs::remove_file(state.join(&file));
             }
         }
-        let kept = root.join(&params.source);
-        private_dir(&state)?;
-        private_dir(&root)?;
-        private_dir(&kept)?;
-        // One name per answer, later than every copy this id already has: [`list`] takes the
-        // newest copy of an id for the answer its card carries now.
-        let after = names(&kept)
-            .iter()
-            .filter_map(|file| {
-                let name = file
-                    .strip_suffix(REPLY_SUFFIX)
-                    .or_else(|| file.strip_suffix(".json"))?;
-                kept_name(name).filter(|(id, _)| *id == params.id)
-            })
-            .map(|(_, at)| at + 1)
-            .max();
-        let at = after.map_or(now.unix_timestamp(), |after| {
-            after.max(now.unix_timestamp())
-        });
-        let name = format!("{}@{at}", params.id);
-        // The reply first: a copy is listed once its card is there, and only with its reply.
-        write_private(&kept.join(format!("{name}{REPLY_SUFFIX}")), reply)?;
-        write_private(&kept.join(format!("{name}.json")), card.as_bytes())
-    })
+    }
+    let source_dir = dir.join(&params.source);
+    let state = source_dir.join(STATE_DIR);
+    private_dir(&state)?;
+    let name = format!("{answer}@{}", params.id);
+    let card = state.join(format!("{name}.json"));
+    let reply = state.join(format!("{name}{REPLY_SUFFIX}"));
+    // The reply first: a kept answer is listed once its card is there, and only with its reply.
+    std::fs::hard_link(
+        source_dir.join(format!("{}{REPLY_SUFFIX}", params.id)),
+        &reply,
+    )?;
+    if let Err(err) = std::fs::hard_link(source_dir.join(format!("{}.json", params.id)), &card) {
+        let _ = std::fs::remove_file(&reply);
+        return Err(err);
+    }
+    Ok([card, reply])
 }
 
-/// A folder of herdr's own under the feeds folder, for the owner alone.
+/// herdr's own folder in a source's folder, made if it is not there.
 fn private_dir(path: &Path) -> std::io::Result<()> {
     match crate::platform::create_remote_private_dir(path) {
         Err(exists) if exists.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
@@ -611,34 +671,14 @@ struct Asker {
 
 /// Checks the answer against the card, writes `<id>.reply.json` once, then runs
 /// `<source>/on-reply <card path>` with the reply on stdin. A handler that fails or
-/// overruns `timeout` withdraws the reply, so the card is still open to a retry. An answer
-/// that stands is also kept in herdr's own copy of the card ([`keep_answered`]).
+/// overruns `timeout` withdraws the reply, so the card is still open to a retry. The reply
+/// carries the answer's id, and herdr keeps the answered card and the reply under it
+/// ([`keep_answered`]) before any handler runs.
 fn act(
     dir: &Path,
     params: &FeedActParams,
     timeout: Duration,
     now: OffsetDateTime,
-) -> Result<Option<String>, ErrorBody> {
-    let mut answered = None;
-    let output = answer(dir, params, timeout, now, &mut answered)?;
-    if let Some((card, reply)) = answered {
-        // The answer is recorded either way; without the copy the card only leaves the
-        // Feed when its script removes it, as it did before.
-        if let Err(err) = keep_answered(dir, params, &card, &reply, now) {
-            tracing::warn!(error = %err, "feed: couldn't keep a copy of the answered card");
-        }
-    }
-    Ok(output)
-}
-
-/// [`act`] without the copy: `answered` gets the card as the owner saw it and their reply
-/// once the reply file is written.
-fn answer(
-    dir: &Path,
-    params: &FeedActParams,
-    timeout: Duration,
-    now: OffsetDateTime,
-    answered: &mut Option<(String, Vec<u8>)>,
 ) -> Result<Option<String>, ErrorBody> {
     if !is_name(&params.source) || !is_name(&params.id) || params.id.ends_with(".reply") {
         return Err(error(
@@ -656,7 +696,6 @@ fn answer(
     })?;
     let card: Card = serde_json::from_str(&text)
         .map_err(|parse| error("feed_card_invalid", parse.to_string()))?;
-    let card_text = text;
     let text = params
         .text
         .as_deref()
@@ -698,19 +737,27 @@ fn answer(
         }
     }
 
+    let answer = answer_id(now);
     let reply = serde_json::to_vec(&serde_json::json!({
         "action": params.action,
         "text": text,
         "at": stamp(now),
+        "answer": answer,
     }))
     .expect("reply serializes");
     let reply_path = source_dir.join(format!("{}{REPLY_SUFFIX}", params.id));
     write_once(&reply_path, &reply)?;
-    *answered = Some((card_text, reply.clone()));
+    // The answer is recorded either way; without what herdr keeps, the card only leaves the
+    // Feed when its script removes it, as it did before.
+    let kept = keep_answered(dir, params, &answer, now)
+        .inspect_err(|err| tracing::warn!(error = %err, "feed: couldn't keep the answered card"))
+        .ok();
 
     if is_executable(&handler) {
         return run_handler(&handler, &card_path, &reply, timeout).map_err(|message| {
-            let _ = std::fs::remove_file(&reply_path);
+            for path in kept.iter().flatten().chain([&reply_path]) {
+                let _ = std::fs::remove_file(path);
+            }
             error("feed_handler_failed", message)
         });
     }
@@ -1176,32 +1223,27 @@ mod tests {
         assert_eq!(read(&dir), vec!["asked", "more", "news"]);
         mark(&dir, &cards(&["more", "gone"], false)).unwrap();
         assert_eq!(read(&dir), vec!["asked", "news"]);
+        let kept = || std::fs::read_to_string(kg.join(".herdr/read")).unwrap();
         assert_eq!(
-            std::fs::read_to_string(dir.join(".herdr/read")).unwrap(),
-            "[\"kg\",\"news\"]\n",
+            kept(),
+            "\"news\"\n",
             "one line a card, however often it was marked"
         );
 
         // Every reference `feed.list` can serve is taken, so a whole listing can be sent
-        // back: a long name, one of herdr's copies of an answered card (always read, so not
-        // kept), and a name no file has.
+        // back: a long name, a kept answer (always read, so not recorded), and a name no
+        // file has (300 bytes: one APFS and NTFS hold, and this test does not ask the disk).
         let long = "名".repeat(80);
-        std::fs::write(kg.join(format!("{long}.json")), r#"{"title":"long"}"#).unwrap();
-        // (300 bytes: a name APFS and NTFS hold, and one this test does not ask the disk for.)
         let longer = "名".repeat(100);
+        std::fs::write(kg.join(format!("{long}.json")), r#"{"title":"long"}"#).unwrap();
         mark(
             &dir,
-            &cards(&[&long, &longer, "asked/1793880000", "../nowhere"], true),
+            &cards(&[&long, &longer, "asked/1793880000-00000000000000aa"], true),
         )
         .unwrap();
         assert_eq!(read(&dir), vec!["asked", "news", long.as_str()]);
-        assert!(std::fs::read_to_string(dir.join(".herdr/read"))
-            .unwrap()
-            .contains(&longer));
-        assert!(!std::fs::read_to_string(dir.join(".herdr/read"))
-            .unwrap()
-            .contains("1793880000"));
-        assert!(!dir.join("nowhere").exists());
+        assert!(kept().contains(&longer));
+        assert!(!kept().contains("1793880000"));
         #[cfg(unix)]
         {
             // A line break in a file's name is one mark, not two lines.
@@ -1212,6 +1254,33 @@ mod tests {
                 vec!["asked", "news", "two\nlines", long.as_str()]
             );
         }
+
+        // A source is only ever one of the folders that are there: a mark for any other
+        // name is dropped, and nothing is written outside a source's own folder.
+        std::fs::write(dir.join("stray"), "").unwrap();
+        let before = kept();
+        for source in ["..", "../kg", "kg/../kg", "nope", "stray", ".herdr"] {
+            mark(
+                &dir,
+                &FeedMarkParams {
+                    cards: vec![crate::api::schema::FeedCardRef {
+                        source: source.to_owned(),
+                        id: "x".to_owned(),
+                    }],
+                    read: true,
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(kept(), before);
+        let mut entries: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, vec!["kg", "stray"]);
+        assert!(dir.join("stray").is_file());
 
         assert_eq!(
             mark(&dir, &cards(&[""], true)).unwrap_err().code,
@@ -1233,28 +1302,38 @@ mod tests {
         std::fs::create_dir_all(&kg).unwrap();
         std::fs::write(kg.join("q.json"), CARD).unwrap();
         let ids = |now: &str| -> Vec<String> {
-            list(&dir, at(now))
+            let mut ids: Vec<String> = list(&dir, at(now))
                 .into_iter()
                 .map(|card| card.id)
-                .collect()
+                .collect();
+            ids.sort();
+            ids
+        };
+        let answer = |id: &str, now: &str| -> String {
+            act(
+                &dir,
+                &params(id, Some("add"), None),
+                Duration::from_secs(5),
+                at(now),
+            )
+            .unwrap();
+            answer_of(&std::fs::read_to_string(kg.join(format!("{id}.reply.json"))).unwrap())
+                .expect("the reply names its answer")
+        };
+        // What a script does once it has read the answer.
+        let take_away = |id: &str| {
+            std::fs::remove_file(kg.join(format!("{id}.json"))).unwrap();
+            std::fs::remove_file(kg.join(format!("{id}.reply.json"))).unwrap();
         };
 
-        act(
-            &dir,
-            &params("q", Some("add"), None),
-            Duration::from_secs(5),
-            at(NOW),
-        )
-        .unwrap();
-        assert_eq!(ids(NOW), vec!["q"], "the script's card, not a second copy");
+        let first = answer("q", NOW);
+        assert!(first.starts_with(&format!("{}-", at(NOW).unix_timestamp())));
+        assert_eq!(ids(NOW), vec!["q"], "the script's card, not a second one");
 
-        // The publisher has read the answer and takes its card and the reply away.
-        std::fs::remove_file(kg.join("q.json")).unwrap();
-        std::fs::remove_file(kg.join("q.reply.json")).unwrap();
-        let stamp = at(NOW).unix_timestamp();
+        take_away("q");
         let kept = list(&dir, at(NOW));
         assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].id, format!("q/{stamp}"));
+        assert_eq!(kept[0].id, format!("q/{first}"));
         assert_eq!(kept[0].card.as_deref(), Some(CARD));
         assert!(kept[0]
             .reply
@@ -1266,59 +1345,43 @@ mod tests {
 
         // The same id asked again is a new question beside the old answer.
         std::fs::write(kg.join("q.json"), CARD).unwrap();
-        let mut both = ids(NOW);
-        both.sort();
-        assert_eq!(both, vec!["q".to_owned(), format!("q/{stamp}")]);
+        assert_eq!(ids(NOW), vec!["q".to_owned(), format!("q/{first}")]);
         assert_eq!(pending_count(&dir, at(NOW)), 1);
 
-        // Answered again within the same second, with the same answer: while its script
-        // keeps the card, the first answer is still history and only the second is the card.
-        act(
-            &dir,
-            &params("q", Some("add"), None),
-            Duration::from_secs(5),
-            at(NOW),
-        )
-        .unwrap();
-        let mut both = ids(NOW);
-        both.sort();
-        assert_eq!(both, vec!["q".to_owned(), format!("q/{stamp}")]);
-        // And with the card gone, both answers are history.
-        std::fs::remove_file(kg.join("q.json")).unwrap();
-        std::fs::remove_file(kg.join("q.reply.json")).unwrap();
-        let mut answers = ids(NOW);
+        // Answered again within the same second, with the same answer: its own answer, and
+        // while the script keeps the card only the first one is history.
+        let second = answer("q", NOW);
+        assert_ne!(first, second);
+        assert_eq!(ids(NOW), vec!["q".to_owned(), format!("q/{first}")]);
+        take_away("q");
+        let mut answers = vec![format!("q/{first}"), format!("q/{second}")];
         answers.sort();
-        assert_eq!(
-            answers,
-            vec![format!("q/{stamp}"), format!("q/{}", stamp + 1)]
-        );
-        let second = dir
-            .join(".herdr/answered/kg")
-            .join(format!("q@{}.json", stamp + 1));
-        std::fs::remove_file(&second).unwrap();
-        std::fs::remove_file(second.with_extension("reply.json")).unwrap();
+        assert_eq!(ids(NOW), answers);
 
-        // An answer herdr has no copy of (its script wrote the reply itself) hides nothing.
+        // An answer herdr kept nothing of (its script wrote the reply itself, or a herdr
+        // from before answers had ids did) hides nothing.
         std::fs::write(kg.join("q.json"), CARD).unwrap();
         std::fs::write(kg.join("q.reply.json"), format!(r#"{{"at":"{NOW}"}}"#)).unwrap();
-        let mut served = ids(NOW);
+        let mut served = answers.clone();
+        served.push("q".to_owned());
         served.sort();
-        assert_eq!(served, vec!["q".to_owned(), format!("q/{stamp}")]);
-        std::fs::remove_file(kg.join("q.json")).unwrap();
-        std::fs::remove_file(kg.join("q.reply.json")).unwrap();
+        assert_eq!(ids(NOW), served);
+        take_away("q");
 
-        // A script's own card with a name like a copy's file is one more card.
-        std::fs::write(kg.join(format!("q@{stamp}.json")), r#"{"title":"mine"}"#).unwrap();
-        let mut served = ids(NOW);
-        served.sort();
-        assert_eq!(served, vec![format!("q/{stamp}"), format!("q@{stamp}")]);
-        std::fs::remove_file(kg.join(format!("q@{stamp}.json"))).unwrap();
+        // A name that differs only in case is the same name to some disks; each answer is
+        // still kept under its own id, and none replaces another.
+        std::fs::write(kg.join("Q.json"), CARD).unwrap();
+        let third = answer("Q", NOW);
+        take_away("Q");
+        answers.push(format!("Q/{third}"));
+        answers.sort();
+        assert_eq!(ids(NOW), answers);
 
-        assert_eq!(ids("2026-12-05T11:59:59Z"), vec![format!("q/{stamp}")]);
+        assert_eq!(ids("2026-12-05T11:59:59Z"), answers);
         assert!(ids("2026-12-05T12:00:00Z").is_empty(), "thirty days on");
 
-        // A card its script keeps is no longer listed either, and the next answer
-        // deletes herdr's old copy.
+        // A card its script keeps is no longer listed either, and the next answer deletes
+        // what herdr kept.
         std::fs::write(kg.join("old.json"), CARD).unwrap();
         std::fs::write(kg.join("old.reply.json"), format!(r#"{{"at":"{NOW}"}}"#)).unwrap();
         std::fs::write(kg.join("r.json"), r#"{"input":"?"}"#).unwrap();
@@ -1331,25 +1394,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ids(later), vec!["r"]);
-        assert_eq!(
-            names(&dir.join(".herdr/answered/kg")),
-            vec![
-                format!("r@{}.json", at(later).unix_timestamp()),
-                format!("r@{}.reply.json", at(later).unix_timestamp()),
-            ]
-        );
+        let kept = names(&kg.join(".herdr"));
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        let stamp = format!("{}-", at(later).unix_timestamp());
+        assert!(kept
+            .iter()
+            .all(|file| file.starts_with(&stamp) && file.contains("@r.")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[test]
-    fn what_herdr_keeps_of_a_private_source_is_the_owners_alone() {
-        use std::os::unix::fs::PermissionsExt;
+    fn what_herdr_keeps_is_the_same_files_inside_the_sources_own_folder() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let dir = temp_dir("private");
         let kg = dir.join("kg");
         std::fs::create_dir_all(&kg).unwrap();
         std::fs::set_permissions(&kg, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(kg.join("q.json"), CARD).unwrap();
+        std::fs::set_permissions(kg.join("q.json"), std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+        std::fs::write(kg.join("news.json"), r#"{"title":"news"}"#).unwrap();
         act(
             &dir,
             &params("q", Some("add"), None),
@@ -1362,29 +1427,48 @@ mod tests {
             &FeedMarkParams {
                 cards: vec![crate::api::schema::FeedCardRef {
                     source: "kg".to_owned(),
-                    id: "q".to_owned(),
+                    id: "news".to_owned(),
                 }],
                 read: true,
             },
         )
         .unwrap();
-        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        let kept = dir.join(".herdr/answered/kg");
-        assert_eq!(mode(&dir.join(".herdr")), 0o700);
-        assert_eq!(mode(&dir.join(".herdr/answered")), 0o700);
-        assert_eq!(mode(&kept), 0o700);
-        let files = names(&kept);
-        assert_eq!(files.len(), 2);
-        for file in files {
-            assert_eq!(mode(&kept.join(file)), 0o600);
-        }
-        assert_eq!(mode(&dir.join(".herdr/read")), 0o600);
+
+        // Nothing is kept anywhere but in the source's own folder.
+        let outside: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+        assert_eq!(outside.len(), 1);
+        let state = kg.join(".herdr");
+        let meta = |path: &Path| std::fs::metadata(path).unwrap();
+        assert_eq!(meta(&state).permissions().mode() & 0o777, 0o700);
+        assert_eq!(
+            meta(&state.join("read")).permissions().mode() & 0o777,
+            0o600
+        );
+
+        // The kept card and reply are the script's card and herdr's reply themselves, under
+        // a second name: nothing was copied, so nothing is less private than it was made.
+        let kept = names(&state);
+        assert_eq!(kept.len(), 3, "{kept:?}");
+        let card = kept.iter().find(|file| file.ends_with("@q.json")).unwrap();
+        let reply = kept
+            .iter()
+            .find(|file| file.ends_with("@q.reply.json"))
+            .unwrap();
+        assert_eq!(
+            meta(&state.join(card)).ino(),
+            meta(&kg.join("q.json")).ino()
+        );
+        assert_eq!(
+            meta(&state.join(reply)).ino(),
+            meta(&kg.join("q.reply.json")).ino()
+        );
+        assert_eq!(meta(&state.join(card)).permissions().mode() & 0o777, 0o600);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[test]
-    fn a_withdrawn_answer_keeps_no_copy() {
+    fn a_withdrawn_answer_keeps_nothing() {
         use std::os::unix::fs::PermissionsExt;
         let dir = temp_dir("withdrawn");
         let kg = dir.join("kg");
@@ -1400,8 +1484,10 @@ mod tests {
             at(NOW),
         );
         assert_eq!(failed.unwrap_err().code, "feed_handler_failed");
-        assert!(names(&dir.join(".herdr/answered")).is_empty());
+        assert!(names(&kg.join(".herdr")).is_empty());
+        assert!(!kg.join("q.reply.json").exists());
         assert_eq!(pending_count(&dir, at(NOW)), 1);
+        assert_eq!(list(&dir, at(NOW)).len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

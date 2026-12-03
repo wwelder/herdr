@@ -77,6 +77,11 @@ pub(crate) fn list(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
         .iter()
         .filter_map(|(_, card)| Some((card.source.clone(), card.id.clone(), card.reply.clone()?)))
         .collect();
+    // A script may name its own card `<id>@<digits>`: its card is the one served under that id.
+    let live_ids: std::collections::HashSet<(String, String)> = found
+        .iter()
+        .map(|(_, card)| (card.source.clone(), card.id.clone()))
+        .collect();
     found.extend(
         scan_dated(&dir.join(ANSWERED_DIR))
             .into_iter()
@@ -87,6 +92,7 @@ pub(crate) fn list(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
                 // While the script's card still carries this answer, that card is the one served.
                 at.parse::<i64>().is_ok_and(|at| at > oldest)
                     && !live.contains(&(kept.source.clone(), id.to_owned(), reply.clone()))
+                    && !live_ids.contains(&(kept.source.clone(), kept.id.clone()))
             }),
     );
     found.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
@@ -174,8 +180,14 @@ pub(crate) fn mark(dir: &Path, params: &FeedMarkParams) -> Result<(), ErrorBody>
             format!("at most {MARK_MAX_CARDS} cards at a time"),
         ));
     }
-    // One mark per line, so a name with a line break is refused.
-    let named = |name: &str| is_name(name) && !name.contains(['\n', '\r']);
+    // Any name `feed.list` can serve: a file name, which herdr's copy of an answered card
+    // makes longer than `is_name` allows. One mark per line, so no line breaks.
+    let named = |name: &str| {
+        !name.is_empty()
+            && name.len() <= 255
+            && !name.starts_with('.')
+            && !name.contains(['/', '\\', '\0', '\n', '\r'])
+    };
     if !params
         .cards
         .iter()
@@ -206,15 +218,16 @@ pub(crate) fn mark(dir: &Path, params: &FeedMarkParams) -> Result<(), ErrorBody>
         marks.drain(..excess);
         let mut text = marks.join("\n");
         text.push('\n');
-        let temp = dir.join(format!(".read.{}.tmp", std::process::id()));
-        std::fs::write(&temp, text)?;
-        std::fs::rename(&temp, &path)
+        write_private(&path, text.as_bytes())
     })
     .map_err(|write| error("feed_write_failed", write.to_string()))
 }
 
 /// herdr's own copy of an answered card and its answer (see [`list`]), written once the
 /// answer stands. Copies older than [`ANSWERED_KEEP`] are deleted on the way.
+///
+/// The copies are the owner's alone, whatever the source's folder allows: a publisher may
+/// have made its source private, and this folder is not its to protect.
 fn keep_answered(
     dir: &Path,
     params: &FeedActParams,
@@ -223,27 +236,68 @@ fn keep_answered(
     now: OffsetDateTime,
 ) -> std::io::Result<()> {
     let root = dir.join(ANSWERED_DIR);
-    let oldest = now.unix_timestamp() - ANSWERED_KEEP.as_secs() as i64;
-    for source in names(&root) {
-        for file in names(&root.join(&source)) {
-            let answered = file
-                .strip_suffix(REPLY_SUFFIX)
-                .or_else(|| file.strip_suffix(".json"))
-                .and_then(|name| name.rsplit_once('@'))
-                .and_then(|(_, at)| at.parse::<i64>().ok());
-            if answered.is_some_and(|at| at <= oldest) {
-                let _ = std::fs::remove_file(root.join(&source).join(&file));
+    with_lock(&dir.join(".answered.lock"), || {
+        let oldest = now.unix_timestamp() - ANSWERED_KEEP.as_secs() as i64;
+        for source in names(&root) {
+            for file in names(&root.join(&source)) {
+                let answered = file
+                    .strip_suffix(REPLY_SUFFIX)
+                    .or_else(|| file.strip_suffix(".json"))
+                    .and_then(|name| name.rsplit_once('@'))
+                    .and_then(|(_, at)| at.parse::<i64>().ok());
+                if answered.is_some_and(|at| at <= oldest) {
+                    let _ = std::fs::remove_file(root.join(&source).join(&file));
+                }
             }
         }
+        let kept = root.join(&params.source);
+        private_dir(&root)?;
+        private_dir(&kept)?;
+        // One name per answer: the same id asked and answered again within the second
+        // takes the next one.
+        let mut at = now.unix_timestamp();
+        let name = loop {
+            let name = format!("{}@{at}", params.id);
+            if !kept.join(format!("{name}.json")).exists()
+                && !kept.join(format!("{name}{REPLY_SUFFIX}")).exists()
+            {
+                break name;
+            }
+            at += 1;
+        };
+        // The reply first: a copy is listed once its card is there, and only with its reply.
+        write_private(&kept.join(format!("{name}{REPLY_SUFFIX}")), reply)?;
+        write_private(&kept.join(format!("{name}.json")), card.as_bytes())
+    })
+}
+
+/// A folder of herdr's own under the feeds folder, for the owner alone.
+fn private_dir(path: &Path) -> std::io::Result<()> {
+    match crate::platform::create_remote_private_dir(path) {
+        Err(exists) if exists.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        created => created,
     }
-    let kept = root.join(&params.source);
-    std::fs::create_dir_all(&kept)?;
-    let name = format!("{}@{}", params.id, now.unix_timestamp());
-    // The reply first: a copy is listed once its card is there, and only with its reply.
-    std::fs::write(kept.join(format!("{name}{REPLY_SUFFIX}")), reply)?;
-    let temp = kept.join(format!(".{name}.json.{}.tmp", std::process::id()));
-    std::fs::write(&temp, card)?;
-    std::fs::rename(&temp, kept.join(format!("{name}.json")))
+}
+
+/// Replaces `path` with `bytes` through an owner-only temp file beside it, so a reader never
+/// sees half of it. The caller holds the lock that keeps two writers apart.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file");
+    let temp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    // What a write that died left behind: the temp file is created new.
+    let _ = std::fs::remove_file(&temp);
+    let written = crate::platform::create_private_state_file(&temp)
+        .and_then(|mut file| file.write_all(bytes))
+        .and_then(|()| crate::platform::replace_file(&temp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written
 }
 
 /// How many cards still wait for the owner: they ask something (`actions` or `input`)
@@ -1097,6 +1151,10 @@ mod tests {
             mark(&dir, &cards(&["two\nlines"], true)).unwrap_err().code,
             "invalid_params"
         );
+        // Every id `feed.list` serves can be marked: herdr's copy of an answered card has a
+        // longer name than a card may be asked under.
+        let long = format!("{}@1793880000", "q".repeat(128));
+        mark(&dir, &cards(&[&long], true)).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1144,7 +1202,41 @@ mod tests {
         both.sort();
         assert_eq!(both, vec!["q".to_owned(), format!("q@{stamp}")]);
         assert_eq!(pending_count(&dir, at(NOW)), 1);
+
+        // Answered again within the same second, it is a second copy, not the first rewritten.
+        act(
+            &dir,
+            &params("q", Some("skip"), None),
+            Duration::from_secs(5),
+            at(NOW),
+        )
+        .unwrap();
         std::fs::remove_file(kg.join("q.json")).unwrap();
+        std::fs::remove_file(kg.join("q.reply.json")).unwrap();
+        let mut answers: Vec<(String, bool)> = list(&dir, at(NOW))
+            .into_iter()
+            .map(|card| (card.id, card.reply.unwrap().contains(r#""action":"add""#)))
+            .collect();
+        answers.sort();
+        assert_eq!(
+            answers,
+            vec![
+                (format!("q@{stamp}"), true),
+                (format!("q@{}", stamp + 1), false)
+            ]
+        );
+        let second = dir
+            .join(".answered/kg")
+            .join(format!("q@{}.json", stamp + 1));
+        std::fs::remove_file(&second).unwrap();
+        std::fs::remove_file(second.with_extension("reply.json")).unwrap();
+
+        // A script's own card named like a copy is the one card served under that id.
+        std::fs::write(kg.join(format!("q@{stamp}.json")), r#"{"title":"mine"}"#).unwrap();
+        let served = list(&dir, at(NOW));
+        assert_eq!(served.len(), 1);
+        assert_eq!(served[0].card.as_deref(), Some(r#"{"title":"mine"}"#));
+        std::fs::remove_file(kg.join(format!("q@{stamp}.json"))).unwrap();
 
         assert_eq!(ids("2026-12-05T11:59:59Z"), vec![format!("q@{stamp}")]);
         assert!(ids("2026-12-05T12:00:00Z").is_empty(), "thirty days on");
@@ -1170,6 +1262,46 @@ mod tests {
                 format!("r@{}.reply.json", at(later).unix_timestamp()),
             ]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_herdr_keeps_of_a_private_source_is_the_owners_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("private");
+        let kg = dir.join("kg");
+        std::fs::create_dir_all(&kg).unwrap();
+        std::fs::set_permissions(&kg, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(kg.join("q.json"), CARD).unwrap();
+        act(
+            &dir,
+            &params("q", Some("add"), None),
+            Duration::from_secs(5),
+            at(NOW),
+        )
+        .unwrap();
+        mark(
+            &dir,
+            &FeedMarkParams {
+                cards: vec![crate::api::schema::FeedCardRef {
+                    source: "kg".to_owned(),
+                    id: "q".to_owned(),
+                }],
+                read: true,
+            },
+        )
+        .unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let kept = dir.join(".answered/kg");
+        assert_eq!(mode(&dir.join(".answered")), 0o700);
+        assert_eq!(mode(&kept), 0o700);
+        let files = names(&kept);
+        assert_eq!(files.len(), 2);
+        for file in files {
+            assert_eq!(mode(&kept.join(file)), 0o600);
+        }
+        assert_eq!(mode(&dir.join(".read")), 0o600);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

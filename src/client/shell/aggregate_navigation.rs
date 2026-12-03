@@ -184,6 +184,7 @@ fn sort_aggregate_rows(
     if sort == crate::config::AgentPanelSortConfig::Priority {
         rows.sort_by_key(|row| {
             (
+                !super::agent_sidebar::is_orchestrator(row.agent),
                 row.endpoint.stale(),
                 std::cmp::Reverse(status_priority(row.agent.agent_status)),
                 std::cmp::Reverse(row.last_active),

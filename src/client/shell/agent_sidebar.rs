@@ -19,6 +19,15 @@ pub(super) struct AgentRow {
     pub(super) group: Option<SubagentGroup>,
     /// A subagent, shown indented under its expanded caller.
     pub(super) subagent: bool,
+    /// See `is_orchestrator`: the title is drawn green.
+    pub(super) orchestrator: bool,
+}
+
+/// The fleet orchestrator is the agent named `orchestrator`, wherever its pane sits. Its row
+/// leads the priority sort whatever its status and its title is green, so it is never
+/// mistaken for another agent.
+pub(super) fn is_orchestrator(agent: &crate::protocol::ClientShellAgent) -> bool {
+    agent.name.as_deref() == Some("orchestrator")
 }
 
 pub(super) struct SubagentGroup {
@@ -209,6 +218,7 @@ pub(super) fn ordered_agent_pane_ids(
         let last_active = last_active_times(snapshot, true);
         agents.sort_by_key(|agent| {
             (
+                !is_orchestrator(agent),
                 std::cmp::Reverse(status_priority(agent.agent_status)),
                 std::cmp::Reverse(last_active.get(agent.pane_id.as_str()).copied()),
                 std::cmp::Reverse(agent.state_change_seq),
@@ -539,6 +549,7 @@ pub(super) fn agent_row(
         rows,
         group: None,
         subagent: false,
+        orchestrator: is_orchestrator(agent),
     })
 }
 
@@ -581,6 +592,31 @@ pub(super) fn render_agent_row(
         row.rows.clone()
     };
     for (index, tokens) in rows.iter().take(rect.height as usize).enumerate() {
+        // The orchestrator's title: the first line's text in green, over any configured colour.
+        let title;
+        let (tokens, name_style, secondary) = if row.orchestrator && index == 0 {
+            title = tokens
+                .iter()
+                .cloned()
+                .map(|mut token| {
+                    if !matches!(
+                        token.kind,
+                        crate::ui::ResolvedTokenKind::StateIcon
+                            | crate::ui::ResolvedTokenKind::StateText(_)
+                    ) {
+                        token.style.fg = None;
+                    }
+                    token
+                })
+                .collect::<Vec<_>>();
+            (
+                &title,
+                name_style.fg(palette.green),
+                secondary.fg(palette.green),
+            )
+        } else {
+            (tokens, name_style, secondary)
+        };
         let indent = if index == 0 { 1 } else { 3 };
         let width = if index == 0 {
             rect.width.saturating_sub(first_line_reserve)

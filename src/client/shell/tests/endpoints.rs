@@ -3120,10 +3120,19 @@ fn aggregate_priority_puts_any_machines_orchestrator_first() {
     state.set_pane_surface(surface());
     let mut remote = snapshot();
     remote.boot_id = "remote-boot".into();
-    remote.agents = vec![ClientShellAgent {
-        focused: false,
-        ..agent("orchestrator", AgentStatus::Idle, 1)
-    }];
+    // It shares its workspace with an older agent pane, which folds under it.
+    remote.agents = vec![
+        ClientShellAgent {
+            pane_id: "w1:p1".into(),
+            focused: false,
+            ..agent("older", AgentStatus::Blocked, 2)
+        },
+        ClientShellAgent {
+            pane_id: "w1:p2".into(),
+            focused: false,
+            ..agent("orchestrator", AgentStatus::Idle, 1)
+        },
+    ];
     state.set_endpoint_snapshot(&remote_id, Box::new(remote));
 
     state.compose(100, 40).expect("aggregate panel");
@@ -3131,9 +3140,9 @@ fn aggregate_priority_puts_any_machines_orchestrator_first() {
         .hits
         .endpoint_agents
         .iter()
-        .map(|(_, endpoint_id, _)| endpoint_id.is_local())
+        .map(|(_, endpoint_id, pane_id)| (endpoint_id.is_local(), pane_id.as_str()))
         .collect::<Vec<_>>();
-    assert_eq!(rows, [false, true]);
+    assert_eq!(rows, [(false, "w1:p2"), (true, "pane_1")]);
 }
 
 #[test]

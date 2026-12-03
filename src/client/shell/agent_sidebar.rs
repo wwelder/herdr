@@ -58,9 +58,10 @@ impl AgentRowLike for AgentRow {
 
 /// Folds subagents under the agent that spawned them. Agents start their workers in their
 /// own workspace, so a workspace's lowest-numbered agent pane (its oldest) is taken as the
-/// caller and every other agent there as its subagent. A group sits where its first member
-/// is in `rows` (with the priority sort, its most urgent one); the caller comes first and
-/// its subagents follow only while it is in `expanded`.
+/// caller and every other agent there as its subagent. The orchestrator (`is_orchestrator`)
+/// is the caller wherever its pane is, so its row is never folded away. A group sits where
+/// its first member is in `rows` (with the priority sort, its most urgent one); the caller
+/// comes first and its subagents follow only while it is in `expanded`.
 // ponytail: "same workspace, oldest pane" stands in for who spawned whom; record the caller
 // at pane.split if two independent agents sharing a workspace ever need to stay apart.
 pub(super) fn group_subagents(
@@ -106,9 +107,10 @@ pub(super) fn group_subagents_by<T: AgentRowLike, W: PartialEq>(
             .iter()
             .copied()
             .min_by_key(|&member| {
-                rows[member]
-                    .as_ref()
-                    .map_or(usize::MAX, |row| pane_number(&row.agent().pane_id))
+                rows[member].as_ref().map_or((true, usize::MAX), |row| {
+                    let agent = row.agent();
+                    (!agent.orchestrator, pane_number(&agent.pane_id))
+                })
             })
             .unwrap_or(index);
         let Some(mut caller_row) = rows[caller].take() else {

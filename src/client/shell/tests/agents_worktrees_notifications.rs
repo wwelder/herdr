@@ -1814,6 +1814,21 @@ fn the_agent_named_orchestrator_leads_the_priority_sort_with_a_green_title() {
     state.config.agent_panel_sort = crate::config::AgentPanelSortConfig::Spaces;
     state.compose(106, 30).expect("grouped agent panel");
     assert_eq!(rows(&state), ["w1:p1", "w2:p1", "w3:p1"]);
+
+    // Not the oldest agent pane of its workspace: it is still the visible row, and the older
+    // agent folds under it.
+    let mut shared = (**state.snapshot.as_ref().expect("snapshot")).clone();
+    shared.revision += 1;
+    shared.agents[2].pane_id = "w1:p2".into();
+    shared.agents[2].workspace_id = "ws_1".into();
+    let mut shared_surface = surface();
+    shared_surface.projection_revision = shared.revision;
+    state.config.agent_panel_sort = crate::config::AgentPanelSortConfig::Priority;
+    state.set_snapshot(Box::new(shared));
+    state.set_pane_surface(shared_surface);
+    state.compose(106, 30).expect("shared workspace");
+    assert_eq!(rows(&state), ["w1:p2", "w2:p1"]);
+    assert_eq!(state.hits.agent_group_toggles[0].1, "w1:p2");
 }
 
 #[test]

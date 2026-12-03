@@ -4,6 +4,11 @@ use serde::{Deserialize, Serialize};
 /// object a script wrote for HerdrUp's feed. `card` is the file's text, unparsed,
 /// or absent with an `error` when it can't be served. `reply` is the text of the
 /// owner's answer (`<id>.reply.json`, written by `feed.act`), when there is one.
+///
+/// An answered card whose script has since removed it is served from what herdr kept of
+/// it, with the id `<id>/<answer>`, where `<answer>` is the id its reply carries in
+/// `"answer"`. No file is named that, so it is never also a script's card; it cannot be
+/// answered again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FeedCardInfo {
     pub source: String,
@@ -14,6 +19,28 @@ pub struct FeedCardInfo {
     pub reply: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Whether the owner has dealt with the card on any device: marked read with
+    /// `feed.mark`, or answered. Always sent, so a client can tell a server that keeps
+    /// read marks from an older one, which leaves the field out.
+    #[serde(default)]
+    pub read: bool,
+}
+
+/// One card, by its `source` folder and `id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedCardRef {
+    pub source: String,
+    pub id: String,
+}
+
+/// Parameters for `feed.mark` — the owner has read `cards`, or with `read: false` has not.
+/// The marks are kept on this machine and served by `feed.list`, so every device shows the
+/// same. Any reference `feed.list` serves is taken; a card or source that is not there
+/// (any longer) is not an error, and a kept answered card (`<id>/<answer>`) is always read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedMarkParams {
+    pub cards: Vec<FeedCardRef>,
+    pub read: bool,
 }
 
 /// Parameters for `feed.ask` — an agent asks the owner something: `card` is a feed card

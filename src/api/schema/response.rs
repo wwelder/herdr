@@ -191,6 +191,10 @@ pub enum ResponseResult {
         source: String,
         id: String,
     },
+    FeedMarked {},
+    FeedPending {
+        pending: usize,
+    },
     AgentView {
         active: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -3431,6 +3431,41 @@
           ],
           "type": "object"
         },
+        "FeedCardRef": {
+          "description": "One card, by its `source` folder and `id`.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "source": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "source",
+            "id"
+          ],
+          "type": "object"
+        },
+        "FeedMarkParams": {
+          "description": "Parameters for `feed.mark` — the owner has read `cards`, or with `read: false` has not.\nThe marks are kept on this machine and served by `feed.list`, so every device shows the\nsame. A card that is not there (any longer) is not an error.",
+          "properties": {
+            "cards": {
+              "items": {
+                "$ref": "#/schemas/request/$defs/FeedCardRef"
+              },
+              "type": "array"
+            },
+            "read": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "cards",
+            "read"
+          ],
+          "type": "object"
+        },
         "FenceExplainParams": {
           "description": "`fence.explain`: how the pane fence treats a pane, and optionally one path in it.",
           "properties": {
@@ -9073,6 +9108,39 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/FeedAskParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "feed.mark",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/FeedMarkParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "How many cards on this machine still wait for the owner, as `herdr feed pending`.",
+          "properties": {
+            "method": {
+              "const": "feed.pending",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/EmptyParams"
             }
           },
           "required": [
@@ -15584,7 +15652,7 @@
           "type": "string"
         },
         "FeedCardInfo": {
-          "description": "One card returned by `feed.list`: `<config>/feeds/<source>/<id>.json`, a JSON\nobject a script wrote for HerdrUp's feed. `card` is the file's text, unparsed,\nor absent with an `error` when it can't be served. `reply` is the text of the\nowner's answer (`<id>.reply.json`, written by `feed.act`), when there is one.",
+          "description": "One card returned by `feed.list`: `<config>/feeds/<source>/<id>.json`, a JSON\nobject a script wrote for HerdrUp's feed. `card` is the file's text, unparsed,\nor absent with an `error` when it can't be served. `reply` is the text of the\nowner's answer (`<id>.reply.json`, written by `feed.act`), when there is one.\n\nAn answered card whose script has since removed it is served from herdr's own copy,\nwith the id `<id>@<unix seconds of the answer>`; it cannot be answered again.",
           "properties": {
             "card": {
               "type": [
@@ -15600,6 +15668,11 @@
             },
             "id": {
               "type": "string"
+            },
+            "read": {
+              "default": false,
+              "description": "Whether the owner has dealt with the card on any device: marked read with\n`feed.mark`, or answered. Always sent, so a client can tell a server that keeps\nread marks from an older one, which leaves the field out.",
+              "type": "boolean"
             },
             "reply": {
               "type": [
@@ -19448,6 +19521,36 @@
                 "type",
                 "source",
                 "id"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "type": {
+                  "const": "feed_marked",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "pending": {
+                  "format": "uint",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "feed_pending",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "pending"
               ],
               "type": "object"
             },

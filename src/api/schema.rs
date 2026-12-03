@@ -191,6 +191,9 @@ operations::define_operations! {
     FeedList(EmptyParams) => "feed.list", false, false;
     FeedAct(FeedActParams) => "feed.act", false, false;
     FeedAsk(FeedAskParams) => "feed.ask", false, false;
+    FeedMark(FeedMarkParams) => "feed.mark", false, false;
+    /// How many cards on this machine still wait for the owner, as `herdr feed pending`.
+    FeedPending(EmptyParams) => "feed.pending", false, false;
     PaneSplit(PaneSplitParams) => "pane.split", true, true;
     PaneSwap(PaneSwapParams) => "pane.swap", true, true;
     PaneMove(PaneMoveParams) => "pane.move", true, false;

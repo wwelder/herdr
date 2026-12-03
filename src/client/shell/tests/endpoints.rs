@@ -3100,6 +3100,52 @@ fn aggregate_agents_fold_each_machines_subagents_under_their_caller() {
 }
 
 #[test]
+fn aggregate_priority_puts_any_machines_orchestrator_first() {
+    use crate::api::schema::AgentStatus;
+
+    let mut config = Config::default();
+    config.ui.agent_panel_sort = crate::config::AgentPanelSortConfig::Priority;
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&config));
+    let profile = remote_profile();
+    let remote_id = ClientEndpointId::Ssh(profile.id.clone());
+    state.set_endpoint_catalog(&[profile]);
+    state.set_endpoint_status(&remote_id, ClientEndpointStatus::Online);
+
+    let mut local = snapshot();
+    local.agents = vec![ClientShellAgent {
+        focused: false,
+        ..agent("worker", AgentStatus::Blocked, 9)
+    }];
+    state.set_snapshot(Box::new(local));
+    state.set_pane_surface(surface());
+    let mut remote = snapshot();
+    remote.boot_id = "remote-boot".into();
+    // It shares its workspace with an older agent pane, which folds under it.
+    remote.agents = vec![
+        ClientShellAgent {
+            pane_id: "w1:p1".into(),
+            focused: false,
+            ..agent("older", AgentStatus::Blocked, 2)
+        },
+        ClientShellAgent {
+            pane_id: "w1:p2".into(),
+            focused: false,
+            ..agent("orchestrator", AgentStatus::Idle, 1)
+        },
+    ];
+    state.set_endpoint_snapshot(&remote_id, Box::new(remote));
+
+    state.compose(100, 40).expect("aggregate panel");
+    let rows = state
+        .hits
+        .endpoint_agents
+        .iter()
+        .map(|(_, endpoint_id, pane_id)| (endpoint_id.is_local(), pane_id.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(rows, [(false, "w1:p2"), (true, "pane_1")]);
+}
+
+#[test]
 fn aggregate_priority_orders_each_status_by_reported_last_activity() {
     use crate::api::schema::AgentStatus;
 

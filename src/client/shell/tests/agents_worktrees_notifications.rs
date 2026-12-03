@@ -1737,6 +1737,101 @@ fn priority_sort_orders_a_status_by_reported_last_activity_except_working() {
 }
 
 #[test]
+fn the_agent_named_orchestrator_leads_the_priority_sort_with_a_green_title() {
+    let mut projected = snapshot();
+    for index in 2..=3 {
+        let mut workspace = projected.workspaces[0].clone();
+        workspace.workspace_id = format!("ws_{index}");
+        projected.workspaces.push(workspace);
+    }
+    let agent = |pane_id: &str, workspace_id: &str, name: &str, agent_status| ClientShellAgent {
+        pane_id: pane_id.into(),
+        workspace_id: workspace_id.into(),
+        tab_id: "tab_1".into(),
+        name: Some(name.into()),
+        display_agent: None,
+        agent: Some("claude".into()),
+        title: None,
+        terminal_title: None,
+        terminal_title_stripped: Some(format!("title of {name}")),
+        agent_status,
+        state_change_seq: 1,
+        state_labels: Vec::new(),
+        tokens: Vec::new(),
+        focused: false,
+    };
+    // By name, not by pane position or status: an idle orchestrator in the last workspace, and
+    // an agent whose name merely contains the word.
+    projected.agents = vec![
+        agent("w1:p1", "ws_1", "orchestrator-notes", AgentStatus::Blocked),
+        agent("w2:p1", "ws_2", "worker", AgentStatus::Working),
+        agent("w3:p1", "ws_3", "orchestrator", AgentStatus::Idle),
+    ];
+    let mut config = Config::default();
+    // A title colour set in the config, as white: the orchestrator's green still wins.
+    config.ui.sidebar.agents = toml::from_str(
+        r##"rows = [["state_icon", { token = "terminal_title_stripped", fg = "#c0caf5", bold = true }]]"##,
+    )
+    .expect("sidebar rows");
+    config.ui.agent_panel_sort = crate::config::AgentPanelSortConfig::Priority;
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&config));
+    state.set_snapshot(Box::new(projected));
+    state.set_pane_surface(surface());
+    let rows = |state: &ClientShellState| {
+        state
+            .hits
+            .agents
+            .iter()
+            .map(|(_, pane_id)| pane_id.clone())
+            .collect::<Vec<_>>()
+    };
+
+    let frame = state.compose(106, 30).expect("agent panel");
+    assert_eq!(rows(&state), ["w3:p1", "w1:p1", "w2:p1"]);
+    let green = crate::protocol::color_to_u32(state.config.palette.green);
+    let white = crate::protocol::color_to_u32(ratatui::style::Color::Rgb(0xc0, 0xca, 0xf5));
+    assert_ne!(green, white);
+    // A row's title starts after the indent, the state icon and a space.
+    let title_fg = |rect: Rect| {
+        let start = usize::from(rect.y) * usize::from(frame.width) + usize::from(rect.x);
+        let cells = &frame.cells[start..start + usize::from(rect.width)];
+        let text = cells
+            .iter()
+            .map(|cell| cell.symbol.as_str())
+            .collect::<String>();
+        let column = text.find("title of").expect("title");
+        cells[text[..column].chars().count()].fg
+    };
+    let fg = state
+        .hits
+        .agents
+        .iter()
+        .map(|(rect, _)| title_fg(*rect))
+        .collect::<Vec<_>>();
+    assert_eq!(fg, [green, white, white]);
+
+    // The grouped sort keeps the spaces' order.
+    state.config.agent_panel_sort = crate::config::AgentPanelSortConfig::Spaces;
+    state.compose(106, 30).expect("grouped agent panel");
+    assert_eq!(rows(&state), ["w1:p1", "w2:p1", "w3:p1"]);
+
+    // Not the oldest agent pane of its workspace: it is still the visible row, and the older
+    // agent folds under it.
+    let mut shared = (**state.snapshot.as_ref().expect("snapshot")).clone();
+    shared.revision += 1;
+    shared.agents[2].pane_id = "w1:p2".into();
+    shared.agents[2].workspace_id = "ws_1".into();
+    let mut shared_surface = surface();
+    shared_surface.projection_revision = shared.revision;
+    state.config.agent_panel_sort = crate::config::AgentPanelSortConfig::Priority;
+    state.set_snapshot(Box::new(shared));
+    state.set_pane_surface(shared_surface);
+    state.compose(106, 30).expect("shared workspace");
+    assert_eq!(rows(&state), ["w1:p2", "w2:p1"]);
+    assert_eq!(state.hits.agent_group_toggles[0].1, "w1:p2");
+}
+
+#[test]
 fn subagents_fold_under_their_workspace_caller_until_its_badge_is_clicked() {
     let mut projected = snapshot();
     let mut other = projected.workspaces[0].clone();

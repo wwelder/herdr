@@ -692,6 +692,8 @@ fn mobile_items(
             };
             let foreground = if endpoint.stale() {
                 palette.overlay0
+            } else if super::agent_sidebar::is_orchestrator(agent) {
+                palette.green
             } else {
                 palette.text
             };

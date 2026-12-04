@@ -616,6 +616,12 @@ fn restore_tab(
         let handoff_agent_state = imported_runtime
             .as_ref()
             .and_then(|imported| imported.state.agent_state.clone());
+        #[cfg(unix)]
+        let handoff_unseen = imported_runtime
+            .as_ref()
+            .is_some_and(|imported| imported.state.unseen);
+        #[cfg(not(unix))]
+        let handoff_unseen = false;
         let pending_native_agent_restore = if was_imported {
             None
         } else {
@@ -794,7 +800,11 @@ fn restore_tab(
                 if let Some(agent_state) = handoff_agent_state {
                     terminal.restore_handoff_agent_state(agent_state);
                 }
-                panes.insert(*id, PaneState::new(terminal_id.clone()));
+                let mut pane = PaneState::new(terminal_id.clone());
+                // A pane the old server showed as `done` stays `done`.
+                pane.seen = !handoff_unseen;
+                pane.handoff_unseen = handoff_unseen;
+                panes.insert(*id, pane);
                 terminal_runtimes.insert(terminal_id, runtime);
                 terminals.push(terminal);
             }
@@ -2559,6 +2569,9 @@ mod tests {
                 .unwrap();
             let mut state = runtime.handoff_runtime_state(pane_id.raw());
             state.agent_state = terminals.values().next().unwrap().handoff_agent_state();
+            // The unseen (`done`) marker crosses as sent; one pass each way.
+            let unseen = state_before_handoff == AgentState::Blocked;
+            state.unseen = unseen;
             let state = serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
             let mut imports = HashMap::from([(
                 pane_id.raw(),
@@ -2567,7 +2580,7 @@ mod tests {
                     state,
                 },
             )]);
-            let (_, mut restored_terminals, restored_runtimes) = restore_handoff(
+            let (restored_workspaces, mut restored_terminals, restored_runtimes) = restore_handoff(
                 &snapshot,
                 4096,
                 test_restore_shell(),
@@ -2579,6 +2592,15 @@ mod tests {
             )
             .unwrap();
             drop(restored_runtimes);
+            let restored_pane = restored_workspaces[0].tabs[0]
+                .panes
+                .values()
+                .next()
+                .unwrap();
+            assert_eq!(
+                restored_pane.seen, !unseen,
+                "the done marker crosses the handoff"
+            );
             drop(runtimes);
             let terminal = restored_terminals.values_mut().next().unwrap();
             assert_eq!(terminal.state, state_before_handoff);

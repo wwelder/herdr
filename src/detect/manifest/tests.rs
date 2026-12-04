@@ -1107,31 +1107,22 @@ fn devin_manifest_detects_idle_working_and_blocked_states() {
 }
 
 #[test]
-fn antigravity_manifest_detects_background_tasks_without_prompt_false_positives() {
+fn antigravity_manifest_counts_subagents_but_not_leftover_background_tasks() {
+    // A turn that ended with a background task still running (a dev server)
+    // is idle, in the narrow tray and the wide footer alike.
     let narrow_tray = explain(
         Agent::Antigravity,
         "Waiting for completion.\n\n────────────────────────────────────────────────────\n>\n────────────────────────────────────────────────────\n  ● [07:44:58] ssh -o ConnectTimeout=8 -o... running\n────────────────────────────────────────────────────\n? for shortcuts                 Gemini 4 Neon · high",
     );
-    assert_eq!(narrow_tray.state, AgentState::Working);
-    assert!(narrow_tray.visible_working);
-    assert_eq!(
-        narrow_tray.matched_rule.as_ref().map(|r| r.id.as_str()),
-        Some("background_task_tray_working")
-    );
+    assert_eq!(narrow_tray.state, AgentState::Idle);
+    assert!(!narrow_tray.visible_working);
 
     let wide_footer_tasks = explain(
         Agent::Antigravity,
         "────────────────────────────────────────────────────\n>\n────────────────────────────────────────────────────\n? for shortcuts        Gemini 4 Neon · high · 1 task(s) · /tasks",
     );
-    assert_eq!(wide_footer_tasks.state, AgentState::Working);
-    assert!(wide_footer_tasks.visible_working);
-    assert_eq!(
-        wide_footer_tasks
-            .matched_rule
-            .as_ref()
-            .map(|r| r.id.as_str()),
-        Some("background_task_footer_working")
-    );
+    assert_eq!(wide_footer_tasks.state, AgentState::Idle);
+    assert!(!wide_footer_tasks.visible_working);
 
     let wide_footer_subagents = explain(
         Agent::Antigravity,
@@ -1139,6 +1130,35 @@ fn antigravity_manifest_detects_background_tasks_without_prompt_false_positives(
     );
     assert_eq!(wide_footer_subagents.state, AgentState::Working);
     assert!(wide_footer_subagents.visible_working);
+    assert_eq!(
+        wide_footer_subagents
+            .matched_rule
+            .as_ref()
+            .map(|r| r.id.as_str()),
+        Some("background_subagent_footer_working")
+    );
+
+    // agy 1.5.23 at 44 columns, turn ended with a subagent still running: the
+    // footer drops "1 subagent(s)", only the tray row shows it.
+    let narrow_tray_subagent = explain(
+        Agent::Antigravity,
+        "  STARTED\n\n────────────────────────────────────────────\n> Auto mode: edits & safe commands auto-...\n────────────────────────────────────────────\n  ● Agent(self: Background Sleeper)  . · 10s\n────────────────────────────────────────────\n? for shortcuts   auto · Gemini 4 Neon · low",
+    );
+    assert_eq!(narrow_tray_subagent.state, AgentState::Working);
+    assert_eq!(
+        narrow_tray_subagent
+            .matched_rule
+            .as_ref()
+            .map(|r| r.id.as_str()),
+        Some("background_subagent_tray_working")
+    );
+
+    // w1D on r2, 2026-12-02: turn finished, `http.server` left running.
+    let served = explain(
+        Agent::Antigravity,
+        "      • Not verified: Real speakers and real touch hardware.\n\n\n────────────────────────────────────────────────────\n>\n────────────────────────────────────────────────────\n  ● [15:44:37] python3 -m http.server 3070 --bind 100.94.170.15 --directory game running\n────────────────────────────────────────────────────\n? for shortcuts                                    auto · Gemini 4 Neon · medium · 1 task(s) · /tasks",
+    );
+    assert_eq!(served.state, AgentState::Idle);
 
     let idle_with_prose_above = explain(
         Agent::Antigravity,

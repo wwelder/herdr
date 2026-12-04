@@ -178,6 +178,40 @@ impl App {
         encode_success(id, ResponseResult::AgentInfo { agent })
     }
 
+    /// `agent.mark_done`: show an idle agent as `done` (finished, not yet
+    /// looked at) again, e.g. after a handoff from a server that could not
+    /// carry the marker. An agent that is not idle is left as it is; the
+    /// reply's `agent_status` says which.
+    pub(super) fn handle_agent_mark_done(&mut self, id: String, target: AgentTarget) -> String {
+        let resolved = match self.resolve_agent_target(&target.target) {
+            Ok(resolved) => resolved,
+            Err(err) => return encode_error_body(id, self.agent_target_error_body(err)),
+        };
+        let idle = self
+            .state
+            .terminals
+            .get(resolved.terminal_id.as_str())
+            .is_some_and(|terminal| terminal.state == crate::detect::AgentState::Idle);
+        if idle {
+            if let Some(pane) =
+                self.state.workspaces[resolved.ws_idx].pane_state_mut(resolved.pane_id)
+            {
+                pane.seen = false;
+            }
+        }
+        match self.agent_info(resolved.ws_idx, resolved.pane_id) {
+            Some(agent) => encode_success(id, ResponseResult::AgentInfo { agent }),
+            None => encode_error_body(
+                id,
+                self.agent_target_error_body(
+                    crate::app::terminal_targets::TerminalTargetError::NotFound {
+                        target: target.target,
+                    },
+                ),
+            ),
+        }
+    }
+
     pub(super) fn handle_agent_rename(&mut self, id: String, params: AgentRenameParams) -> String {
         let agent = match self.rename_agent_target(params) {
             Ok(agent) => agent,
@@ -3367,6 +3401,34 @@ mod tests {
             panic!("expected agent info response");
         };
         assert_eq!(agent.agent_status, AgentStatus::Idle);
+    }
+
+    #[test]
+    fn agent_mark_done_shows_an_idle_agent_as_done_and_leaves_a_busy_one() {
+        let mut app = app_with_agent();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let mark = |app: &mut App, state: AgentState| {
+            app.state
+                .terminals
+                .get_mut(&terminal_id)
+                .unwrap()
+                .set_detected_state(Some(Agent::Pi), state);
+            let target = app.public_pane_id(0, pane_id).unwrap();
+            let response = app.handle_agent_mark_done("req".into(), AgentTarget { target });
+            let success: SuccessResponse = serde_json::from_str(&response).unwrap();
+            let ResponseResult::AgentInfo { agent } = success.result else {
+                panic!("expected agent info response");
+            };
+            agent.agent_status
+        };
+
+        assert_eq!(mark(&mut app, AgentState::Working), AgentStatus::Working);
+        assert!(app.state.workspaces[0].tabs[0].panes[&pane_id].seen);
+        assert_eq!(mark(&mut app, AgentState::Idle), AgentStatus::Done);
+        assert!(!app.state.workspaces[0].tabs[0].panes[&pane_id].seen);
     }
 
     #[test]

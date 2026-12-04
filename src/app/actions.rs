@@ -1808,10 +1808,13 @@ impl AppState {
             previous_input_prompt_kind,
             suppress_acquisition_completion,
             completion_reset,
+            identity_replaced,
         ) = {
             let terminal = self.terminals.get_mut(&terminal_id)?;
             let previous_turn_context = terminal.turn_completion_context();
             let previous_agent_name = terminal.agent_name.clone();
+            let previous_label = terminal.effective_agent_label().map(str::to_string);
+            let previous_session = terminal.current_session_identity_for_persistence();
             let previous_input_pending = terminal.input_pending;
             let previous_input_prompt_kind = terminal.input_prompt_kind;
             let had_completion = terminal.last_agent_completion_seq.is_some() || !previous_seen;
@@ -1831,6 +1834,12 @@ impl AppState {
             if completion_reset {
                 terminal.last_agent_completion_seq = None;
             }
+            // A known agent or session gave way to another one. Learning the
+            // identity for the first time (after a handoff) is not that.
+            let identity_replaced = (previous_label.is_some()
+                && terminal.effective_agent_label() != previous_label.as_deref())
+                || (previous_session.is_some()
+                    && terminal.current_session_identity_for_persistence() != previous_session);
             let managed_changed = terminal.reconcile_managed_agent_at(now, false);
             let suppress_acquisition_completion = terminal.finish_agent_process_acquisition();
             self.settle_released_agent_name(&terminal_id);
@@ -1850,13 +1859,22 @@ impl AppState {
                 previous_input_prompt_kind,
                 suppress_acquisition_completion,
                 completion_reset,
+                identity_replaced,
             )
         };
         if completion_reset {
             // A new agent kind or session here: a guest grant may follow it.
             self.agents_changed = true;
             self.pending_agent_notifications.remove(&pane_id);
-            self.workspaces[ws_idx].pane_state_mut(pane_id)?.seen = true;
+            let pane = self.workspaces[ws_idx].pane_state_mut(pane_id)?;
+            // After a handoff the agent is identified again, not replaced; a
+            // real replacement drops the carried marker.
+            if identity_replaced {
+                pane.handoff_unseen = false;
+            }
+            if !pane.handoff_unseen {
+                pane.seen = true;
+            }
         }
         if mutation.session_ref_changed || managed_changed || agent_name_changed {
             self.mark_session_dirty();
@@ -2134,7 +2152,15 @@ impl AppState {
             .iter_mut()
             .find_map(|tab| tab.panes.get_mut(&pane_id))?;
 
-        if change.state != AgentState::Idle {
+        // Looking at the pane since the handoff ends the carried marker.
+        pane.handoff_unseen &= !pane.seen;
+        if pane.handoff_unseen {
+            // Until the handed-over agent's state is known, it stays done.
+            if change.state != AgentState::Unknown {
+                pane.seen = change.state != AgentState::Idle;
+                pane.handoff_unseen = false;
+            }
+        } else if change.state != AgentState::Idle {
             pane.seen = true;
         } else if !suppress_completion && is_completion_transition(change) {
             pane.seen = suppress_active_tab_notifications;
@@ -3722,6 +3748,43 @@ mod tests {
         assert!(terminal.last_agent_completion_seq.is_none());
         assert!(app.workspaces[1].panes[&pane_id].seen);
         assert!(!app.pending_agent_notifications.contains_key(&pane_id));
+    }
+
+    #[test]
+    fn a_handed_over_done_marker_survives_identification_but_not_a_new_session() {
+        let mut app = app_with_workspaces(&["active", "background"]);
+        app.active = Some(0);
+        let pane_id = app.workspaces[1].tabs[0].root_pane;
+        let report = |app: &mut AppState, seq, session: &str, reason: &str| {
+            app.handle_app_event(AppEvent::AgentSessionReported {
+                pane_id,
+                source: "herdr:claude".into(),
+                agent_label: "claude".into(),
+                seq: Some(seq),
+                session_ref: crate::agent_resume::AgentSessionRef::id(session),
+                session_path: None,
+                session_cursor: None,
+                process_pid: None,
+                session_start_source: Some(reason.into()),
+            });
+        };
+        let carry = |app: &mut AppState| {
+            let pane = app.workspaces[1].panes.get_mut(&pane_id).unwrap();
+            pane.seen = false;
+            pane.handoff_unseen = true;
+        };
+
+        // The replacement server learns the agent and its session: still done.
+        carry(&mut app);
+        report(&mut app, 1, "old-session", "startup");
+        assert!(!app.workspaces[1].panes[&pane_id].seen);
+
+        // A new session (`/new`) is new work: the old marker goes.
+        carry(&mut app);
+        report(&mut app, 2, "new-session", "clear");
+        let pane = &app.workspaces[1].panes[&pane_id];
+        assert!(pane.seen);
+        assert!(!pane.handoff_unseen);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 id = "agy"
-version = "2026.12.02.1"
+version = "2026.12.04.1"
 min_engine_version = 1
 updated_at = "2026-12-01T00:00:00Z"
 aliases = ["antigravity", "antigravity-cli"]
@@ -26,8 +26,9 @@ aliases = ["antigravity", "antigravity-cli"]
 # Background tasks and subagents show an active-items tray between horizontal
 # rules directly below the prompt box (e.g. "● [07:44:58] ... running") and,
 # on wider terminals, "· N task(s)" / "· N subagent(s)" in the footer. A
-# running subagent is the agent's own work: it counts as working even when back
-# at its prompt. A background task alone (a dev server the turn left running)
+# subagent's tray row reads "● Agent(<name>) ..." (agy 1.5.23; at 44 columns
+# the footer drops its count, so the tray alone shows it). A running subagent
+# is the agent's own work: it counts as working even when back at its prompt. A background task alone (a dev server the turn left running)
 # does not: the turn has ended, and a pane that serves something would
 # otherwise read as busy forever (fork, 2026-12-02).
 
@@ -83,6 +84,14 @@ priority = 100
 region = "bottom_non_empty_lines(12)"
 visible_working = true
 line_regex = ['^\s*[\u2801-\u28FF]+\s+\S']
+
+[[rules]]
+id = "background_subagent_tray_working"
+state = "working"
+priority = 90
+region = "bottom_non_empty_lines(10)"
+visible_working = true
+regex = ['(?m)^\s*─{3,}\s*\n(?:[ \t]*[^>\s\n][^\n]*\n){0,6}?[ \t]*●\s+Agent\([^\n]*\n(?:[^\n]*\n){0,6}?\s*─{3,}\s*\n[^\n]*(?:\?\s+for shortcuts|esc to cancel)']
 
 [[rules]]
 id = "background_subagent_footer_working"

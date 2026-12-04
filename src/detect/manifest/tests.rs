@@ -1138,6 +1138,21 @@ fn antigravity_manifest_counts_subagents_but_not_leftover_background_tasks() {
         Some("background_subagent_footer_working")
     );
 
+    // agy 1.5.23 at 44 columns, turn ended with a subagent still running: the
+    // footer drops "1 subagent(s)", only the tray row shows it.
+    let narrow_tray_subagent = explain(
+        Agent::Antigravity,
+        "  STARTED\n\n────────────────────────────────────────────\n> Auto mode: edits & safe commands auto-...\n────────────────────────────────────────────\n  ● Agent(self: Background Sleeper)  . · 10s\n────────────────────────────────────────────\n? for shortcuts   auto · Gemini 4 Neon · low",
+    );
+    assert_eq!(narrow_tray_subagent.state, AgentState::Working);
+    assert_eq!(
+        narrow_tray_subagent
+            .matched_rule
+            .as_ref()
+            .map(|r| r.id.as_str()),
+        Some("background_subagent_tray_working")
+    );
+
     // w1D on r2, 2026-12-02: turn finished, `http.server` left running.
     let served = explain(
         Agent::Antigravity,

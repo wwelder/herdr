@@ -108,6 +108,7 @@ const TABLE: &[(&str, &str)] = &[
     ("agent.forget", "-"),
     ("agent.view.set", "-"),
     ("agent.view.clear", "-"),
+    ("agent.mark_done", "-"),
     ("agent.focus", "-"),
     ("agent.start", "terminal"),
     ("agent.prompt", "chat"),

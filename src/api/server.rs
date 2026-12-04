@@ -5714,6 +5714,7 @@ mod federation_tests {
             ("agent.view.set", AllowedAt(Admin)),
             ("agent.view.clear", AllowedAt(Admin)),
             ("agent.focus", AllowedAt(Admin)),
+            ("agent.mark_done", Denied),
             ("agent.start", Denied),
             ("agent.restart", AllowedAt(Admin)),
             ("agent.transfer_session", Denied),

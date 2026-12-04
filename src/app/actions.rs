@@ -1856,7 +1856,11 @@ impl AppState {
             // A new agent kind or session here: a guest grant may follow it.
             self.agents_changed = true;
             self.pending_agent_notifications.remove(&pane_id);
-            self.workspaces[ws_idx].pane_state_mut(pane_id)?.seen = true;
+            let pane = self.workspaces[ws_idx].pane_state_mut(pane_id)?;
+            // After a handoff the agent is identified again, not replaced.
+            if !pane.handoff_unseen {
+                pane.seen = true;
+            }
         }
         if mutation.session_ref_changed || managed_changed || agent_name_changed {
             self.mark_session_dirty();
@@ -2134,7 +2138,15 @@ impl AppState {
             .iter_mut()
             .find_map(|tab| tab.panes.get_mut(&pane_id))?;
 
-        if change.state != AgentState::Idle {
+        // Looking at the pane since the handoff ends the carried marker.
+        pane.handoff_unseen &= !pane.seen;
+        if pane.handoff_unseen {
+            // Until the handed-over agent's state is known, it stays done.
+            if change.state != AgentState::Unknown {
+                pane.seen = change.state != AgentState::Idle;
+                pane.handoff_unseen = false;
+            }
+        } else if change.state != AgentState::Idle {
             pane.seen = true;
         } else if !suppress_completion && is_completion_transition(change) {
             pane.seen = suppress_active_tab_notifications;

@@ -112,10 +112,14 @@ impl HeadlessServer {
         };
 
         let mut pane_by_terminal = HashMap::new();
+        let mut unseen = std::collections::HashSet::new();
         for ws in &self.app.state.workspaces {
             for tab in &ws.tabs {
                 for (pane_id, pane) in &tab.panes {
                     pane_by_terminal.insert(pane.attached_terminal_id.clone(), pane_id.raw());
+                    if !pane.seen {
+                        unseen.insert(pane.attached_terminal_id.clone());
+                    }
                 }
             }
         }
@@ -150,6 +154,7 @@ impl HeadlessServer {
                 continue;
             };
             let mut handoff_runtime = runtime.handoff_runtime_state(pane_id);
+            handoff_runtime.unseen = unseen.contains(terminal_id);
             handoff_runtime.agent_state = self
                 .app
                 .state

@@ -70,6 +70,12 @@ impl App {
                 self.emit_apns_new_cards(cards, pending);
                 false
             }
+            AppEvent::FeedBadge(cards) => {
+                if !self.no_session {
+                    crate::push::dispatch_badge(self.state.push_config.clone(), cards);
+                }
+                false
+            }
             #[cfg(unix)]
             AppEvent::AgentTopicsChanged {
                 terminal_id,

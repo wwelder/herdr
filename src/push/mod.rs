@@ -282,6 +282,7 @@ pub(crate) fn dispatch_badge(cfg: PushConfig, cards: usize) {
             }
             let devices = crate::persist::devices::load();
             prune_device_tokens(send_plan(&cfg, &plan_badge(&cfg, cards, &devices)));
+            fleet::badge_sent(cards);
         })
     {
         tracing::warn!(error = %err, "failed to spawn badge sender thread; badge not sent");
@@ -459,6 +460,10 @@ pub(crate) fn deliver(cfg: PushConfig, mut notifications: Vec<PushNotification>)
     let devices = crate::persist::devices::load();
     let plan = plan_alerts(&cfg, &notifications, &devices);
     prune_device_tokens(send_plan(&cfg, &plan));
+    // New cards' alerts carried the icon badge.
+    if let Some(feed) = notifications.iter().find_map(|alert| alert.feed.as_ref()) {
+        fleet::badge_sent(feed.pending);
+    }
     #[cfg(unix)]
     crate::guest::push::deliver(&cfg, &notifications);
 }

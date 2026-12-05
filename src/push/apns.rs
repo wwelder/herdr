@@ -82,6 +82,8 @@ fn payload_body_in(notification: &PushNotification, session: &str) -> String {
                 payload["feed"] = serde_json::json!(feed.card);
                 // Mutable so HerdrUp's notification service hands the count to its widget.
                 payload["pending_cards"] = serde_json::json!(feed.pending);
+                // HerdrUp's icon badge: iOS sets it itself, with the app closed.
+                payload["aps"]["badge"] = serde_json::json!(feed.pending);
                 payload["aps"]["mutable-content"] = serde_json::json!(1);
                 if feed.urgent {
                     payload["aps"]["interruption-level"] = serde_json::json!("time-sensitive");
@@ -135,6 +137,13 @@ fn payload_body_in(notification: &PushNotification, session: &str) -> String {
         payload["aps"]["mutable-content"] = serde_json::json!(1);
     }
     payload.to_string()
+}
+
+/// A push that only sets HerdrUp's icon badge to `cards`, with no banner and no sound: for
+/// a count that moved without a new card. iOS applies it with the app closed (0 clears
+/// the badge). Sent as an `alert` push, Apple's type for "an alert, badge, or sound".
+pub(super) fn badge_payload(cards: usize) -> String {
+    serde_json::json!({ "aps": { "badge": cards } }).to_string()
 }
 
 fn device_url(sandbox: bool, device_token: &str) -> String {
@@ -554,6 +563,15 @@ mod tests {
             serde_json::from_str(&payload_body_in(&notification, "default")).unwrap();
         assert_eq!(normal["feed"], "fleet/q-1");
         assert_eq!(normal["pending_cards"], 3);
+        assert_eq!(
+            normal["aps"]["badge"], 3,
+            "the icon badge comes with the alert"
+        );
+        assert_eq!(
+            badge_payload(0),
+            r#"{"aps":{"badge":0}}"#,
+            "and alone: no alert"
+        );
         assert_eq!(normal["aps"]["mutable-content"], 1);
         assert!(normal["aps"].get("interruption-level").is_none());
         notification.feed.as_mut().unwrap().urgent = true;

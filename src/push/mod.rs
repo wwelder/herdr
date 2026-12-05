@@ -269,6 +269,47 @@ pub(crate) fn dispatch(cfg: PushConfig, notifications: Vec<PushNotification>) {
     }
 }
 
+/// Hand HerdrUp's icon badge (`cards` wait for the owner) to a detached sender thread; see
+/// [`dispatch`]. For a count that moved without a new card, whose own alert carries it.
+// ponytail: one attempt, like a card's alert. A push APNs never took leaves the badge as it
+// was until the count next moves or the app is opened.
+pub(crate) fn dispatch_badge(cfg: PushConfig, cards: usize) {
+    if let Err(err) = std::thread::Builder::new()
+        .name("herdr-push-badge".to_string())
+        .spawn(move || {
+            if !may_deliver(&cfg) {
+                return;
+            }
+            let devices = crate::persist::devices::load();
+            prune_device_tokens(send_plan(&cfg, &plan_badge(&cfg, cards, &devices)));
+        })
+    {
+        tracing::warn!(error = %err, "failed to spawn badge sender thread; badge not sent");
+    }
+}
+
+/// The badge push for every device that takes new-card alerts, each on its route.
+fn plan_badge<'a>(
+    cfg: &PushConfig,
+    cards: usize,
+    devices: &'a [RegisteredDevice],
+) -> AlertPlan<'a> {
+    let (direct, relayed) =
+        split_by_route(cfg, devices, |device| device.relay_capability.as_deref());
+    let wanting = |devices: Vec<&'a RegisteredDevice>| {
+        devices
+            .into_iter()
+            .filter(|device| device_wants(device, PushKind::Feed))
+            .map(|device| (0, device))
+            .collect()
+    };
+    AlertPlan {
+        payloads: vec![apns::badge_payload(cards)],
+        direct: wanting(direct),
+        relayed: wanting(relayed),
+    }
+}
+
 /// Like [`dispatch`], for alerts only guests get: a Gram whose owner copy
 /// lives on another machine that notifies the owner itself.
 #[cfg(unix)]
@@ -951,6 +992,18 @@ mod tests {
         assert!(!device_wants(&d, PushKind::NeedsInput));
         // notify_gram is independent of the agent-transition prefs.
         assert!(!device_wants(&d, PushKind::Gram));
+    }
+
+    #[test]
+    fn the_badge_goes_once_to_each_device_that_takes_new_cards() {
+        let mut off = device(false, true, true);
+        off.device_token = "off".to_string();
+        let devices = [device(true, false, false), off];
+        let plan = plan_badge(&with_mode(cfg(true, true), PushMode::Direct), 2, &devices);
+        assert_eq!(plan.payloads, [r#"{"aps":{"badge":2}}"#]);
+        let sent: Vec<_> = plan.direct.iter().map(|(_, d)| &d.device_token).collect();
+        assert_eq!(sent, ["token"], "not the device with new-card alerts off");
+        assert!(plan.relayed.is_empty());
     }
 
     #[test]

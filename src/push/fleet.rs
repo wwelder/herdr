@@ -95,6 +95,23 @@ fn pending_cards() -> usize {
     own + reported_cards(&dir().join("remote-cards"))
 }
 
+/// Whether HerdrUp's icon badge has to be sent `cards`: it is not the count the icon was
+/// last sent. Records `cards` as sent, in a file every session's server shares, so the
+/// session that pushes a new card's alert (which carries the badge) and the leader that
+/// watches the count do not both push it. With no record yet the count is sent once.
+// ponytail: recorded before the push leaves; see `push::dispatch_badge`.
+fn badge_moved(dir: &Path, cards: usize) -> bool {
+    let path = dir.join("badge");
+    let sent = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| text.trim().parse::<usize>().ok());
+    if sent == Some(cards) {
+        return false;
+    }
+    write_atomic(&path, &cards.to_string());
+    true
+}
+
 fn reported_cards(remote: &Path) -> usize {
     let Ok(entries) = std::fs::read_dir(remote) else {
         return 0;
@@ -155,15 +172,16 @@ pub(crate) fn start(events: tokio::sync::mpsc::Sender<crate::events::AppEvent>) 
                     &crate::config::config_dir().join("feeds-pushed"),
                     time::OffsetDateTime::now_utc(),
                 );
-                if !added.is_empty()
-                    && events
-                        .blocking_send(crate::events::AppEvent::FeedCardsAdded(
-                            added,
-                            pending_cards(),
-                        ))
+                if !added.is_empty() {
+                    let cards = pending_cards();
+                    // The alerts carry the icon badge, so it needs no push of its own.
+                    badge_moved(&dir(), cards);
+                    if events
+                        .blocking_send(crate::events::AppEvent::FeedCardsAdded(added, cards))
                         .is_err()
-                {
-                    return;
+                    {
+                        return;
+                    }
                 }
             }
             let mut changed = std::mem::take(&mut first);
@@ -176,9 +194,19 @@ pub(crate) fn start(events: tokio::sync::mpsc::Sender<crate::events::AppEvent>) 
             if (pushing || can_push) && should_measure(&dir()) {
                 // A card written or answered moves no agent, so the ticker notices it.
                 // ponytail: up to one TICK late; a push from feed.ask/act would make it instant.
-                let cards = Some(pending_cards());
-                changed |= last_cards != cards;
-                last_cards = cards;
+                let cards = pending_cards();
+                changed |= last_cards != Some(cards);
+                last_cards = Some(cards);
+                // HerdrUp's icon badge follows the count with the app closed: a card answered
+                // (in the app, by text), withdrawn or expired sends the new count, 0 included.
+                if can_push
+                    && badge_moved(&dir(), cards)
+                    && events
+                        .blocking_send(crate::events::AppEvent::FeedBadge(cards))
+                        .is_err()
+                {
+                    return;
+                }
                 if let Some(home) = std::env::var_os("HOME") {
                     let apm = format!("{:.1}", host_apm(Path::new(&home), &mut sudo));
                     // Rewritten every tick: its age is how peers know a leader is alive.
@@ -484,6 +512,24 @@ mod tests {
             3,
             "hidden files are reports being written"
         );
+    }
+
+    #[test]
+    fn the_badge_is_pushed_when_the_count_is_not_what_the_icon_was_last_sent() {
+        let dir = std::env::temp_dir().join(format!("herdr-badge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            badge_moved(&dir, 0),
+            "nothing sent yet: even zero is sent once"
+        );
+        assert!(!badge_moved(&dir, 0));
+        assert!(badge_moved(&dir, 2), "a count that moved");
+        assert!(
+            !badge_moved(&dir, 2),
+            "by another session too: the record is a file"
+        );
+        assert!(badge_moved(&dir, 1), "and moved back down");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(unix)]

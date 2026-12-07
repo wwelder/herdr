@@ -12,8 +12,8 @@ pub(super) fn render_collapsed(
     let rows = agent_rows(endpoints, active_endpoint_id, config, None);
     for (index, row) in rows.into_iter().take(area.height as usize).enumerate() {
         let rect = Rect::new(area.x, area.y + index as u16, area.width, 1);
-        if row.agent.focused {
-            buffer.set_style(rect, Style::default().bg(config.palette.active_row_bg));
+        if let Some(bg) = super::agent_sidebar::agent_row_background(&row.agent, &config.palette) {
+            buffer.set_style(rect, Style::default().bg(bg));
         }
         let initial = row.machine_label.chars().next().unwrap_or('?');
         put_text(

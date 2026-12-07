@@ -19,44 +19,75 @@ fn restore_mode_bar(
     }
 }
 
-/// Paints the terminal-default background of the orchestrator's pane (see
-/// `agent_sidebar::is_orchestrator`) with a green tint, so its session screen is told apart
-/// from every other agent's at a glance. Cells the program colours itself keep their colour.
-fn tint_orchestrator_panes(
-    frame: &mut FrameData,
-    snapshot: &ClientShellSnapshot,
-    panes: &[PaneHit],
-    palette: &Palette,
-    host_background: Option<crate::terminal_theme::RgbColor>,
-) {
-    let base = match (host_background, palette.panel_bg) {
-        (Some(color), _) => (color.r, color.g, color.b),
-        (None, ratatui::style::Color::Rgb(r, g, b)) => (r, g, b),
-        _ => return,
-    };
-    let ratatui::style::Color::Rgb(r, g, b) = palette.green else {
-        return;
-    };
-    let (r, g, b) = crate::ui::mix_rgb(base, (r, g, b), 0.12);
-    let tint = crate::protocol::color_to_u32(ratatui::style::Color::Rgb(r, g, b));
-    let reset = crate::protocol::color_to_u32(ratatui::style::Color::Reset);
-    let width = usize::from(frame.width);
-    for agent in snapshot
-        .agents
-        .iter()
-        .filter(|agent| super::agent_sidebar::is_orchestrator(agent))
-    {
-        let Some(hit) = panes.iter().find(|hit| hit.pane_id == agent.pane_id) else {
-            continue;
+/// The orchestrator's pane (see `agent_sidebar::is_orchestrator`) gets a green-tinted
+/// background, so its session screen is told apart from every other agent's at a glance:
+/// cells on the terminal's default background are painted with it, cells the program
+/// colours itself keep their colour. `compose` and the surface-patch fast path (scrolling,
+/// output) both go through `OrchestratorTint`.
+pub(super) struct OrchestratorTint {
+    bg: u32,
+    rects: Vec<Rect>,
+}
+
+impl OrchestratorTint {
+    /// `None` when no orchestrator pane is on screen or the theme has no RGB colours.
+    pub(super) fn new(
+        snapshot: Option<&ClientShellSnapshot>,
+        panes: &[PaneHit],
+        palette: &Palette,
+        host_background: Option<crate::terminal_theme::RgbColor>,
+    ) -> Option<Self> {
+        let rects = snapshot?
+            .agents
+            .iter()
+            .filter(|agent| super::agent_sidebar::is_orchestrator(agent))
+            .filter_map(|agent| panes.iter().find(|hit| hit.pane_id == agent.pane_id))
+            .map(|hit| hit.inner_rect)
+            .collect::<Vec<_>>();
+        if rects.is_empty() {
+            return None;
+        }
+        let base = match (host_background, palette.panel_bg) {
+            (Some(color), _) => (color.r, color.g, color.b),
+            (None, ratatui::style::Color::Rgb(r, g, b)) => (r, g, b),
+            _ => return None,
         };
-        let rect = hit.inner_rect;
-        for y in rect.top()..rect.bottom().min(frame.height) {
-            for x in rect.left()..rect.right().min(frame.width) {
-                if let Some(cell) = frame.cells.get_mut(usize::from(y) * width + usize::from(x)) {
-                    if cell.bg == reset {
-                        cell.bg = tint;
-                    }
+        let ratatui::style::Color::Rgb(r, g, b) = palette.green else {
+            return None;
+        };
+        let (r, g, b) = crate::ui::mix_rgb(base, (r, g, b), 0.12);
+        Some(Self {
+            bg: crate::protocol::color_to_u32(ratatui::style::Color::Rgb(r, g, b)),
+            rects,
+        })
+    }
+
+    /// Tints `cells`, a run of screen row `y` starting at column `x`.
+    pub(super) fn tint_row(&self, cells: &mut [crate::protocol::CellData], x: u16, y: u16) {
+        let reset = crate::protocol::color_to_u32(ratatui::style::Color::Reset);
+        for rect in self
+            .rects
+            .iter()
+            .filter(|rect| y >= rect.top() && y < rect.bottom())
+        {
+            for (offset, cell) in cells.iter_mut().enumerate() {
+                let column = usize::from(x) + offset;
+                if column >= usize::from(rect.left())
+                    && column < usize::from(rect.right())
+                    && cell.bg == reset
+                {
+                    cell.bg = self.bg;
                 }
+            }
+        }
+    }
+
+    fn tint_frame(&self, frame: &mut FrameData) {
+        let width = usize::from(frame.width);
+        for y in 0..frame.height {
+            let start = usize::from(y) * width;
+            if let Some(row) = frame.cells.get_mut(start..start + width) {
+                self.tint_row(row, 0, y);
             }
         }
     }
@@ -389,13 +420,14 @@ impl ClientShellState {
             frame.cells[start..start + usize::from(bar.width)].to_vec()
         });
         blit_pane_surface(&mut frame, &surface.frame, layout.pane_surface);
-        tint_orchestrator_panes(
-            &mut frame,
-            snapshot,
+        if let Some(tint) = OrchestratorTint::new(
+            Some(snapshot),
             &self.hits.panes,
             &self.config.palette,
             self.host_background,
-        );
+        ) {
+            tint.tint_frame(&mut frame);
+        }
         restore_mode_bar(&mut frame, mode_bar, mode_bar_cells.as_deref());
         let mut occlusion = crate::kitty_graphics::surface::Occlusion::default();
         let has_selection = self

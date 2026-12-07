@@ -1058,6 +1058,77 @@ fn pending_scroll_target_does_not_relabel_an_older_surface() {
 }
 
 #[test]
+fn retained_surface_patch_keeps_the_orchestrator_pane_tint() {
+    let mut projected = snapshot();
+    projected.agents = vec![crate::protocol::ClientShellAgent {
+        pane_id: "pane_1".into(),
+        workspace_id: "ws_1".into(),
+        tab_id: "tab_1".into(),
+        name: Some("orchestrator".into()),
+        display_agent: None,
+        agent: Some("claude".into()),
+        title: None,
+        terminal_title: None,
+        terminal_title_stripped: None,
+        agent_status: crate::api::schema::AgentStatus::Idle,
+        state_change_seq: 1,
+        state_labels: Vec::new(),
+        tokens: Vec::new(),
+        focused: true,
+    }];
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    state.set_snapshot(Box::new(projected));
+    let pane_surface = surface();
+    let mut updated_pane = pane_surface.panes[0].clone();
+    updated_pane.content_revision = 2;
+    state.set_pane_surface(pane_surface);
+    let composed = state.compose(100, 30).expect("initial composed frame");
+    let layout = state.layout(100, 30);
+    let pane_index = usize::from(layout.pane_surface.y) * usize::from(composed.width)
+        + usize::from(layout.pane_surface.x);
+    // A scroll arrives as a patch whose cells are on the terminal's default background.
+    let patch = crate::protocol::PaneSurfacePatch {
+        boot_id: "boot-1".into(),
+        projection_revision: 1,
+        base_surface_revision: 1,
+        surface_revision: 2,
+        rows: vec![crate::protocol::PaneSurfacePatchRow {
+            x: 0,
+            y: 0,
+            cells: vec![
+                crate::protocol::CellData {
+                    symbol: "N".into(),
+                    fg: 0,
+                    bg: 0,
+                    modifier: 0,
+                    skip: false,
+                    hyperlink: None,
+                };
+                4
+            ],
+        }],
+        panes: vec![updated_pane],
+        cursor: None,
+    };
+
+    let ClientPaneSurfacePatchOutcome::Applied(Some(patch)) = state.apply_pane_surface_patch(patch)
+    else {
+        panic!("expected fast retained patch");
+    };
+    let patched = apply_composed_surface_patch(&composed, patch).expect("apply composed patch");
+    assert_eq!(patched.cells[pane_index].symbol, "N");
+    assert_ne!(
+        patched.cells[pane_index].bg, 0,
+        "patched cell lost the tint"
+    );
+    assert_eq!(
+        patched.cells[pane_index].bg,
+        state.compose(100, 30).expect("recomposed frame").cells[pane_index].bg,
+        "fast path and compose disagree on the tint"
+    );
+}
+
+#[test]
 fn retained_surface_patch_updates_only_pane_cells_without_recomposing_chrome() {
     let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
     state.set_snapshot(Box::new(snapshot()));

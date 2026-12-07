@@ -176,14 +176,23 @@ impl ClientShellState {
             let (cols, rows) = self.last_composed_size.unwrap_or_default();
             self.layout(cols, rows).pane_surface
         });
+        let tint = super::composition::OrchestratorTint::new(
+            self.snapshot.as_deref(),
+            &self.hits.panes,
+            &self.config.palette,
+            self.host_background,
+        );
         let composed_patch = fast_path_area.map(|area| ClientComposedSurfacePatch {
             rows: patch
                 .rows
                 .iter()
-                .map(|row| crate::protocol::PaneSurfacePatchRow {
-                    x: area.x.saturating_add(row.x),
-                    y: area.y.saturating_add(row.y),
-                    cells: row.cells.clone(),
+                .map(|row| {
+                    let (x, y) = (area.x.saturating_add(row.x), area.y.saturating_add(row.y));
+                    let mut cells = row.cells.clone();
+                    if let Some(tint) = &tint {
+                        tint.tint_row(&mut cells, x, y);
+                    }
+                    crate::protocol::PaneSurfacePatchRow { x, y, cells }
                 })
                 .collect(),
             cursor: patch

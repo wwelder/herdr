@@ -1760,7 +1760,9 @@ impl AppState {
             #[cfg(unix)]
             AppEvent::AgentTopicsChanged { .. } => Vec::new(),
             AppEvent::UsageRefreshed { .. } => Vec::new(),
-            AppEvent::LiveActivityTick | AppEvent::FeedCardsAdded(..) => Vec::new(),
+            AppEvent::LiveActivityTick | AppEvent::FeedCardsAdded(..) | AppEvent::FeedBadge(..) => {
+                Vec::new()
+            }
             AppEvent::PromptLogTextResolved { .. }
             | AppEvent::PromptLogSubmissionSettled { .. } => Vec::new(),
             AppEvent::PluginCommandFinished { .. } => Vec::new(),

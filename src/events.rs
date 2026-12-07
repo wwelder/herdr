@@ -285,6 +285,9 @@ pub enum AppEvent {
     /// Cards that appeared in the feeds folder and wait for the owner: push each once
     /// (see `push::fleet`), with how many cards wait in all.
     FeedCardsAdded(Vec<crate::api::feed::NewCard>, usize),
+    /// How many cards wait for the owner moved without a new card (one answered, withdrawn
+    /// or expired): push the count as HerdrUp's icon badge (see `push::fleet`).
+    FeedBadge(usize),
     /// A background transcript read for a terminal-typed prompt finished.
     /// `page` is `None` when the transcript could not be read.
     PromptLogTextResolved {

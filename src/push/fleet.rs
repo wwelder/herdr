@@ -95,6 +95,38 @@ fn pending_cards() -> usize {
     own + reported_cards(&dir().join("remote-cards"))
 }
 
+/// Whether HerdrUp's icon badge has to be sent `cards`: it is not the count the icon was
+/// last sent. Records `cards` as sent, in a file every session's server shares, so the
+/// session that pushes a new card's alert (which carries the badge) and the others, which
+/// all watch the count, do not each push it. With no record yet the count is sent once.
+// ponytail: recorded before the push leaves; see `push::dispatch_badge`.
+fn badge_moved(dir: &Path, cards: usize) -> bool {
+    let path = dir.join("badge");
+    let sent = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| text.trim().parse::<usize>().ok());
+    if sent == Some(cards) {
+        return false;
+    }
+    write_atomic(&path, &cards.to_string());
+    true
+}
+
+/// A push that carried the badge `cards` has gone to every device. Sends overlap (each batch
+/// is its own thread, in any session), so a newer count may have reached a device before
+/// this one did: when the record has moved on, it is forgotten and the next tick sends the
+/// count again.
+pub(crate) fn badge_sent(cards: usize) {
+    forget_badge_unless(&dir(), cards);
+}
+
+fn forget_badge_unless(dir: &Path, cards: usize) {
+    let path = dir.join("badge");
+    if std::fs::read_to_string(&path).is_ok_and(|text| text.trim() != cards.to_string()) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 fn reported_cards(remote: &Path) -> usize {
     let Ok(entries) = std::fs::read_dir(remote) else {
         return 0;
@@ -149,20 +181,29 @@ pub(crate) fn start(events: tokio::sync::mpsc::Sender<crate::events::AppEvent>) 
         let mut sudo = true;
         loop {
             // Checked every tick: a server that cannot push must not claim cards a peer could.
-            if CARD_PUSHES.load(std::sync::atomic::Ordering::Relaxed) {
+            let can_push = CARD_PUSHES.load(std::sync::atomic::Ordering::Relaxed);
+            let mut counted = None;
+            if can_push {
                 let added = crate::api::feed::new_cards(
                     &crate::api::feed::feeds_dir(),
                     &crate::config::config_dir().join("feeds-pushed"),
                     time::OffsetDateTime::now_utc(),
                 );
-                if !added.is_empty()
-                    && events
-                        .blocking_send(crate::events::AppEvent::FeedCardsAdded(
-                            added,
-                            pending_cards(),
-                        ))
-                        .is_err()
-                {
+                let cards = pending_cards();
+                counted = Some(cards);
+                // HerdrUp's icon badge follows the count with the app closed. A new card's
+                // alert carries it; a card answered (in the app, by text), withdrawn or
+                // expired sends the new count alone, 0 included. Every session that can push
+                // looks, not only the one that measures (which may be on an older herdr that
+                // sends none); the record keeps it to one push.
+                // ponytail: up to one TICK late; a push from feed.ask/act would make it instant.
+                let moved = badge_moved(&dir(), cards);
+                let event = if !added.is_empty() {
+                    Some(crate::events::AppEvent::FeedCardsAdded(added, cards))
+                } else {
+                    moved.then_some(crate::events::AppEvent::FeedBadge(cards))
+                };
+                if event.is_some_and(|event| events.blocking_send(event).is_err()) {
                     return;
                 }
             }
@@ -172,13 +213,12 @@ pub(crate) fn start(events: tokio::sync::mpsc::Sender<crate::events::AppEvent>) 
             // APM to the home-screen widget, which must not freeze when the island ends. Only
             // where pushes can go out: leaders are found by the files a pushing server writes,
             // so without push every session would measure.
-            let can_push = CARD_PUSHES.load(std::sync::atomic::Ordering::Relaxed);
             if (pushing || can_push) && should_measure(&dir()) {
                 // A card written or answered moves no agent, so the ticker notices it.
                 // ponytail: up to one TICK late; a push from feed.ask/act would make it instant.
-                let cards = Some(pending_cards());
-                changed |= last_cards != cards;
-                last_cards = cards;
+                let cards = counted.unwrap_or_else(pending_cards);
+                changed |= last_cards != Some(cards);
+                last_cards = Some(cards);
                 if let Some(home) = std::env::var_os("HOME") {
                     let apm = format!("{:.1}", host_apm(Path::new(&home), &mut sudo));
                     // Rewritten every tick: its age is how peers know a leader is alive.
@@ -484,6 +524,31 @@ mod tests {
             3,
             "hidden files are reports being written"
         );
+    }
+
+    #[test]
+    fn the_badge_is_pushed_when_the_count_is_not_what_the_icon_was_last_sent() {
+        let dir = std::env::temp_dir().join(format!("herdr-badge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            badge_moved(&dir, 0),
+            "nothing sent yet: even zero is sent once"
+        );
+        assert!(!badge_moved(&dir, 0));
+        assert!(badge_moved(&dir, 2), "a count that moved");
+        assert!(
+            !badge_moved(&dir, 2),
+            "by another session too: the record is a file"
+        );
+        assert!(badge_moved(&dir, 1), "and moved back down");
+        forget_badge_unless(&dir, 1);
+        assert!(!badge_moved(&dir, 1), "the push that carried it has gone");
+        forget_badge_unless(&dir, 2);
+        assert!(
+            badge_moved(&dir, 1),
+            "an older count went out last: sent again"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(unix)]

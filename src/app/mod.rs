@@ -189,8 +189,11 @@ pub struct App {
     /// When each account's last live-usage fetch failed. A failed fetch caches
     /// nothing, so without this every `accounts.list` poll would ask again; it
     /// waits one TTL instead (a Claude read is a real request on the account).
-    /// Keyed by account id; the wall-clock time lets a login made since end the wait.
-    pub(crate) usage_failed_at: HashMap<String, (Instant, std::time::SystemTime)>,
+    /// Keyed by account id, with the credential files as the failed fetch found
+    /// them: a login or token change since then ends the wait.
+    pub(crate) usage_failed_at: HashMap<String, (Instant, api::accounts::CredentialSnapshot)>,
+    /// The credential files as each in-flight fetch started with them.
+    pub(crate) usage_fetch_snapshot: HashMap<String, api::accounts::CredentialSnapshot>,
     pub(crate) pending_api_worktree_creates: HashMap<std::path::PathBuf, u64>,
     pub(crate) worktree_read_slots: std::sync::Arc<tokio::sync::Semaphore>,
     pub(crate) pending_api_worktree_removes: HashMap<String, u64>,
@@ -787,6 +790,7 @@ impl App {
             usage_cache: HashMap::new(),
             usage_refresh_inflight: HashSet::new(),
             usage_failed_at: HashMap::new(),
+            usage_fetch_snapshot: HashMap::new(),
             pending_api_worktree_creates: HashMap::new(),
             worktree_read_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(8)),
             pending_api_worktree_removes: HashMap::new(),

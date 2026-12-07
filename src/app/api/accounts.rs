@@ -269,13 +269,16 @@ impl App {
             let failed_recently =
                 self.usage_failed_at
                     .get(&account.id)
-                    .is_some_and(|(at, wall)| {
-                        at.elapsed() < ttl && !credentials_changed_since(&account.config_dir, *wall)
+                    .is_some_and(|(at, started_with)| {
+                        at.elapsed() < ttl
+                            && *started_with == credential_snapshot(&account.config_dir)
                     });
             if !fresh && !failed_recently {
                 // Missing or stale: kick a background refresh if one isn't already
                 // running for this account. `insert` returns false when present.
                 if self.usage_refresh_inflight.insert(account.id.clone()) {
+                    self.usage_fetch_snapshot
+                        .insert(account.id.clone(), credential_snapshot(&account.config_dir));
                     spawn_usage_fetch(
                         self.event_tx.clone(),
                         account.id.clone(),
@@ -384,15 +387,20 @@ fn spawn_usage_fetch(
     });
 }
 
-/// Whether the account's credential files changed after `since` (a login, a new
-/// token), which ends the wait after a failed read: the failure was about the
-/// credentials it had then.
-fn credentials_changed_since(config_dir: &str, since: std::time::SystemTime) -> bool {
+/// Which credential files an account's home has and when each last changed, taken
+/// when a fetch starts. A failed fetch waits one TTL only while this stays the
+/// same: a login, a new or removed token, ends the wait.
+pub(crate) type CredentialSnapshot = Vec<Option<std::time::SystemTime>>;
+
+pub(crate) fn credential_snapshot(config_dir: &str) -> CredentialSnapshot {
     ["settings.json", ".credentials.json", "auth.json"]
         .iter()
-        .filter_map(|name| std::fs::metadata(Path::new(config_dir).join(name)).ok())
-        .filter_map(|meta| meta.modified().ok())
-        .any(|modified| modified > since)
+        .map(|name| {
+            std::fs::metadata(Path::new(config_dir).join(name))
+                .and_then(|meta| meta.modified())
+                .ok()
+        })
+        .collect()
 }
 
 /// Remove the windows that have reset since the reading was taken, and re-mirror
@@ -1213,6 +1221,7 @@ mod tests {
         // A Claude read is a real request on the account: after a failure the
         // next polls must not start another fetch until one TTL has passed.
         let mut app = test_app_with_accounts(vec![account("work", "claude", "/tmp/x")]);
+        let _ = app.handle_accounts_list("start".into());
         app.handle_internal_event(crate::events::AppEvent::UsageRefreshed {
             account_id: "work".to_string(),
             usage: None,
@@ -1226,8 +1235,10 @@ mod tests {
         ) else {
             return;
         };
-        app.usage_failed_at
-            .insert("work".to_string(), (long_ago, std::time::SystemTime::now()));
+        app.usage_failed_at.insert(
+            "work".to_string(),
+            (long_ago, credential_snapshot("/tmp/x")),
+        );
         let _ = app.handle_accounts_list("req2".into());
         assert!(app.usage_refresh_inflight.contains("work"));
     }
@@ -1238,11 +1249,18 @@ mod tests {
         // read fails; logging in must not leave usage blank for a whole TTL.
         let dir = std::env::temp_dir().join(format!("herdr-usage-login-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("settings.json"), "{}").unwrap();
         let home = dir.display().to_string();
         let mut app = test_app_with_accounts(vec![account("new", "claude", &home)]);
-        let failed = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
-        app.usage_failed_at
-            .insert("new".to_string(), (std::time::Instant::now(), failed));
+        let fail = |app: &mut App| {
+            app.handle_internal_event(crate::events::AppEvent::UsageRefreshed {
+                account_id: "new".to_string(),
+                usage: None,
+            });
+        };
+        let _ = app.handle_accounts_list("start".into());
+        assert!(app.usage_refresh_inflight.contains("new"));
+        fail(&mut app);
         let _ = app.handle_accounts_list("req".into());
         assert!(
             !app.usage_refresh_inflight.contains("new"),
@@ -1254,6 +1272,17 @@ mod tests {
         assert!(
             app.usage_refresh_inflight.contains("new"),
             "the login is read at once"
+        );
+
+        // Removing the setup token (the stored login is used then) also ends the wait.
+        fail(&mut app);
+        let _ = app.handle_accounts_list("req3".into());
+        assert!(!app.usage_refresh_inflight.contains("new"));
+        std::fs::remove_file(dir.join("settings.json")).unwrap();
+        let _ = app.handle_accounts_list("req4".into());
+        assert!(
+            app.usage_refresh_inflight.contains("new"),
+            "a removed token is a change"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

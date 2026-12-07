@@ -268,13 +268,16 @@ impl App {
     ) {
         self.usage_refresh_inflight.remove(&account_id);
         if usage.is_none() {
-            self.usage_failed_at.insert(
-                account_id.clone(),
-                (Instant::now(), std::time::SystemTime::now()),
-            );
+            let started_with = self
+                .usage_fetch_snapshot
+                .remove(&account_id)
+                .unwrap_or_default();
+            self.usage_failed_at
+                .insert(account_id.clone(), (Instant::now(), started_with));
         }
         if let Some((usage, active)) = usage {
             self.usage_failed_at.remove(&account_id);
+            self.usage_fetch_snapshot.remove(&account_id);
             self.usage_cache.insert(
                 account_id,
                 usage_fetch::CachedUsage {

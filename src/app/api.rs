@@ -268,8 +268,10 @@ impl App {
     ) {
         self.usage_refresh_inflight.remove(&account_id);
         if usage.is_none() {
-            self.usage_failed_at
-                .insert(account_id.clone(), Instant::now());
+            self.usage_failed_at.insert(
+                account_id.clone(),
+                (Instant::now(), std::time::SystemTime::now()),
+            );
         }
         if let Some((usage, active)) = usage {
             self.usage_failed_at.remove(&account_id);

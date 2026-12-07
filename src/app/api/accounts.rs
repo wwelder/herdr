@@ -266,10 +266,12 @@ impl App {
             let fresh = cached
                 .as_ref()
                 .is_some_and(|(fetched_at, _, _)| fetched_at.elapsed() < ttl);
-            let failed_recently = self
-                .usage_failed_at
-                .get(&account.id)
-                .is_some_and(|at| at.elapsed() < ttl);
+            let failed_recently =
+                self.usage_failed_at
+                    .get(&account.id)
+                    .is_some_and(|(at, wall)| {
+                        at.elapsed() < ttl && !credentials_changed_since(&account.config_dir, *wall)
+                    });
             if !fresh && !failed_recently {
                 // Missing or stale: kick a background refresh if one isn't already
                 // running for this account. `insert` returns false when present.
@@ -380,6 +382,17 @@ fn spawn_usage_fetch(
         let _ =
             event_tx.blocking_send(crate::events::AppEvent::UsageRefreshed { account_id, usage });
     });
+}
+
+/// Whether the account's credential files changed after `since` (a login, a new
+/// token), which ends the wait after a failed read: the failure was about the
+/// credentials it had then.
+fn credentials_changed_since(config_dir: &str, since: std::time::SystemTime) -> bool {
+    ["settings.json", ".credentials.json", "auth.json"]
+        .iter()
+        .filter_map(|name| std::fs::metadata(Path::new(config_dir).join(name)).ok())
+        .filter_map(|meta| meta.modified().ok())
+        .any(|modified| modified > since)
 }
 
 /// Remove the windows that have reset since the reading was taken, and re-mirror
@@ -733,7 +746,7 @@ fn account_readiness(account: &AccountConfig) -> Option<AccountReadiness> {
 /// Claude login identity: `<config_dir>/.claude.json` -> `oauthAccount`'s
 /// `emailAddress` and `organizationUuid` (a scoped lookup — `.claude.json` is
 /// large, so avoid a tree-wide search).
-fn read_claude_login(config_dir: &str) -> Option<(String, Option<String>)> {
+pub(super) fn read_claude_login(config_dir: &str) -> Option<(String, Option<String>)> {
     let config = read_claude_config_json(config_dir)?;
     let login = config.get("oauthAccount")?;
     let email = login.get("emailAddress")?.as_str()?.to_string();
@@ -1213,9 +1226,36 @@ mod tests {
         ) else {
             return;
         };
-        app.usage_failed_at.insert("work".to_string(), long_ago);
+        app.usage_failed_at
+            .insert("work".to_string(), (long_ago, std::time::SystemTime::now()));
         let _ = app.handle_accounts_list("req2".into());
         assert!(app.usage_refresh_inflight.contains("work"));
+    }
+
+    #[test]
+    fn a_login_made_after_a_failed_read_ends_the_wait() {
+        // accounts.create lists the new account before its login exists, so the first
+        // read fails; logging in must not leave usage blank for a whole TTL.
+        let dir = std::env::temp_dir().join(format!("herdr-usage-login-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let home = dir.display().to_string();
+        let mut app = test_app_with_accounts(vec![account("new", "claude", &home)]);
+        let failed = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        app.usage_failed_at
+            .insert("new".to_string(), (std::time::Instant::now(), failed));
+        let _ = app.handle_accounts_list("req".into());
+        assert!(
+            !app.usage_refresh_inflight.contains("new"),
+            "nothing changed yet"
+        );
+
+        std::fs::write(dir.join(".credentials.json"), "{}").unwrap();
+        let _ = app.handle_accounts_list("req2".into());
+        assert!(
+            app.usage_refresh_inflight.contains("new"),
+            "the login is read at once"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

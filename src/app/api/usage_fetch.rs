@@ -408,15 +408,32 @@ fn fetch_claude_live(config_dir: &str) -> Option<(AccountUsage, bool)> {
     // settings.json env) is served on that token, which outranks its stored login;
     // the stored login may be stale or another account's. Read usage through the
     // token the home really runs on. It is long-lived: nothing to refresh or write.
-    let (mut usage, active) = match claude_settings_token(config_dir) {
-        Some(token) => claude_usage_from_probe(&token)?,
-        None => claude_usage_from_stored_login(config_dir)?,
+    let (mut usage, active, on_stored_login) = match claude_settings_token(config_dir) {
+        Some(token) => {
+            let (usage, active) = claude_usage_from_probe(&token)?;
+            (usage, active, false)
+        }
+        None => {
+            let (usage, active) = claude_usage_from_stored_login(config_dir)?;
+            (usage, active, true)
+        }
     };
     // Plan/tier come from the stored login, so a live reading never regresses the
-    // locally-shown plan. Only the two label strings are read.
-    if let Some(local) = super::accounts::read_claude_plan_tier(config_dir) {
-        usage.plan = local.plan;
-        usage.tier = local.tier;
+    // locally-shown plan. Only the two label strings are read. On a setup token
+    // they are added only when the stored login is the account that answered.
+    let same_account = on_stored_login
+        || matches!(
+            (
+                super::accounts::read_claude_login(config_dir).and_then(|(_, org)| org),
+                usage.organization_id.as_deref(),
+            ),
+            (Some(stored), Some(live)) if stored == live
+        );
+    if same_account {
+        if let Some(local) = super::accounts::read_claude_plan_tier(config_dir) {
+            usage.plan = local.plan;
+            usage.tier = local.tier;
+        }
     }
     Some((usage, active))
 }

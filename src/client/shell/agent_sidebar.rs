@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     text::Line,
     widgets::{Paragraph, Widget},
 };
@@ -292,8 +292,9 @@ pub(super) fn render_grouped_agent_row(
         } else {
             0
         };
-        let rect = Rect::new(rect.x + indent, rect.y, rect.width - indent, rect.height);
-        render_agent_row(buffer, rect, row, config, 0);
+        let inner = Rect::new(rect.x + indent, rect.y, rect.width - indent, rect.height);
+        render_agent_row(buffer, inner, row, config, 0);
+        render_row_marks(buffer, rect, row, &config.palette);
         return;
     };
     let badge = format!(
@@ -303,6 +304,7 @@ pub(super) fn render_grouped_agent_row(
     );
     let width = (display_width(&badge) as u16).min(rect.width);
     render_agent_row(buffer, rect, row, config, width);
+    render_row_marks(buffer, rect, row, &config.palette);
     let toggle = Rect::new(rect.right() - width, rect.y, width, 1);
     let color = if group.expanded {
         config.palette.overlay0
@@ -565,10 +567,9 @@ pub(super) fn render_agent_row(
     first_line_reserve: u16,
 ) {
     let palette = &config.palette;
-    let row_style = if row.focused {
-        Style::default().bg(palette.active_row_bg)
-    } else {
-        Style::default()
+    let row_style = match agent_row_background(row, palette) {
+        Some(bg) => Style::default().bg(bg),
+        None => Style::default(),
     };
     let name_style = if row.focused {
         Style::default()
@@ -641,6 +642,58 @@ pub(super) fn render_agent_row(
             buffer,
         );
     }
+}
+
+/// Fills a subagent's indent with its row background and draws `FOCUS_BAR` down the first
+/// column of the focused row, so the bar lines up for callers and subagents alike.
+fn render_row_marks(buffer: &mut Buffer, rect: Rect, row: &AgentRow, palette: &Palette) {
+    let Some(bg) = agent_row_background(row, palette) else {
+        return;
+    };
+    let lines = (row.rows.len().max(1) as u16).min(rect.height);
+    let area = Rect::new(rect.x, rect.y, rect.width, lines);
+    if row.subagent {
+        let indent = SUBAGENT_INDENT.min(rect.width);
+        buffer.set_style(
+            Rect::new(rect.x, rect.y, indent, lines),
+            Style::default().bg(bg),
+        );
+    }
+    if row.focused {
+        for y in area.top()..area.bottom() {
+            put_text(
+                buffer,
+                rect.x,
+                y,
+                1,
+                FOCUS_BAR,
+                Style::default().bg(bg).fg(palette.accent),
+            );
+        }
+    }
+}
+
+/// Drawn in the first column of every line of the focused agent row.
+pub(super) const FOCUS_BAR: &str = "▌";
+
+/// The focused row gets the selection background (plus `FOCUS_BAR`): `active_row_bg` alone
+/// is too close to dark terminal backgrounds to spot. The orchestrator's row is always tinted
+/// green, more strongly when focused.
+pub(super) fn agent_row_background(row: &AgentRow, palette: &Palette) -> Option<Color> {
+    let base = if palette.panel_bg == Color::Reset {
+        palette.surface_dim
+    } else {
+        palette.panel_bg
+    };
+    if let (true, Color::Rgb(r, g, b), Color::Rgb(gr, gg, gb)) =
+        (row.orchestrator, base, palette.green)
+    {
+        let amount = if row.focused { 0.34 } else { 0.18 };
+        let (r, g, b) = crate::ui::mix_rgb((r, g, b), (gr, gg, gb), amount);
+        return Some(Color::Rgb(r, g, b));
+    }
+    row.focused
+        .then(|| super::sidebar::workspace_selection_background(palette))
 }
 
 fn put_text(buffer: &mut Buffer, x: u16, y: u16, width: u16, text: &str, style: Style) {

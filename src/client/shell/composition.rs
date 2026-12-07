@@ -19,6 +19,49 @@ fn restore_mode_bar(
     }
 }
 
+/// Paints the terminal-default background of the orchestrator's pane (see
+/// `agent_sidebar::is_orchestrator`) with a green tint, so its session screen is told apart
+/// from every other agent's at a glance. Cells the program colours itself keep their colour.
+fn tint_orchestrator_panes(
+    frame: &mut FrameData,
+    snapshot: &ClientShellSnapshot,
+    panes: &[PaneHit],
+    palette: &Palette,
+    host_background: Option<crate::terminal_theme::RgbColor>,
+) {
+    let base = match (host_background, palette.panel_bg) {
+        (Some(color), _) => (color.r, color.g, color.b),
+        (None, ratatui::style::Color::Rgb(r, g, b)) => (r, g, b),
+        _ => return,
+    };
+    let ratatui::style::Color::Rgb(r, g, b) = palette.green else {
+        return;
+    };
+    let (r, g, b) = crate::ui::mix_rgb(base, (r, g, b), 0.12);
+    let tint = crate::protocol::color_to_u32(ratatui::style::Color::Rgb(r, g, b));
+    let reset = crate::protocol::color_to_u32(ratatui::style::Color::Reset);
+    let width = usize::from(frame.width);
+    for agent in snapshot
+        .agents
+        .iter()
+        .filter(|agent| super::agent_sidebar::is_orchestrator(agent))
+    {
+        let Some(hit) = panes.iter().find(|hit| hit.pane_id == agent.pane_id) else {
+            continue;
+        };
+        let rect = hit.inner_rect;
+        for y in rect.top()..rect.bottom().min(frame.height) {
+            for x in rect.left()..rect.right().min(frame.width) {
+                if let Some(cell) = frame.cells.get_mut(usize::from(y) * width + usize::from(x)) {
+                    if cell.bg == reset {
+                        cell.bg = tint;
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl ClientShellState {
     fn compose_unavailable(&mut self, cols: u16, rows: u16) -> FrameData {
         let layout = self.layout(cols, rows);
@@ -346,6 +389,13 @@ impl ClientShellState {
             frame.cells[start..start + usize::from(bar.width)].to_vec()
         });
         blit_pane_surface(&mut frame, &surface.frame, layout.pane_surface);
+        tint_orchestrator_panes(
+            &mut frame,
+            snapshot,
+            &self.hits.panes,
+            &self.config.palette,
+            self.host_background,
+        );
         restore_mode_bar(&mut frame, mode_bar, mode_bar_cells.as_deref());
         let mut occlusion = crate::kitty_graphics::surface::Occlusion::default();
         let has_selection = self

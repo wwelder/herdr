@@ -834,6 +834,129 @@ fn muted_agent_sidebar_rows_do_not_stack_terminal_faint() {
 }
 
 #[test]
+fn focused_agent_row_has_an_accent_bar_and_selection_background() {
+    let agent = |pane: &str, focused: bool| ClientShellAgent {
+        pane_id: pane.into(),
+        workspace_id: "ws_1".into(),
+        tab_id: "tab_1".into(),
+        name: Some(pane.into()),
+        display_agent: None,
+        agent: Some("pi".into()),
+        title: None,
+        terminal_title: None,
+        terminal_title_stripped: None,
+        agent_status: AgentStatus::Idle,
+        state_change_seq: 1,
+        state_labels: Vec::new(),
+        tokens: Vec::new(),
+        focused,
+    };
+    let mut orchestrator = agent("pane_1", false);
+    orchestrator.name = Some("orchestrator".into());
+    let mut projected = snapshot();
+    projected.agents = vec![orchestrator, agent("pane_2", true), agent("pane_3", false)];
+    let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+    // pane_2 and pane_3 are the orchestrator's subagents (same workspace); show them.
+    state.expanded_agent_groups.insert("pane_1".into());
+    state.set_snapshot(Box::new(projected.clone()));
+    state.set_pane_surface(surface());
+    let rect_of = |state: &ClientShellState, pane: &str| {
+        state
+            .hits
+            .agents
+            .iter()
+            .find(|(_, id)| id == pane)
+            .expect("agent row hit")
+            .0
+    };
+    let greenish = |color: ratatui::style::Color| matches!(color, ratatui::style::Color::Rgb(r, g, b) if g > r && g > b);
+
+    let frame = state.compose(106, 30).expect("agent sidebar frame");
+    let buffer = frame.to_ratatui_buffer().expect("agent sidebar buffer");
+    let palette = state.config.palette.clone();
+    let focused = rect_of(&state, "pane_2");
+    for y in focused.y..focused.bottom() {
+        let bar = &buffer[(focused.x, y)];
+        assert_eq!(bar.symbol(), "▌");
+        assert_eq!(bar.fg, palette.accent);
+        assert_eq!(buffer[(focused.x + 2, y)].bg, palette.selection_bg);
+    }
+    let other = rect_of(&state, "pane_3");
+    assert_ne!(buffer[(other.x, other.y)].symbol(), "▌");
+    assert_ne!(buffer[(other.x + 2, other.y)].bg, palette.selection_bg);
+    // The orchestrator's row is tinted green even when it is not focused.
+    let orchestrator = rect_of(&state, "pane_1");
+    let resting = buffer[(orchestrator.x + 2, orchestrator.y)].bg;
+    assert!(greenish(resting), "orchestrator row bg {resting:?}");
+    assert_ne!(buffer[(orchestrator.x, orchestrator.y)].symbol(), "▌");
+
+    // Focused, it keeps a (stronger) green tint and gets the bar.
+    projected.agents[0].focused = true;
+    projected.agents[1].focused = false;
+    state.set_snapshot(Box::new(projected));
+    let frame = state.compose(106, 30).expect("agent sidebar frame");
+    let buffer = frame.to_ratatui_buffer().expect("agent sidebar buffer");
+    let orchestrator = rect_of(&state, "pane_1");
+    let focused_bg = buffer[(orchestrator.x + 2, orchestrator.y)].bg;
+    assert!(
+        greenish(focused_bg),
+        "focused orchestrator bg {focused_bg:?}"
+    );
+    assert_ne!(focused_bg, resting);
+    assert_eq!(buffer[(orchestrator.x, orchestrator.y)].symbol(), "▌");
+}
+
+#[test]
+fn the_orchestrator_pane_has_a_tinted_background() {
+    let compose_with = |name: &str| {
+        let mut projected = snapshot();
+        projected.agents = vec![ClientShellAgent {
+            pane_id: "pane_1".into(),
+            workspace_id: "ws_1".into(),
+            tab_id: "tab_1".into(),
+            name: Some(name.into()),
+            display_agent: None,
+            agent: Some("claude".into()),
+            title: None,
+            terminal_title: None,
+            terminal_title_stripped: None,
+            agent_status: AgentStatus::Idle,
+            state_change_seq: 1,
+            state_labels: Vec::new(),
+            tokens: Vec::new(),
+            focused: true,
+        }];
+        let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
+        state.set_snapshot(Box::new(projected));
+        state.set_pane_surface(surface());
+        let frame = state.compose(106, 30).expect("frame");
+        let pane = state
+            .hits
+            .panes
+            .iter()
+            .find(|hit| hit.pane_id == "pane_1")
+            .expect("pane hit")
+            .inner_rect;
+        let buffer = frame.to_ratatui_buffer().expect("buffer");
+        // The fixture surface's last pane row is blank, so it shows the default background.
+        buffer[(pane.x + pane.width / 2, pane.bottom() - 1)].bg
+    };
+
+    assert_eq!(compose_with("reviewer"), ratatui::style::Color::Reset);
+    let tinted = compose_with("orchestrator");
+    // panel_bg moved towards green.
+    let (ratatui::style::Color::Rgb(_, base_g, _), ratatui::style::Color::Rgb(_, g, _)) = (
+        ClientShellConfig::from_config(&Config::default())
+            .palette
+            .panel_bg,
+        tinted,
+    ) else {
+        panic!("orchestrator pane bg {tinted:?}");
+    };
+    assert!(g > base_g, "orchestrator pane bg {tinted:?}");
+}
+
+#[test]
 fn workspace_state_text_does_not_stack_terminal_faint() {
     use crate::config::SpaceSidebarToken;
 

@@ -677,9 +677,12 @@ fn render_row_marks(buffer: &mut Buffer, rect: Rect, row: &AgentRow, palette: &P
 pub(super) const FOCUS_BAR: &str = "▌";
 
 /// The focused row gets the selection background (plus `FOCUS_BAR`): `active_row_bg` alone
-/// is too close to dark terminal backgrounds to spot. The orchestrator's row is always tinted
-/// green, more strongly when focused.
+/// is too close to dark terminal backgrounds to spot. A focused orchestrator's row is green
+/// instead; unfocused, it looks like every other row.
 pub(super) fn agent_row_background(row: &AgentRow, palette: &Palette) -> Option<Color> {
+    if !row.focused {
+        return None;
+    }
     let base = if palette.panel_bg == Color::Reset {
         palette.surface_dim
     } else {
@@ -688,12 +691,10 @@ pub(super) fn agent_row_background(row: &AgentRow, palette: &Palette) -> Option<
     if let (true, Color::Rgb(r, g, b), Color::Rgb(gr, gg, gb)) =
         (row.orchestrator, base, palette.green)
     {
-        let amount = if row.focused { 0.34 } else { 0.18 };
-        let (r, g, b) = crate::ui::mix_rgb((r, g, b), (gr, gg, gb), amount);
+        let (r, g, b) = crate::ui::mix_rgb((r, g, b), (gr, gg, gb), 0.34);
         return Some(Color::Rgb(r, g, b));
     }
-    row.focused
-        .then(|| super::sidebar::workspace_selection_background(palette))
+    Some(super::sidebar::workspace_selection_background(palette))
 }
 
 fn put_text(buffer: &mut Buffer, x: u16, y: u16, width: u16, text: &str, style: Style) {

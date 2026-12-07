@@ -884,13 +884,13 @@ fn focused_agent_row_has_an_accent_bar_and_selection_background() {
     let other = rect_of(&state, "pane_3");
     assert_ne!(buffer[(other.x, other.y)].symbol(), "▌");
     assert_ne!(buffer[(other.x + 2, other.y)].bg, palette.selection_bg);
-    // The orchestrator's row is tinted green even when it is not focused.
+    // Unfocused, the orchestrator's row has the same background as any other row.
     let orchestrator = rect_of(&state, "pane_1");
     let resting = buffer[(orchestrator.x + 2, orchestrator.y)].bg;
-    assert!(greenish(resting), "orchestrator row bg {resting:?}");
+    assert_eq!(resting, buffer[(other.x + 2, other.y)].bg);
     assert_ne!(buffer[(orchestrator.x, orchestrator.y)].symbol(), "▌");
 
-    // Focused, it keeps a (stronger) green tint and gets the bar.
+    // Focused, it is green and gets the bar.
     projected.agents[0].focused = true;
     projected.agents[1].focused = false;
     state.set_snapshot(Box::new(projected));
@@ -908,7 +908,7 @@ fn focused_agent_row_has_an_accent_bar_and_selection_background() {
 
 #[test]
 fn the_orchestrator_pane_has_a_tinted_background() {
-    let compose_with = |name: &str| {
+    let compose_with = |name: &str, focused: bool| {
         let mut projected = snapshot();
         projected.agents = vec![ClientShellAgent {
             pane_id: "pane_1".into(),
@@ -924,7 +924,7 @@ fn the_orchestrator_pane_has_a_tinted_background() {
             state_change_seq: 1,
             state_labels: Vec::new(),
             tokens: Vec::new(),
-            focused: true,
+            focused,
         }];
         let mut state = ClientShellState::new(ClientShellConfig::from_config(&Config::default()));
         state.set_snapshot(Box::new(projected));
@@ -942,8 +942,13 @@ fn the_orchestrator_pane_has_a_tinted_background() {
         buffer[(pane.x + pane.width / 2, pane.bottom() - 1)].bg
     };
 
-    assert_eq!(compose_with("reviewer"), ratatui::style::Color::Reset);
-    let tinted = compose_with("orchestrator");
+    assert_eq!(compose_with("reviewer", true), ratatui::style::Color::Reset);
+    // Only while it is the focused pane: otherwise it looks like any other pane.
+    assert_eq!(
+        compose_with("orchestrator", false),
+        ratatui::style::Color::Reset
+    );
+    let tinted = compose_with("orchestrator", true);
     // panel_bg moved towards green.
     let (ratatui::style::Color::Rgb(_, base_g, _), ratatui::style::Color::Rgb(_, g, _)) = (
         ClientShellConfig::from_config(&Config::default())

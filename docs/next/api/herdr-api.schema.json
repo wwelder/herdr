@@ -13227,6 +13227,20 @@
         "AccountUsage": {
           "description": "Best-effort usage for an account. Every field is optional so the call\ndegrades honestly when a harness exposes nothing (Kimi), only a plan\n(Claude), or a full snapshot (Codex). Percentages only — no token is read.\n\n`windows` is the current shape (any number of rate-limit buckets). The flat\n`primary_used_percent`/`secondary_used_percent`/`resets_at` mirror the first\ntwo windows and are kept ONLY for back-compat with app versions shipped\nbefore `windows` existed — populate them from `windows` when building this.",
           "properties": {
+            "fetched_at": {
+              "description": "When a live reading was taken (RFC 3339, UTC). A reading is served from\ncache until the next one lands, so this is its age. None for local reads.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "organization_id": {
+              "description": "The provider's id of the account that answered a live reading (Claude: the\norganization uuid). Identity only. None when the provider does not say.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "plan": {
               "description": "Plan/subscription name, when known.",
               "type": [

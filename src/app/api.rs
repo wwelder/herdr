@@ -267,7 +267,12 @@ impl App {
         usage: Option<(crate::api::schema::AccountUsage, bool)>,
     ) {
         self.usage_refresh_inflight.remove(&account_id);
+        if usage.is_none() {
+            self.usage_failed_at
+                .insert(account_id.clone(), Instant::now());
+        }
         if let Some((usage, active)) = usage {
+            self.usage_failed_at.remove(&account_id);
             self.usage_cache.insert(
                 account_id,
                 usage_fetch::CachedUsage {

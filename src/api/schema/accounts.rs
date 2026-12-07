@@ -127,6 +127,14 @@ pub struct AccountUsage {
     /// Rate-limit tier string, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<String>,
+    /// When a live reading was taken (RFC 3339, UTC). A reading is served from
+    /// cache until the next one lands, so this is its age. None for local reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetched_at: Option<String>,
+    /// The provider's id of the account that answered a live reading (Claude: the
+    /// organization uuid). Identity only. None when the provider does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization_id: Option<String>,
 }
 
 impl AccountUsage {

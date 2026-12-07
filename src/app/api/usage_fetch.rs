@@ -408,32 +408,20 @@ fn fetch_claude_live(config_dir: &str) -> Option<(AccountUsage, bool)> {
     // settings.json env) is served on that token, which outranks its stored login;
     // the stored login may be stale or another account's. Read usage through the
     // token the home really runs on. It is long-lived: nothing to refresh or write.
-    let (mut usage, active, on_stored_login) = match claude_settings_token(config_dir) {
-        Some(token) => {
-            let (usage, active) = claude_usage_from_probe(&token)?;
-            (usage, active, false)
-        }
-        None => {
-            let (usage, active) = claude_usage_from_stored_login(config_dir)?;
-            (usage, active, true)
-        }
+    let Some(token) = claude_settings_token(config_dir) else {
+        return claude_usage_from_stored_login(config_dir);
     };
-    // Plan/tier come from the stored login, so a live reading never regresses the
-    // locally-shown plan. Only the two label strings are read. On a setup token
-    // they are added only when the stored login is the account that answered.
-    let same_account = on_stored_login
-        || matches!(
-            (
-                super::accounts::read_claude_login(config_dir).and_then(|(_, org)| org),
-                usage.organization_id.as_deref(),
-            ),
-            (Some(stored), Some(live)) if stored == live
-        );
-    if same_account {
-        if let Some(local) = super::accounts::read_claude_plan_tier(config_dir) {
-            usage.plan = local.plan;
-            usage.tier = local.tier;
-        }
+    let (mut usage, active) = claude_usage_from_probe(&token)?;
+    // Plan/tier from the login record of the organization that answered, so a
+    // live reading never regresses the locally-shown plan; none when no stored
+    // login is that account.
+    if let Some((plan, tier)) = usage
+        .organization_id
+        .as_deref()
+        .and_then(|org| super::accounts::read_claude_login_plan(config_dir, org))
+    {
+        usage.plan = plan;
+        usage.tier = tier;
     }
     Some((usage, active))
 }
@@ -448,18 +436,26 @@ fn claude_usage_from_stored_login(config_dir: &str) -> Option<(AccountUsage, boo
         serde_json::from_str(&std::fs::read_to_string(&creds_path).ok()?).ok()?;
     let oauth = creds.get("claudeAiOauth")?;
     let access_token = oauth.get("accessToken").and_then(|v| v.as_str())?;
+    // Plan/tier from the same file the token came from, so they always belong to
+    // the account that answered. Only the two label strings are read.
+    let with_plan = |(mut usage, active): (AccountUsage, bool)| {
+        let label = |key: &str| oauth.get(key).and_then(|v| v.as_str()).map(str::to_string);
+        usage.plan = label("subscriptionType");
+        usage.tier = label("rateLimitTier");
+        (usage, active)
+    };
     let (code, headers) = claude_probe(access_token, CLAUDE_PROBE_MODEL)?;
     if carries_usage(code, &headers) {
-        return parse_claude_usage_headers(&headers);
+        return parse_claude_usage_headers(&headers).map(with_plan);
     }
     if !matches!(code, 401 | 403) {
-        return claude_usage_from_probe_fallback(access_token);
+        return claude_usage_from_probe_fallback(access_token).map(with_plan);
     }
     let refresh_token = oauth.get("refreshToken").and_then(|v| v.as_str())?;
     let refreshed = claude_refresh_token(refresh_token)?;
     let new_access = refreshed.get("access_token").and_then(|v| v.as_str())?;
     persist_claude_tokens(&creds_path, &creds, &refreshed);
-    claude_usage_from_probe(new_access)
+    claude_usage_from_probe(new_access).map(with_plan)
 }
 
 /// The setup token a Claude home runs on: `env.CLAUDE_CODE_OAUTH_TOKEN` in its

@@ -666,7 +666,7 @@ fn collect_jsonl_files_into(
 /// SECURITY: this file also holds OAuth tokens. This reads ONLY the
 /// `subscriptionType` and `rateLimitTier` string fields and never returns, logs,
 /// or otherwise surfaces the token or any other field.
-pub(super) fn read_claude_plan_tier(config_dir: &str) -> Option<AccountUsage> {
+fn read_claude_plan_tier(config_dir: &str) -> Option<AccountUsage> {
     let path = Path::new(config_dir).join(".credentials.json");
     let content = std::fs::read_to_string(&path).ok()?;
     let value: serde_json::Value = serde_json::from_str(&content).ok()?;
@@ -754,7 +754,7 @@ fn account_readiness(account: &AccountConfig) -> Option<AccountReadiness> {
 /// Claude login identity: `<config_dir>/.claude.json` -> `oauthAccount`'s
 /// `emailAddress` and `organizationUuid` (a scoped lookup — `.claude.json` is
 /// large, so avoid a tree-wide search).
-pub(super) fn read_claude_login(config_dir: &str) -> Option<(String, Option<String>)> {
+fn read_claude_login(config_dir: &str) -> Option<(String, Option<String>)> {
     let config = read_claude_config_json(config_dir)?;
     let login = config.get("oauthAccount")?;
     let email = login.get("emailAddress")?.as_str()?.to_string();
@@ -763,6 +763,27 @@ pub(super) fn read_claude_login(config_dir: &str) -> Option<(String, Option<Stri
         .and_then(serde_json::Value::as_str)
         .map(str::to_string);
     Some((email, org))
+}
+
+/// Plan and tier from the login record of organization `org`, when the home's
+/// stored login is that account: `organizationType` without its `claude_`
+/// prefix (the `subscriptionType` the credentials hold, e.g. `max`) and
+/// `organizationRateLimitTier`. They sit in the same record as the organization
+/// id, so they cannot belong to another account.
+pub(super) fn read_claude_login_plan(
+    config_dir: &str,
+    org: &str,
+) -> Option<(Option<String>, Option<String>)> {
+    let config = read_claude_config_json(config_dir)?;
+    let login = config.get("oauthAccount")?;
+    if login.get("organizationUuid")?.as_str()? != org {
+        return None;
+    }
+    let label = |key: &str| login.get(key).and_then(serde_json::Value::as_str);
+    let plan =
+        label("organizationType").map(|t| t.strip_prefix("claude_").unwrap_or(t).to_string());
+    let tier = label("organizationRateLimitTier").map(str::to_string);
+    Some((plan, tier))
 }
 
 #[cfg(test)]
@@ -1703,6 +1724,24 @@ mod tests {
         );
         // The home's token belongs to another account: its stored email is not this one.
         assert!(account_email(&acct, Some("c10a08db-808b-41f0-b383-4814ac9ff109")).is_none());
+        // Plan/tier come from the same record, and only for its own organization.
+        std::fs::write(
+            dir.join(".claude.json"),
+            serde_json::json!({"oauthAccount": {
+                "emailAddress": "sd@example.com",
+                "organizationUuid": "9b8ede25-a694-43ab-a83e-6cca0cc68cf9",
+                "organizationType": "claude_max",
+                "organizationRateLimitTier": "default_claude_max_20x"
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let home = dir.display().to_string();
+        assert_eq!(
+            read_claude_login_plan(&home, "9b8ede25-a694-43ab-a83e-6cca0cc68cf9"),
+            Some((Some("max".into()), Some("default_claude_max_20x".into())))
+        );
+        assert!(read_claude_login_plan(&home, "c10a08db-808b-41f0-b383-4814ac9ff109").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

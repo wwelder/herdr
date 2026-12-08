@@ -943,10 +943,10 @@ fn the_orchestrator_pane_has_a_tinted_background() {
     };
 
     assert_eq!(compose_with("reviewer", true), ratatui::style::Color::Reset);
-    // Only while it is the focused pane: otherwise it looks like any other pane.
+    // Focused or not: only its sidebar row loses its colour when unfocused.
     assert_eq!(
         compose_with("orchestrator", false),
-        ratatui::style::Color::Reset
+        compose_with("orchestrator", true)
     );
     let tinted = compose_with("orchestrator", true);
     // panel_bg moved towards green.

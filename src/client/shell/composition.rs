@@ -19,8 +19,8 @@ fn restore_mode_bar(
     }
 }
 
-/// The orchestrator's pane (see `agent_sidebar::is_orchestrator`), while focused, gets a
-/// green-tinted background, so its session screen is told apart from every other agent's at a glance:
+/// The orchestrator's pane (see `agent_sidebar::is_orchestrator`) always gets a green-tinted
+/// background, so its session screen is told apart from every other agent's at a glance:
 /// cells on the terminal's default background are painted with it, cells the program
 /// colours itself keep their colour. `compose` and the surface-patch fast path (scrolling,
 /// output) both go through `OrchestratorTint`.
@@ -40,7 +40,7 @@ impl OrchestratorTint {
         let rects = snapshot?
             .agents
             .iter()
-            .filter(|agent| agent.focused && super::agent_sidebar::is_orchestrator(agent))
+            .filter(|agent| super::agent_sidebar::is_orchestrator(agent))
             .filter_map(|agent| panes.iter().find(|hit| hit.pane_id == agent.pane_id))
             .map(|hit| hit.inner_rect)
             .collect::<Vec<_>>();

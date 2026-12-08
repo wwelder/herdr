@@ -21,8 +21,9 @@ use crate::api::schema::{AccountUsage, UsageWindow};
 
 /// Codex quota moves fast (5h window); refresh the cache often.
 const USAGE_CODEX_TTL: Duration = Duration::from_secs(60);
-/// Claude's endpoint 429s more readily, so cache its result longer.
-pub(crate) const USAGE_CLAUDE_TTL: Duration = Duration::from_secs(300);
+/// A Claude reading costs a real (one-token) request on the account, so ask at most
+/// this often per account; a failed read waits as long before it is tried again.
+pub(crate) const USAGE_CLAUDE_TTL: Duration = Duration::from_secs(20 * 60);
 /// `agy -p /usage` starts the whole CLI (about 2 s), so ask it at most this often.
 const USAGE_AGY_TTL: Duration = Duration::from_secs(600);
 /// Bound on one `agy -p /usage` run, so a hung CLI never strands the fetch thread.
@@ -39,9 +40,17 @@ const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 /// rate-limits usage checks so aggressively it 429s. A minimal `max_tokens:1`
 /// probe returns those headers (verified live), matching how omp warms usage.
 const CLAUDE_MESSAGES_URL: &str = "https://api.anthropic.com/v1/messages";
-/// A cheap model for the header-warming probe (only its response headers are
-/// used; the ~1-token reply is discarded).
-const CLAUDE_PROBE_MODEL: &str = "claude-haiku-4-5-20251001";
+/// The probe asks Fable: only a Fable request reports the Fable week
+/// (`7d_oi`, "seven_day_overage_included") beside the overall week. Only its
+/// response headers are used; the one-token reply is discarded.
+const CLAUDE_PROBE_MODEL: &str = "claude-fable-5-2";
+/// Asked when the Fable request reports no usage at all (an account without
+/// Fable); a Haiku request still reports the overall windows.
+const CLAUDE_FALLBACK_PROBE_MODEL: &str = "claude-haiku-4-5-20251001";
+/// An OAuth (subscription) token is served for models other than Haiku only on a
+/// request that identifies as Claude Code; without it the Fable probe gets a bare
+/// 429 with no usage headers (verified 2026-12-07).
+const CLAUDE_CODE_SYSTEM: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
 /// Anthropic OAuth token endpoint + the Claude Code OAuth client id, used to
 /// refresh an expired `accessToken` from the `refreshToken` (both live in the
 /// account's `.credentials.json`). Matches the flow the Claude CLI / omp use.
@@ -75,13 +84,19 @@ pub(crate) fn kind_supports_live_usage(kind: &str) -> bool {
 /// `curl`). Returns `(usage_with_source_live, active)` or `None` on any
 /// failure/timeout so the caller can fall back to the local read.
 pub(crate) fn fetch_live_usage(kind: &str, config_dir: &str) -> Option<(AccountUsage, bool)> {
-    match kind {
+    let (mut usage, active) = match kind {
         "codex" => fetch_codex_live(config_dir),
         "claude" => fetch_claude_live(config_dir),
         "agy" => fetch_agy_live(),
         // Kimi and any unknown kind: no live provider endpoint.
         _ => None,
-    }
+    }?;
+    // A cached reading is served until the next one lands; its time tells a
+    // client how old the numbers are.
+    usage.fetched_at = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .ok();
+    Some((usage, active))
 }
 
 // --- agy (Antigravity CLI) ---------------------------------------------------
@@ -389,52 +404,98 @@ fn parse_codex_usage(body: &serde_json::Value) -> Option<(AccountUsage, bool)> {
 // --- Claude -------------------------------------------------------------------
 
 fn fetch_claude_live(config_dir: &str) -> Option<(AccountUsage, bool)> {
+    // A home that runs on a setup token (`claude setup-token`, kept in its
+    // settings.json env) is served on that token, which outranks its stored login;
+    // the stored login may be stale or another account's. Read usage through the
+    // token the home really runs on. It is long-lived: nothing to refresh or write.
+    let Some(token) = claude_settings_token(config_dir) else {
+        return claude_usage_from_stored_login(config_dir);
+    };
+    let (mut usage, active) = claude_usage_from_probe(&token)?;
+    // Plan/tier from the login record of the organization that answered, so a
+    // live reading never regresses the locally-shown plan; none when no stored
+    // login is that account.
+    if let Some((plan, tier)) = usage
+        .organization_id
+        .as_deref()
+        .and_then(|org| super::accounts::read_claude_login_plan(config_dir, org))
+    {
+        usage.plan = plan;
+        usage.tier = tier;
+    }
+    Some((usage, active))
+}
+
+/// Usage through the stored login (`.credentials.json`). On an expired/invalid
+/// token (401/403) refresh ONCE from the refresh token, persist, and retry, so
+/// usage self-heals instead of blanking whenever the CLI lets the on-disk token
+/// go stale. Any other failure backs off to the local read.
+fn claude_usage_from_stored_login(config_dir: &str) -> Option<(AccountUsage, bool)> {
     let creds_path = Path::new(config_dir).join(".credentials.json");
     let creds: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&creds_path).ok()?).ok()?;
     let oauth = creds.get("claudeAiOauth")?;
-    let access_token = oauth
-        .get("accessToken")
-        .and_then(|v| v.as_str())?
-        .to_string();
-
-    // Probe with the on-disk token. On an expired/invalid token (401/403) refresh
-    // ONCE from the refresh token, persist, and retry — so usage self-heals instead
-    // of blanking whenever the CLI/harness lets the on-disk token go stale. Any
-    // other non-2xx (e.g. a 429) just backs off to the local read.
-    let (code, headers) = claude_probe(&access_token)?;
-    let headers = if is_success(code) {
-        headers
-    } else if matches!(code, 401 | 403) {
-        let refresh_token = oauth.get("refreshToken").and_then(|v| v.as_str())?;
-        let refreshed = claude_refresh_token(refresh_token)?;
-        let new_access = refreshed
-            .get("access_token")
-            .and_then(|v| v.as_str())?
-            .to_string();
-        persist_claude_tokens(&creds_path, &creds, &refreshed);
-        let (code, headers) = claude_probe(&new_access)?;
-        if !is_success(code) {
-            return None;
-        }
-        headers
-    } else {
-        return None;
+    let access_token = oauth.get("accessToken").and_then(|v| v.as_str())?;
+    // Plan/tier from the same file the token came from, so they always belong to
+    // the account that answered. Only the two label strings are read.
+    let with_plan = |(mut usage, active): (AccountUsage, bool)| {
+        let label = |key: &str| oauth.get(key).and_then(|v| v.as_str()).map(str::to_string);
+        usage.plan = label("subscriptionType");
+        usage.tier = label("rateLimitTier");
+        (usage, active)
     };
+    let (code, headers) = claude_probe(access_token, CLAUDE_PROBE_MODEL)?;
+    if carries_usage(code, &headers) {
+        return parse_claude_usage_headers(&headers).map(with_plan);
+    }
+    if !matches!(code, 401 | 403) {
+        return claude_usage_from_probe_fallback(access_token).map(with_plan);
+    }
+    let refresh_token = oauth.get("refreshToken").and_then(|v| v.as_str())?;
+    let refreshed = claude_refresh_token(refresh_token)?;
+    let new_access = refreshed.get("access_token").and_then(|v| v.as_str())?;
+    persist_claude_tokens(&creds_path, &creds, &refreshed);
+    claude_usage_from_probe(new_access).map(with_plan)
+}
 
-    let (mut usage, active) = parse_claude_usage_headers(&headers)?;
-    // The usage endpoint omits plan/tier; enrich from the same on-disk
-    // credentials so a live result never regresses the locally-shown plan.
-    // Only the two label strings are read — never the token.
-    usage.plan = oauth
-        .get("subscriptionType")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-    usage.tier = oauth
-        .get("rateLimitTier")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-    Some((usage, active))
+/// The setup token a Claude home runs on: `env.CLAUDE_CODE_OAUTH_TOKEN` in its
+/// `settings.json`, which Claude Code applies before its stored login. Read only
+/// to make the usage request; never returned, logged or stored anywhere.
+fn claude_settings_token(config_dir: &str) -> Option<String> {
+    let text = std::fs::read_to_string(Path::new(config_dir).join("settings.json")).ok()?;
+    let settings: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let token = settings
+        .get("env")?
+        .get("CLAUDE_CODE_OAUTH_TOKEN")?
+        .as_str()?
+        .trim();
+    (!token.is_empty()).then(|| token.to_string())
+}
+
+/// Usage through `token`: the Fable probe, or the Haiku one when the Fable
+/// request reports no usage (an account without Fable).
+fn claude_usage_from_probe(token: &str) -> Option<(AccountUsage, bool)> {
+    let (code, headers) = claude_probe(token, CLAUDE_PROBE_MODEL)?;
+    if carries_usage(code, &headers) {
+        return parse_claude_usage_headers(&headers);
+    }
+    claude_usage_from_probe_fallback(token)
+}
+
+fn claude_usage_from_probe_fallback(token: &str) -> Option<(AccountUsage, bool)> {
+    let (code, headers) = claude_probe(token, CLAUDE_FALLBACK_PROBE_MODEL)?;
+    carries_usage(code, &headers)
+        .then(|| parse_claude_usage_headers(&headers))
+        .flatten()
+}
+
+/// A probe reply that reports usage: a success, or a 429 from a window at its
+/// limit (it still carries every window's headers).
+fn carries_usage(code: u16, headers: &std::collections::HashMap<String, String>) -> bool {
+    (is_success(code) || code == 429)
+        && headers
+            .keys()
+            .any(|k| k.starts_with("anthropic-ratelimit-unified-") && k.ends_with("-utilization"))
 }
 
 /// The header-warming probe: a minimal `max_tokens:1` messages call whose
@@ -442,14 +503,20 @@ fn fetch_claude_live(config_dir: &str) -> Option<(AccountUsage, bool)> {
 /// JSON body has double-quotes, so it rides `--data @<file>` (NOT a `data = "..."`
 /// config line, which curl truncates at the first inner quote). The token stays
 /// in the `-K` config header, never argv.
-fn claude_probe(access_token: &str) -> Option<(u16, std::collections::HashMap<String, String>)> {
+fn claude_probe(
+    access_token: &str,
+    model: &str,
+) -> Option<(u16, std::collections::HashMap<String, String>)> {
     if !config_safe(access_token) {
         return None;
     }
-    let request_body = format!(
-        "{{\"model\":\"{CLAUDE_PROBE_MODEL}\",\"max_tokens\":1,\
-         \"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}]}}"
-    );
+    let request_body = serde_json::json!({
+        "model": model,
+        "max_tokens": 1,
+        "system": [{"type": "text", "text": CLAUDE_CODE_SYSTEM}],
+        "messages": [{"role": "user", "content": "hi"}],
+    })
+    .to_string();
     let config_lines = [
         format!("header = \"Authorization: Bearer {access_token}\""),
         "header = \"anthropic-version: 2023-06-01\"".to_string(),
@@ -573,7 +640,13 @@ fn now_epoch_ms() -> Option<u64> {
 /// "rejected") or it reads ≥100%. Anthropic sends "allowed_warning" once a window
 /// crosses its soft threshold (~0.75) — that is still ALLOWED, not exhausted, so
 /// only a status that does not start with "allowed" counts as blocked. `None`
-/// when neither window header is present.
+/// when no window header is present.
+///
+/// `7d_oi` ("seven_day_overage_included") is the Fable week, reported only on a
+/// Fable request. It is its own window: an account at 100% there is refused
+/// Fable but still serves other models while its overall week has room, so it
+/// never makes the account inactive. The overall `-status` follows whichever
+/// window decided THIS request, so it is ignored when that was the Fable week.
 fn parse_claude_usage_headers(
     headers: &std::collections::HashMap<String, String>,
 ) -> Option<(AccountUsage, bool)> {
@@ -603,9 +676,9 @@ fn parse_claude_usage_headers(
 
     let mut windows = Vec::new();
     let mut any_exhausted = false;
-    for (key, label) in [("5h", "5h"), ("7d", "weekly")] {
+    for (key, label) in [("5h", "5h"), ("7d", "weekly"), ("7d_oi", "fable weekly")] {
         if let Some((window, exhausted)) = parse_window(headers, key, label) {
-            any_exhausted |= exhausted;
+            any_exhausted |= exhausted && key != "7d_oi";
             windows.push(window);
         }
     }
@@ -614,9 +687,13 @@ fn parse_claude_usage_headers(
     }
     // The overall unified status also gates activeness, when present. Same rule:
     // "allowed"/"allowed_warning" are serving; only a non-allowed status blocks.
-    if headers
-        .get("anthropic-ratelimit-unified-status")
-        .is_some_and(|status| !status.starts_with("allowed"))
+    let decided_by_fable = headers
+        .get("anthropic-ratelimit-unified-representative-claim")
+        .is_some_and(|claim| claim == "seven_day_overage_included");
+    if !decided_by_fable
+        && headers
+            .get("anthropic-ratelimit-unified-status")
+            .is_some_and(|status| !status.starts_with("allowed"))
     {
         any_exhausted = true;
     }
@@ -624,6 +701,9 @@ fn parse_claude_usage_headers(
     let mut usage = AccountUsage {
         windows,
         source: Some("live".to_string()),
+        // Which account answered: a setup token cannot read the profile, but
+        // every reply names the organization.
+        organization_id: headers.get("anthropic-organization-id").cloned(),
         ..Default::default()
     };
     usage.backfill_flat_fields();
@@ -1069,6 +1149,105 @@ mod tests {
             Some("ok"),
             "78% with allowed_warning is not exhausted"
         );
+    }
+
+    /// r2's claude-sd, 2026-12-07: a Fable probe on an account at its Fable limit
+    /// is a 429 that still carries every window.
+    fn sd_at_fable_limit() -> std::collections::HashMap<String, String> {
+        claude_headers(&[
+            (
+                "anthropic-ratelimit-unified-representative-claim",
+                "seven_day_overage_included",
+            ),
+            ("anthropic-ratelimit-unified-7d_oi-utilization", "1.0"),
+            ("anthropic-ratelimit-unified-7d_oi-reset", "1796954400"),
+            ("anthropic-ratelimit-unified-7d_oi-status", "rejected"),
+            ("anthropic-ratelimit-unified-7d_oi-at-limit", "true"),
+            ("anthropic-ratelimit-unified-7d-utilization", "0.88"),
+            ("anthropic-ratelimit-unified-7d-reset", "1796954400"),
+            ("anthropic-ratelimit-unified-7d-status", "allowed_warning"),
+            ("anthropic-ratelimit-unified-status", "rejected"),
+            (
+                "anthropic-organization-id",
+                "9b8ede25-a694-43ab-a83e-6cca0cc68cf9",
+            ),
+        ])
+    }
+
+    #[test]
+    fn the_fable_week_is_its_own_window_and_does_not_block_the_account() {
+        let headers = sd_at_fable_limit();
+        assert!(carries_usage(429, &headers));
+        let (usage, active) = parse_claude_usage_headers(&headers).expect("headers parse");
+        assert!(
+            active,
+            "the overall week has room: other models still serve"
+        );
+        let by_label = |label: &str| {
+            usage
+                .windows
+                .iter()
+                .find(|w| w.label == label)
+                .unwrap_or_else(|| panic!("{label} window"))
+        };
+        assert_eq!(by_label("weekly").used_percent, Some(88.0));
+        assert_eq!(by_label("weekly").status.as_deref(), Some("ok"));
+        assert_eq!(by_label("fable weekly").used_percent, Some(100.0));
+        assert_eq!(
+            by_label("fable weekly").status.as_deref(),
+            Some("exhausted")
+        );
+        assert_eq!(
+            by_label("fable weekly").resets_at.as_deref(),
+            Some("1796954400")
+        );
+        assert_eq!(
+            usage.organization_id.as_deref(),
+            Some("9b8ede25-a694-43ab-a83e-6cca0cc68cf9")
+        );
+    }
+
+    #[test]
+    fn a_full_overall_week_still_blocks_the_account() {
+        let mut headers = sd_at_fable_limit();
+        headers.insert(
+            "anthropic-ratelimit-unified-representative-claim".into(),
+            "seven_day".into(),
+        );
+        let (_, active) = parse_claude_usage_headers(&headers).expect("headers parse");
+        assert!(
+            !active,
+            "the overall status decided this request and refused it"
+        );
+    }
+
+    #[test]
+    fn only_a_reply_with_usage_headers_counts() {
+        let bare = claude_headers(&[("anthropic-organization-id", "x")]);
+        // A Fable request without Claude Code's identification: a bare 429.
+        assert!(!carries_usage(429, &bare));
+        assert!(!carries_usage(401, &sd_at_fable_limit()));
+        assert!(carries_usage(200, &sd_at_fable_limit()));
+    }
+
+    #[test]
+    fn a_home_runs_on_the_setup_token_in_its_settings() {
+        let dir = unique_temp_path("claude-home");
+        std::fs::create_dir_all(&dir).unwrap();
+        let home = dir.display().to_string();
+        assert!(claude_settings_token(&home).is_none(), "no settings.json");
+        std::fs::write(dir.join("settings.json"), r#"{"env": {"OTHER": "1"}}"#).unwrap();
+        assert!(claude_settings_token(&home).is_none(), "no token in env");
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"env": {"CLAUDE_CODE_OAUTH_TOKEN": " fixture-token "}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            claude_settings_token(&home).as_deref(),
+            Some("fixture-token")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -110,13 +110,14 @@ impl App {
             .iter()
             .map(|account| {
                 let (usage, active) = self.account_usage_cached(account);
+                let live_org = usage.as_ref().and_then(|u| u.organization_id.as_deref());
                 AccountInfo {
                     id: account.id.clone(),
                     kind: account.kind.clone(),
                     label: account.label.clone(),
                     config_dir: account.config_dir.clone(),
                     active,
-                    email: account_email(account),
+                    email: account_email(account, live_org),
                     usage,
                     readiness: account_readiness(account),
                 }
@@ -261,13 +262,23 @@ impl App {
                 .usage_cache
                 .get(&account.id)
                 .map(|cached| (cached.fetched_at, cached.usage.clone(), cached.active));
-            let fresh = cached.as_ref().is_some_and(|(fetched_at, _, _)| {
-                fetched_at.elapsed() < super::usage_fetch::usage_ttl(&account.kind)
-            });
-            if !fresh {
+            let ttl = super::usage_fetch::usage_ttl(&account.kind);
+            let fresh = cached
+                .as_ref()
+                .is_some_and(|(fetched_at, _, _)| fetched_at.elapsed() < ttl);
+            let failed_recently =
+                self.usage_failed_at
+                    .get(&account.id)
+                    .is_some_and(|(at, started_with)| {
+                        at.elapsed() < ttl
+                            && *started_with == credential_snapshot(&account.config_dir)
+                    });
+            if !fresh && !failed_recently {
                 // Missing or stale: kick a background refresh if one isn't already
                 // running for this account. `insert` returns false when present.
                 if self.usage_refresh_inflight.insert(account.id.clone()) {
+                    self.usage_fetch_snapshot
+                        .insert(account.id.clone(), credential_snapshot(&account.config_dir));
                     spawn_usage_fetch(
                         self.event_tx.clone(),
                         account.id.clone(),
@@ -288,7 +299,19 @@ impl App {
             // A slightly old number is strictly better than no number, and the refresh
             // kicked above replaces it as soon as it lands. Only a genuinely empty cache
             // falls through to the local read.
-            if let Some((_, usage, active)) = cached {
+            //
+            // But never as current: the reading carries `fetched_at` (its age), and a
+            // window whose reset time has passed is dropped, because its number belongs
+            // to a period that is over (a weekly 93% from last week is not this week's).
+            if let Some((_, mut usage, mut active)) = cached {
+                let now = time::OffsetDateTime::now_utc().unix_timestamp();
+                if drop_ended_windows(&mut usage, now) && !active {
+                    // The block may have been one of the windows that reset since.
+                    active = !usage.windows.iter().any(|window| {
+                        window.status.as_deref() == Some("exhausted")
+                            && window.label != "fable weekly"
+                    });
+                }
                 return (Some(usage), active);
             }
         }
@@ -362,6 +385,53 @@ fn spawn_usage_fetch(
         let _ =
             event_tx.blocking_send(crate::events::AppEvent::UsageRefreshed { account_id, usage });
     });
+}
+
+/// Which credential files an account's home has and when each last changed, taken
+/// when a fetch starts. A failed fetch waits one TTL only while this stays the
+/// same: a login, a new or removed token, ends the wait.
+pub(crate) type CredentialSnapshot = Vec<Option<std::time::SystemTime>>;
+
+pub(crate) fn credential_snapshot(config_dir: &str) -> CredentialSnapshot {
+    ["settings.json", ".credentials.json", "auth.json"]
+        .iter()
+        .map(|name| {
+            std::fs::metadata(Path::new(config_dir).join(name))
+                .and_then(|meta| meta.modified())
+                .ok()
+        })
+        .collect()
+}
+
+/// Remove the windows that have reset since the reading was taken, and re-mirror
+/// the back-compat flat fields from what is left. A window without a readable
+/// reset time is kept. `resets_at` is epoch seconds (Claude, Codex) or RFC 3339 (agy).
+/// Returns whether any window was dropped.
+fn drop_ended_windows(usage: &mut AccountUsage, now_unix: i64) -> bool {
+    let ended = |window: &crate::api::schema::UsageWindow| {
+        window
+            .resets_at
+            .as_deref()
+            .and_then(reset_unix_seconds)
+            .is_some_and(|reset| reset <= now_unix)
+    };
+    if !usage.windows.iter().any(ended) {
+        return false;
+    }
+    usage.windows.retain(|window| !ended(window));
+    usage.primary_used_percent = None;
+    usage.secondary_used_percent = None;
+    usage.resets_at = None;
+    usage.backfill_flat_fields();
+    true
+}
+
+fn reset_unix_seconds(value: &str) -> Option<i64> {
+    value.trim().parse::<i64>().ok().or_else(|| {
+        time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
+            .ok()
+            .map(|t| t.unix_timestamp())
+    })
 }
 
 /// Best-effort `(usage, active)` for an account. Never fails the caller: an
@@ -632,9 +702,19 @@ fn find_string_field(value: &serde_json::Value, key: &str) -> Option<String> {
 
 /// Best-effort login email for an account, from its config-home. Identity only —
 /// never reads or returns a token. None for kinds/accounts with no local email.
-fn account_email(account: &AccountConfig) -> Option<String> {
+///
+/// A Claude home may run on a setup token while its stored login is another
+/// account's, so when a live reading names the organization that answered
+/// (`live_org`), a stored email is shown only if its login belongs to it.
+fn account_email(account: &AccountConfig, live_org: Option<&str>) -> Option<String> {
     match account.kind.as_str() {
-        "claude" => read_claude_email(&account.config_dir),
+        "claude" => {
+            let (email, org) = read_claude_login(&account.config_dir)?;
+            match (live_org, org) {
+                (Some(live), Some(stored)) if live != stored => None,
+                _ => Some(email),
+            }
+        }
         "codex" => read_codex_email(&account.config_dir),
         _ => None,
     }
@@ -671,14 +751,44 @@ fn account_readiness(account: &AccountConfig) -> Option<AccountReadiness> {
     )
 }
 
-/// Claude email: `<config_dir>/.claude.json` -> `oauthAccount.emailAddress`
-/// (a scoped lookup — `.claude.json` is large, so avoid a tree-wide search).
-fn read_claude_email(config_dir: &str) -> Option<String> {
-    read_claude_config_json(config_dir)?
-        .get("oauthAccount")
-        .and_then(|oauth| oauth.get("emailAddress"))
+/// Claude login identity: `<config_dir>/.claude.json` -> `oauthAccount`'s
+/// `emailAddress` and `organizationUuid` (a scoped lookup — `.claude.json` is
+/// large, so avoid a tree-wide search).
+fn read_claude_login(config_dir: &str) -> Option<(String, Option<String>)> {
+    let config = read_claude_config_json(config_dir)?;
+    let login = config.get("oauthAccount")?;
+    let email = login.get("emailAddress")?.as_str()?.to_string();
+    let org = login
+        .get("organizationUuid")
         .and_then(serde_json::Value::as_str)
-        .map(str::to_string)
+        .map(str::to_string);
+    Some((email, org))
+}
+
+/// Plan and tier from the login record of organization `org`, when the home's
+/// stored login is that account: `organizationType` without its `claude_`
+/// prefix (the `subscriptionType` the credentials hold, e.g. `max`) and
+/// `organizationRateLimitTier`. They sit in the same record as the organization
+/// id, so they cannot belong to another account.
+pub(super) fn read_claude_login_plan(
+    config_dir: &str,
+    org: &str,
+) -> Option<(Option<String>, Option<String>)> {
+    let config = read_claude_config_json(config_dir)?;
+    let login = config.get("oauthAccount")?;
+    if login.get("organizationUuid")?.as_str()? != org {
+        return None;
+    }
+    let label = |key: &str| login.get(key).and_then(serde_json::Value::as_str);
+    let plan =
+        label("organizationType").map(|t| t.strip_prefix("claude_").unwrap_or(t).to_string());
+    let tier = label("organizationRateLimitTier").map(str::to_string);
+    Some((plan, tier))
+}
+
+#[cfg(test)]
+fn read_claude_email(config_dir: &str) -> Option<String> {
+    read_claude_login(config_dir).map(|(email, _)| email)
 }
 
 /// Load Claude's `.claude.json`. Normally `<config_dir>/.claude.json`, but a
@@ -686,19 +796,27 @@ fn read_claude_email(config_dir: &str) -> Option<String> {
 /// (i.e. `~/.claude.json`), not inside it. So when `config_dir` is the default
 /// config-home and has no inner `.claude.json`, fall back to `$HOME/.claude.json`
 /// — otherwise the primary account's email always reads as null. See issue #94.
+/// The sibling is also read when the inner file exists but holds no login
+/// (`oauthAccount`): a default home that ran once with `CLAUDE_CONFIG_DIR` set
+/// gets an inner file without one, while the login stays in the sibling.
 fn read_claude_config_json(config_dir: &str) -> Option<serde_json::Value> {
-    let inner = Path::new(config_dir).join(".claude.json");
-    let raw = match std::fs::read_to_string(&inner) {
-        Ok(text) => text,
-        Err(_) if crate::config::is_default_config_dir("claude", config_dir) => {
-            let fallback = crate::config::default_config_dir("claude")?
-                .parent()?
-                .join(".claude.json");
-            std::fs::read_to_string(fallback).ok()?
-        }
-        Err(_) => return None,
-    };
-    serde_json::from_str(&raw).ok()
+    let inner = std::fs::read_to_string(Path::new(config_dir).join(".claude.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+    if inner
+        .as_ref()
+        .is_some_and(|v| v.get("oauthAccount").is_some())
+        || !crate::config::is_default_config_dir("claude", config_dir)
+    {
+        return inner;
+    }
+    let fallback = crate::config::default_config_dir("claude")?
+        .parent()?
+        .join(".claude.json");
+    std::fs::read_to_string(fallback)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .or(inner)
 }
 
 /// Codex email: the `email` claim inside `<config_dir>/auth.json` ->
@@ -860,7 +978,8 @@ mod tests {
             windows: vec![UsageWindow {
                 label: "5h".to_string(),
                 used_percent: Some(37.0),
-                resets_at: Some("1789827841".to_string()),
+                // A window still running: one that has reset is not served.
+                resets_at: Some("4102444800".to_string()),
                 status: Some("ok".to_string()),
             }],
             source: Some("live".to_string()),
@@ -1116,6 +1235,171 @@ mod tests {
 
         assert!(!app.usage_refresh_inflight.contains("work"));
         assert!(!app.usage_cache.contains_key("work"));
+    }
+
+    #[test]
+    fn a_failed_fetch_is_not_asked_again_on_every_poll() {
+        // A Claude read is a real request on the account: after a failure the
+        // next polls must not start another fetch until one TTL has passed.
+        let mut app = test_app_with_accounts(vec![account("work", "claude", "/tmp/x")]);
+        let _ = app.handle_accounts_list("start".into());
+        app.handle_internal_event(crate::events::AppEvent::UsageRefreshed {
+            account_id: "work".to_string(),
+            usage: None,
+        });
+        let _ = app.handle_accounts_list("req".into());
+        assert!(!app.usage_refresh_inflight.contains("work"));
+
+        // Once the failure is a TTL old, the next poll asks again.
+        let Some(long_ago) = instant_at_least_ago(
+            crate::app::api::usage_fetch::usage_ttl("claude") + std::time::Duration::from_secs(1),
+        ) else {
+            return;
+        };
+        app.usage_failed_at.insert(
+            "work".to_string(),
+            (long_ago, credential_snapshot("/tmp/x")),
+        );
+        let _ = app.handle_accounts_list("req2".into());
+        assert!(app.usage_refresh_inflight.contains("work"));
+    }
+
+    #[test]
+    fn a_login_made_after_a_failed_read_ends_the_wait() {
+        // accounts.create lists the new account before its login exists, so the first
+        // read fails; logging in must not leave usage blank for a whole TTL.
+        let dir = std::env::temp_dir().join(format!("herdr-usage-login-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("settings.json"), "{}").unwrap();
+        let home = dir.display().to_string();
+        let mut app = test_app_with_accounts(vec![account("new", "claude", &home)]);
+        let fail = |app: &mut App| {
+            app.handle_internal_event(crate::events::AppEvent::UsageRefreshed {
+                account_id: "new".to_string(),
+                usage: None,
+            });
+        };
+        let _ = app.handle_accounts_list("start".into());
+        assert!(app.usage_refresh_inflight.contains("new"));
+        fail(&mut app);
+        let _ = app.handle_accounts_list("req".into());
+        assert!(
+            !app.usage_refresh_inflight.contains("new"),
+            "nothing changed yet"
+        );
+
+        std::fs::write(dir.join(".credentials.json"), "{}").unwrap();
+        let _ = app.handle_accounts_list("req2".into());
+        assert!(
+            app.usage_refresh_inflight.contains("new"),
+            "the login is read at once"
+        );
+
+        // Removing the setup token (the stored login is used then) also ends the wait.
+        fail(&mut app);
+        let _ = app.handle_accounts_list("req3".into());
+        assert!(!app.usage_refresh_inflight.contains("new"));
+        std::fs::remove_file(dir.join("settings.json")).unwrap();
+        let _ = app.handle_accounts_list("req4".into());
+        assert!(
+            app.usage_refresh_inflight.contains("new"),
+            "a removed token is a change"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cached_window_that_has_reset_is_not_served_as_current() {
+        // r2, 2026-12-07: a server that had run for days still showed claude-qi's
+        // weekly 93% from the week that reset 2026-12-03.
+        let window = |label: &str, used: f32, reset: &str, status: &str| UsageWindow {
+            label: label.to_string(),
+            used_percent: Some(used),
+            resets_at: Some(reset.to_string()),
+            status: Some(status.to_string()),
+        };
+        let mut usage = AccountUsage {
+            windows: vec![
+                window("weekly", 100.0, "1796292000", "exhausted"),
+                window("fable weekly", 40.0, "1796896800", "ok"),
+            ],
+            source: Some("live".to_string()),
+            fetched_at: Some("2026-12-02T20:00:00Z".to_string()),
+            ..Default::default()
+        };
+        usage.backfill_flat_fields();
+        let mut app = test_app_with_accounts(vec![account("qi", "claude", "/tmp/x")]);
+        app.usage_cache.insert(
+            "qi".to_string(),
+            crate::app::api::usage_fetch::CachedUsage {
+                fetched_at: std::time::Instant::now(),
+                usage,
+                active: false,
+            },
+        );
+        // 2026-12-07: the weekly window reset on 12-03; the Fable one has not.
+        let (served, _) = app.account_usage_cached(&account("qi", "claude", "/tmp/x"));
+        let served = served.expect("the reading is still served");
+        let labels: Vec<_> = served.windows.iter().map(|w| w.label.as_str()).collect();
+        if time::OffsetDateTime::now_utc().unix_timestamp() < 1796896800 {
+            assert_eq!(labels, ["fable weekly"]);
+            assert_eq!(served.primary_used_percent, Some(40.0));
+            assert_eq!(served.resets_at.as_deref(), Some("1796896800"));
+        }
+        assert!(!labels.contains(&"weekly"));
+        assert_eq!(served.fetched_at.as_deref(), Some("2026-12-02T20:00:00Z"));
+    }
+
+    #[test]
+    fn dropping_an_ended_window_reports_whether_anything_changed() {
+        let mut usage = AccountUsage {
+            windows: vec![UsageWindow {
+                label: "agy".to_string(),
+                used_percent: Some(5.0),
+                resets_at: Some("2026-12-03T10:00:00Z".to_string()),
+                status: None,
+            }],
+            ..Default::default()
+        };
+        // RFC 3339 resets are read too; the window is still running at 12-02.
+        assert!(!drop_ended_windows(&mut usage, 1796292000 - 86400));
+        assert!(drop_ended_windows(&mut usage, 1796292000 + 1));
+        assert!(usage.windows.is_empty());
+        assert_eq!(usage.primary_used_percent, None);
+    }
+
+    #[test]
+    fn an_inactive_reading_turns_active_once_the_blocking_window_resets() {
+        let mut app = test_app_with_accounts(vec![account("sd", "claude", "/tmp/x")]);
+        let mut usage = AccountUsage {
+            windows: vec![
+                UsageWindow {
+                    label: "weekly".to_string(),
+                    used_percent: Some(100.0),
+                    resets_at: Some("1000".to_string()),
+                    status: Some("exhausted".to_string()),
+                },
+                UsageWindow {
+                    label: "fable weekly".to_string(),
+                    used_percent: Some(100.0),
+                    resets_at: Some("4102444800".to_string()),
+                    status: Some("exhausted".to_string()),
+                },
+            ],
+            ..Default::default()
+        };
+        usage.backfill_flat_fields();
+        app.usage_cache.insert(
+            "sd".to_string(),
+            crate::app::api::usage_fetch::CachedUsage {
+                fetched_at: std::time::Instant::now(),
+                usage,
+                active: false,
+            },
+        );
+        // The overall week reset; a full Fable week alone does not block the account.
+        let (_, active) = app.account_usage_cached(&account("sd", "claude", "/tmp/x"));
+        assert!(active);
     }
 
     #[test]
@@ -1396,11 +1680,69 @@ mod tests {
         // A non-default dir with no .claude.json still yields None (no sibling scan).
         assert!(read_claude_email(&home.join(".claude-other").display().to_string()).is_none());
 
+        // r2's qi: the default home also has an inner .claude.json, but without a
+        // login record (it ran once with CLAUDE_CONFIG_DIR set). The sibling holds it.
+        std::fs::write(
+            claude_dir.join(".claude.json"),
+            serde_json::json!({"numStartups": 3}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            read_claude_email(&claude_dir.display().to_string()).as_deref(),
+            Some("primary@example.com")
+        );
+
         match prev {
             Some(value) => std::env::set_var("HOME", value),
             None => std::env::remove_var("HOME"),
         }
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_stored_email_is_shown_only_for_the_organization_that_answered() {
+        let dir = std::env::temp_dir().join(format!("herdr-claude-org-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(".claude.json"),
+            serde_json::json!({"oauthAccount": {
+                "emailAddress": "sd@example.com",
+                "organizationUuid": "9b8ede25-a694-43ab-a83e-6cca0cc68cf9"
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let acct = claude_account("claude-sd", &dir.display().to_string());
+        // No live reading yet, or the live reading is this login's organization.
+        assert_eq!(
+            account_email(&acct, None).as_deref(),
+            Some("sd@example.com")
+        );
+        assert_eq!(
+            account_email(&acct, Some("9b8ede25-a694-43ab-a83e-6cca0cc68cf9")).as_deref(),
+            Some("sd@example.com")
+        );
+        // The home's token belongs to another account: its stored email is not this one.
+        assert!(account_email(&acct, Some("c10a08db-808b-41f0-b383-4814ac9ff109")).is_none());
+        // Plan/tier come from the same record, and only for its own organization.
+        std::fs::write(
+            dir.join(".claude.json"),
+            serde_json::json!({"oauthAccount": {
+                "emailAddress": "sd@example.com",
+                "organizationUuid": "9b8ede25-a694-43ab-a83e-6cca0cc68cf9",
+                "organizationType": "claude_max",
+                "organizationRateLimitTier": "default_claude_max_20x"
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let home = dir.display().to_string();
+        assert_eq!(
+            read_claude_login_plan(&home, "9b8ede25-a694-43ab-a83e-6cca0cc68cf9"),
+            Some((Some("max".into()), Some("default_claude_max_20x".into())))
+        );
+        assert!(read_claude_login_plan(&home, "c10a08db-808b-41f0-b383-4814ac9ff109").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1436,7 +1778,7 @@ mod tests {
             label: "x".into(),
             config_dir: "/tmp/herdr-nonexistent-email-home".into(),
         };
-        assert!(account_email(&mk("kimi")).is_none());
-        assert!(account_email(&mk("codex")).is_none()); // missing dir → None
+        assert!(account_email(&mk("kimi"), None).is_none());
+        assert!(account_email(&mk("codex"), None).is_none()); // missing dir → None
     }
 }

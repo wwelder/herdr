@@ -72,9 +72,9 @@ pub struct FeedCardRef {
 }
 
 /// Parameters for `feed.mark` — the owner has read `cards`, or with `read: false` has not.
-/// The marks are kept on this machine and served by `feed.list`, so every device shows the
-/// same. Any reference `feed.list` serves is taken; a card or source that is not there
-/// (any longer) is not an error, and a kept answered card (`<id>/<answer>`) is always read.
+/// Marks are shared by all devices. Send at most 1000 live references per request and
+/// respect the transport frame limit. A missing card is not an error. Kept answers
+/// (`<id>/<answer>`) are always read and need no mark.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FeedMarkParams {
     pub cards: Vec<FeedCardRef>,
@@ -98,9 +98,14 @@ pub struct FeedAskParams {
     /// since an agent harness can run commands with another pane's environment.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub caller_pids: Vec<u32>,
-    /// The caller reads the reply from the server. Do not submit it to a pane or hook.
-    #[serde(default)]
-    pub wait: bool,
+}
+
+/// Create a question with the selected server as the only answer delivery route.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedAskWaitParams {
+    pub card: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 /// Parameters for `feed.act` — the owner answers card `id` of `source`: one of the

@@ -3424,11 +3424,22 @@
                 "string",
                 "null"
               ]
-            },
-            "wait": {
-              "default": false,
-              "description": "The caller reads the reply from the server. Do not submit it to a pane or hook.",
-              "type": "boolean"
+            }
+          },
+          "required": [
+            "card"
+          ],
+          "type": "object"
+        },
+        "FeedAskWaitParams": {
+          "description": "Create a question with the selected server as the only answer delivery route.",
+          "properties": {
+            "card": true,
+            "source": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -3453,7 +3464,7 @@
           "type": "object"
         },
         "FeedMarkParams": {
-          "description": "Parameters for `feed.mark` — the owner has read `cards`, or with `read: false` has not.\nThe marks are kept on this machine and served by `feed.list`, so every device shows the\nsame. Any reference `feed.list` serves is taken; a card or source that is not there\n(any longer) is not an error, and a kept answered card (`<id>/<answer>`) is always read.",
+          "description": "Parameters for `feed.mark` — the owner has read `cards`, or with `read: false` has not.\nMarks are shared by all devices. Send at most 1000 live references per request and\nrespect the transport frame limit. A missing card is not an error. Kept answers\n(`<id>/<answer>`) are always read and need no mark.",
           "properties": {
             "cards": {
               "items": {
@@ -9165,6 +9176,22 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/FeedAskParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "feed.ask_wait",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/FeedAskWaitParams"
             }
           },
           "required": [

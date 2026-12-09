@@ -1958,6 +1958,7 @@ impl App {
             Method::FeedAct(_)
             | Method::FeedMark(_)
             | Method::FeedPending(_)
+            | Method::FeedAskWait(_)
             | Method::FeedReply(_)
             | Method::FeedReceipt(_) => {
                 return responses::encode_error(

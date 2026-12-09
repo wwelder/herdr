@@ -2010,6 +2010,10 @@ fn handle_principal_connection(
             let response = crate::api::feed::pending_response(request_id.clone());
             finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
         }
+        Method::FeedAskWait(params) => {
+            let response = crate::api::feed::ask_wait_response(request_id.clone(), params);
+            finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
+        }
         Method::FeedReply(params) => {
             let response = crate::api::feed::reply_response(request_id.clone(), &params);
             finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
@@ -5735,6 +5739,7 @@ mod federation_tests {
             ("feed.list", Denied),
             ("feed.act", Denied),
             ("feed.ask", Denied),
+            ("feed.ask_wait", Denied),
             ("feed.mark", Denied),
             ("feed.pending", Denied),
             ("feed.reply", Denied),

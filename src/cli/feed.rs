@@ -2,13 +2,15 @@ use std::io::Read;
 use std::time::{Duration, Instant};
 
 use crate::api::schema::{
-    FeedAskParams, FeedCardRef, FeedReceiptParams, FeedReceiptStatus, Method, Request,
+    FeedAskParams, FeedAskWaitParams, FeedCardRef, FeedReceiptParams, FeedReceiptStatus, Method,
+    Request,
 };
 use serde_json::{json, Value};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 const USAGE: &str = "usage: herdr feed ask [--source NAME] [--wait [--timeout SECONDS]] < card.json
        herdr feed done SOURCE/ID --answer TOKEN --text RESULT [--failed] [--by NAME] [--local]
+       herdr feed recover SOURCE/ID --answer TOKEN [--confirm-not-executed]
        herdr feed reply SOURCE/ID | herdr feed pending";
 
 pub(super) fn run_feed_command(args: &[String]) -> std::io::Result<i32> {
@@ -56,6 +58,33 @@ pub(super) fn run_feed_command(args: &[String]) -> std::io::Result<i32> {
                     println!(
                         "{}",
                         json!({"result": {"type": "feed_receipt", "card": reference, "answer": answer, "receipt": receipt}})
+                    );
+                    Ok(0)
+                }
+                Err(error) => {
+                    eprintln!("{}", json!({"error": error}));
+                    Ok(1)
+                }
+            }
+        }
+        [recover, reference, flag, answer, tail @ ..]
+            if recover == "recover" && flag == "--answer" =>
+        {
+            let confirmed = match tail {
+                [] => false,
+                [confirm] if confirm == "--confirm-not-executed" => true,
+                _ => return Ok(usage()),
+            };
+            match crate::api::feed::recover_delivery(
+                &crate::api::feed::feeds_dir(),
+                reference,
+                answer,
+                confirmed,
+            ) {
+                Ok(()) => {
+                    println!(
+                        "{}",
+                        json!({"result": {"type": "feed_mirror_recovered", "card": reference, "answer": answer}})
                     );
                     Ok(0)
                 }
@@ -172,29 +201,22 @@ fn ask_command(flags: &[String]) -> std::io::Result<i32> {
     let expires = card["expires"]
         .as_str()
         .and_then(|raw| OffsetDateTime::parse(raw, &Rfc3339).ok());
-    if args.wait.is_some() {
-        // An old daemon would ignore the wait field and could run a source hook.
-        // Detect support on the same selected server before creating any question.
-        let probe = request(Method::FeedReply(FeedCardRef {
-            source: String::new(),
-            id: String::new(),
-        }))?;
-        if probe["result"]["type"] != "feed_reply" {
-            eprintln!("the selected Feed server does not support feed ask --wait");
-            return Ok(1);
-        }
-    }
-    let response = request(Method::FeedAsk(FeedAskParams {
-        card,
-        source: args.source,
-        caller_pane_id: if args.wait.is_none() {
-            super::gram::env_pane_id()
-        } else {
-            None
-        },
-        caller_pids: Vec::new(),
-        wait: args.wait.is_some(),
-    }))?;
+    // A distinct method fails closed on an older daemon, even if the daemon
+    // changes between status probing and request dispatch.
+    let method = if args.wait.is_some() {
+        Method::FeedAskWait(FeedAskWaitParams {
+            card,
+            source: args.source,
+        })
+    } else {
+        Method::FeedAsk(FeedAskParams {
+            card,
+            source: args.source,
+            caller_pane_id: super::gram::env_pane_id(),
+            caller_pids: Vec::new(),
+        })
+    };
+    let response = request(method)?;
     let Some(timeout) = args.wait else {
         return super::print_response(&response);
     };

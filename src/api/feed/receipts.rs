@@ -13,16 +13,16 @@ pub(super) struct Saved {
     pub(super) source: String,
     id: String,
     answer: String,
+    /// Orders reissued IDs even when two answers have the same displayed timestamp.
+    sequence: u64,
+    generation: Option<String>,
+    mirror: bool,
     pub(super) modified: SystemTime,
     card: String,
     reply: String,
 }
 
 impl Saved {
-    fn same_card(&self, id: &str, modified: SystemTime, card: &str) -> bool {
-        self.id == id && self.modified == modified && self.card == card
-    }
-
     fn overdue(&self, now: OffsetDateTime) -> bool {
         answer_time(&self.answer)
             .is_some_and(|at| now.unix_timestamp().saturating_sub(at) >= OVERDUE_SECS)
@@ -60,13 +60,36 @@ impl Saved {
             read: true,
             state,
             receipt,
-            delivery_error: read_capped(&path(&source, &self.id, &self.answer, ".delivery")).ok(),
+            delivery_error: read_capped(&path(&source, &self.id, &self.answer, ".delivery"))
+                .ok()
+                .or_else(|| {
+                    (self.mirror
+                        && !path(&source, &self.id, &self.answer, ".handoff").exists()
+                        && active(state))
+                    .then(|| "Answer saved; delivery is pending reconciliation.".to_owned())
+                }),
         })
     }
 }
 
-pub(super) fn mode_enabled(dir: &Path) -> bool {
-    dir.join(".receipt-mode").is_file()
+pub(super) fn mode_enabled(source: &Path) -> bool {
+    source.join(".receipt-mode").is_file()
+}
+
+pub(super) fn waiting_dir(source: &Path) -> PathBuf {
+    store(source).join("questions")
+}
+
+pub(super) fn create_waiting_dir(source: &Path) -> std::io::Result<PathBuf> {
+    private_dir(&source.join(STATE_DIR))?;
+    private_dir(&store(source))?;
+    let waiting = waiting_dir(source);
+    private_dir(&waiting)?;
+    Ok(waiting)
+}
+
+fn generation(raw: &str) -> Option<Option<String>> {
+    Some(serde_json::from_str::<Card>(raw).ok()?.receipt_generation)
 }
 
 fn store(source: &Path) -> PathBuf {
@@ -110,18 +133,15 @@ pub(super) fn all(dir: &Path) -> Vec<Saved> {
         .collect()
 }
 
-/// A mutable mirror does not define the owner answer. If it disappears, suppress the
-/// original live generation (exact text and modification time), not a reissued card.
-pub(super) fn covered(saved: &[Saved], card: &FeedCardInfo, modified: SystemTime) -> bool {
+/// Only an explicit generation change can reopen a reused raw card ID.
+pub(super) fn covered(saved: &[Saved], card: &FeedCardInfo) -> bool {
     let token = card.reply.as_deref().and_then(answer_of);
+    let generation = card.card.as_deref().and_then(generation);
     saved.iter().any(|saved| {
         saved.source == card.source
             && saved.id == card.id
             && (token.as_deref() == Some(saved.answer.as_str())
-                || card
-                    .card
-                    .as_deref()
-                    .is_some_and(|text| saved.same_card(&card.id, modified, text)))
+                || generation.as_ref() == Some(&saved.generation))
     })
 }
 
@@ -130,28 +150,39 @@ pub(super) fn lookup(dir: &Path, source: &str, id: &str) -> Option<serde_json::V
         return None;
     }
     let source_dir = dir.join(source);
-    {
-        let mut keys = saved_keys(&source_dir).collect::<Vec<_>>();
-        keys.sort_unstable_by_key(|(answer, _)| std::cmp::Reverse(answer_time(answer)));
-        keys.into_iter()
-    }
-    .filter(|(_, key)| key == id)
-    .find_map(|(answer, _)| {
-        read_saved(&source_dir, source, id, &answer)
-            .and_then(|saved| serde_json::from_str(&saved.reply).ok())
-    })
+    let live_path = source_dir.join(format!("{id}.json"));
+    let live_generation = if live_path.exists() {
+        Some(generation(&read_capped(&live_path).ok()?)?)
+    } else {
+        None
+    };
+    saved_for(&source_dir, source, id)
+        .filter(|saved| {
+            live_generation
+                .as_ref()
+                .is_none_or(|current| current == &saved.generation)
+        })
+        .max_by_key(|saved| saved.sequence)
+        .and_then(|saved| serde_json::from_str(&saved.reply).ok())
 }
 
 /// A previously managed generation stays answered if the rollout marker is removed.
-pub(super) fn already_committed(source: &Path, id: &str, raw: &str, modified: SystemTime) -> bool {
+pub(super) fn already_committed(source: &Path, id: &str, generation: Option<&str>) -> bool {
     let source_name = source
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or_default();
+    saved_for(source, source_name, id).any(|saved| saved.generation.as_deref() == generation)
+}
+
+fn saved_for<'a>(
+    source: &'a Path,
+    source_name: &'a str,
+    id: &'a str,
+) -> impl Iterator<Item = Saved> + 'a {
     saved_keys(source)
-        .filter(|(_, saved_id)| saved_id == id)
-        .filter_map(|(answer, id)| read_saved(source, source_name, &id, &answer))
-        .any(|saved| saved.same_card(id, modified, raw))
+        .filter(move |(_, saved_id)| saved_id == id)
+        .filter_map(move |(answer, id)| read_saved(source, source_name, &id, &answer))
 }
 
 /// Commit one file atomically before presenting the answer to any poller or hook.
@@ -166,18 +197,28 @@ pub(super) fn commit(
     now: OffsetDateTime,
     mirror: bool,
 ) -> Result<Option<String>, ErrorBody> {
-    let card_path = source.join(format!("{id}.json"));
+    let card_path = if mirror {
+        source.to_path_buf()
+    } else {
+        waiting_dir(source)
+    }
+    .join(format!("{id}.json"));
     let reply_path = source.join(format!("{id}{REPLY_SUFFIX}"));
     let source_name = source
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or_default();
+    let Some(generation) = generation(card) else {
+        return Err(error("feed_card_invalid", "could not read card generation"));
+    };
     private_dir(&source.join(STATE_DIR))
         .and_then(|()| private_dir(&store(source)))
         .map_err(|err| error("feed_write_failed", err.to_string()))?;
     with_store_lock(source, || {
         let modified = std::fs::metadata(&card_path)?.modified()?;
-        if reply_path.try_exists()? || already_committed(source, id, card, modified) {
+        if (mirror && reply_path.try_exists()?)
+            || already_committed(source, id, generation.as_deref())
+        {
             return Ok(Err(error(
                 "feed_already_answered",
                 "this card was already answered",
@@ -194,6 +235,13 @@ pub(super) fn commit(
             source: source_name.to_owned(),
             id: id.to_owned(),
             answer: answer.to_owned(),
+            generation,
+            mirror,
+            sequence: saved_for(source, source_name, id)
+                .map(|saved| saved.sequence)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1),
             modified,
             card: card.to_owned(),
             reply: String::from_utf8_lossy(reply).into_owned(),
@@ -203,24 +251,111 @@ pub(super) fn commit(
             &serde_json::to_vec(&record)?,
         )?;
         if !mirror {
+            // A committed record remains readable if an interruption leaves this input in place.
+            let _ = std::fs::remove_file(&card_path);
             return Ok(Ok(None));
         }
-        match write_once(&reply_path, reply) {
-            Ok(()) => Ok(Ok(None)),
-            Err(refused) if refused.code == "feed_already_answered" => {
-                // A legacy server may still have raced this write. Its mirror won.
+        if let Err(err) = publish_mirror(source, id, answer, reply) {
+            if err.code == "feed_already_answered" {
+                // A legacy server raced us and its mirror won.
                 std::fs::remove_file(path(source, id, answer, ".json"))?;
-                Ok(Err(refused))
+                return Ok(Err(err));
             }
-            Err(err) => {
-                let message = format!(
-                    "Answer saved; could not publish its live reply: {}",
-                    err.message
-                );
-                let _ = write_private(&path(source, id, answer, ".delivery"), message.as_bytes());
-                Ok(Ok(Some(message)))
-            }
+            let message = format!("Answer saved; mirror delivery is pending: {}", err.message);
+            let _ = write_private(&path(source, id, answer, ".delivery"), message.as_bytes());
+            return Ok(Ok(Some(message)));
         }
+        Ok(Ok(None))
+    })
+    .map_err(|err| error("feed_write_failed", err.to_string()))?
+}
+
+fn publish_mirror(source: &Path, id: &str, answer: &str, reply: &[u8]) -> Result<(), ErrorBody> {
+    let handoff = path(source, id, answer, ".handoff");
+    write_private(&handoff, b"started")
+        .map_err(|err| error("feed_write_failed", err.to_string()))?;
+    let result = write_once(&source.join(format!("{id}{REPLY_SUFFIX}")), reply);
+    if result.is_err() {
+        // A returned write error means no publication by this attempt. A killed process
+        // cannot make that assertion, and deliberately leaves the at-risk marker.
+        let _ = std::fs::remove_file(&handoff);
+    }
+    result
+}
+
+/// Explicitly resume a poller's mirror. Never repeat a hook or pane prompt automatically.
+/// The caller must reconcile an ambiguous interruption before allowing a second attempt.
+pub(crate) fn recover(
+    dir: &Path,
+    reference: &str,
+    answer: &str,
+    confirmed: bool,
+) -> Result<(), ErrorBody> {
+    let (source, id) = reference
+        .split_once('/')
+        .filter(|(source, id)| is_name(source) && is_name(id))
+        .ok_or_else(|| error("invalid_params", "card must be SOURCE/ID"))?;
+    if !is_name(answer) {
+        return Err(error("invalid_params", "an exact answer token is required"));
+    }
+    let source_dir = dir.join(source);
+    let missing = || {
+        error(
+            "feed_answer_not_found",
+            "no managed answer matches the card and token",
+        )
+    };
+    if !store(&source_dir).is_dir() {
+        return Err(missing());
+    }
+    with_store_lock(&source_dir, || {
+        let Some(saved) = read_saved(&source_dir, source, id, answer) else {
+            return Ok(Err(missing()));
+        };
+        if !saved.mirror
+            || read_receipt(&source_dir, id, answer)
+                .is_some_and(|receipt| receipt.status == FeedReceiptStatus::Done)
+        {
+            return Ok(Err(error(
+                "feed_recovery_unavailable",
+                "this answer is not awaiting a live reply mirror",
+            )));
+        }
+        let live = source_dir.join(format!("{id}.json"));
+        if read_capped(&live).ok().as_deref().and_then(generation) != Some(saved.generation) {
+            return Ok(Err(error(
+                "feed_card_changed",
+                "the original live card generation is no longer present",
+            )));
+        }
+        let reply_path = source_dir.join(format!("{id}{REPLY_SUFFIX}"));
+        if reply_path.try_exists()? {
+            let same = std::fs::read_to_string(reply_path)
+                .ok()
+                .as_deref()
+                .and_then(answer_of)
+                .as_deref()
+                == Some(answer);
+            return Ok(if same {
+                Ok(())
+            } else {
+                Err(error(
+                    "feed_already_answered",
+                    "a different live reply already exists",
+                ))
+            });
+        }
+        if path(&source_dir, id, answer, ".handoff").exists() && !confirmed {
+            return Ok(Err(error(
+                "feed_delivery_uncertain",
+                "verify the asker did not already execute the answer before requesting redelivery",
+            )));
+        }
+        let result = publish_mirror(&source_dir, id, answer, saved.reply.as_bytes());
+        if result.is_ok() {
+            let _ = std::fs::remove_file(path(&source_dir, id, answer, ".delivery"));
+        }
+        Ok(result)
     })
     .map_err(|err| error("feed_write_failed", err.to_string()))?
 }
@@ -275,13 +410,8 @@ fn prune(source: &Path, source_name: &str, now: OffsetDateTime) {
             continue;
         };
         let live = source.join(format!("{id}.json"));
-        let same_live = std::fs::metadata(&live)
-            .and_then(|metadata| metadata.modified())
-            .ok()
-            .is_some_and(|modified| {
-                modified == saved.modified
-                    && read_capped(&live).as_deref() == Ok(saved.card.as_str())
-            });
+        let same_live =
+            read_capped(&live).ok().as_deref().and_then(generation) == Some(saved.generation);
         let live_token = std::fs::read_to_string(source.join(format!("{id}{REPLY_SUFFIX}")))
             .ok()
             .as_deref()
@@ -289,7 +419,7 @@ fn prune(source: &Path, source_name: &str, now: OffsetDateTime) {
         if same_live || live_token.as_deref() == Some(answer.as_str()) {
             continue;
         }
-        for suffix in [".json", ".receipt", ".delivery", ".overdue"] {
+        for suffix in [".json", ".receipt", ".delivery", ".overdue", ".handoff"] {
             let _ = std::fs::remove_file(path(source, &id, &answer, suffix));
         }
     }
@@ -431,7 +561,6 @@ mod tests {
         fn new() -> Self {
             let path = std::env::temp_dir().join(crate::persist::gram::new_id());
             std::fs::create_dir(&path).unwrap();
-            std::fs::write(path.join(".receipt-mode"), b"").unwrap();
             Self(path)
         }
     }
@@ -470,6 +599,7 @@ mod tests {
         let dir = root.0.as_path();
         let source = dir.join("morning-brief");
         std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join(".receipt-mode"), b"").unwrap();
         std::fs::write(source.join("q.json"), CARD).unwrap();
         let view = |at| list(dir, at).remove(0);
         assert_eq!(view(now()).state, FeedState::Unanswered);
@@ -537,15 +667,23 @@ mod tests {
         let dir = root.0.as_path();
         let source = dir.join("fleet");
         std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join(".receipt-mode"), b"").unwrap();
         std::fs::write(source.join("q.json"), CARD).unwrap();
         let first = answer(dir, "fleet", "q", now());
         std::fs::remove_file(source.join("q.reply.json")).unwrap();
         std::fs::write(
             source.join("q.json"),
-            CARD.replace("Ship?", "Ship the next one?"),
+            CARD.replace("Ship?", "Ship the next one?").replacen(
+                "{",
+                "{\"receipt_generation\":\"second\",",
+                1,
+            ),
         )
         .unwrap();
+        assert!(lookup(dir, "fleet", "q").is_none());
         let second = answer(dir, "fleet", "q", now());
+        assert_ne!(first, second);
+        assert_eq!(lookup(dir, "fleet", "q").unwrap()["answer"], second);
         let apply = |reference, answer, text| {
             record(
                 dir,
@@ -597,6 +735,7 @@ mod tests {
         let dir = root.0.as_path();
         let source = dir.join("seeding");
         std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join(".receipt-mode"), b"").unwrap();
         for id in ["waiting", "done", "failed", "legacy"] {
             std::fs::write(source.join(format!("{id}.json")), CARD).unwrap();
         }
@@ -665,6 +804,7 @@ mod tests {
         let dir = root.0.as_path();
         let source = dir.join("fleet");
         std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join(".receipt-mode"), b"").unwrap();
         std::fs::write(source.join("q.json"), CARD).unwrap();
         let token = answer(dir, "fleet", "q", now());
         let canonical = lookup(dir, "fleet", "q").unwrap();
@@ -690,7 +830,7 @@ mod tests {
         );
         let next = now() + ANSWERED_KEEP + Duration::from_secs(1);
         // Simulate a legacy server pruning history while answering another card.
-        std::fs::remove_file(dir.join(".receipt-mode")).unwrap();
+        std::fs::remove_file(source.join(".receipt-mode")).unwrap();
         std::fs::write(source.join("q2.json"), CARD).unwrap();
         act(
             dir,
@@ -713,7 +853,6 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let root = TestDir::new();
         let dir = root.0.as_path();
-        std::fs::remove_file(dir.join(".receipt-mode")).unwrap();
         let source = dir.join("source");
         std::fs::create_dir(&source).unwrap();
         let handler = source.join("on-reply");
@@ -728,10 +867,48 @@ mod tests {
             true,
         )
         .unwrap();
+        assert!(!source.join(format!("{id}.json")).exists());
+        assert!(waiting_dir(&source).join(format!("{id}.json")).is_file());
+        assert_eq!(pending_count(dir, now()), 1);
         let token = answer(dir, "source", &id, now());
         assert!(!source.join("called").exists());
         assert!(!source.join(format!("{id}{REPLY_SUFFIX}")).exists());
+        assert!(!waiting_dir(&source).join(format!("{id}.json")).exists());
+        assert_eq!(pending_count(dir, now()), 0);
         assert_eq!(lookup(dir, "source", &id).unwrap()["answer"], token);
+    }
+
+    #[test]
+    fn recovery_keeps_the_answer_and_distinguishes_pending_from_uncertain_delivery() {
+        let root = TestDir::new();
+        let dir = root.0.as_path();
+        let source = dir.join("fleet");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join(".receipt-mode"), b"").unwrap();
+        std::fs::write(source.join("q.json"), CARD).unwrap();
+        let token = answer(dir, "fleet", "q", now());
+        let reply = source.join("q.reply.json");
+        std::fs::remove_file(&reply).unwrap();
+        assert_eq!(
+            recover(dir, "fleet/q", &token, false).unwrap_err().code,
+            "feed_delivery_uncertain"
+        );
+        std::fs::remove_file(path(&source, "q", &token, ".handoff")).unwrap();
+        assert!(list(dir, now())[0].delivery_error.is_some());
+        recover(dir, "fleet/q", &token, false).unwrap();
+        assert_eq!(
+            answer_of(&std::fs::read_to_string(&reply).unwrap()).as_deref(),
+            Some(token.as_str())
+        );
+        assert!(list(dir, now())[0].delivery_error.is_none());
+        std::fs::remove_file(reply).unwrap();
+        std::fs::write(source.join("q.json"), CARD.replace("Ship?", "Edited title")).unwrap();
+        assert_eq!(
+            pending_count(dir, now()),
+            0,
+            "editing the same generation doesn't reopen it"
+        );
+        recover(dir, "fleet/q", &token, true).unwrap();
     }
 
     #[test]
@@ -740,6 +917,7 @@ mod tests {
         let dir = root.0.as_path();
         let source = dir.join("agents");
         std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join(".receipt-mode"), b"").unwrap();
         std::fs::write(source.join("q.json"), CARD).unwrap();
         let token = answer(dir, "agents", "q", now());
         record(

@@ -1230,11 +1230,7 @@ impl App {
         id: String,
         params: crate::api::schema::FeedAskParams,
     ) -> String {
-        let claimed = if params.wait {
-            None
-        } else {
-            params.caller_pane_id.as_deref()
-        };
+        let claimed = params.caller_pane_id.as_deref();
         let caller = claimed.filter(|pane| {
             self.pane_process(pane)
                 .is_some_and(|pid| params.caller_pids.contains(&pid))
@@ -1256,13 +1252,12 @@ impl App {
             serde_json::json!({"session": place.session, "pane_id": place.pane_id, "agent": agent})
         });
         let source = params.source.unwrap_or_else(|| "agents".to_owned());
-        let card_id = match crate::api::feed::ask_with_mode(
+        let card_id = match crate::api::feed::ask(
             &crate::api::feed::feeds_dir(),
             &source,
             params.card,
             asker,
             time::OffsetDateTime::now_utc(),
-            params.wait,
         ) {
             Ok(card_id) => card_id,
             Err(error) => return super::responses::encode_error_body(id, error),

@@ -66,8 +66,8 @@ impl App {
                 self.emit_live_activity(true);
                 false
             }
-            AppEvent::FeedCardsAdded(cards, pending) => {
-                self.emit_apns_new_cards(cards, pending);
+            AppEvent::FeedAlerts(cards, pending) => {
+                self.emit_apns_feed_alerts(cards, pending);
                 false
             }
             AppEvent::FeedBadge(cards) => {
@@ -1319,8 +1319,8 @@ impl App {
         crate::push::dispatch(self.state.push_config.clone(), notifications);
     }
 
-    /// HerdrUp's one notification: each new card that waits for the owner, opening it.
-    fn emit_apns_new_cards(&self, cards: Vec<crate::api::feed::NewCard>, pending: usize) {
+    /// HerdrUp alerts for new questions and overdue receipts. A tap opens the card.
+    fn emit_apns_feed_alerts(&self, cards: Vec<crate::api::feed::NewCard>, pending: usize) {
         if self.no_session || !crate::push::may_deliver(&self.state.push_config) {
             return;
         }
@@ -1345,6 +1345,7 @@ impl App {
                 feed: Some(crate::push::PushFeed {
                     card: format!("{}/{}", card.source, card.id),
                     urgent: card.urgent,
+                    overdue_answer: card.overdue_answer,
                     pending,
                 }),
             })

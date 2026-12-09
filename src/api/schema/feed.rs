@@ -24,6 +24,45 @@ pub struct FeedCardInfo {
     /// read marks from an older one, which leaves the field out.
     #[serde(default)]
     pub read: bool,
+    #[serde(default)]
+    pub state: FeedState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<FeedReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_error: Option<String>,
+}
+
+/// Lifecycle independent of the owner's read mark. Only Unanswered counts as pending.
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedState {
+    Unanswered,
+    AnsweredWaiting,
+    Overdue,
+    Failed,
+    Done,
+    Expired,
+    LegacyAnswered,
+    #[default]
+    Informational,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedReceiptStatus {
+    Done,
+    Failed,
+}
+
+/// What the asker did with the owner's answer, not an acknowledgement of receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedReceipt {
+    pub status: FeedReceiptStatus,
+    pub text: String,
+    pub at: String,
+    pub by: String,
 }
 
 /// One card, by its `source` folder and `id`.

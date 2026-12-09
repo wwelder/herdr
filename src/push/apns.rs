@@ -80,6 +80,10 @@ fn payload_body_in(notification: &PushNotification, session: &str) -> String {
         None if notification.kind == PushKind::Feed => {
             if let Some(feed) = &notification.feed {
                 payload["feed"] = serde_json::json!(feed.card);
+                if let Some(answer) = &feed.overdue_answer {
+                    payload["feed_overdue"] = serde_json::json!(true);
+                    payload["feed_answer"] = serde_json::json!(answer);
+                }
                 // Mutable so HerdrUp's notification service hands the count to its widget.
                 payload["pending_cards"] = serde_json::json!(feed.pending);
                 // HerdrUp's icon badge: iOS sets it itself, with the app closed.
@@ -558,6 +562,7 @@ mod tests {
             card: "fleet/q-1".into(),
             urgent: false,
             pending: 3,
+            overdue_answer: None,
         });
         let normal: serde_json::Value =
             serde_json::from_str(&payload_body_in(&notification, "default")).unwrap();
@@ -581,6 +586,26 @@ mod tests {
         assert_eq!(payload["aps"]["interruption-level"], "time-sensitive");
         assert!(payload.get("gram").is_none());
         assert!(payload.get("kind").is_none());
+    }
+
+    #[test]
+    fn overdue_receipt_alert_links_to_card_without_reply_actions() {
+        let mut notification = sample_notification();
+        notification.kind = PushKind::Feed;
+        notification.feed = Some(super::super::PushFeed {
+            card: "fleet/q/answer".into(),
+            urgent: false,
+            pending: 0,
+            overdue_answer: Some("answer".into()),
+        });
+        let payload: serde_json::Value =
+            serde_json::from_str(&payload_body_in(&notification, "default")).unwrap();
+        assert_eq!(payload["feed"], "fleet/q/answer");
+        assert_eq!(payload["feed_overdue"], true);
+        assert_eq!(payload["feed_answer"], "answer");
+        assert_eq!(payload["aps"]["badge"], 0);
+        assert!(payload["aps"].get("category").is_none());
+        assert!(payload.get("herdr_ask").is_none());
     }
 
     #[test]

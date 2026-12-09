@@ -87,6 +87,7 @@ pub(crate) struct PushNotification {
 /// The card a `Feed` alert announces.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PushFeed {
+    pub overdue_answer: Option<String>,
     /// `<source>/<id>`, the deep link HerdrUp opens.
     pub card: String,
     /// The card says `"urgent": true`: a Time Sensitive alert, else a normal one.
@@ -460,7 +461,7 @@ pub(crate) fn deliver(cfg: PushConfig, mut notifications: Vec<PushNotification>)
     let devices = crate::persist::devices::load();
     let plan = plan_alerts(&cfg, &notifications, &devices);
     prune_device_tokens(send_plan(&cfg, &plan));
-    // New cards' alerts carried the icon badge.
+    // Feed alerts carry the current unanswered-only icon badge.
     if let Some(feed) = notifications.iter().find_map(|alert| alert.feed.as_ref()) {
         fleet::badge_sent(feed.pending);
     }

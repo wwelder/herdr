@@ -282,9 +282,9 @@ pub enum AppEvent {
     /// The host's APM changed, or this server just started: push the machine's Live
     /// Activity again (see `push::fleet`).
     LiveActivityTick,
-    /// Cards that appeared in the feeds folder and wait for the owner: push each once
-    /// (see `push::fleet`), with how many cards wait in all.
-    FeedCardsAdded(Vec<crate::api::feed::NewCard>, usize),
+    /// New questions and overdue receipts: push each alert once, with the current
+    /// unanswered count (see `push::fleet`).
+    FeedAlerts(Vec<crate::api::feed::NewCard>, usize),
     /// How many cards wait for the owner moved without a new card (one answered, withdrawn
     /// or expired): push the count as HerdrUp's icon badge (see `push::fleet`).
     FeedBadge(usize),

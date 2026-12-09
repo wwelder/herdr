@@ -15690,6 +15690,12 @@
                 "null"
               ]
             },
+            "delivery_error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "error": {
               "type": [
                 "string",
@@ -15704,6 +15710,16 @@
               "description": "Whether the owner has dealt with the card on any device: marked read with\n`feed.mark`, or answered. Always sent, so a client can tell a server that keeps\nread marks from an older one, which leaves the field out.",
               "type": "boolean"
             },
+            "receipt": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/FeedReceipt"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "reply": {
               "type": [
                 "string",
@@ -15712,6 +15728,10 @@
             },
             "source": {
               "type": "string"
+            },
+            "state": {
+              "$ref": "#/schemas/success_response/$defs/FeedState",
+              "default": "informational"
             }
           },
           "required": [
@@ -15719,6 +15739,51 @@
             "id"
           ],
           "type": "object"
+        },
+        "FeedReceipt": {
+          "description": "What the asker did with the owner's answer, not an acknowledgement of receipt.",
+          "properties": {
+            "at": {
+              "type": "string"
+            },
+            "by": {
+              "type": "string"
+            },
+            "status": {
+              "$ref": "#/schemas/success_response/$defs/FeedReceiptStatus"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "text",
+            "at",
+            "by"
+          ],
+          "type": "object"
+        },
+        "FeedReceiptStatus": {
+          "enum": [
+            "done",
+            "failed"
+          ],
+          "type": "string"
+        },
+        "FeedState": {
+          "description": "Lifecycle independent of the owner's read mark. Only Unanswered counts as pending.",
+          "enum": [
+            "unanswered",
+            "answered_waiting",
+            "overdue",
+            "failed",
+            "done",
+            "expired",
+            "legacy_answered",
+            "informational"
+          ],
+          "type": "string"
         },
         "FenceAccess": {
           "oneOf": [

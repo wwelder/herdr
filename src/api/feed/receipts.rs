@@ -1,103 +1,258 @@
-//! Receipt sidecars are keyed by the answer, not by the publisher's current card.
+//! The legacy answer-history pruner does not enter this managed store.
 use super::*;
 use crate::api::schema::{FeedReceipt, FeedReceiptStatus, FeedState};
+use serde::Serialize;
 
+const STORE: &str = "receipts";
 const OVERDUE_SECS: i64 = 15 * 60;
 const TEXT_MAX: usize = 8 * 1024;
 const BY_MAX: usize = 256;
 
-pub(super) struct ManagedAnswer {
-    pub(super) id: String,
-    at: i64,
+#[derive(Serialize, Deserialize)]
+pub(super) struct Saved {
+    pub(super) source: String,
+    id: String,
+    answer: String,
+    pub(super) modified: SystemTime,
+    card: String,
+    reply: String,
 }
 
-impl ManagedAnswer {
-    pub(super) fn parse(reply: &str) -> Option<Self> {
-        let value: serde_json::Value = serde_json::from_str(reply).ok()?;
-        if value["receipt_required"].as_bool() != Some(true) {
-            return None;
-        }
-        let id = value["answer"].as_str()?;
-        let (at, random) = id.rsplit_once('-')?;
-        if random.len() != 16 || !random.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return None;
-        }
-        Some(Self {
-            id: id.to_owned(),
-            at: at.parse().ok()?,
-        })
+impl Saved {
+    fn same_card(&self, id: &str, modified: SystemTime, card: &str) -> bool {
+        self.id == id && self.modified == modified && self.card == card
     }
 
     fn overdue(&self, now: OffsetDateTime) -> bool {
-        now.unix_timestamp().saturating_sub(self.at) >= OVERDUE_SECS
+        answer_time(&self.answer)
+            .is_some_and(|at| now.unix_timestamp().saturating_sub(at) >= OVERDUE_SECS)
+    }
+
+    pub(super) fn info(
+        &self,
+        dir: &Path,
+        now: OffsetDateTime,
+        oldest: i64,
+    ) -> Option<FeedCardInfo> {
+        let source = dir.join(&self.source);
+        let receipt = read_receipt(&source, &self.id, &self.answer);
+        let state = match receipt.as_ref().map(|receipt| receipt.status) {
+            Some(FeedReceiptStatus::Done) => {
+                if receipt
+                    .as_ref()
+                    .and_then(|receipt| parse_stamp(&receipt.at))
+                    .is_some_and(|at| at <= oldest)
+                {
+                    return None;
+                }
+                FeedState::Done
+            }
+            Some(FeedReceiptStatus::Failed) => FeedState::Failed,
+            None if self.overdue(now) => FeedState::Overdue,
+            None => FeedState::AnsweredWaiting,
+        };
+        Some(FeedCardInfo {
+            source: self.source.clone(),
+            id: format!("{}/{}", self.id, self.answer),
+            card: Some(self.card.clone()),
+            reply: Some(self.reply.clone()),
+            error: None,
+            read: true,
+            state,
+            receipt,
+            delivery_error: read_capped(&path(&source, &self.id, &self.answer, ".delivery")).ok(),
+        })
     }
 }
 
-pub(super) fn path(source: &Path, id: &str, answer: &str, suffix: &str) -> PathBuf {
-    source
-        .join(STATE_DIR)
-        .join(format!("{answer}@{id}{suffix}"))
+pub(super) fn mode_enabled(dir: &Path) -> bool {
+    dir.join(".receipt-mode").is_file()
 }
 
-fn read_receipt(source: &Path, id: &str, answer: &str) -> Option<FeedReceipt> {
-    let receipt: FeedReceipt =
-        serde_json::from_str(&read_capped(&path(source, id, answer, ".receipt")).ok()?).ok()?;
-    if !valid(&receipt.text, TEXT_MAX) || !valid(&receipt.by, BY_MAX) {
+fn store(source: &Path) -> PathBuf {
+    source.join(STATE_DIR).join(STORE)
+}
+
+fn path(source: &Path, id: &str, answer: &str, suffix: &str) -> PathBuf {
+    store(source).join(format!("{answer}@{id}{suffix}"))
+}
+
+fn with_store_lock<T>(source: &Path, f: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+    with_lock(&store(source).join(".lock"), f)
+}
+
+fn read_saved(source: &Path, source_name: &str, id: &str, answer: &str) -> Option<Saved> {
+    let value: Saved =
+        serde_json::from_slice(&std::fs::read(path(source, id, answer, ".json")).ok()?).ok()?;
+    (value.source == source_name
+        && value.id == id
+        && value.answer == answer
+        && answer_of(&value.reply).as_deref() == Some(answer))
+    .then_some(value)
+}
+
+fn saved_keys(source: &Path) -> impl Iterator<Item = (String, String)> {
+    names(&store(source)).into_iter().filter_map(|file| {
+        let (answer, id) = file.strip_suffix(".json")?.split_once('@')?;
+        answer_time(answer)?;
+        Some((answer.to_owned(), id.to_owned()))
+    })
+}
+
+fn saved_in<'a>(source: &'a Path, source_name: &'a str) -> impl Iterator<Item = Saved> + 'a {
+    saved_keys(source).filter_map(move |(answer, id)| read_saved(source, source_name, &id, &answer))
+}
+
+pub(super) fn all(dir: &Path) -> Vec<Saved> {
+    names(dir)
+        .into_iter()
+        .flat_map(|source| saved_in(&dir.join(&source), &source).collect::<Vec<_>>())
+        .collect()
+}
+
+/// A mutable mirror does not define the owner answer. If it disappears, suppress the
+/// original live generation (exact text and modification time), not a reissued card.
+pub(super) fn covered(saved: &[Saved], card: &FeedCardInfo, modified: SystemTime) -> bool {
+    let token = card.reply.as_deref().and_then(answer_of);
+    saved.iter().any(|saved| {
+        saved.source == card.source
+            && saved.id == card.id
+            && (token.as_deref() == Some(saved.answer.as_str())
+                || card
+                    .card
+                    .as_deref()
+                    .is_some_and(|text| saved.same_card(&card.id, modified, text)))
+    })
+}
+
+pub(super) fn lookup(dir: &Path, source: &str, id: &str) -> Option<serde_json::Value> {
+    if !is_name(source) || !is_name(id) {
         return None;
     }
-    parse_stamp(&receipt.at)?;
-    Some(receipt)
+    let source_dir = dir.join(source);
+    {
+        let mut keys = saved_keys(&source_dir).collect::<Vec<_>>();
+        keys.sort_unstable_by_key(|(answer, _)| std::cmp::Reverse(answer_time(answer)));
+        keys.into_iter()
+    }
+    .filter(|(_, key)| key == id)
+    .find_map(|(answer, _)| {
+        read_saved(&source_dir, source, id, &answer)
+            .and_then(|saved| serde_json::from_str(&saved.reply).ok())
+    })
+}
+
+/// A previously managed generation stays answered if the rollout marker is removed.
+pub(super) fn already_committed(source: &Path, id: &str, raw: &str, modified: SystemTime) -> bool {
+    let source_name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    saved_keys(source)
+        .filter(|(_, saved_id)| saved_id == id)
+        .filter_map(|(answer, id)| read_saved(source, source_name, &id, &answer))
+        .any(|saved| saved.same_card(id, modified, raw))
+}
+
+/// Commit one file atomically before presenting the answer to any poller or hook.
+/// There is no automatic redelivery if the mirror or delivery is interrupted: a
+/// consumer may already have run. The authoritative reply remains retrievable.
+pub(super) fn commit(
+    source: &Path,
+    id: &str,
+    card: &str,
+    answer: &str,
+    reply: &[u8],
+    now: OffsetDateTime,
+    mirror: bool,
+) -> Result<Option<String>, ErrorBody> {
+    let card_path = source.join(format!("{id}.json"));
+    let reply_path = source.join(format!("{id}{REPLY_SUFFIX}"));
+    let source_name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    private_dir(&source.join(STATE_DIR))
+        .and_then(|()| private_dir(&store(source)))
+        .map_err(|err| error("feed_write_failed", err.to_string()))?;
+    with_store_lock(source, || {
+        let modified = std::fs::metadata(&card_path)?.modified()?;
+        if reply_path.try_exists()? || already_committed(source, id, card, modified) {
+            return Ok(Err(error(
+                "feed_already_answered",
+                "this card was already answered",
+            )));
+        }
+        if !read_capped(&card_path).is_ok_and(|text| text == card) {
+            return Ok(Err(error(
+                "feed_card_changed",
+                "the card changed before the answer was saved",
+            )));
+        }
+        prune(source, source_name, now);
+        let record = Saved {
+            source: source_name.to_owned(),
+            id: id.to_owned(),
+            answer: answer.to_owned(),
+            modified,
+            card: card.to_owned(),
+            reply: String::from_utf8_lossy(reply).into_owned(),
+        };
+        write_private(
+            &path(source, id, answer, ".json"),
+            &serde_json::to_vec(&record)?,
+        )?;
+        if !mirror {
+            return Ok(Ok(None));
+        }
+        match write_once(&reply_path, reply) {
+            Ok(()) => Ok(Ok(None)),
+            Err(refused) if refused.code == "feed_already_answered" => {
+                // A legacy server may still have raced this write. Its mirror won.
+                std::fs::remove_file(path(source, id, answer, ".json"))?;
+                Ok(Err(refused))
+            }
+            Err(err) => {
+                let message = format!(
+                    "Answer saved; could not publish its live reply: {}",
+                    err.message
+                );
+                let _ = write_private(&path(source, id, answer, ".delivery"), message.as_bytes());
+                Ok(Ok(Some(message)))
+            }
+        }
+    })
+    .map_err(|err| error("feed_write_failed", err.to_string()))?
 }
 
 fn parse_stamp(at: &str) -> Option<i64> {
     Some(OffsetDateTime::parse(at, &Rfc3339).ok()?.unix_timestamp())
 }
 
-pub(super) fn source_lock(source: &Path) -> PathBuf {
-    source.join(STATE_DIR).join(".answers.lock")
+fn read_receipt(source: &Path, id: &str, answer: &str) -> Option<FeedReceipt> {
+    let receipt: FeedReceipt =
+        serde_json::from_str(&read_capped(&path(source, id, answer, ".receipt")).ok()?).ok()?;
+    (valid(&receipt.text, TEXT_MAX)
+        && valid(&receipt.by, BY_MAX)
+        && parse_stamp(&receipt.at).is_some())
+    .then_some(receipt)
 }
 
-/// Decorates a card before its kept key is rewritten for the public listing.
-pub(super) fn decorate(source: &Path, card: &mut FeedCardInfo, now: OffsetDateTime) {
-    card.state = match card.reply.as_deref() {
-        Some(reply) => {
-            let Some(answer) = ManagedAnswer::parse(reply) else {
-                card.state = FeedState::LegacyAnswered;
-                return;
-            };
-            card.receipt = read_receipt(source, &card.id, &answer.id);
-            card.delivery_error =
-                read_capped(&path(source, &card.id, &answer.id, ".delivery")).ok();
-            match card.receipt.as_ref().map(|receipt| receipt.status) {
-                Some(FeedReceiptStatus::Done) => FeedState::Done,
-                Some(FeedReceiptStatus::Failed) => FeedState::Failed,
-                None if answer.overdue(now) => FeedState::Overdue,
-                None => FeedState::AnsweredWaiting,
-            }
-        }
-        None if waiting(card, now).is_some() => FeedState::Unanswered,
-        None if card
-            .card
-            .as_deref()
-            .and_then(|raw| serde_json::from_str::<Card>(raw).ok())
-            .is_some_and(|card| card.expired(now)) =>
-        {
-            FeedState::Expired
-        }
-        None => FeedState::Informational,
+pub(super) fn decorate_legacy(card: &mut FeedCardInfo, now: OffsetDateTime) {
+    card.state = if card.reply.is_some() {
+        FeedState::LegacyAnswered
+    } else if waiting(card, now).is_some() {
+        FeedState::Unanswered
+    } else if card
+        .card
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Card>(raw).ok())
+        .is_some_and(|card| card.expired(now))
+    {
+        FeedState::Expired
+    } else {
+        FeedState::Informational
     };
-}
-
-pub(super) fn old(card: &FeedCardInfo, oldest: i64) -> bool {
-    match card.state {
-        FeedState::Done => card
-            .receipt
-            .as_ref()
-            .and_then(|receipt| parse_stamp(&receipt.at)),
-        FeedState::LegacyAnswered => card.reply.as_deref().and_then(answered_at),
-        _ => None,
-    }
-    .is_some_and(|at| at <= oldest)
 }
 
 pub(super) fn active(state: FeedState) -> bool {
@@ -107,63 +262,37 @@ pub(super) fn active(state: FeedState) -> bool {
     )
 }
 
-/// Delete finished snapshots on the next answer in this source. Keep a done receipt
-/// while the live reply still refers to it, otherwise that reply would look open again.
-pub(super) fn prune(source: &Path, now: OffsetDateTime) {
+fn prune(source: &Path, source_name: &str, now: OffsetDateTime) {
     let oldest = now.unix_timestamp() - ANSWERED_KEEP.as_secs() as i64;
-    for (answer, id) in kept_replies(source) {
-        if answer_time(&answer).is_none_or(|at| at > oldest) {
+    for (answer, id) in saved_keys(source) {
+        if !read_receipt(source, &id, &answer).is_some_and(|receipt| {
+            receipt.status == FeedReceiptStatus::Done
+                && parse_stamp(&receipt.at).is_some_and(|at| at <= oldest)
+        }) {
             continue;
         }
-        let reply = read_capped(&path(source, &id, &answer, REPLY_SUFFIX)).ok();
-        let is_managed = reply.as_deref().and_then(ManagedAnswer::parse).is_some();
-        if is_managed
-            && !read_receipt(source, &id, &answer).is_some_and(|receipt| {
-                receipt.status == FeedReceiptStatus::Done
-                    && parse_stamp(&receipt.at).is_some_and(|at| at <= oldest)
-            })
-        {
+        let Some(saved) = read_saved(source, source_name, &id, &answer) else {
+            continue;
+        };
+        let live = source.join(format!("{id}.json"));
+        let same_live = std::fs::metadata(&live)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .is_some_and(|modified| {
+                modified == saved.modified
+                    && read_capped(&live).as_deref() == Ok(saved.card.as_str())
+            });
+        let live_token = std::fs::read_to_string(source.join(format!("{id}{REPLY_SUFFIX}")))
+            .ok()
+            .as_deref()
+            .and_then(answer_of);
+        if same_live || live_token.as_deref() == Some(answer.as_str()) {
             continue;
         }
-        if is_managed
-            && read_capped(&source.join(format!("{id}{REPLY_SUFFIX}")))
-                .ok()
-                .as_deref()
-                .and_then(answer_of)
-                .as_deref()
-                == Some(answer.as_str())
-        {
-            continue;
-        }
-        for suffix in [".json", REPLY_SUFFIX, ".receipt", ".delivery", ".overdue"] {
+        for suffix in [".json", ".receipt", ".delivery", ".overdue"] {
             let _ = std::fs::remove_file(path(source, &id, &answer, suffix));
         }
     }
-    // Uncommitted stages have no final reply and should not accumulate forever.
-    let kept = source.join(STATE_DIR);
-    for file in names(&kept) {
-        let Some(key) = file.strip_suffix(".reply.json.staged") else {
-            continue;
-        };
-        let Some((answer, id)) = key.split_once('@') else {
-            continue;
-        };
-        if answer_time(answer).is_some_and(|at| at <= oldest) {
-            let _ = std::fs::remove_file(kept.join(&file));
-            let _ = std::fs::remove_file(path(source, id, answer, ".json"));
-        }
-    }
-}
-
-/// Only the filenames here. The ticker usually needs neither the card nor its reply.
-pub(super) fn kept_replies(source: &Path) -> impl Iterator<Item = (String, String)> {
-    names(&source.join(STATE_DIR))
-        .into_iter()
-        .filter_map(|file| {
-            let (answer, id) = file.strip_suffix(REPLY_SUFFIX)?.split_once('@')?;
-            answer_time(answer)?;
-            Some((answer.to_owned(), id.to_owned()))
-        })
 }
 
 fn valid(value: &str, max: usize) -> bool {
@@ -189,23 +318,19 @@ pub(crate) fn record(
             "answer, nonempty text (up to 8 KiB) and by (up to 256 bytes) are required",
         ));
     }
-    let source = dir.join(source);
-    if !source.join(STATE_DIR).is_dir() {
-        return Err(error(
+    let source_dir = dir.join(source);
+    let absent = || {
+        error(
             "feed_answer_not_found",
-            "no kept answer matches the card and token",
-        ));
+            "no managed answer matches the card and token",
+        )
+    };
+    if !store(&source_dir).is_dir() {
+        return Err(absent());
     }
-    with_lock(&source_lock(&source), || {
-        let is_answer = read_capped(&path(&source, id, answer, REPLY_SUFFIX))
-            .ok()
-            .and_then(|raw| ManagedAnswer::parse(&raw))
-            .is_some_and(|recorded| recorded.id == answer);
-        if !is_answer {
-            return Ok(Err(error(
-                "feed_answer_not_found",
-                "no kept answer matches the card and token",
-            )));
+    with_store_lock(&source_dir, || {
+        if read_saved(&source_dir, source, id, answer).is_none() {
+            return Ok(Err(absent()));
         }
         let receipt = FeedReceipt {
             status,
@@ -213,7 +338,7 @@ pub(crate) fn record(
             by: by.trim().to_owned(),
             at: stamp(now),
         };
-        if let Some(previous) = read_receipt(&source, id, answer) {
+        if let Some(previous) = read_receipt(&source_dir, id, answer) {
             if previous.status == status
                 && previous.text == receipt.text
                 && previous.by == receipt.by
@@ -228,7 +353,7 @@ pub(crate) fn record(
             }
         }
         write_private(
-            &path(&source, id, answer, ".receipt"),
+            &path(&source_dir, id, answer, ".receipt"),
             &serde_json::to_vec(&receipt)?,
         )?;
         Ok(Ok(receipt))
@@ -237,20 +362,18 @@ pub(crate) fn record(
 }
 
 pub(super) fn note_delivery_error(source: &Path, id: &str, answer: &str, text: &str) {
-    if let Err(err) = with_lock(&source_lock(source), || {
+    if let Err(err) = with_store_lock(source, || {
         write_private(&path(source, id, answer, ".delivery"), text.as_bytes())
     }) {
         tracing::warn!(error = %err, "feed: couldn't keep answer delivery error");
     }
 }
 
-/// Claims each alert at most once across ticks, sessions and restarts. The state is
-/// checked again under the receipt lock before claiming, not when scanning candidates.
 pub(crate) fn claim_overdue(dir: &Path, now: OffsetDateTime) -> Vec<NewCard> {
     let mut claimed = Vec::new();
     for source in names(dir) {
         let source_dir = dir.join(&source);
-        for (answer, id) in kept_replies(&source_dir) {
+        for (answer, id) in saved_keys(&source_dir) {
             let marker = path(&source_dir, &id, &answer, ".overdue");
             if answer_time(&answer)
                 .is_none_or(|at| now.unix_timestamp().saturating_sub(at) < OVERDUE_SECS)
@@ -259,49 +382,34 @@ pub(crate) fn claim_overdue(dir: &Path, now: OffsetDateTime) -> Vec<NewCard> {
             {
                 continue;
             }
-            let result = with_lock(&source_lock(&source_dir), || {
-                let overdue = read_capped(&path(&source_dir, &id, &answer, REPLY_SUFFIX))
-                    .ok()
-                    .as_deref()
-                    .and_then(ManagedAnswer::parse)
-                    .is_some_and(|reply| reply.id == answer && reply.overdue(now));
-                if !overdue || read_receipt(&source_dir, &id, &answer).is_some() {
-                    return Ok(false);
+            let result = with_store_lock(&source_dir, || {
+                let Some(saved) = read_saved(&source_dir, &source, &id, &answer) else {
+                    return Ok(None);
+                };
+                if read_receipt(&source_dir, &id, &answer).is_some() {
+                    return Ok(None);
                 }
                 match create_private(&marker, b"") {
-                    Ok(()) => Ok(true),
-                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+                    Ok(()) => Ok(Some(saved.card)),
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
                     Err(err) => Err(err),
                 }
             });
             match result {
-                Ok(true) => {
-                    let has_live_reply =
-                        read_capped(&source_dir.join(format!("{id}{REPLY_SUFFIX}")))
-                            .ok()
-                            .as_deref()
-                            .and_then(answer_of)
-                            .as_deref()
-                            == Some(answer.as_str());
-                    let body = read_capped(&path(&source_dir, &id, &answer, ".json"))
+                Ok(Some(card)) => {
+                    let body = serde_json::from_str::<Card>(&card)
                         .ok()
-                        .and_then(|raw| serde_json::from_str::<Card>(&raw).ok())
                         .map_or_else(String::new, |card| card.title.chars().take(200).collect());
-                    let id = if has_live_reply {
-                        id
-                    } else {
-                        format!("{id}/{answer}")
-                    };
                     claimed.push(NewCard {
                         source: source.clone(),
-                        id,
-                        title: "你的回复 15 分钟没人执行".to_owned(),
+                        id: format!("{id}/{answer}"),
+                        title: "你的回复 15 分钟未确认执行".to_owned(),
                         body,
                         urgent: false,
                         overdue_answer: Some(answer),
                     });
                 }
-                Ok(false) => {}
+                Ok(None) => {}
                 Err(err) => {
                     tracing::warn!(error = %err, "feed: couldn't claim the overdue reply alert")
                 }
@@ -310,7 +418,6 @@ pub(crate) fn claim_overdue(dir: &Path, now: OffsetDateTime) -> Vec<NewCard> {
     }
     claimed
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,6 +431,7 @@ mod tests {
         fn new() -> Self {
             let path = std::env::temp_dir().join(crate::persist::gram::new_id());
             std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join(".receipt-mode"), b"").unwrap();
             Self(path)
         }
     }
@@ -351,7 +459,7 @@ mod tests {
             at,
         )
         .unwrap();
-        let reply = waited_reply(dir, source, id).unwrap();
+        let reply = lookup(dir, source, id).unwrap();
         assert_eq!(reply["receipt_required"], true);
         reply["answer"].as_str().unwrap().to_owned()
     }
@@ -381,10 +489,7 @@ mod tests {
         assert_eq!(overdue.id, format!("q/{token}"));
         assert_eq!(overdue.state, FeedState::Overdue);
         assert!(overdue.read);
-        assert_eq!(
-            waited_reply(dir, "morning-brief", "q").unwrap()["answer"],
-            token
-        );
+        assert_eq!(lookup(dir, "morning-brief", "q").unwrap()["answer"], token);
 
         let much_later = threshold + ANSWERED_KEEP;
         assert_eq!(view(much_later).state, FeedState::Overdue);
@@ -435,6 +540,11 @@ mod tests {
         std::fs::write(source.join("q.json"), CARD).unwrap();
         let first = answer(dir, "fleet", "q", now());
         std::fs::remove_file(source.join("q.reply.json")).unwrap();
+        std::fs::write(
+            source.join("q.json"),
+            CARD.replace("Ship?", "Ship the next one?"),
+        )
+        .unwrap();
         let second = answer(dir, "fleet", "q", now());
         let apply = |reference, answer, text| {
             record(
@@ -465,7 +575,10 @@ mod tests {
         );
         apply("fleet/q", &first, "Only the first").unwrap();
         let cards = list(dir, now());
-        let current = cards.iter().find(|card| card.id == "q").unwrap();
+        let current = cards
+            .iter()
+            .find(|card| card.id == format!("q/{second}"))
+            .unwrap();
         assert_eq!(current.state, FeedState::AnsweredWaiting);
         assert_eq!(answer_of(current.reply.as_deref().unwrap()), Some(second));
         assert_eq!(
@@ -547,6 +660,81 @@ mod tests {
     }
 
     #[test]
+    fn committed_snapshot_wins_over_a_missing_or_rewritten_mirror() {
+        let root = TestDir::new();
+        let dir = root.0.as_path();
+        let source = dir.join("fleet");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("q.json"), CARD).unwrap();
+        let token = answer(dir, "fleet", "q", now());
+        let canonical = lookup(dir, "fleet", "q").unwrap();
+        std::fs::write(
+            source.join("q.reply.json"),
+            json!({"answer": token, "action": "forged"}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(lookup(dir, "fleet", "q"), Some(canonical));
+        assert_eq!(list(dir, now())[0].state, FeedState::AnsweredWaiting);
+        std::fs::remove_file(source.join("q.reply.json")).unwrap();
+        assert_eq!(list(dir, now()).len(), 1);
+        assert_eq!(pending_count(dir, now()), 0);
+        let params = FeedActParams {
+            source: "fleet".into(),
+            id: "q".into(),
+            action: Some("yes".into()),
+            text: None,
+        };
+        assert_eq!(
+            act(dir, &params, HANDLER_TIMEOUT, now()).unwrap_err().code,
+            "feed_already_answered"
+        );
+        let next = now() + ANSWERED_KEEP + Duration::from_secs(1);
+        // Simulate a legacy server pruning history while answering another card.
+        std::fs::remove_file(dir.join(".receipt-mode")).unwrap();
+        std::fs::write(source.join("q2.json"), CARD).unwrap();
+        act(
+            dir,
+            &FeedActParams {
+                id: "q2".into(),
+                ..params
+            },
+            HANDLER_TIMEOUT,
+            next,
+        )
+        .unwrap();
+        let alerts = claim_overdue(dir, next);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].id, format!("q/{token}"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocking_ask_uses_only_the_server_reply_route() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = TestDir::new();
+        let dir = root.0.as_path();
+        std::fs::remove_file(dir.join(".receipt-mode")).unwrap();
+        let source = dir.join("source");
+        std::fs::create_dir(&source).unwrap();
+        let handler = source.join("on-reply");
+        std::fs::write(&handler, "#!/bin/sh\ntouch called\n").unwrap();
+        std::fs::set_permissions(&handler, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let id = ask_with_mode(
+            dir,
+            "source",
+            serde_json::from_str(CARD).unwrap(),
+            None,
+            now(),
+            true,
+        )
+        .unwrap();
+        let token = answer(dir, "source", &id, now());
+        assert!(!source.join("called").exists());
+        assert!(!source.join(format!("{id}{REPLY_SUFFIX}")).exists());
+        assert_eq!(lookup(dir, "source", &id).unwrap()["answer"], token);
+    }
+
+    #[test]
     fn done_live_card_does_not_reopen_after_prune() {
         let root = TestDir::new();
         let dir = root.0.as_path();
@@ -565,7 +753,7 @@ mod tests {
         )
         .unwrap();
         let later = now() + ANSWERED_KEEP;
-        prune(&source, later);
+        prune(&source, "agents", later);
         assert!(list(dir, later).is_empty());
         assert!(claim_overdue(dir, later).is_empty());
         assert_eq!(pending_count(dir, later), 0);

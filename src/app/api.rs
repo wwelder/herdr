@@ -1955,11 +1955,15 @@ impl App {
                     crate::api::schema::ResponseResult::FeedList { cards },
                 );
             }
-            Method::FeedAct(_) | Method::FeedMark(_) | Method::FeedPending(_) => {
+            Method::FeedAct(_)
+            | Method::FeedMark(_)
+            | Method::FeedPending(_)
+            | Method::FeedReply(_)
+            | Method::FeedReceipt(_) => {
                 return responses::encode_error(
                     request.id,
                     "invalid_request",
-                    "feed.act, feed.mark and feed.pending are handled by the api server",
+                    "this Feed request is handled by the API server",
                 );
             }
             Method::AgentPrompt(_) => {

@@ -3424,6 +3424,11 @@
                 "string",
                 "null"
               ]
+            },
+            "wait": {
+              "default": false,
+              "description": "The caller reads the reply from the server. Do not submit it to a pane or hook.",
+              "type": "boolean"
             }
           },
           "required": [
@@ -3465,6 +3470,42 @@
             "read"
           ],
           "type": "object"
+        },
+        "FeedReceiptParams": {
+          "description": "Apply a receipt to the exact managed answer, on the Feed server.",
+          "properties": {
+            "answer": {
+              "type": "string"
+            },
+            "by": {
+              "type": "string"
+            },
+            "card": {
+              "description": "The original SOURCE/ID, not the display ID containing the answer token.",
+              "type": "string"
+            },
+            "status": {
+              "$ref": "#/schemas/request/$defs/FeedReceiptStatus"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "card",
+            "answer",
+            "status",
+            "text",
+            "by"
+          ],
+          "type": "object"
+        },
+        "FeedReceiptStatus": {
+          "enum": [
+            "done",
+            "failed"
+          ],
+          "type": "string"
         },
         "FenceExplainParams": {
           "description": "`fence.explain`: how the pane fence treats a pane, and optionally one path in it.",
@@ -9157,6 +9198,38 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/EmptyParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "feed.reply",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/FeedCardRef"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "feed.receipt",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/FeedReceiptParams"
             }
           },
           "required": [
@@ -15682,7 +15755,7 @@
           "type": "string"
         },
         "FeedCardInfo": {
-          "description": "One card returned by `feed.list`: `<config>/feeds/<source>/<id>.json`, a JSON\nobject a script wrote for HerdrUp's feed. `card` is the file's text, unparsed,\nor absent with an `error` when it can't be served. `reply` is the text of the\nowner's answer (`<id>.reply.json`, written by `feed.act`), when there is one.\n\nAn answered card whose script has since removed it is served from what herdr kept of\nit, with the id `<id>/<answer>`, where `<answer>` is the id its reply carries in\n`\"answer\"`. No file is named that, so it is never also a script's card; it cannot be\nanswered again.",
+          "description": "One card returned by `feed.list`: `<config>/feeds/<source>/<id>.json`, a JSON\nobject a script wrote for HerdrUp's feed. `card` is the file's text, unparsed,\nor absent with an `error` when it can't be served. `reply` is the text of the\nowner's answer (`<id>.reply.json`, written by `feed.act`), when there is one.\n\nA managed answer (or a legacy answer whose script removed its card) has the stable\nid `<id>/<answer>`, where `<answer>` is the token in the reply. It cannot be\nanswered again.",
           "properties": {
             "card": {
               "type": [
@@ -19646,6 +19719,43 @@
               "required": [
                 "type",
                 "pending"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "reply": true,
+                "type": {
+                  "const": "feed_reply",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "answer": {
+                  "type": "string"
+                },
+                "card": {
+                  "type": "string"
+                },
+                "receipt": {
+                  "$ref": "#/schemas/success_response/$defs/FeedReceipt"
+                },
+                "type": {
+                  "const": "feed_receipt",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "card",
+                "answer",
+                "receipt"
               ],
               "type": "object"
             },

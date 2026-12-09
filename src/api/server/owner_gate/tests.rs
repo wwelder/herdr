@@ -211,6 +211,8 @@ const TABLE: &[(&str, &str)] = &[
     ("feed.act", "-"),
     ("feed.mark", "-"),
     ("feed.pending", "-"),
+    ("feed.reply", "-"),
+    ("feed.receipt", "-"),
 ];
 
 #[test]

@@ -195,6 +195,8 @@ operations::define_operations! {
     FeedMark(FeedMarkParams) => "feed.mark", false, false;
     /// How many cards on this machine still wait for the owner, as `herdr feed pending`.
     FeedPending(EmptyParams) => "feed.pending", false, false;
+    FeedReply(FeedCardRef) => "feed.reply", false, false;
+    FeedReceipt(FeedReceiptParams) => "feed.receipt", false, false;
     PaneSplit(PaneSplitParams) => "pane.split", true, true;
     PaneSwap(PaneSwapParams) => "pane.swap", true, true;
     PaneMove(PaneMoveParams) => "pane.move", true, false;

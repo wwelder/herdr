@@ -5,9 +5,8 @@ use serde::{Deserialize, Serialize};
 /// or absent with an `error` when it can't be served. `reply` is the text of the
 /// owner's answer (`<id>.reply.json`, written by `feed.act`), when there is one.
 ///
-/// An answered card whose script has since removed it is served from what herdr kept of
-/// it, with the id `<id>/<answer>`, where `<answer>` is the id its reply carries in
-/// `"answer"`. No file is named that, so it is never also a script's card; it cannot be
+/// A managed answer (or a legacy answer whose script removed its card) has the stable
+/// id `<id>/<answer>`, where `<answer>` is the token in the reply. It cannot be
 /// answered again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FeedCardInfo {
@@ -99,6 +98,9 @@ pub struct FeedAskParams {
     /// since an agent harness can run commands with another pane's environment.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub caller_pids: Vec<u32>,
+    /// The caller reads the reply from the server. Do not submit it to a pane or hook.
+    #[serde(default)]
+    pub wait: bool,
 }
 
 /// Parameters for `feed.act` — the owner answers card `id` of `source`: one of the
@@ -111,4 +113,15 @@ pub struct FeedActParams {
     pub action: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+}
+
+/// Apply a receipt to the exact managed answer, on the Feed server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedReceiptParams {
+    /// The original SOURCE/ID, not the display ID containing the answer token.
+    pub card: String,
+    pub answer: String,
+    pub status: FeedReceiptStatus,
+    pub text: String,
+    pub by: String,
 }

@@ -1,14 +1,15 @@
 use std::io::Read;
-use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::api::schema::{FeedAskParams, FeedReceiptStatus, Method, Request};
+use crate::api::schema::{
+    FeedAskParams, FeedCardRef, FeedReceiptParams, FeedReceiptStatus, Method, Request,
+};
 use serde_json::{json, Value};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 const USAGE: &str = "usage: herdr feed ask [--source NAME] [--wait [--timeout SECONDS]] < card.json
-       herdr feed done SOURCE/ID --answer TOKEN --text RESULT [--failed] [--by NAME]
-       herdr feed pending";
+       herdr feed done SOURCE/ID --answer TOKEN --text RESULT [--failed] [--by NAME] [--local]
+       herdr feed reply SOURCE/ID | herdr feed pending";
 
 pub(super) fn run_feed_command(args: &[String]) -> std::io::Result<i32> {
     match args {
@@ -23,7 +24,7 @@ pub(super) fn run_feed_command(args: &[String]) -> std::io::Result<i32> {
             Ok(0)
         }
         [done, reference, flags @ ..] if done == "done" => {
-            let Some((answer, status, text, by)) = done_args(flags) else {
+            let Some((answer, status, text, by, local)) = done_args(flags) else {
                 return Ok(usage());
             };
             let by = by.map(str::to_owned).unwrap_or_else(|| {
@@ -33,6 +34,15 @@ pub(super) fn run_feed_command(args: &[String]) -> std::io::Result<i32> {
                     .filter(|user| !user.trim().is_empty())
                     .unwrap_or_else(|| "local asker".to_owned())
             });
+            if !local {
+                return super::print_response(&request(Method::FeedReceipt(FeedReceiptParams {
+                    card: reference.clone(),
+                    answer: answer.to_owned(),
+                    status,
+                    text: text.to_owned(),
+                    by,
+                }))?);
+            }
             match crate::api::feed::record_receipt(
                 &crate::api::feed::feeds_dir(),
                 reference,
@@ -54,6 +64,15 @@ pub(super) fn run_feed_command(args: &[String]) -> std::io::Result<i32> {
                     Ok(1)
                 }
             }
+        }
+        [reply, reference] if reply == "reply" => {
+            let Some((source, id)) = reference.split_once('/') else {
+                return Ok(usage());
+            };
+            super::print_response(&request(Method::FeedReply(FeedCardRef {
+                source: source.into(),
+                id: id.into(),
+            }))?)
         }
         [ask, flags @ ..] if ask == "ask" => ask_command(flags),
         _ => Ok(usage()),
@@ -100,8 +119,8 @@ fn ask_args(mut flags: &[String]) -> Option<AskArgs> {
     })
 }
 
-fn done_args(mut flags: &[String]) -> Option<(&str, FeedReceiptStatus, &str, Option<&str>)> {
-    let (mut answer, mut failed, mut text, mut by) = (None, false, None, None);
+fn done_args(mut flags: &[String]) -> Option<(&str, FeedReceiptStatus, &str, Option<&str>, bool)> {
+    let (mut answer, mut failed, mut text, mut by, mut local) = (None, false, None, None, false);
     while let [flag, rest @ ..] = flags {
         match (flag.as_str(), rest) {
             ("--answer", [value, next @ ..]) if answer.is_none() => {
@@ -120,6 +139,10 @@ fn done_args(mut flags: &[String]) -> Option<(&str, FeedReceiptStatus, &str, Opt
                 failed = true;
                 flags = rest;
             }
+            ("--local", _) if !local => {
+                local = true;
+                flags = rest;
+            }
             _ => return None,
         }
     }
@@ -128,7 +151,7 @@ fn done_args(mut flags: &[String]) -> Option<(&str, FeedReceiptStatus, &str, Opt
     } else {
         FeedReceiptStatus::Done
     };
-    Some((answer?, status, text?, by))
+    Some((answer?, status, text?, by, local))
 }
 
 fn ask_command(flags: &[String]) -> std::io::Result<i32> {
@@ -149,19 +172,29 @@ fn ask_command(flags: &[String]) -> std::io::Result<i32> {
     let expires = card["expires"]
         .as_str()
         .and_then(|raw| OffsetDateTime::parse(raw, &Rfc3339).ok());
-    let response = super::send_request(&Request {
-        id: format!("cli:feed:ask:{}", crate::persist::gram::new_id()),
-        method: Method::FeedAsk(FeedAskParams {
-            card,
-            source: args.source,
-            caller_pane_id: if args.wait.is_none() {
-                super::gram::env_pane_id()
-            } else {
-                None
-            },
-            caller_pids: Vec::new(),
-        }),
-    })?;
+    if args.wait.is_some() {
+        // An old daemon would ignore the wait field and could run a source hook.
+        // Detect support on the same selected server before creating any question.
+        let probe = request(Method::FeedReply(FeedCardRef {
+            source: String::new(),
+            id: String::new(),
+        }))?;
+        if probe["result"]["type"] != "feed_reply" {
+            eprintln!("the selected Feed server does not support feed ask --wait");
+            return Ok(1);
+        }
+    }
+    let response = request(Method::FeedAsk(FeedAskParams {
+        card,
+        source: args.source,
+        caller_pane_id: if args.wait.is_none() {
+            super::gram::env_pane_id()
+        } else {
+            None
+        },
+        caller_pids: Vec::new(),
+        wait: args.wait.is_some(),
+    }))?;
     let Some(timeout) = args.wait else {
         return super::print_response(&response);
     };
@@ -174,8 +207,26 @@ fn ask_command(flags: &[String]) -> std::io::Result<i32> {
     };
     // A caller can recover this question even if the waiter is interrupted.
     eprintln!("Waiting for owner answer to {source}/{id}");
-    let dir = crate::api::feed::feeds_dir();
-    match wait_for_reply(&dir, source, id, expires, timeout) {
+    let card = FeedCardRef {
+        source: source.to_owned(),
+        id: id.to_owned(),
+    };
+    match wait_for_reply(
+        || {
+            let response = request(Method::FeedReply(card.clone()))?;
+            if response["result"]["type"] != "feed_reply" {
+                return Err(std::io::Error::other(
+                    "the Feed server could not read the owner answer",
+                ));
+            }
+            Ok(response["result"]
+                .get("reply")
+                .filter(|reply| !reply.is_null())
+                .cloned())
+        },
+        expires,
+        timeout,
+    )? {
         Ok(reply) => {
             println!(
                 "{}",
@@ -193,24 +244,29 @@ fn ask_command(flags: &[String]) -> std::io::Result<i32> {
     }
 }
 
+fn request(method: Method) -> std::io::Result<Value> {
+    super::send_request(&Request {
+        id: format!("cli:feed:{}", crate::persist::gram::new_id()),
+        method,
+    })
+}
+
 fn wait_for_reply(
-    dir: &Path,
-    source: &str,
-    id: &str,
+    mut lookup: impl FnMut() -> std::io::Result<Option<Value>>,
     expires: Option<OffsetDateTime>,
     timeout: Duration,
-) -> Result<Value, &'static str> {
+) -> std::io::Result<Result<Value, &'static str>> {
     let started = Instant::now();
     loop {
-        if let Some(reply) = crate::api::feed::waited_reply(dir, source, id) {
-            return Ok(reply);
+        if let Some(reply) = lookup()? {
+            return Ok(Ok(reply));
         }
         if expires.is_some_and(|expires| OffsetDateTime::now_utc() >= expires) {
-            return Err("feed_expired");
+            return Ok(Err("feed_expired"));
         }
         let left = timeout.saturating_sub(started.elapsed());
         if left.is_zero() {
-            return Err("feed_wait_timeout");
+            return Ok(Err("feed_wait_timeout"));
         }
         std::thread::sleep(left.min(Duration::from_millis(500)));
     }
@@ -249,7 +305,8 @@ mod tests {
                 "id",
                 FeedReceiptStatus::Failed,
                 "could not complete",
-                Some("worker")
+                Some("worker"),
+                false
             ))
         );
         assert!(done_args(&flags(&["--text", "done"])).is_none());
@@ -257,27 +314,24 @@ mod tests {
 
     #[test]
     fn feed_wait_returns_existing_answer_and_distinguishes_expiry_from_timeout() {
-        let temp = std::env::temp_dir().join(crate::persist::gram::new_id());
-        let source = temp.join("test");
-        std::fs::create_dir_all(&source).unwrap();
         let now = OffsetDateTime::now_utc();
         assert_eq!(
-            wait_for_reply(&temp, "test", "ask", Some(now), Duration::ZERO),
+            wait_for_reply(|| Ok(None), Some(now), Duration::ZERO).unwrap(),
             Err("feed_expired")
         );
         assert_eq!(
-            wait_for_reply(&temp, "test", "ask", None, Duration::ZERO),
+            wait_for_reply(|| Ok(None), None, Duration::ZERO).unwrap(),
             Err("feed_wait_timeout")
         );
-        std::fs::write(
-            source.join("ask.reply.json"),
-            r#"{"action":"yes","answer":"test-token"}"#,
-        )
-        .unwrap();
         assert_eq!(
-            wait_for_reply(&temp, "test", "ask", Some(now), Duration::ZERO).unwrap()["answer"],
-            "test-token"
+            wait_for_reply(
+                || Ok(Some(json!({"answer":"test-token"}))),
+                Some(now),
+                Duration::ZERO
+            )
+            .unwrap()
+            .unwrap()["answer"],
+            "test-token",
         );
-        std::fs::remove_dir_all(&temp).unwrap();
     }
 }

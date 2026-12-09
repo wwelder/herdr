@@ -33,8 +33,8 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 use crate::api::schema::{
-    ErrorBody, ErrorResponse, FeedActParams, FeedCardInfo, FeedMarkParams, ResponseResult,
-    SuccessResponse,
+    ErrorBody, ErrorResponse, FeedActParams, FeedCardInfo, FeedCardRef, FeedMarkParams,
+    FeedReceiptParams, ResponseResult, SuccessResponse,
 };
 
 /// A card is served whole, up to this size; a larger one is listed with an error.
@@ -60,8 +60,6 @@ const MARK_NAME_MAX: usize = 1024;
 // ponytail: the newest 3000 marks of a source; older ones fall off and show unread again (HerdrUp kept
 // the same number on the phone). A mark outlives its card, so an id used again starts read.
 const READ_MARKS_MAX: usize = 3000;
-/// The most cards one `feed.mark` takes: more than a whole `feed.list`.
-const MARK_MAX_CARDS: usize = 1000;
 
 pub(crate) fn feeds_dir() -> PathBuf {
     crate::config::config_dir().join("feeds")
@@ -81,6 +79,8 @@ pub(crate) fn feeds_dir() -> PathBuf {
 pub(crate) fn list(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
     let oldest = now.unix_timestamp() - ANSWERED_KEEP.as_secs() as i64;
     let mut found = scan_dated(dir);
+    let managed = receipts::all(dir);
+    found.retain(|(modified, card)| !receipts::covered(&managed, card, *modified));
     // The answers the scripts' own cards carry now, by source, card and answer id.
     let live: std::collections::HashSet<(String, String, String)> = found
         .iter()
@@ -89,18 +89,18 @@ pub(crate) fn list(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
             Some((card.source.clone(), card.id.clone(), answer))
         })
         .collect();
-    for (_, card) in &mut found {
-        receipts::decorate(&dir.join(&card.source), card, now);
-    }
-    found.retain(|(_, card)| !receipts::old(card, oldest));
+    found.retain(|(_, card)| {
+        card.reply
+            .as_deref()
+            .and_then(answered_at)
+            .is_none_or(|at| at > oldest)
+    });
     let mut marks = std::collections::HashSet::new();
     for source in names(dir) {
         let source_dir = dir.join(&source);
         for (modified, mut card, answer) in scan_kept(&source_dir, &source) {
-            receipts::decorate(&source_dir, &mut card, now);
-            if !receipts::old(&card, oldest)
-                && !live.contains(&(source.clone(), card.id.clone(), answer.clone()))
-            {
+            let fresh = answer_time(&answer).is_some_and(|at| at > oldest);
+            if fresh && !live.contains(&(source.clone(), card.id.clone(), answer.clone())) {
                 card.id = format!("{}/{answer}", card.id);
                 found.push((modified, card));
             }
@@ -111,12 +111,27 @@ pub(crate) fn list(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
                 .map(|id| (source.clone(), id)),
         );
     }
+    for (_, card) in &mut found {
+        receipts::decorate_legacy(card, now);
+    }
+    for saved in managed {
+        let modified = saved.modified;
+        if let Some(card) = saved.info(dir, now, oldest) {
+            found.push((modified, card));
+        }
+    }
     found.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
+    let mut ordinary = 0;
     found
         .into_iter()
-        .enumerate()
-        .filter(|(index, (_, card))| *index < MAX_CARDS || receipts::active(card.state))
-        .map(|(_, dated)| dated)
+        .filter(|(_, card)| {
+            if receipts::active(card.state) {
+                true
+            } else {
+                ordinary += 1;
+                ordinary <= MAX_CARDS
+            }
+        })
         .map(|(_, mut card)| {
             card.read =
                 card.reply.is_some() || marks.contains(&(card.source.clone(), card.id.clone()));
@@ -143,7 +158,7 @@ fn scan_kept(source_dir: &Path, source: &str) -> Vec<(SystemTime, FeedCardInfo, 
         let path = kept.join(&file);
         let (Ok(card), Ok(reply)) = (
             read_capped(&path),
-            read_capped(&kept.join(format!("{name}{REPLY_SUFFIX}"))),
+            std::fs::read_to_string(kept.join(format!("{name}{REPLY_SUFFIX}"))),
         ) else {
             continue;
         };
@@ -204,6 +219,12 @@ fn answer_of(reply: &str) -> Option<String> {
 /// Every card under `dir`, newest-written first, uncapped.
 fn scan(dir: &Path) -> Vec<FeedCardInfo> {
     let mut found = scan_dated(dir);
+    if found.iter().any(|(_, card)| card.reply.is_none()) {
+        let managed = receipts::all(dir);
+        found.retain(|(modified, card)| {
+            card.reply.is_some() || !receipts::covered(&managed, card, *modified)
+        });
+    }
     found.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
     found.into_iter().map(|(_, card)| card).collect()
 }
@@ -231,7 +252,8 @@ fn scan_dated(dir: &Path) -> Vec<(SystemTime, FeedCardInfo)> {
                 Ok(text) => (Some(text), None),
                 Err(error) => (None, Some(error)),
             };
-            let reply = read_capped(&source_dir.join(format!("{id}{REPLY_SUFFIX}"))).ok();
+            let reply =
+                std::fs::read_to_string(source_dir.join(format!("{id}{REPLY_SUFFIX}"))).ok();
             found.push((
                 modified,
                 FeedCardInfo {
@@ -280,12 +302,6 @@ fn mark_of(line: &str) -> Option<String> {
 /// path of its own; an id is only compared with the ids listed. A mark for a source that is
 /// not there is dropped, and so is one for a kept answer (`<id>/<answer>`), which is read.
 pub(crate) fn mark(dir: &Path, params: &FeedMarkParams) -> Result<(), ErrorBody> {
-    if params.cards.len() > MARK_MAX_CARDS {
-        return Err(error(
-            "invalid_params",
-            format!("at most {MARK_MAX_CARDS} cards at a time"),
-        ));
-    }
     let named = |name: &str| !name.is_empty() && name.len() <= MARK_NAME_MAX;
     if !params
         .cards
@@ -355,17 +371,30 @@ struct Kept {
 
 impl Kept {
     /// Writes the copies. Each is created new, never over another; one that fails takes
-    /// back what it wrote.
+    /// back what it wrote. Kept answers older than [`ANSWERED_KEEP`] are deleted on the way.
     fn stage(
-        source_dir: &Path,
-        id: &str,
+        dir: &Path,
+        params: &FeedActParams,
         answer: &str,
         card: &[u8],
         reply: &[u8],
+        now: OffsetDateTime,
     ) -> std::io::Result<Self> {
-        let state = source_dir.join(STATE_DIR);
+        let oldest = now.unix_timestamp() - ANSWERED_KEEP.as_secs() as i64;
+        for source in names(dir) {
+            let state = dir.join(&source).join(STATE_DIR);
+            for file in names(&state) {
+                let answered = file
+                    .split_once('@')
+                    .and_then(|(answer, _)| answer_time(answer));
+                if answered.is_some_and(|at| at <= oldest) {
+                    let _ = std::fs::remove_file(state.join(&file));
+                }
+            }
+        }
+        let state = dir.join(&params.source).join(STATE_DIR);
         private_dir(&state)?;
-        let name = format!("{answer}@{id}");
+        let name = format!("{answer}@{}", params.id);
         let kept = Self {
             card: state.join(format!("{name}.json")),
             reply: state.join(format!("{name}{REPLY_SUFFIX}")),
@@ -593,16 +622,64 @@ pub(crate) fn pending_response(request_id: String) -> String {
     .expect("feed.pending response serializes")
 }
 
+pub(crate) fn reply_response(request_id: String, params: &FeedCardRef) -> String {
+    serde_json::to_string(&SuccessResponse {
+        id: request_id,
+        result: ResponseResult::FeedReply {
+            reply: receipts::lookup(&feeds_dir(), &params.source, &params.id),
+        },
+    })
+    .expect("feed.reply response serializes")
+}
+
+pub(crate) fn receipt_response(request_id: String, params: &FeedReceiptParams) -> String {
+    match record_receipt(
+        &feeds_dir(),
+        &params.card,
+        &params.answer,
+        params.status,
+        &params.text,
+        &params.by,
+        OffsetDateTime::now_utc(),
+    ) {
+        Ok(receipt) => serde_json::to_string(&SuccessResponse {
+            id: request_id,
+            result: ResponseResult::FeedReceipt {
+                card: params.card.clone(),
+                answer: params.answer.clone(),
+                receipt,
+            },
+        }),
+        Err(error) => serde_json::to_string(&ErrorResponse {
+            id: request_id,
+            error,
+        }),
+    }
+    .expect("feed.receipt response serializes")
+}
+
 /// `feed.ask`: writes `card` as `<source>/<id>.json` for the owner to answer, stamped
 /// with `date` (when it has none) and `asker`, the pane the answer goes back to. Returns
 /// the new id. The card must ask something: `actions` (each with an `id` and a
 /// `label`) or `input`.
+#[cfg(test)]
 pub(crate) fn ask(
+    dir: &Path,
+    source: &str,
+    card: serde_json::Value,
+    asker: Option<serde_json::Value>,
+    now: OffsetDateTime,
+) -> Result<String, ErrorBody> {
+    ask_with_mode(dir, source, card, asker, now, false)
+}
+
+pub(crate) fn ask_with_mode(
     dir: &Path,
     source: &str,
     mut card: serde_json::Value,
     asker: Option<serde_json::Value>,
     now: OffsetDateTime,
+    wait: bool,
 ) -> Result<String, ErrorBody> {
     if !is_name(source) {
         return Err(error("invalid_params", "source must be a plain file name"));
@@ -636,10 +713,14 @@ pub(crate) fn ask(
             .map_err(|parse| error("invalid_params", format!("expires: {parse}")))?;
     }
     object.remove("outcome");
+    object.remove("herdr_wait");
+    if wait {
+        object.insert("herdr_wait".into(), serde_json::Value::Bool(true));
+    }
     object
         .entry("date")
         .or_insert_with(|| serde_json::json!(stamp(now)));
-    match asker {
+    match asker.filter(|_| !wait) {
         Some(asker) => object.insert("asker".into(), asker),
         None => object.remove("asker"),
     };
@@ -673,6 +754,8 @@ struct Card {
     /// Set by `feed.ask`: the agent waiting for the answer.
     #[serde(default)]
     asker: Option<Asker>,
+    #[serde(default)]
+    herdr_wait: bool,
     /// What a new card's push says under the title: `summary`, else `body`. Loose
     /// types, so a card that writes something else here still parses.
     #[serde(default)]
@@ -690,27 +773,6 @@ impl Card {
             OffsetDateTime::parse(expires, &Rfc3339).is_ok_and(|expires| now >= expires)
         })
     }
-}
-
-/// Reads a recorded answer for a fresh, unique `feed.ask` id even if a publisher
-/// has already deleted the live files. The token in that reply is the receipt key.
-pub(crate) fn waited_reply(dir: &Path, source: &str, id: &str) -> Option<serde_json::Value> {
-    if !is_name(source) || !is_name(id) {
-        return None;
-    }
-    let source = dir.join(source);
-    read_capped(&source.join(format!("{id}{REPLY_SUFFIX}")))
-        .ok()
-        .or_else(|| {
-            receipts::kept_replies(&source).find_map(|(answer, kept_id)| {
-                if kept_id == id {
-                    read_capped(&receipts::path(&source, id, &answer, REPLY_SUFFIX)).ok()
-                } else {
-                    None
-                }
-            })
-        })
-        .and_then(|raw| serde_json::from_str(&raw).ok())
 }
 
 #[derive(Deserialize)]
@@ -780,7 +842,7 @@ fn act(
         // asking agent reads them, and so does a script that reads the reply file. A
         // handler was written for the choices alone; it would report success and the
         // words would be lost.
-        if is_executable(&handler) {
+        if !card.herdr_wait && is_executable(&handler) {
             return Err(error(
                 "invalid_params",
                 "this card is answered by a script that takes only its choices",
@@ -795,53 +857,87 @@ fn act(
         }
     }
 
+    let managed = card.herdr_wait || receipts::mode_enabled(dir);
     let answer = answer_id(now);
-    let reply = serde_json::to_vec(&serde_json::json!({
+    let mut reply = serde_json::json!({
         "action": params.action,
         "text": text,
         "at": stamp(now),
         "answer": answer,
-        "receipt_required": true,
-    }))
-    .expect("reply serializes");
-    if reply.len() as u64 > CARD_MAX_BYTES {
+    });
+    if managed {
+        reply["receipt_required"] = true.into();
+    }
+    let reply = serde_json::to_vec(&reply).expect("reply serializes");
+    if managed && reply.len() as u64 > CARD_MAX_BYTES {
         return Err(error("invalid_params", "the reply is larger than 256 KiB"));
     }
-    private_dir(&source_dir.join(STATE_DIR))
-        .map_err(|err| error("feed_write_failed", err.to_string()))?;
     let reply_path = source_dir.join(format!("{}{REPLY_SUFFIX}", params.id));
-    with_lock(&receipts::source_lock(&source_dir), || {
-        receipts::prune(&source_dir, now);
-        let kept = Kept::stage(
+    let mut kept = None;
+    let mut mirror_error = None;
+    if managed {
+        mirror_error = receipts::commit(
             &source_dir,
             &params.id,
+            &card_text,
             &answer,
-            card_text.as_bytes(),
             &reply,
+            now,
+            !card.herdr_wait,
         )?;
-        if let Err(refused) = write_once(&reply_path, &reply) {
-            kept.discard();
-            return Ok(Err(refused));
+    } else {
+        if std::fs::metadata(&card_path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .is_some_and(|modified| {
+                receipts::already_committed(&source_dir, &params.id, &card_text, modified)
+            })
+        {
+            return Err(error(
+                "feed_already_answered",
+                "this card was already answered",
+            ));
         }
-        // As soon as the reply is visible, a publisher may remove its live files.
-        // A fast receipt writer waits on the same lock until the snapshot is published.
-        kept.publish()?;
-        Ok(Ok(()))
-    })
-    .map_err(|err| error("feed_write_failed", err.to_string()))??;
+        // The managed store is separate; this only prunes legacy records.
+        kept = Kept::stage(dir, params, &answer, card_text.as_bytes(), &reply, now)
+            .inspect_err(
+                |err| tracing::warn!(error = %err, "feed: couldn't keep the answered card"),
+            )
+            .ok();
+        if let Err(refused) = write_once(&reply_path, &reply) {
+            if let Some(kept) = &kept {
+                kept.discard();
+            }
+            return Err(refused);
+        }
+        if let Some(unpublished) = kept.take_if(|kept| kept.publish().is_err()) {
+            tracing::warn!("feed: couldn't keep the answered card");
+            unpublished.discard();
+        }
+    }
 
+    if card.herdr_wait {
+        return Ok(mirror_error);
+    }
     if is_executable(&handler) {
         return match run_handler(&handler, &card_path, &reply, timeout) {
             Ok(output) => Ok(output),
-            Err(message) => {
+            Err(message) if managed => {
                 let outcome = format!("Answer saved; on-reply failed: {message}");
                 receipts::note_delivery_error(&source_dir, &params.id, &answer, &outcome);
                 Ok(Some(outcome))
             }
+            Err(message) => {
+                if let Some(kept) = &kept {
+                    kept.discard();
+                }
+                let _ = std::fs::remove_file(&reply_path);
+                Err(error("feed_handler_failed", message))
+            }
         };
     }
     let Some(asker) = &card.asker else {
-        return Ok(None);
+        return Ok(mirror_error);
     };
     let label = params.action.as_ref().map(|action| {
         card.actions
@@ -854,7 +950,7 @@ fn act(
     let prompt = answer_prompt(
         &params.source,
         &params.id,
-        &answer,
+        managed.then_some(answer.as_str()),
         &card.title,
         label,
         text,
@@ -868,7 +964,11 @@ fn act(
         Ok(()) => Ok(Some(format!("Sent to {agent}"))),
         Err(why) => {
             let outcome = format!("Not delivered: {agent} {why}");
-            receipts::note_delivery_error(&source_dir, &params.id, &answer, &outcome);
+            if managed {
+                receipts::note_delivery_error(&source_dir, &params.id, &answer, &outcome);
+            } else {
+                let _ = set_outcome(&card_path, &outcome);
+            }
             Ok(Some(outcome))
         }
     }
@@ -878,7 +978,7 @@ fn act(
 fn answer_prompt(
     source: &str,
     id: &str,
-    answer: &str,
+    answer: Option<&str>,
     title: &str,
     label: Option<&str>,
     text: Option<&str>,
@@ -891,10 +991,12 @@ fn answer_prompt(
     if let Some(text) = text {
         prompt.push_str(&format!(" They wrote: \"{text}\""));
     }
-    prompt.push_str(&format!(
-        "\nAfter verifying what happened, run herdr feed done {reference} --answer {answer} --text <actual result> (add --failed if blocked).",
-        reference = shell_quote(&format!("{source}/{id}")),
-    ));
+    if let Some(answer) = answer {
+        prompt.push_str(&format!(
+            "\nAfter verifying what happened, run herdr feed done {reference} --answer {answer} --text <actual result> (add --failed if blocked).",
+            reference = shell_quote(&format!("{source}/{id}")),
+        ));
+    }
     prompt
 }
 
@@ -955,6 +1057,21 @@ fn deliver(asker: &Asker, prompt: &str, timeout: Duration) -> Result<(), String>
     }
     let said = refused.unwrap_or_else(|| [stdout.trim(), stderr.trim()].join(" "));
     Err(format!("couldn't be reached ({})", tail(said.trim())))
+}
+
+/// Records `outcome` in the card herdr wrote (`feed.ask`), atomically.
+fn set_outcome(card_path: &Path, outcome: &str) -> std::io::Result<()> {
+    let mut card: serde_json::Value = serde_json::from_slice(&std::fs::read(card_path)?)?;
+    if let Some(object) = card.as_object_mut() {
+        object.insert("outcome".into(), serde_json::json!(outcome));
+    }
+    let name = card_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("card");
+    let temp = card_path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    std::fs::write(&temp, serde_json::to_vec_pretty(&card)?)?;
+    std::fs::rename(&temp, card_path)
 }
 
 /// Whole seconds: every ISO 8601 reader takes them.
@@ -1377,7 +1494,7 @@ mod tests {
     }
 
     #[test]
-    fn a_completed_card_outlives_its_script_removing_it_and_leaves_after_thirty_days() {
+    fn an_answered_card_outlives_its_script_removing_it_and_leaves_after_thirty_days() {
         let dir = temp_dir("answered");
         let kg = dir.join("kg");
         std::fs::create_dir_all(&kg).unwrap();
@@ -1419,7 +1536,7 @@ mod tests {
             at(NOW),
         );
         assert_eq!(again.unwrap_err().code, "feed_already_answered");
-        assert_eq!(names(&kg.join(".herdr")).len(), 2);
+        assert_eq!(std::fs::read_dir(kg.join(".herdr")).unwrap().count(), 2);
 
         // The script reads the answer, removes the reply and writes its next question over
         // the same file. The first answer keeps the question it was given to, and the same
@@ -1476,18 +1593,6 @@ mod tests {
         answers.sort();
         assert_eq!(ids(NOW), answers);
 
-        for (id, token) in [("q", &first), ("q", &second), ("Q", &third)] {
-            record_receipt(
-                &dir,
-                &format!("kg/{id}"),
-                token,
-                crate::api::schema::FeedReceiptStatus::Done,
-                "Applied",
-                "test",
-                at(NOW),
-            )
-            .unwrap();
-        }
         assert_eq!(ids("2026-12-05T11:59:59Z"), answers);
         assert!(ids("2026-12-05T12:00:00Z").is_empty(), "thirty days on");
 
@@ -1555,6 +1660,31 @@ mod tests {
             assert_eq!(mode(&state.join(file)), 0o600, "{file}");
         }
         assert_eq!(mode(&kg.join("q.json")) & 0o044, 0o044);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_withdrawn_answer_keeps_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("withdrawn");
+        let kg = dir.join("kg");
+        std::fs::create_dir_all(&kg).unwrap();
+        std::fs::write(kg.join("q.json"), CARD).unwrap();
+        std::fs::write(kg.join("on-reply"), "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(kg.join("on-reply"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let failed = act(
+            &dir,
+            &params("q", Some("add"), None),
+            Duration::from_secs(5),
+            at(NOW),
+        );
+        assert_eq!(failed.unwrap_err().code, "feed_handler_failed");
+        assert_eq!(std::fs::read_dir(kg.join(".herdr")).unwrap().count(), 0);
+        assert!(!kg.join("q.reply.json").exists());
+        assert_eq!(pending_count(&dir, at(NOW)), 1);
+        assert_eq!(list(&dir, at(NOW)).len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1631,7 +1761,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_failing_or_slow_handler_keeps_the_answer_and_reports_the_error() {
+    fn a_failing_or_slow_handler_withdraws_the_answer() {
         use std::os::unix::fs::PermissionsExt;
         let dir = temp_dir("handler");
         let kg = dir.join("kg");
@@ -1645,31 +1775,21 @@ mod tests {
         let run = |timeout| act(&dir, &params("a", Some("add"), None), timeout, at(NOW));
 
         install("#!/bin/sh\necho broker down >&2\nexit 3\n");
-        let failed = run(HANDLER_TIMEOUT).unwrap().unwrap();
-        assert!(failed.ends_with("broker down"), "{failed}");
-        assert_eq!(
-            list(&dir, at(NOW))[0].delivery_error.as_deref(),
-            Some(failed.as_str())
+        let failed = run(HANDLER_TIMEOUT).unwrap_err();
+        assert_eq!(failed.code, "feed_handler_failed");
+        assert!(
+            failed.message.ends_with("broker down"),
+            "{}",
+            failed.message
         );
-        assert_eq!(
-            list(&dir, at(NOW))[0].state,
-            crate::api::schema::FeedState::AnsweredWaiting
-        );
-        assert_eq!(pending_count(&dir, at(NOW)), 0);
-        assert!(kg.join("a.reply.json").exists());
+        assert!(!kg.join("a.reply.json").exists());
 
         install("#!/bin/sh\nsleep 5\n");
-        std::fs::write(kg.join("slow.json"), CARD).unwrap();
-        let outcome = act(
-            &dir,
-            &params("slow", Some("add"), None),
-            Duration::from_millis(200),
-            at(NOW),
-        )
-        .unwrap()
-        .unwrap();
-        assert!(outcome.contains("was stopped"), "{outcome}");
-        assert!(kg.join("slow.reply.json").exists());
+        assert_eq!(
+            run(Duration::from_millis(200)).unwrap_err().code,
+            "feed_handler_failed"
+        );
+        assert!(!kg.join("a.reply.json").exists());
 
         // A handler takes text only on a card that asked for it.
         std::fs::write(
@@ -1689,15 +1809,7 @@ mod tests {
         assert!(!kg.join("pick.reply.json").exists());
 
         install("#!/bin/sh\nread reply\necho \"$1\" >/dev/null\necho \"ordered: $reply\"\n");
-        std::fs::write(kg.join("ok.json"), CARD).unwrap();
-        let output = act(
-            &dir,
-            &params("ok", Some("add"), None),
-            HANDLER_TIMEOUT,
-            at(NOW),
-        )
-        .unwrap()
-        .unwrap();
+        let output = run(HANDLER_TIMEOUT).unwrap().unwrap();
         assert!(
             output.starts_with("ordered: {\"action\":\"add\""),
             "{output}"
@@ -1754,7 +1866,7 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_the_asker_cannot_take_stays_waiting_with_why() {
+    fn an_answer_the_asker_cannot_take_closes_the_card_with_why() {
         let dir = temp_dir("asker-gone");
         let card = serde_json::json!({
             "title": "Deploy?",
@@ -1775,24 +1887,18 @@ mod tests {
             output.starts_with("Not delivered: jarvis couldn't be reached"),
             "{output}"
         );
-        let listing = list(&dir, at(NOW));
-        assert_eq!(listing[0].delivery_error.as_deref(), Some(output.as_str()));
+        let card_path = dir.join("agents").join(format!("{id}.json"));
+        let card: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&card_path).unwrap()).unwrap();
+        assert_eq!(card["outcome"], output.as_str());
+        assert!(dir
+            .join("agents")
+            .join(format!("{id}{REPLY_SUFFIX}"))
+            .exists());
         assert_eq!(
-            listing[0].state,
-            crate::api::schema::FeedState::AnsweredWaiting
+            answer_prompt("agents", &id, None, "Deploy?", Some("Deploy"), Some("carefully")),
+            format!("[HerdrUp] The owner answered your question agents/{id} \"Deploy?\": Deploy. They wrote: \"carefully\"")
         );
-        assert!(listing[0].reply.is_some());
-        assert!(answer_prompt(
-            "agents",
-            &id,
-            "answer-token",
-            "Deploy?",
-            Some("Deploy"),
-            Some("carefully")
-        )
-        .contains(&format!(
-            "herdr feed done 'agents/{id}' --answer answer-token"
-        )));
         // Words alone on a card with choices: the asker is told no choice was picked.
         let again = ask(
             &dir,

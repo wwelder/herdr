@@ -455,30 +455,24 @@ pub(crate) fn sanitized_notification_text(value: &str, max_chars: usize) -> Opti
 /// Best-effort throughout: every failure is logged and swallowed so a slow or
 /// failing push never affects the app loop.
 pub(crate) fn deliver(cfg: PushConfig, mut notifications: Vec<PushNotification>) {
+    // An overdue alert sent to no device does not use up one of its few tries.
+    let claimed: Vec<OverdueKey> = notifications.iter().filter_map(overdue_key).collect();
     keep_sendable(&mut notifications);
     if notifications.is_empty() || !may_deliver(&cfg) {
+        give_back(claimed);
         return;
     }
     ask::attach(&mut notifications);
     let devices = crate::persist::devices::load();
     let plan = plan_alerts(&cfg, &notifications, &devices);
+    give_back(unplanned(claimed, &notifications, &plan));
     let (gone, delivered) = send_plan_reporting(&cfg, &plan);
     prune_device_tokens(gone);
-    // An overdue alert that reached a device is not claimed again; one that reached none
-    // is, a few times (`feed::claim_overdue`).
+    // An overdue alert that reached a device is not claimed again; one sent that reached
+    // none is, a few times (`feed::claim_overdue`).
     for index in delivered {
-        let Some(feed) = notifications
-            .get(index)
-            .and_then(|alert| alert.feed.as_ref())
-        else {
-            continue;
-        };
-        if let Some(answer) = &feed.overdue_answer {
-            if let Some((source, id)) = feed.card.split_once('/').and_then(|(source, rest)| {
-                Some((source, rest.strip_suffix(&format!("/{answer}"))?))
-            }) {
-                crate::api::feed::overdue_sent(&crate::api::feed::feeds_dir(), source, id, answer);
-            }
+        if let Some((source, id, answer)) = notifications.get(index).and_then(overdue_key) {
+            crate::api::feed::overdue_sent(&crate::api::feed::feeds_dir(), &source, &id, &answer);
         }
     }
     // Feed alerts carry the current unanswered-only icon badge.
@@ -487,6 +481,46 @@ pub(crate) fn deliver(cfg: PushConfig, mut notifications: Vec<PushNotification>)
     }
     #[cfg(unix)]
     crate::guest::push::deliver(&cfg, &notifications);
+}
+
+/// An overdue alert's `(source, id, answer)`: its `feed` is `source/id/answer`.
+type OverdueKey = (String, String, String);
+
+fn overdue_key(alert: &PushNotification) -> Option<OverdueKey> {
+    let feed = alert.feed.as_ref()?;
+    let answer = feed.overdue_answer.as_deref()?;
+    let (source, rest) = feed.card.split_once('/')?;
+    let id = rest.strip_suffix(&format!("/{answer}"))?;
+    Some((source.to_owned(), id.to_owned(), answer.to_owned()))
+}
+
+/// Of the `claimed` overdue alerts, those `plan` sends to no device.
+fn unplanned(
+    claimed: Vec<OverdueKey>,
+    notifications: &[PushNotification],
+    plan: &AlertPlan<'_>,
+) -> Vec<OverdueKey> {
+    let planned: HashSet<OverdueKey> = plan
+        .direct
+        .iter()
+        .chain(&plan.relayed)
+        .filter_map(|(index, _)| notifications.get(*index).and_then(overdue_key))
+        .collect();
+    claimed
+        .into_iter()
+        .filter(|key| !planned.contains(key))
+        .collect()
+}
+
+/// Gives each claimed overdue alert sent to no device its try back.
+fn give_back(claimed: Vec<OverdueKey>) {
+    if claimed.is_empty() {
+        return;
+    }
+    let feeds = crate::api::feed::feeds_dir();
+    for (source, id, answer) in claimed {
+        crate::api::feed::overdue_unsent(&feeds, &source, &id, &answer);
+    }
 }
 
 /// Send every alert in `plan` over its route. Returns the device tokens APNs

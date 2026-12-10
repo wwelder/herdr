@@ -1322,6 +1322,19 @@ impl App {
     /// HerdrUp alerts for new questions and overdue receipts. A tap opens the card.
     fn emit_apns_feed_alerts(&self, cards: Vec<crate::api::feed::NewCard>, pending: usize) {
         if self.no_session || !crate::push::may_deliver(&self.state.push_config) {
+            // An overdue alert this server claimed but can't send keeps its try.
+            for card in cards {
+                if let Some(answer) = &card.overdue_answer {
+                    if let Some(id) = card.id.strip_suffix(&format!("/{answer}")) {
+                        crate::api::feed::overdue_unsent(
+                            &crate::api::feed::feeds_dir(),
+                            &card.source,
+                            id,
+                            answer,
+                        );
+                    }
+                }
+            }
             return;
         }
         let notifications = cards

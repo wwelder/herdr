@@ -19,11 +19,13 @@
 //! A source in receipt mode (its `.receipt-mode`, or a `feed ask --wait` question) works
 //! differently, see [`receipts`]: the answer is one record its asker pulls, no reply file
 //! and no pane prompt, and it stays active until the asker records a receipt. Done and
-//! pre-receipt history is kept for [`ANSWERED_KEEP`].
+//! pre-receipt history is kept for [`ANSWERED_KEEP`]. A question keeps the mode it was
+//! posted in: one `feed.ask` wrote without `--wait` (`receipt_mode: false`, or an older
+//! herdr's card with an `asker`) is answered the way it was asked, marker or not.
 
 mod receipts;
 
-pub(crate) use receipts::{claim_overdue, overdue_sent, record as record_receipt};
+pub(crate) use receipts::{claim_overdue, overdue_sent, overdue_unsent, record as record_receipt};
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -782,7 +784,9 @@ pub(crate) fn ask_wait_response(request_id: String, params: FeedAskWaitParams) -
 /// `receipt_generation`, which herdr mints so an answer binds to this question alone.
 /// Returns the new id. The card must ask something: `actions` (each with an `id` and a
 /// `label`) or `input`. A source in receipt mode types into no pane: it takes only
-/// blocking questions (`wait`), whose asker reads the answer with `feed.reply`.
+/// blocking questions (`wait`), whose asker reads the answer with `feed.reply`. Any other
+/// question is written with `receipt_mode: false`, so a source switched to receipt mode
+/// while it is open still answers it the way it was asked.
 pub(crate) fn ask(
     dir: &Path,
     source: &str,
@@ -846,6 +850,11 @@ pub(crate) fn ask_with_mode(
         Some(asker) => object.insert("asker".into(), asker),
         None => object.remove("asker"),
     };
+    if wait {
+        object.remove("receipt_mode");
+    } else {
+        object.insert("receipt_mode".into(), serde_json::json!(false));
+    }
     let id = crate::persist::gram::new_id().replacen("gram-", "ask-", 1);
     object.insert("receipt_generation".into(), serde_json::json!(id));
     let bytes = serde_json::to_vec_pretty(&card).expect("card serializes");
@@ -883,6 +892,11 @@ struct Card {
     /// Set by `feed.ask`: the agent waiting for the answer.
     #[serde(default)]
     asker: Option<Asker>,
+    /// `false` (set by `feed.ask` without `--wait`): the question was posted to be
+    /// answered with a reply file or a pane prompt, whatever its source's marker says now.
+    /// Loose type: anything but `false` leaves it to the marker.
+    #[serde(default)]
+    receipt_mode: Option<serde_json::Value>,
     /// Names one question under a reused id in receipt mode. Loose type, so a card that
     /// writes something else here still parses (and has no valid generation).
     #[serde(default)]
@@ -899,6 +913,12 @@ struct Card {
 }
 
 impl Card {
+    /// Whether the card was posted to be answered the old way: `receipt_mode: false`, or
+    /// an asking pane (receipt mode never writes one; an older herdr wrote no mode).
+    fn posted_without_receipts(&self) -> bool {
+        self.receipt_mode == Some(serde_json::Value::Bool(false)) || self.asker.is_some()
+    }
+
     /// The card's receipt generation, when it is a plain identifier.
     fn generation(&self) -> Option<&str> {
         self.receipt_generation
@@ -944,7 +964,7 @@ impl Asker {
 /// In receipt mode (the source's `.receipt-mode`, or a blocking question) the answer is
 /// a record bound to the card's `receipt_generation`, which the app must send: no reply
 /// file, no pane prompt, and `on-reply` is woken until it takes it (see [`receipts`]).
-/// Waking is never a receipt.
+/// Waking is never a receipt. A card posted without receipts keeps the old way.
 fn act(
     dir: &Path,
     params: &FeedActParams,
@@ -1024,7 +1044,7 @@ fn act(
     }
 
     let answer = answer_id(now);
-    if blocking || receipts::mode_enabled(&source_dir) {
+    if blocking || (!card.posted_without_receipts() && receipts::mode_enabled(&source_dir)) {
         let Some(generation) = card.generation() else {
             return Err(error("feed_card_invalid", receipts::MISSING_GENERATION));
         };

@@ -14,7 +14,9 @@
 //! asker reads the record with `feed.reply` (a `feed ask --wait` asker polls it). A source
 //! with an `on-reply` program has it woken with the answer on stdin, again with backoff
 //! until it exits 0 or a receipt arrives: at least once, so an asker acts once per answer
-//! token. A wake is never a receipt.
+//! token. A wake is never a receipt. Its argument is the card as answered (a private copy
+//! named `<id>.json`, not the live card, which its publisher may have asked again since);
+//! the reply on stdin carries `source` and `id`.
 use super::*;
 use crate::api::schema::{
     FeedQuestionRef, FeedReceipt, FeedReceiptStatus, FeedState, FeedWake, FeedWakeStatus,
@@ -22,6 +24,8 @@ use crate::api::schema::{
 use serde::Serialize;
 
 const STORE: &str = "receipts";
+/// Under the store: the answered card as `on-reply` gets it, `<answer>@<id>/<id>.json`.
+const CARDS: &str = "cards";
 /// The format of a stored answer. One in another format is listed with an error, refuses
 /// new answers to its id and is never pruned, so nothing it decided is lost or repeated.
 const VERSION: u32 = 1;
@@ -340,7 +344,15 @@ pub(super) fn reconcile(
             .any(|unreadable| unreadable.source == card.source && unreadable.id == card.id)
         {
             card.error = Some(UNREADABLE.to_owned());
-        } else if managed && generation.is_none() && waiting(card, now).is_some() {
+        } else if managed
+            && generation.is_none()
+            && !card
+                .card
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Card>(raw).ok())
+                .is_some_and(|card| card.posted_without_receipts())
+            && waiting(card, now).is_some()
+        {
             card.error = Some(MISSING_GENERATION.to_owned());
         }
         card.question = generation.map(|generation| FeedQuestionRef {
@@ -444,11 +456,12 @@ pub(super) fn answer(
         return Ok(None);
     }
     Ok(match wake(source, &saved, timeout, now, false) {
-        Some(Ok(output)) => output,
-        Some(Err(why)) => Some(format!(
+        Woke::Ran(Ok(output)) => output,
+        Woke::Ran(Err(why)) => Some(format!(
             "Answer saved; on-reply failed ({why}). herdr wakes it again."
         )),
-        None => Some("Answer saved; on-reply is being woken.".to_owned()),
+        Woke::Busy => Some("Answer saved; on-reply is being woken.".to_owned()),
+        Woke::Skipped => None,
     })
 }
 
@@ -549,17 +562,29 @@ fn backoff(attempts: u32) -> Duration {
     Duration::from_secs(WAKE_BACKOFF_SECS[index])
 }
 
-/// Runs the source's `on-reply` once for `saved`, with the card's path as its argument
-/// and the reply on stdin, unless another server is running it right now, or (unless
-/// `forced`) it is not due or the answer has a receipt. The attempt is recorded before
-/// the program starts, so one that is cut short runs again. None: it did not run.
+/// What [`wake`] did with one answer.
+enum Woke {
+    /// Another server is running `on-reply` for it right now.
+    Busy,
+    /// Not due, or its asker recorded a receipt (a `done` one, for a forced wake).
+    Skipped,
+    /// `on-reply` ran: what it said, or why it failed.
+    Ran(Result<Option<String>, String>),
+}
+
+/// Runs the source's `on-reply` once for `saved`, with the card as answered as its
+/// argument ([`snapshot`]) and the reply on stdin, unless another server is running it
+/// right now, or the answer's receipt says not to: any receipt, or for a `forced` wake a
+/// `done` one, read under the answer's lock so a receipt recorded meanwhile counts. A wake
+/// that is not forced also waits until it is due. The attempt is recorded before the
+/// program starts, so one that is cut short runs again.
 fn wake(
     source: &Path,
     saved: &Saved,
     timeout: Duration,
     now: OffsetDateTime,
     forced: bool,
-) -> Option<Result<Option<String>, String>> {
+) -> Woke {
     let lock = match std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -567,23 +592,28 @@ fn wake(
         .open(path(source, &saved.id, &saved.answer, ".lock"))
     {
         Ok(lock) => lock,
-        Err(err) => return Some(Err(err.to_string())),
+        Err(err) => return Woke::Ran(Err(err.to_string())),
     };
     match lock.try_lock() {
         Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => return None,
-        Err(std::fs::TryLockError::Error(err)) => return Some(Err(err.to_string())),
+        Err(std::fs::TryLockError::WouldBlock) => return Woke::Busy,
+        Err(std::fs::TryLockError::Error(err)) => return Woke::Ran(Err(err.to_string())),
     }
+    let receipt = read_receipt(source, &saved.id, &saved.answer);
     let mut state = read_wake(source, &saved.id, &saved.answer);
-    if !forced {
+    if forced {
+        if receipt.is_some_and(|receipt| receipt.status == FeedReceiptStatus::Done) {
+            return Woke::Skipped;
+        }
+    } else {
         let due = state.status == FeedWakeStatus::Pending
             && state
                 .next
                 .as_deref()
                 .and_then(parse_stamp)
                 .is_none_or(|next| next <= now.unix_timestamp());
-        if !due || read_receipt(source, &saved.id, &saved.answer).is_some() {
-            return None;
+        if !due || receipt.is_some() {
+            return Woke::Skipped;
         }
     }
     state.attempts = state.attempts.saturating_add(1);
@@ -592,14 +622,20 @@ fn wake(
     state.next = Some(stamp(now + backoff(state.attempts)));
     state.detail = None;
     if let Err(err) = write_wake(source, saved, &state) {
-        return Some(Err(format!("couldn't record the attempt: {err}")));
+        return Woke::Ran(Err(format!("couldn't record the attempt: {err}")));
     }
-    let result = run_handler(
-        &source.join("on-reply"),
-        &source.join(format!("{}.json", saved.id)),
-        saved.reply.as_bytes(),
-        timeout,
-    );
+    let result = snapshot(source, saved)
+        .map_err(|err| format!("couldn't write the answered card for on-reply: {err}"))
+        .and_then(|card| {
+            let ran = run_handler(
+                &source.join("on-reply"),
+                &card,
+                saved.reply.as_bytes(),
+                timeout,
+            );
+            let _ = std::fs::remove_dir_all(snapshot_dir(source, &saved.id, &saved.answer));
+            ran
+        });
     match &result {
         Ok(output) => {
             state.status = FeedWakeStatus::Woken;
@@ -619,7 +655,24 @@ fn wake(
     if let Err(err) = write_wake(source, saved, &state) {
         tracing::warn!(error = %err, "feed: couldn't record how waking on-reply went");
     }
-    Some(result)
+    Woke::Ran(result)
+}
+
+fn snapshot_dir(source: &Path, id: &str, answer: &str) -> PathBuf {
+    store(source).join(CARDS).join(format!("{answer}@{id}"))
+}
+
+/// Writes the card `saved` answers, as herdr stored it at the answer, for `on-reply`:
+/// `<store>/cards/<answer>@<id>/<id>.json`, removed after the run. A hook woken after the
+/// publisher asked again under the same id reads the question that was answered, never
+/// the new one; anything it writes beside the copy stays in that folder.
+fn snapshot(source: &Path, saved: &Saved) -> std::io::Result<PathBuf> {
+    private_dir(&store(source).join(CARDS))?;
+    let dir = snapshot_dir(source, &saved.id, &saved.answer);
+    private_dir(&dir)?;
+    let card = dir.join(format!("{}.json", saved.id));
+    write_private(&card, saved.card.as_bytes())?;
+    Ok(card)
 }
 
 /// `feed.recover`: wakes the source's `on-reply` with one answer again now, whatever
@@ -660,12 +713,16 @@ pub(crate) fn recover(
         ));
     }
     match wake(&source_dir, &saved, timeout, now, true) {
-        None => Err(error(
+        Woke::Busy => Err(error(
             "feed_wake_in_progress",
             "on-reply is running for this answer right now",
         )),
-        Some(Ok(output)) => Ok((read_wake(&source_dir, id, answer), output)),
-        Some(Err(why)) => Err(error("feed_wake_failed", why)),
+        Woke::Skipped => Err(error(
+            "feed_recovery_unavailable",
+            "the asker already recorded a done receipt for this answer",
+        )),
+        Woke::Ran(Ok(output)) => Ok((read_wake(&source_dir, id, answer), output)),
+        Woke::Ran(Err(why)) => Err(error("feed_wake_failed", why)),
     }
 }
 
@@ -692,7 +749,7 @@ pub(crate) fn tick(dir: &Path, now: OffsetDateTime) {
             let Some(saved) = read_saved(&source_dir, &source, &id, &answer) else {
                 continue;
             };
-            if let Some(Err(why)) = wake(&source_dir, &saved, HANDLER_TIMEOUT, now, false) {
+            if let Woke::Ran(Err(why)) = wake(&source_dir, &saved, HANDLER_TIMEOUT, now, false) {
                 tracing::warn!(source = %source, id = %id, why = %why, "feed: on-reply failed; it is woken again later");
             }
         }
@@ -758,6 +815,7 @@ fn prune(source: &Path, source_name: &str, now: OffsetDateTime) {
             for suffix in [".json", ".receipt", ".wake", ".overdue", ".lock"] {
                 let _ = std::fs::remove_file(path(source, &id, &answer, suffix));
             }
+            let _ = std::fs::remove_dir_all(snapshot_dir(source, &id, &answer));
         } else {
             answered.insert((saved.id, saved.generation));
         }
@@ -773,6 +831,13 @@ fn prune(source: &Path, source_name: &str, now: OffsetDateTime) {
         };
         if stem.contains('@') && !store(source).join(format!("{stem}.json")).exists() {
             let _ = std::fs::remove_file(store(source).join(&file));
+        }
+    }
+    // A card copy a wake that died left behind, once its answer is gone. A wake running now
+    // has its answer, so this never takes its copy away.
+    for stem in names(&store(source).join(CARDS)) {
+        if !store(source).join(format!("{stem}.json")).exists() {
+            let _ = std::fs::remove_dir_all(store(source).join(CARDS).join(stem));
         }
     }
     let questions = waiting_dir(source);
@@ -879,7 +944,8 @@ fn read_claim(marker: &Path) -> Option<OverdueClaim> {
 /// The overdue alerts to push now: one for each answer that has waited 15 minutes for
 /// its receipt, claimed under the store lock so of the servers sharing the folder only
 /// one sends it. A claim whose push reached no device ([`overdue_sent`] never came) is
-/// claimed again after [`OVERDUE_RETRY_SECS`], at most [`OVERDUE_TRIES`] times.
+/// claimed again after [`OVERDUE_RETRY_SECS`], at most [`OVERDUE_TRIES`] times; one that
+/// was sent to no device at all ([`overdue_unsent`]) does not count as a try.
 pub(crate) fn claim_overdue(dir: &Path, now: OffsetDateTime) -> Vec<NewCard> {
     let due = |claim: &OverdueClaim| {
         !claim.sent
@@ -962,6 +1028,28 @@ pub(crate) fn overdue_sent(dir: &Path, source: &str, id: &str, answer: &str) {
     });
     if let Err(err) = result {
         tracing::warn!(error = %err, "feed: couldn't record the overdue alert as sent");
+    }
+}
+
+/// The overdue alert for `answer` to `source/id` was claimed but sent to no device (none
+/// takes it, or this server can't push): the claim gives its try back, so the alert still
+/// goes out, [`OVERDUE_RETRY_SECS`] later, once a device can take it.
+pub(crate) fn overdue_unsent(dir: &Path, source: &str, id: &str, answer: &str) {
+    if !is_name(source) || !is_name(id) || !is_token(answer) {
+        return;
+    }
+    let source_dir = dir.join(source);
+    let marker = path(&source_dir, id, answer, ".overdue");
+    let result = with_store_lock(&source_dir, || {
+        let Some(mut claim) = read_claim(&marker).filter(|claim| !claim.sent && claim.attempts > 0)
+        else {
+            return Ok(());
+        };
+        claim.attempts -= 1;
+        write_private(&marker, &serde_json::to_vec(&claim)?)
+    });
+    if let Err(err) = result {
+        tracing::warn!(error = %err, "feed: couldn't give back the overdue alert's try");
     }
 }
 
@@ -1277,6 +1365,27 @@ mod tests {
             claim_overdue(dir, at + secs(3600)).is_empty(),
             "a bounded number of tries"
         );
+        // An alert sent to no device (no phone takes it yet) keeps its tries.
+        std::fs::write(source.join("nophone.json"), CARD).unwrap();
+        let nophone = answer(dir, "seeding", "nophone", now());
+        let mut at = threshold;
+        for _ in 0..OVERDUE_TRIES + 3 {
+            let claimed = claim_overdue(dir, at);
+            assert_eq!(claimed.len(), 1, "claimed again at {at}");
+            assert_eq!(claimed[0].id, format!("nophone/{nophone}"));
+            overdue_unsent(dir, "seeding", "nophone", &nophone);
+            assert!(
+                claim_overdue(dir, at + secs(20)).is_empty(),
+                "not before the retry"
+            );
+            at += secs(OVERDUE_RETRY_SECS as u64);
+        }
+        overdue_sent(dir, "seeding", "nophone", &nophone);
+        overdue_unsent(dir, "seeding", "nophone", &nophone);
+        assert!(
+            claim_overdue(dir, at + secs(3600)).is_empty(),
+            "sent stays sent"
+        );
         assert_eq!(
             served_at(dir, "seeding", &format!("waiting/{waiting}"), at).state,
             FeedState::Overdue
@@ -1336,13 +1445,12 @@ mod tests {
         let root = TestDir::new();
         let dir = root.0.as_path();
         let source = managed(dir, "agents");
-        // A card asked by a pane before the source switched: its answer types nowhere.
+        // A card a publisher wrote: its answer is a record, no reply file.
         std::fs::write(
             source.join("a.json"),
             json!({
                 "title": "Deploy?", "receipt_generation": "ga",
-                "actions": [{"id": "yes", "label": "Deploy"}],
-                "asker": {"session": "nowhere", "pane_id": "w1:p1", "agent": "jarvis"}
+                "actions": [{"id": "yes", "label": "Deploy"}]
             })
             .to_string(),
         )
@@ -1823,5 +1931,147 @@ mod tests {
         );
         // One long name alone is fine.
         mark(dir, &cards(1, &"n".repeat(MARK_NAME_MAX))).unwrap();
+    }
+
+    #[test]
+    fn a_question_keeps_the_mode_it_was_posted_in() {
+        let root = TestDir::new();
+        let dir = root.0.as_path();
+        let source = dir.join("agents");
+        // Asked before the source switched to receipt mode.
+        let card = json!({"title": "Ship?", "actions": [{"id": "yes", "label": "Yes"}]});
+        let plain = ask(dir, "agents", card.clone(), None, now()).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(source.join(format!("{plain}.json"))).unwrap())
+                .unwrap();
+        assert_eq!(written["receipt_mode"], false);
+        // An older herdr's pane ask: an asker, no mode.
+        std::fs::write(
+            source.join("pane.json"),
+            json!({
+                "title": "Deploy?", "actions": [{"id": "yes", "label": "Deploy"}],
+                "asker": {"session": "nowhere", "pane_id": "w1:p1", "agent": "jarvis"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(source.join(".receipt-mode"), b"").unwrap();
+        // Both are still answered the way they were asked: a reply file, no record.
+        assert_eq!(served(dir, "agents", &plain).error, None);
+        assert_eq!(served(dir, "agents", "pane").error, None);
+        act_as(dir, "agents", &plain, Some(&plain), now()).unwrap();
+        assert!(source.join(format!("{plain}.reply.json")).is_file());
+        let output = act_as(dir, "agents", "pane", None, now()).unwrap().unwrap();
+        assert!(output.starts_with("Not delivered: jarvis"), "{output}");
+        assert!(source.join("pane.reply.json").is_file());
+        assert!(all(dir).saved.is_empty());
+        assert_eq!(
+            served(dir, "agents", &plain).state,
+            FeedState::LegacyAnswered
+        );
+        // A question asked now takes the marker's way: blocking only, without the mode.
+        let blocking = ask_with_mode(dir, "agents", card, None, now(), true).unwrap();
+        let written: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(waiting_dir(&source).join(format!("{blocking}.json"))).unwrap(),
+        )
+        .unwrap();
+        assert!(written.get("receipt_mode").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn on_reply_reads_the_card_it_answers_even_after_the_publisher_asked_again() {
+        let root = TestDir::new();
+        let dir = root.0.as_path();
+        let source = managed(dir, "seeding");
+        // Keeps the generation of the card it was given and where that card was; fails once.
+        install(
+            &source.join("on-reply"),
+            "#!/bin/sh\ngrep -o '\"g[0-9]\"' \"$1\" >> cards\nbasename \"$1\" >> names\ndirname \"$1\" > where\n[ -f ok ] || { touch ok; exit 1; }\n",
+        );
+        std::fs::write(source.join("q.json"), CARD).unwrap();
+        let token = answer(dir, "seeding", "q", now());
+        // The publisher asks again under the same id before the hook took the answer.
+        std::fs::write(source.join("q.json"), CARD.replace("\"g1\"", "\"g2\"")).unwrap();
+        tick(dir, now() + secs(60));
+        let read = |name: &str| std::fs::read_to_string(source.join(name)).unwrap();
+        assert_eq!(
+            read("cards"),
+            "\"g1\"\n\"g1\"\n",
+            "both runs read the answered card"
+        );
+        assert_eq!(read("names"), "q.json\nq.json\n");
+        let copy = PathBuf::from(read("where").trim());
+        assert_ne!(copy, source);
+        assert!(!copy.exists(), "the copy goes after the run");
+        assert_eq!(
+            served(dir, "seeding", &format!("q/{token}"))
+                .wake
+                .unwrap()
+                .status,
+            FeedWakeStatus::Woken
+        );
+        // A copy a wake that died left behind goes once its answer is gone.
+        let stale = snapshot_dir(&source, "gone", "1800000000-00000000000000ff");
+        std::fs::create_dir_all(&stale).unwrap();
+        tick(dir, now() + secs(120));
+        assert!(!stale.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_forced_wake_checks_for_a_done_receipt_under_the_answers_lock() {
+        let root = TestDir::new();
+        let dir = root.0.as_path();
+        let source = managed(dir, "seeding");
+        install(&source.join("on-reply"), "#!/bin/sh\necho run >> runs\n");
+        std::fs::write(source.join("q.json"), CARD).unwrap();
+        let token = answer(dir, "seeding", "q", now());
+        let runs = || {
+            std::fs::read_to_string(source.join("runs"))
+                .unwrap()
+                .lines()
+                .count()
+        };
+        assert_eq!(runs(), 1);
+        let saved = read_saved(&source, "seeding", "q", &token).unwrap();
+        // A failed receipt leaves recovery open.
+        record(
+            dir,
+            "seeding/q",
+            &token,
+            FeedReceiptStatus::Failed,
+            "Retry later",
+            "judge",
+            now(),
+        )
+        .unwrap();
+        assert!(matches!(
+            wake(&source, &saved, HANDLER_TIMEOUT, now(), true),
+            Woke::Ran(Ok(_))
+        ));
+        assert_eq!(runs(), 2);
+        // A done receipt recorded after recovery looked, before it took the lock.
+        record(
+            dir,
+            "seeding/q",
+            &token,
+            FeedReceiptStatus::Done,
+            "Posted",
+            "judge",
+            now(),
+        )
+        .unwrap();
+        assert!(matches!(
+            wake(&source, &saved, HANDLER_TIMEOUT, now(), true),
+            Woke::Skipped
+        ));
+        assert_eq!(runs(), 2);
+        assert_eq!(
+            recover(dir, "seeding/q", &token, HANDLER_TIMEOUT, now())
+                .unwrap_err()
+                .code,
+            "feed_recovery_unavailable"
+        );
     }
 }

@@ -1344,6 +1344,7 @@ impl App {
                 turn_origin: None,
                 feed: Some(crate::push::PushFeed {
                     card: format!("{}/{}", card.source, card.id),
+                    generation: card.generation,
                     urgent: card.urgent,
                     overdue_answer: card.overdue_answer,
                     pending,

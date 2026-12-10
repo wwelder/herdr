@@ -2,16 +2,16 @@ use std::io::Read;
 use std::time::{Duration, Instant};
 
 use crate::api::schema::{
-    FeedAskParams, FeedAskWaitParams, FeedCardRef, FeedReceiptParams, FeedReceiptStatus,
-    FeedRecoverParams, Method, Request,
+    FeedAskParams, FeedAskWaitParams, FeedReceiptParams, FeedReceiptStatus, FeedRecoverParams,
+    FeedReplyParams, Method, Request,
 };
 use serde_json::{json, Value};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 const USAGE: &str = "usage: herdr feed ask [--source NAME] [--wait [--timeout SECONDS]] < card.json
        herdr feed done SOURCE/ID --answer TOKEN --text RESULT [--failed] [--by NAME] [--local]
-       herdr feed recover SOURCE/ID --answer TOKEN [--confirm-not-executed] [--local]
-       herdr feed reply SOURCE/ID | herdr feed pending";
+       herdr feed recover SOURCE/ID --answer TOKEN [--local]
+       herdr feed reply SOURCE/ID [--generation GENERATION] | herdr feed pending";
 
 pub(super) fn run_feed_command(args: &[String]) -> std::io::Result<i32> {
     match args {
@@ -68,26 +68,25 @@ pub(super) fn run_feed_command(args: &[String]) -> std::io::Result<i32> {
             }
         }
         [recover, reference, flags @ ..] if recover == "recover" => {
-            let Some((answer, confirm_not_executed, local)) = recover_args(flags) else {
+            let Some((answer, local)) = recover_args(flags) else {
                 return Ok(usage());
             };
             let params = FeedRecoverParams {
                 card: reference.clone(),
                 answer: answer.to_owned(),
-                confirm_not_executed,
             };
             if !local {
                 return super::print_response(&request(Method::FeedRecover(params))?);
             }
-            match crate::api::feed::recover_delivery(
+            match crate::api::feed::recover_wake(
                 &crate::api::feed::feeds_dir(),
                 &params,
                 OffsetDateTime::now_utc(),
             ) {
-                Ok((delivery, output)) => {
+                Ok((wake, output)) => {
                     println!(
                         "{}",
-                        json!({"result": {"type": "feed_recovered", "card": reference, "answer": answer, "delivery": delivery, "output": output}})
+                        json!({"result": {"type": "feed_recovered", "card": reference, "answer": answer, "wake": wake, "output": output}})
                     );
                     Ok(0)
                 }
@@ -97,13 +96,19 @@ pub(super) fn run_feed_command(args: &[String]) -> std::io::Result<i32> {
                 }
             }
         }
-        [reply, reference] if reply == "reply" => {
+        [reply, reference, flags @ ..] if reply == "reply" => {
             let Some((source, id)) = reference.split_once('/') else {
                 return Ok(usage());
             };
-            super::print_response(&request(Method::FeedReply(FeedCardRef {
+            let generation = match flags {
+                [] => None,
+                [flag, generation] if flag == "--generation" => Some(generation.clone()),
+                _ => return Ok(usage()),
+            };
+            super::print_response(&request(Method::FeedReply(FeedReplyParams {
                 source: source.into(),
                 id: id.into(),
+                generation,
             }))?)
         }
         [ask, flags @ ..] if ask == "ask" => ask_command(flags),
@@ -186,17 +191,13 @@ fn done_args(mut flags: &[String]) -> Option<(&str, FeedReceiptStatus, &str, Opt
     Some((answer?, status, text?, by, local))
 }
 
-fn recover_args(mut flags: &[String]) -> Option<(&str, bool, bool)> {
-    let (mut answer, mut confirm, mut local) = (None, false, false);
+fn recover_args(mut flags: &[String]) -> Option<(&str, bool)> {
+    let (mut answer, mut local) = (None, false);
     while let [flag, rest @ ..] = flags {
         match (flag.as_str(), rest) {
             ("--answer", [value, next @ ..]) if answer.is_none() => {
                 answer = Some(value.as_str());
                 flags = next;
-            }
-            ("--confirm-not-executed", _) if !confirm => {
-                confirm = true;
-                flags = rest;
             }
             ("--local", _) if !local => {
                 local = true;
@@ -205,13 +206,15 @@ fn recover_args(mut flags: &[String]) -> Option<(&str, bool, bool)> {
             _ => return None,
         }
     }
-    Some((answer?, confirm, local))
+    Some((answer?, local))
 }
 
 fn ask_command(flags: &[String]) -> std::io::Result<i32> {
     let Some(args) = ask_args(flags) else {
         return Ok(usage());
     };
+    // A wait's deadline starts now: posting the question and every look share it.
+    let deadline = args.wait.map(|timeout| Instant::now() + timeout);
     let mut text = String::new();
     std::io::stdin()
         .take(256 * 1024 + 1)
@@ -241,9 +244,19 @@ fn ask_command(flags: &[String]) -> std::io::Result<i32> {
             caller_pids: Vec::new(),
         })
     };
-    let response = request(method)?;
-    let Some(timeout) = args.wait else {
-        return super::print_response(&response);
+    let Some(deadline) = deadline else {
+        return super::print_response(&request(method)?);
+    };
+    let response = match request_until(method, deadline) {
+        Ok(response) => response,
+        Err(_) if Instant::now() >= deadline => {
+            println!(
+                "{}",
+                json!({"error": {"code": "feed_wait_timeout", "message": "the Feed server did not answer in time; the question may have been posted"}})
+            );
+            return Ok(1);
+        }
+        Err(err) => return Err(err),
     };
     let (Some(source), Some(id)) = (
         response["result"]["source"].as_str(),
@@ -254,13 +267,15 @@ fn ask_command(flags: &[String]) -> std::io::Result<i32> {
     };
     // A caller can recover this question even if the waiter is interrupted.
     eprintln!("Waiting for owner answer to {source}/{id}");
-    let card = FeedCardRef {
+    let card = FeedReplyParams {
         source: source.to_owned(),
         id: id.to_owned(),
+        // herdr names the question it posts by its id.
+        generation: Some(id.to_owned()),
     };
     match wait_for_reply(
         || {
-            let response = request(Method::FeedReply(card.clone()))?;
+            let response = request_until(Method::FeedReply(card.clone()), deadline)?;
             if response["result"]["type"] != "feed_reply" {
                 return Err(std::io::Error::other(
                     "the Feed server could not read the owner answer",
@@ -272,7 +287,7 @@ fn ask_command(flags: &[String]) -> std::io::Result<i32> {
                 .cloned())
         },
         expires,
-        timeout,
+        deadline,
     )? {
         Ok(reply) => {
             println!(
@@ -298,20 +313,41 @@ fn request(method: Method) -> std::io::Result<Value> {
     })
 }
 
+/// One request, within what is left before `deadline`.
+fn request_until(method: Method, deadline: Instant) -> std::io::Result<Value> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "the wait ran out",
+        ));
+    }
+    super::send_request_within(
+        &Request {
+            id: format!("cli:feed:{}", crate::persist::gram::new_id()),
+            method,
+        },
+        left,
+    )
+}
+
 fn wait_for_reply(
     mut lookup: impl FnMut() -> std::io::Result<Option<Value>>,
     expires: Option<OffsetDateTime>,
-    timeout: Duration,
+    deadline: Instant,
 ) -> std::io::Result<Result<Value, &'static str>> {
-    let started = Instant::now();
     loop {
-        if let Some(reply) = lookup()? {
-            return Ok(Ok(reply));
+        match lookup() {
+            Ok(Some(reply)) => return Ok(Ok(reply)),
+            Ok(None) => {}
+            // A look the deadline cut short is the wait running out.
+            Err(_) if Instant::now() >= deadline => return Ok(Err("feed_wait_timeout")),
+            Err(err) => return Err(err),
         }
         if expires.is_some_and(|expires| OffsetDateTime::now_utc() >= expires) {
             return Ok(Err("feed_expired"));
         }
-        let left = timeout.saturating_sub(started.elapsed());
+        let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Ok(Err("feed_wait_timeout"));
         }
@@ -358,13 +394,14 @@ mod tests {
         );
         assert!(done_args(&flags(&["--text", "done"])).is_none());
         assert_eq!(
-            recover_args(&flags(&["--confirm-not-executed", "--answer", "id"])),
-            Some(("id", true, false))
+            recover_args(&flags(&["--answer", "id"])),
+            Some(("id", false))
         );
         assert_eq!(
             recover_args(&flags(&["--answer", "id", "--local"])),
-            Some(("id", false, true))
+            Some(("id", true))
         );
+        assert!(recover_args(&flags(&["--confirm-not-executed", "--answer", "id"])).is_none());
         assert!(recover_args(&flags(&["--local"])).is_none());
         assert!(recover_args(&flags(&["--answer", "a", "--answer", "b"])).is_none());
     }
@@ -372,23 +409,42 @@ mod tests {
     #[test]
     fn feed_wait_returns_existing_answer_and_distinguishes_expiry_from_timeout() {
         let now = OffsetDateTime::now_utc();
+        let later = Instant::now() + Duration::from_secs(60);
         assert_eq!(
-            wait_for_reply(|| Ok(None), Some(now), Duration::ZERO).unwrap(),
+            wait_for_reply(|| Ok(None), Some(now), later).unwrap(),
             Err("feed_expired")
         );
         assert_eq!(
-            wait_for_reply(|| Ok(None), None, Duration::ZERO).unwrap(),
+            wait_for_reply(|| Ok(None), None, Instant::now()).unwrap(),
             Err("feed_wait_timeout")
         );
         assert_eq!(
             wait_for_reply(
                 || Ok(Some(json!({"answer":"test-token"}))),
                 Some(now),
-                Duration::ZERO
+                Instant::now()
             )
             .unwrap()
             .unwrap()["answer"],
             "test-token",
+        );
+        // A look that fails before the deadline is an error; one the deadline cut short
+        // is the wait running out.
+        assert!(wait_for_reply(|| Err(std::io::Error::other("refused")), None, later).is_err());
+        assert_eq!(
+            wait_for_reply(
+                || Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "stalled")),
+                None,
+                Instant::now()
+            )
+            .unwrap(),
+            Err("feed_wait_timeout")
+        );
+        assert_eq!(
+            request_until(Method::FeedPending(Default::default()), Instant::now())
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::TimedOut
         );
     }
 }

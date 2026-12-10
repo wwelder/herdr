@@ -80,6 +80,9 @@ fn payload_body_in(notification: &PushNotification, session: &str) -> String {
         None if notification.kind == PushKind::Feed => {
             if let Some(feed) = &notification.feed {
                 payload["feed"] = serde_json::json!(feed.card);
+                if let Some(generation) = &feed.generation {
+                    payload["feed_generation"] = serde_json::json!(generation);
+                }
                 if let Some(answer) = &feed.overdue_answer {
                     payload["feed_overdue"] = serde_json::json!(true);
                     payload["feed_answer"] = serde_json::json!(answer);
@@ -560,6 +563,7 @@ mod tests {
         notification.pane_id = String::new();
         notification.feed = Some(super::super::PushFeed {
             card: "fleet/q-1".into(),
+            generation: Some("g-7".into()),
             urgent: false,
             pending: 3,
             overdue_answer: None,
@@ -567,6 +571,8 @@ mod tests {
         let normal: serde_json::Value =
             serde_json::from_str(&payload_body_in(&notification, "default")).unwrap();
         assert_eq!(normal["feed"], "fleet/q-1");
+        assert_eq!(normal["feed_generation"], "g-7");
+        assert!(normal.get("feed_overdue").is_none());
         assert_eq!(normal["pending_cards"], 3);
         assert_eq!(
             normal["aps"]["badge"], 3,
@@ -594,6 +600,7 @@ mod tests {
         notification.kind = PushKind::Feed;
         notification.feed = Some(super::super::PushFeed {
             card: "fleet/q/answer".into(),
+            generation: Some("g-1".into()),
             urgent: false,
             pending: 0,
             overdue_answer: Some("answer".into()),
@@ -603,6 +610,7 @@ mod tests {
         assert_eq!(payload["feed"], "fleet/q/answer");
         assert_eq!(payload["feed_overdue"], true);
         assert_eq!(payload["feed_answer"], "answer");
+        assert_eq!(payload["feed_generation"], "g-1");
         assert_eq!(payload["aps"]["badge"], 0);
         assert!(payload["aps"].get("category").is_none());
         assert!(payload.get("herdr_ask").is_none());

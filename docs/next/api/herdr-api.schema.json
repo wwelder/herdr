@@ -3381,6 +3381,13 @@
                 "null"
               ]
             },
+            "generation": {
+              "description": "The `question.generation` the app showed. Refused with `feed_card_changed` when\nthe card now has another (or none); required in a receipt-mode source.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "id": {
               "type": "string"
             },
@@ -3432,7 +3439,7 @@
           "type": "object"
         },
         "FeedAskWaitParams": {
-          "description": "Create a question with the selected server as the only answer delivery route.",
+          "description": "Create a question whose asker waits for the answer with `feed.reply` on the selected\nserver; nothing else hands it over.",
           "properties": {
             "card": true,
             "source": {
@@ -3464,7 +3471,7 @@
           "type": "object"
         },
         "FeedMarkParams": {
-          "description": "Parameters for `feed.mark` — the owner has read `cards`, or with `read: false` has not.\nMarks are shared by all devices. Send at most 1000 live references per request and\nrespect the transport frame limit. A missing card is not an error. Kept answers\n(`<id>/<answer>`) are always read and need no mark.",
+          "description": "Parameters for `feed.mark` — the owner has read `cards`, or with `read: false` has not.\nMarks are shared by all devices. Send at most 1000 references per request (each name\nat most 256 bytes), in several requests for more. A missing card is not an error. Kept\nanswers (`<id>/<answer>`) are always read and need no mark.",
           "properties": {
             "cards": {
               "items": {
@@ -3519,7 +3526,7 @@
           "type": "string"
         },
         "FeedRecoverParams": {
-          "description": "Resume the delivery routes of one managed answer that have not completed, on the\nFeed server. Routes that never started or failed before handing anything over run\nagain; one that may have reached the asker runs again only with\n`confirm_not_executed`, after the operator checked it did not.",
+          "description": "Wake the source's `on-reply` program with one managed answer again now, on the Feed\nserver. The asker acts once per answer token, so another wake is safe.",
           "properties": {
             "answer": {
               "type": "string"
@@ -3527,15 +3534,33 @@
             "card": {
               "description": "The original SOURCE/ID, not the display ID containing the answer token.",
               "type": "string"
-            },
-            "confirm_not_executed": {
-              "default": false,
-              "type": "boolean"
             }
           },
           "required": [
             "card",
             "answer"
+          ],
+          "type": "object"
+        },
+        "FeedReplyParams": {
+          "description": "Parameters for `feed.reply` — the managed answer to question `id` of `source`: to\n`generation` when given, else to the generation live under that id, else the newest.",
+          "properties": {
+            "generation": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "source": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "source",
+            "id"
           ],
           "type": "object"
         },
@@ -9261,7 +9286,7 @@
               "type": "string"
             },
             "params": {
-              "$ref": "#/schemas/request/$defs/FeedCardRef"
+              "$ref": "#/schemas/request/$defs/FeedReplyParams"
             }
           },
           "required": [
@@ -15821,21 +15846,14 @@
         "FeedCardInfo": {
           "description": "One card returned by `feed.list`: `<config>/feeds/<source>/<id>.json`, a JSON\nobject a script wrote for HerdrUp's feed. `card` is the file's text, unparsed,\nor absent with an `error` when it can't be served. `reply` is the text of the\nowner's answer (`<id>.reply.json`, written by `feed.act`), when there is one.\n\nA managed answer (or a legacy answer whose script removed its card) has the stable\nid `<id>/<answer>`, where `<answer>` is the token in the reply. It cannot be\nanswered again.",
           "properties": {
-            "card": {
+            "answer": {
+              "description": "A managed answer's token, for `feed.receipt` and `feed.recover`.",
               "type": [
                 "string",
                 "null"
               ]
             },
-            "delivery": {
-              "description": "Each route the server hands a managed answer to, in order, and how far it got.\nEmpty for cards that are not managed answers and for `feed ask --wait` answers,\nwhich the asker reads with `feed.reply`.",
-              "items": {
-                "$ref": "#/schemas/success_response/$defs/FeedDelivery"
-              },
-              "type": "array"
-            },
-            "delivery_error": {
-              "description": "A readable summary of the first delivery route that has not completed, while the\nanswer still waits for its receipt.",
+            "card": {
               "type": [
                 "string",
                 "null"
@@ -15849,6 +15867,17 @@
             },
             "id": {
               "type": "string"
+            },
+            "question": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/FeedQuestionRef"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The question this card asks or answered, for a live card with a valid\n`receipt_generation` and for every managed answer (whose `id` above is\n`<id>/<answer>`; here it is the question's own id). `feed.act` takes its\n`generation`."
             },
             "read": {
               "default": false,
@@ -15877,6 +15906,17 @@
             "state": {
               "$ref": "#/schemas/success_response/$defs/FeedState",
               "default": "informational"
+            },
+            "wake": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/FeedWake"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "How waking the source's `on-reply` program with a managed answer went. Absent\nwhen nothing is woken: the asker reads the answer with `feed.reply`."
             }
           },
           "required": [
@@ -15885,45 +15925,25 @@
           ],
           "type": "object"
         },
-        "FeedDelivery": {
+        "FeedQuestionRef": {
+          "description": "One question, end to end: `feed.list`, `feed.act`, `feed.reply` and a card's push\ncarry it. `generation` is the card's `receipt_generation`: herdr mints it for the\ncards it writes, and a receipt-mode publisher changes it to ask again under one id.",
           "properties": {
-            "at": {
-              "description": "When the stage was recorded.",
-              "type": [
-                "string",
-                "null"
-              ]
+            "generation": {
+              "type": "string"
             },
-            "detail": {
-              "description": "Why a route failed or is uncertain, or what a hook printed.",
-              "type": [
-                "string",
-                "null"
-              ]
+            "id": {
+              "type": "string"
             },
-            "route": {
-              "$ref": "#/schemas/success_response/$defs/FeedRoute"
-            },
-            "stage": {
-              "$ref": "#/schemas/success_response/$defs/FeedDeliveryStage"
+            "source": {
+              "type": "string"
             }
           },
           "required": [
-            "route",
-            "stage"
+            "source",
+            "id",
+            "generation"
           ],
           "type": "object"
-        },
-        "FeedDeliveryStage": {
-          "description": "How far one delivery route got. Only `pending` and `failed` are known not to have\nreached the asker; `started` (interrupted) and `uncertain` may have.",
-          "enum": [
-            "pending",
-            "started",
-            "delivered",
-            "failed",
-            "uncertain"
-          ],
-          "type": "string"
         },
         "FeedReceipt": {
           "description": "What the asker did with the owner's answer, not an acknowledgement of receipt.",
@@ -15956,26 +15976,6 @@
           ],
           "type": "string"
         },
-        "FeedRoute": {
-          "description": "A way the server hands a managed answer to its asker.",
-          "oneOf": [
-            {
-              "const": "mirror",
-              "description": "`<id>.reply.json` beside the publisher's card.",
-              "type": "string"
-            },
-            {
-              "const": "hook",
-              "description": "The source's `on-reply` program.",
-              "type": "string"
-            },
-            {
-              "const": "pane",
-              "description": "A prompt typed into the asking agent's pane.",
-              "type": "string"
-            }
-          ]
-        },
         "FeedState": {
           "description": "Lifecycle independent of the owner's read mark. Only Unanswered counts as pending.",
           "enum": [
@@ -15989,6 +15989,65 @@
             "informational"
           ],
           "type": "string"
+        },
+        "FeedWake": {
+          "properties": {
+            "at": {
+              "description": "When the last attempt started.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "attempts": {
+              "default": 0,
+              "description": "Attempts so far.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "detail": {
+              "description": "What `on-reply` printed, or why the last attempt failed.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "next": {
+              "description": "When herdr tries again, while pending.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "$ref": "#/schemas/success_response/$defs/FeedWakeStatus"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "type": "object"
+        },
+        "FeedWakeStatus": {
+          "description": "Where waking `on-reply` with an answer stands. herdr wakes it at least once: again,\nwith backoff, until it exits 0 or the answer has a receipt, for a day after the\nanswer; `feed.recover` wakes it again after that.",
+          "oneOf": [
+            {
+              "const": "pending",
+              "description": "Not yet woken, or the last attempt failed and herdr tries again at `next`.",
+              "type": "string"
+            },
+            {
+              "const": "woken",
+              "description": "`on-reply` took the answer (exited 0). Not a receipt.",
+              "type": "string"
+            },
+            {
+              "const": "failed",
+              "description": "herdr stopped trying; `feed.recover` wakes it again.",
+              "type": "string"
+            }
+          ]
         },
         "FenceAccess": {
           "oneOf": [
@@ -19899,14 +19958,8 @@
                 "card": {
                   "type": "string"
                 },
-                "delivery": {
-                  "items": {
-                    "$ref": "#/schemas/success_response/$defs/FeedDelivery"
-                  },
-                  "type": "array"
-                },
                 "output": {
-                  "description": "What a hook printed or where a prompt went, when a route ran.",
+                  "description": "What `on-reply` printed.",
                   "type": [
                     "string",
                     "null"
@@ -19915,13 +19968,16 @@
                 "type": {
                   "const": "feed_recovered",
                   "type": "string"
+                },
+                "wake": {
+                  "$ref": "#/schemas/success_response/$defs/FeedWake"
                 }
               },
               "required": [
                 "type",
                 "card",
                 "answer",
-                "delivery"
+                "wake"
               ],
               "type": "object"
             },

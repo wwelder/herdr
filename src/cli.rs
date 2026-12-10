@@ -905,6 +905,31 @@ pub(super) fn send_request_if_supported(
         .map_err(|err| map_server_not_running_or_io(err, &request.id, &client))
 }
 
+/// Like [`send_request`], but within `timeout` in all: the status probe and the request
+/// share it, so a server that stops answering can't hold the caller past it. No SSH
+/// bridge is restarted to make it.
+pub(super) fn send_request_within(
+    request: &Request,
+    timeout: std::time::Duration,
+) -> std::io::Result<serde_json::Value> {
+    let deadline = std::time::Instant::now() + timeout;
+    let client = target::api_client()?;
+    let status = client
+        .status_with_timeout(timeout)
+        .map_err(|err| map_server_not_running_or_io(err, &request.id, &client))?;
+    check_server_protocol(status, &request.id)?;
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    if left.is_zero() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "the server did not answer in time",
+        ));
+    }
+    client
+        .request_value_with_timeout(request, left)
+        .map_err(|err| map_server_not_running_or_io(err, &request.id, &client))
+}
+
 pub(super) fn send_request_unchecked(request: &Request) -> std::io::Result<serde_json::Value> {
     let client = target::api_client()?;
     client
@@ -918,6 +943,13 @@ fn ensure_server_protocol_compatible(
 ) -> std::io::Result<crate::api::RuntimeStatus> {
     let status = target::server_status(client)
         .map_err(|err| map_server_not_running_or_io(err, request_id, client))?;
+    check_server_protocol(status, request_id)
+}
+
+fn check_server_protocol(
+    status: crate::api::RuntimeStatus,
+    request_id: &str,
+) -> std::io::Result<crate::api::RuntimeStatus> {
     let server_protocol = status
         .protocol
         .ok_or_else(|| std::io::Error::other("server ping did not include a protocol version"))?;

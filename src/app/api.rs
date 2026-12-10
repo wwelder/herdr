@@ -1960,7 +1960,8 @@ impl App {
             | Method::FeedPending(_)
             | Method::FeedAskWait(_)
             | Method::FeedReply(_)
-            | Method::FeedReceipt(_) => {
+            | Method::FeedReceipt(_)
+            | Method::FeedRecover(_) => {
                 return responses::encode_error(
                     request.id,
                     "invalid_request",

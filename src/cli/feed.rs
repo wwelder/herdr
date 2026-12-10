@@ -2,15 +2,15 @@ use std::io::Read;
 use std::time::{Duration, Instant};
 
 use crate::api::schema::{
-    FeedAskParams, FeedAskWaitParams, FeedCardRef, FeedReceiptParams, FeedReceiptStatus, Method,
-    Request,
+    FeedAskParams, FeedAskWaitParams, FeedCardRef, FeedReceiptParams, FeedReceiptStatus,
+    FeedRecoverParams, Method, Request,
 };
 use serde_json::{json, Value};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 const USAGE: &str = "usage: herdr feed ask [--source NAME] [--wait [--timeout SECONDS]] < card.json
        herdr feed done SOURCE/ID --answer TOKEN --text RESULT [--failed] [--by NAME] [--local]
-       herdr feed recover SOURCE/ID --answer TOKEN [--confirm-not-executed]
+       herdr feed recover SOURCE/ID --answer TOKEN [--confirm-not-executed] [--local]
        herdr feed reply SOURCE/ID | herdr feed pending";
 
 pub(super) fn run_feed_command(args: &[String]) -> std::io::Result<i32> {
@@ -67,24 +67,27 @@ pub(super) fn run_feed_command(args: &[String]) -> std::io::Result<i32> {
                 }
             }
         }
-        [recover, reference, flag, answer, tail @ ..]
-            if recover == "recover" && flag == "--answer" =>
-        {
-            let confirmed = match tail {
-                [] => false,
-                [confirm] if confirm == "--confirm-not-executed" => true,
-                _ => return Ok(usage()),
+        [recover, reference, flags @ ..] if recover == "recover" => {
+            let Some((answer, confirm_not_executed, local)) = recover_args(flags) else {
+                return Ok(usage());
             };
+            let params = FeedRecoverParams {
+                card: reference.clone(),
+                answer: answer.to_owned(),
+                confirm_not_executed,
+            };
+            if !local {
+                return super::print_response(&request(Method::FeedRecover(params))?);
+            }
             match crate::api::feed::recover_delivery(
                 &crate::api::feed::feeds_dir(),
-                reference,
-                answer,
-                confirmed,
+                &params,
+                OffsetDateTime::now_utc(),
             ) {
-                Ok(()) => {
+                Ok((delivery, output)) => {
                     println!(
                         "{}",
-                        json!({"result": {"type": "feed_mirror_recovered", "card": reference, "answer": answer}})
+                        json!({"result": {"type": "feed_recovered", "card": reference, "answer": answer, "delivery": delivery, "output": output}})
                     );
                     Ok(0)
                 }
@@ -181,6 +184,28 @@ fn done_args(mut flags: &[String]) -> Option<(&str, FeedReceiptStatus, &str, Opt
         FeedReceiptStatus::Done
     };
     Some((answer?, status, text?, by, local))
+}
+
+fn recover_args(mut flags: &[String]) -> Option<(&str, bool, bool)> {
+    let (mut answer, mut confirm, mut local) = (None, false, false);
+    while let [flag, rest @ ..] = flags {
+        match (flag.as_str(), rest) {
+            ("--answer", [value, next @ ..]) if answer.is_none() => {
+                answer = Some(value.as_str());
+                flags = next;
+            }
+            ("--confirm-not-executed", _) if !confirm => {
+                confirm = true;
+                flags = rest;
+            }
+            ("--local", _) if !local => {
+                local = true;
+                flags = rest;
+            }
+            _ => return None,
+        }
+    }
+    Some((answer?, confirm, local))
 }
 
 fn ask_command(flags: &[String]) -> std::io::Result<i32> {
@@ -332,6 +357,16 @@ mod tests {
             ))
         );
         assert!(done_args(&flags(&["--text", "done"])).is_none());
+        assert_eq!(
+            recover_args(&flags(&["--confirm-not-executed", "--answer", "id"])),
+            Some(("id", true, false))
+        );
+        assert_eq!(
+            recover_args(&flags(&["--answer", "id", "--local"])),
+            Some(("id", false, true))
+        );
+        assert!(recover_args(&flags(&["--local"])).is_none());
+        assert!(recover_args(&flags(&["--answer", "a", "--answer", "b"])).is_none());
     }
 
     #[test]

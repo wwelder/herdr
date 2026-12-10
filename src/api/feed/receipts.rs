@@ -1,12 +1,30 @@
-//! The legacy answer-history pruner does not enter this managed store.
+//! Managed answers: the owner's answer to a card in receipt mode, kept in
+//! `<source>/.herdr/receipts/` until its asker records what happened. The legacy
+//! answer-history pruner does not enter this store.
+//!
+//! A managed question is named by `(source, id, receipt_generation)`. herdr mints the
+//! generation of every card it writes itself; a publisher in receipt mode writes its own
+//! and changes it to ask again under the same id. An answer binds to that one
+//! generation: listing, answering, `feed.reply` and recovery all compare it, so an old
+//! answer never stands for a new question and a reply file left by one never hides
+//! another.
+//!
+//! Each answer records the routes that hand it to its asker (the reply file, `on-reply`,
+//! a pane prompt) and how far each got. The answer's delivery lock is held while its
+//! routes run, so recovery never runs a route at the same time. A route that never
+//! started, or failed before handing anything over, can run again; one that may have
+//! reached the asker runs again only after an operator confirms it did not.
 use super::*;
-use crate::api::schema::{FeedReceipt, FeedReceiptStatus, FeedState};
+use crate::api::schema::{
+    FeedDelivery, FeedDeliveryStage, FeedReceipt, FeedReceiptStatus, FeedRoute, FeedState,
+};
 use serde::Serialize;
 
 const STORE: &str = "receipts";
 const OVERDUE_SECS: i64 = 15 * 60;
 const TEXT_MAX: usize = 8 * 1024;
 const BY_MAX: usize = 256;
+pub(super) const MISSING_GENERATION: &str = "This card can't be answered: its source is in receipt mode and the card has no receipt_generation (a plain identifier of up to 128 bytes, new for each question).";
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Saved {
@@ -15,8 +33,10 @@ pub(super) struct Saved {
     answer: String,
     /// Orders reissued IDs even when two answers have the same displayed timestamp.
     sequence: u64,
-    generation: Option<String>,
-    mirror: bool,
+    generation: String,
+    /// The routes that hand this answer over, in order. None: the asker reads it with
+    /// `feed.reply` (`feed ask --wait`).
+    routes: Vec<FeedRoute>,
     pub(super) modified: SystemTime,
     card: String,
     reply: String,
@@ -51,6 +71,10 @@ impl Saved {
             None if self.overdue(now) => FeedState::Overdue,
             None => FeedState::AnsweredWaiting,
         };
+        let delivery = read_stages(&source, self);
+        let delivery_error = matches!(state, FeedState::AnsweredWaiting | FeedState::Overdue)
+            .then(|| delivery_problem(&delivery))
+            .flatten();
         Some(FeedCardInfo {
             source: self.source.clone(),
             id: format!("{}/{}", self.id, self.answer),
@@ -60,14 +84,8 @@ impl Saved {
             read: true,
             state,
             receipt,
-            delivery_error: read_capped(&path(&source, &self.id, &self.answer, ".delivery"))
-                .ok()
-                .or_else(|| {
-                    (self.mirror
-                        && !path(&source, &self.id, &self.answer, ".handoff").exists()
-                        && active(state))
-                    .then(|| "Answer saved; delivery is pending reconciliation.".to_owned())
-                }),
+            delivery_error,
+            delivery,
         })
     }
 }
@@ -88,8 +106,32 @@ pub(super) fn create_waiting_dir(source: &Path) -> std::io::Result<PathBuf> {
     Ok(waiting)
 }
 
-fn generation(raw: &str) -> Option<Option<String>> {
-    Some(serde_json::from_str::<Card>(raw).ok()?.receipt_generation)
+/// The valid generation a card's text declares.
+fn card_generation(raw: &str) -> Option<String> {
+    serde_json::from_str::<Card>(raw)
+        .ok()?
+        .generation()
+        .map(str::to_owned)
+}
+
+/// The generation a reply file written for a managed answer says it answers.
+fn reply_generation(raw: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(raw).ok()?["receipt_generation"]
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// The generation of the card at `path`, when it is there and declares a valid one.
+fn generation_at(path: &Path) -> Option<String> {
+    card_generation(&read_capped(path).ok()?)
+}
+
+/// The publisher's card and a `feed ask --wait` question that may be live under `id`.
+fn live_paths(source: &Path, id: &str) -> [PathBuf; 2] {
+    [
+        source.join(format!("{id}.json")),
+        waiting_dir(source).join(format!("{id}.json")),
+    ]
 }
 
 fn store(source: &Path) -> PathBuf {
@@ -104,12 +146,30 @@ fn with_store_lock<T>(source: &Path, f: impl FnOnce() -> std::io::Result<T>) -> 
     with_lock(&store(source).join(".lock"), f)
 }
 
+/// The answer's delivery lock: held while any of its routes runs.
+fn delivery_lock(source: &Path, id: &str, answer: &str) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path(source, id, answer, ".lock"))
+}
+
+fn write_failed(err: impl std::fmt::Display) -> ErrorBody {
+    error("feed_write_failed", err.to_string())
+}
+
+fn already_answered() -> ErrorBody {
+    error("feed_already_answered", "this card was already answered")
+}
+
 fn read_saved(source: &Path, source_name: &str, id: &str, answer: &str) -> Option<Saved> {
     let value: Saved =
         serde_json::from_slice(&std::fs::read(path(source, id, answer, ".json")).ok()?).ok()?;
     (value.source == source_name
         && value.id == id
         && value.answer == answer
+        && is_name(&value.generation)
         && answer_of(&value.reply).as_deref() == Some(answer))
     .then_some(value)
 }
@@ -133,48 +193,6 @@ pub(super) fn all(dir: &Path) -> Vec<Saved> {
         .collect()
 }
 
-/// Only an explicit generation change can reopen a reused raw card ID.
-pub(super) fn covered(saved: &[Saved], card: &FeedCardInfo) -> bool {
-    let token = card.reply.as_deref().and_then(answer_of);
-    let generation = card.card.as_deref().and_then(generation);
-    saved.iter().any(|saved| {
-        saved.source == card.source
-            && saved.id == card.id
-            && (token.as_deref() == Some(saved.answer.as_str())
-                || generation.as_ref() == Some(&saved.generation))
-    })
-}
-
-pub(super) fn lookup(dir: &Path, source: &str, id: &str) -> Option<serde_json::Value> {
-    if !is_name(source) || !is_name(id) {
-        return None;
-    }
-    let source_dir = dir.join(source);
-    let live_path = source_dir.join(format!("{id}.json"));
-    let live_generation = if live_path.exists() {
-        Some(generation(&read_capped(&live_path).ok()?)?)
-    } else {
-        None
-    };
-    saved_for(&source_dir, source, id)
-        .filter(|saved| {
-            live_generation
-                .as_ref()
-                .is_none_or(|current| current == &saved.generation)
-        })
-        .max_by_key(|saved| saved.sequence)
-        .and_then(|saved| serde_json::from_str(&saved.reply).ok())
-}
-
-/// A previously managed generation stays answered if the rollout marker is removed.
-pub(super) fn already_committed(source: &Path, id: &str, generation: Option<&str>) -> bool {
-    let source_name = source
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or_default();
-    saved_for(source, source_name, id).any(|saved| saved.generation.as_deref() == generation)
-}
-
 fn saved_for<'a>(
     source: &'a Path,
     source_name: &'a str,
@@ -185,112 +203,461 @@ fn saved_for<'a>(
         .filter_map(move |(answer, id)| read_saved(source, source_name, &id, &answer))
 }
 
-/// Commit one file atomically before presenting the answer to any poller or hook.
-/// There is no automatic redelivery if the mirror or delivery is interrupted: a
-/// consumer may already have run. The authoritative reply remains retrievable.
-pub(super) fn commit(
-    source: &Path,
-    id: &str,
-    card: &str,
-    answer: &str,
-    reply: &[u8],
+/// Binds the live cards in `found` to managed answers by `(source, id, generation)`.
+/// A card whose generation has an answer is served as that answer instead. A reply file
+/// that answers another generation of the same id is not this card's reply. An open
+/// question in a receipt-mode source without a valid generation is served with an
+/// error and is not counted, since it can't be answered.
+pub(super) fn reconcile(
+    dir: &Path,
+    saved: &[Saved],
+    found: &mut Vec<(SystemTime, FeedCardInfo)>,
     now: OffsetDateTime,
-    mirror: bool,
-) -> Result<Option<String>, ErrorBody> {
-    let card_path = if mirror {
-        source.to_path_buf()
-    } else {
-        waiting_dir(source)
+) {
+    let mut receipt_mode = std::collections::HashMap::new();
+    found.retain_mut(|(_, card)| {
+        let generation = card.card.as_deref().and_then(card_generation);
+        let token = card.reply.as_deref().and_then(answer_of);
+        let mut stale = false;
+        for saved in saved
+            .iter()
+            .filter(|saved| saved.source == card.source && saved.id == card.id)
+        {
+            let same_token = token.as_deref() == Some(saved.answer.as_str());
+            match &generation {
+                Some(generation) if *generation == saved.generation => return false,
+                Some(_) => stale |= same_token,
+                // A publisher rewrote its card without the generation; the reply file
+                // still names the answer, which is served instead.
+                None if same_token => return false,
+                None => {}
+            }
+        }
+        if let (Some(generation), Some(reply)) = (&generation, card.reply.as_deref()) {
+            if stale || reply_generation(reply).is_some_and(|answered| answered != *generation) {
+                card.reply = None;
+            }
+        }
+        if generation.is_none()
+            && waiting(card, now).is_some()
+            && *receipt_mode
+                .entry(card.source.clone())
+                .or_insert_with(|| mode_enabled(&dir.join(&card.source)))
+        {
+            card.error = Some(MISSING_GENERATION.to_owned());
+        }
+        true
+    });
+}
+
+/// The answer `feed.reply` returns for `source/id`: the one to the generation of the
+/// card live under that id, or, with no card live, the newest. A live card without a
+/// valid generation, or whose generation has no answer yet, has none.
+pub(super) fn lookup(dir: &Path, source: &str, id: &str) -> Option<serde_json::Value> {
+    if !is_name(source) || !is_name(id) {
+        return None;
     }
-    .join(format!("{id}.json"));
-    let reply_path = source.join(format!("{id}{REPLY_SUFFIX}"));
+    let source_dir = dir.join(source);
+    let live = live_paths(&source_dir, id)
+        .into_iter()
+        .find(|path| path.exists());
+    let generation = match live {
+        Some(path) => Some(generation_at(&path)?),
+        None => None,
+    };
+    saved_for(&source_dir, source, id)
+        .filter(|saved| {
+            generation
+                .as_ref()
+                .is_none_or(|current| *current == saved.generation)
+        })
+        .max_by_key(|saved| saved.sequence)
+        .and_then(|saved| serde_json::from_str(&saved.reply).ok())
+}
+
+/// Whether this exact generation of `id` already has a managed answer. A previously
+/// managed generation stays answered if the rollout marker is removed.
+pub(super) fn already_committed(source: &Path, id: &str, generation: Option<&str>) -> bool {
+    let Some(generation) = generation else {
+        return false;
+    };
     let source_name = source
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or_default();
-    let Some(generation) = generation(card) else {
-        return Err(error("feed_card_invalid", "could not read card generation"));
-    };
+    saved_for(source, source_name, id).any(|saved| saved.generation == generation)
+}
+
+/// Whether the reply file text `existing` answers another generation of `id`: it says so
+/// itself, or it carries the token of an answer to another generation.
+fn stale_reply(
+    source: &Path,
+    source_name: &str,
+    id: &str,
+    generation: &str,
+    existing: &str,
+) -> bool {
+    reply_generation(existing).is_some_and(|answered| answered != generation)
+        || answer_of(existing).is_some_and(|token| {
+            saved_for(source, source_name, id)
+                .any(|saved| saved.answer == token && saved.generation != generation)
+        })
+}
+
+/// One answer to commit: what `feed.act` checked and the routes it hands the answer to.
+pub(super) struct NewAnswer<'a> {
+    pub(super) card_path: &'a Path,
+    pub(super) id: &'a str,
+    pub(super) card: &'a str,
+    pub(super) generation: &'a str,
+    pub(super) answer: &'a str,
+    pub(super) reply: &'a [u8],
+    pub(super) routes: Vec<FeedRoute>,
+}
+
+/// Saves the owner's answer to a managed card, then hands it over by its routes. The
+/// answer's delivery lock is taken before the answer exists and held until every route
+/// has run, so recovery can never run one of them at the same time.
+pub(super) fn answer(
+    source: &Path,
+    new: NewAnswer<'_>,
+    now: OffsetDateTime,
+    timeout: Duration,
+) -> Result<Option<String>, ErrorBody> {
     private_dir(&source.join(STATE_DIR))
         .and_then(|()| private_dir(&store(source)))
-        .map_err(|err| error("feed_write_failed", err.to_string()))?;
-    with_store_lock(source, || {
-        let modified = std::fs::metadata(&card_path)?.modified()?;
-        if (mirror && reply_path.try_exists()?)
-            || already_committed(source, id, generation.as_deref())
-        {
-            return Ok(Err(error(
-                "feed_already_answered",
-                "this card was already answered",
-            )));
+        .map_err(write_failed)?;
+    let (id, token, card_path) = (new.id, new.answer, new.card_path);
+    let lock = delivery_lock(source, id, token).map_err(write_failed)?;
+    lock.lock().map_err(write_failed)?;
+    let saved = match commit(source, new, now) {
+        Ok(saved) => saved,
+        Err(refused) => {
+            // No answer exists under this token, so nothing can be waiting on its lock.
+            drop(lock);
+            let _ = std::fs::remove_file(path(source, id, token, ".lock"));
+            return Err(refused);
         }
-        if !read_capped(&card_path).is_ok_and(|text| text == card) {
+    };
+    if saved.routes.is_empty() {
+        // The private question is done with. If this fails, the committed answer still
+        // stands for it (same generation).
+        let _ = std::fs::remove_file(card_path);
+        return Ok(None);
+    }
+    let run = run_routes(source, &saved, timeout, now);
+    if run.conflict {
+        // Before anything was handed over, a server without receipts (or the publisher)
+        // put another reply in place: that answer is the card's, so this one is withdrawn.
+        for suffix in [".json", ".routes"] {
+            std::fs::remove_file(path(source, &saved.id, &saved.answer, suffix))
+                .map_err(write_failed)?;
+        }
+        drop(lock);
+        let _ = std::fs::remove_file(path(source, &saved.id, &saved.answer, ".lock"));
+        return Err(already_answered());
+    }
+    Ok(run.output)
+}
+
+/// Records the answer as the one to its `(source, id, generation)`, under the store lock,
+/// before any route hands it over. A reply file left by an answer to another generation
+/// of the same id is removed here, so it can't stand for this one.
+fn commit(source: &Path, new: NewAnswer<'_>, now: OffsetDateTime) -> Result<Saved, ErrorBody> {
+    let reply_path = source.join(format!("{}{REPLY_SUFFIX}", new.id));
+    let source_name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    with_store_lock(source, || {
+        let modified = std::fs::metadata(new.card_path)?.modified()?;
+        if already_committed(source, new.id, Some(new.generation)) {
+            return Ok(Err(already_answered()));
+        }
+        if !read_capped(new.card_path).is_ok_and(|text| text == new.card) {
             return Ok(Err(error(
                 "feed_card_changed",
                 "the card changed before the answer was saved",
             )));
         }
+        if new.routes.contains(&FeedRoute::Mirror) && reply_path.try_exists()? {
+            let existing = String::from_utf8_lossy(&std::fs::read(&reply_path)?).into_owned();
+            if !stale_reply(source, source_name, new.id, new.generation, &existing) {
+                return Ok(Err(already_answered()));
+            }
+            std::fs::remove_file(&reply_path)?;
+        }
         prune(source, source_name, now);
         let record = Saved {
             source: source_name.to_owned(),
-            id: id.to_owned(),
-            answer: answer.to_owned(),
-            generation,
-            mirror,
-            sequence: saved_for(source, source_name, id)
+            id: new.id.to_owned(),
+            answer: new.answer.to_owned(),
+            generation: new.generation.to_owned(),
+            routes: new.routes,
+            sequence: saved_for(source, source_name, new.id)
                 .map(|saved| saved.sequence)
                 .max()
                 .unwrap_or(0)
                 .saturating_add(1),
             modified,
-            card: card.to_owned(),
-            reply: String::from_utf8_lossy(reply).into_owned(),
+            card: new.card.to_owned(),
+            reply: String::from_utf8_lossy(new.reply).into_owned(),
         };
         write_private(
-            &path(source, id, answer, ".json"),
+            &path(source, new.id, new.answer, ".json"),
             &serde_json::to_vec(&record)?,
         )?;
-        if !mirror {
-            // A committed record remains readable if an interruption leaves this input in place.
-            let _ = std::fs::remove_file(&card_path);
-            return Ok(Ok(None));
-        }
-        if let Err(err) = publish_mirror(source, id, answer, reply) {
-            if err.code == "feed_already_answered" {
-                // A legacy server raced us and its mirror won.
-                std::fs::remove_file(path(source, id, answer, ".json"))?;
-                return Ok(Err(err));
-            }
-            let message = format!("Answer saved; mirror delivery is pending: {}", err.message);
-            let _ = write_private(&path(source, id, answer, ".delivery"), message.as_bytes());
-            return Ok(Ok(Some(message)));
-        }
-        Ok(Ok(None))
+        Ok(Ok(record))
     })
-    .map_err(|err| error("feed_write_failed", err.to_string()))?
+    .map_err(write_failed)?
 }
 
-fn publish_mirror(source: &Path, id: &str, answer: &str, reply: &[u8]) -> Result<(), ErrorBody> {
-    let handoff = path(source, id, answer, ".handoff");
-    write_private(&handoff, b"started")
-        .map_err(|err| error("feed_write_failed", err.to_string()))?;
-    let result = write_once(&source.join(format!("{id}{REPLY_SUFFIX}")), reply);
-    if result.is_err() {
-        // A returned write error means no publication by this attempt. A killed process
-        // cannot make that assertion, and deliberately leaves the at-risk marker.
-        let _ = std::fs::remove_file(&handoff);
+/// How each route of an answer got on: `<answer>@<id>.routes`, written only by the holder
+/// of the answer's delivery lock. A route with no record never started. A record that
+/// can't be read leaves every route uncertain, never pending.
+fn read_stages(source: &Path, saved: &Saved) -> Vec<FeedDelivery> {
+    let stored = match std::fs::read(path(source, &saved.id, &saved.answer, ".routes")) {
+        Ok(bytes) => serde_json::from_slice::<Vec<FeedDelivery>>(&bytes).ok(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
+        Err(_) => None,
+    };
+    saved
+        .routes
+        .iter()
+        .map(|&route| match &stored {
+            Some(stored) => stored
+                .iter()
+                .find(|stage| stage.route == route)
+                .cloned()
+                .unwrap_or(FeedDelivery {
+                    route,
+                    stage: FeedDeliveryStage::Pending,
+                    detail: None,
+                    at: None,
+                }),
+            None => FeedDelivery {
+                route,
+                stage: FeedDeliveryStage::Uncertain,
+                detail: Some("the delivery record can't be read".to_owned()),
+                at: None,
+            },
+        })
+        .collect()
+}
+
+fn write_stages(source: &Path, saved: &Saved, stages: &[FeedDelivery]) -> std::io::Result<()> {
+    write_private(
+        &path(source, &saved.id, &saved.answer, ".routes"),
+        &serde_json::to_vec(stages)?,
+    )
+}
+
+fn route_name(route: FeedRoute) -> &'static str {
+    match route {
+        FeedRoute::Mirror => "reply file",
+        FeedRoute::Hook => "on-reply program",
+        FeedRoute::Pane => "pane prompt",
     }
-    result
 }
 
-/// Explicitly resume a poller's mirror. Never repeat a hook or pane prompt automatically.
-/// The caller must reconcile an ambiguous interruption before allowing a second attempt.
+/// What the owner should know about the first route that has not completed.
+fn delivery_problem(stages: &[FeedDelivery]) -> Option<String> {
+    let stage = stages
+        .iter()
+        .find(|stage| stage.stage != FeedDeliveryStage::Delivered)?;
+    let route = route_name(stage.route);
+    let detail = stage
+        .detail
+        .as_deref()
+        .map(|detail| format!(": {detail}"))
+        .unwrap_or_default();
+    Some(match stage.stage {
+        FeedDeliveryStage::Pending => {
+            format!("Answer saved; the {route} has not been handed over yet.")
+        }
+        FeedDeliveryStage::Started => format!(
+            "Answer saved; the {route} started{} and has not finished.",
+            stage
+                .at
+                .as_deref()
+                .map(|at| format!(" at {at}"))
+                .unwrap_or_default()
+        ),
+        FeedDeliveryStage::Failed => format!(
+            "Answer saved; the {route} did not reach the asker{detail}. Retry with herdr feed recover."
+        ),
+        FeedDeliveryStage::Uncertain | FeedDeliveryStage::Delivered => format!(
+            "Answer saved; the {route} may not have completed{detail}. Check with the asker before herdr feed recover --confirm-not-executed."
+        ),
+    })
+}
+
+/// How one attempt at a route ended.
+enum Outcome {
+    /// Handed over; what a hook printed or where a prompt went.
+    Delivered(Option<String>),
+    /// Nothing reached the asker: safe to try again.
+    Failed(String),
+    /// It may have reached the asker.
+    Uncertain(String),
+    /// Another reply file already stands beside the card.
+    Conflict,
+}
+
+struct Run {
+    stages: Vec<FeedDelivery>,
+    output: Option<String>,
+    conflict: bool,
+}
+
+/// Runs every route of `saved` that is not delivered, in order, stopping at the first
+/// that does not complete: a hook may read the reply file, so it never runs before it.
+/// A route's start is recorded before it runs; one whose start can't be recorded does
+/// not run. The caller holds the answer's delivery lock.
+fn run_routes(source: &Path, saved: &Saved, timeout: Duration, now: OffsetDateTime) -> Run {
+    let mut stages = read_stages(source, saved);
+    let mut run = Run {
+        stages: Vec::new(),
+        output: None,
+        conflict: false,
+    };
+    for index in 0..stages.len() {
+        if stages[index].stage == FeedDeliveryStage::Delivered {
+            continue;
+        }
+        let route = stages[index].route;
+        let before = stages[index].clone();
+        stages[index] = FeedDelivery {
+            route,
+            stage: FeedDeliveryStage::Started,
+            detail: None,
+            at: Some(stamp(now)),
+        };
+        if let Err(err) = write_stages(source, saved, &stages) {
+            stages[index] = before;
+            run.output = Some(format!(
+                "Answer saved; the {} was not started: {err}",
+                route_name(route)
+            ));
+            break;
+        }
+        let (stage, detail) = match run_route(source, saved, route, timeout) {
+            Outcome::Delivered(output) => {
+                run.output = output.clone();
+                (FeedDeliveryStage::Delivered, output)
+            }
+            Outcome::Failed(why) => (FeedDeliveryStage::Failed, Some(why)),
+            Outcome::Uncertain(why) => (FeedDeliveryStage::Uncertain, Some(why)),
+            Outcome::Conflict => {
+                // Only the first route can meet a reply that is not this answer's.
+                run.conflict = index == 0;
+                (
+                    FeedDeliveryStage::Failed,
+                    Some("another reply file already stands beside the card".to_owned()),
+                )
+            }
+        };
+        stages[index].stage = stage;
+        stages[index].detail = detail.map(|detail| tail(&detail));
+        if let Err(err) = write_stages(source, saved, &stages) {
+            // The route stays recorded as started, so recovery treats it as uncertain.
+            tracing::warn!(error = %err, "feed: couldn't record how an answer's delivery ended");
+        }
+        if stage != FeedDeliveryStage::Delivered {
+            run.output = delivery_problem(&stages);
+            break;
+        }
+    }
+    run.stages = stages;
+    run
+}
+
+fn run_route(source: &Path, saved: &Saved, route: FeedRoute, timeout: Duration) -> Outcome {
+    let card_path = source.join(format!("{}.json", saved.id));
+    let gone = || {
+        Outcome::Failed(
+            "the card is no longer live under the generation this answer was given to".to_owned(),
+        )
+    };
+    match route {
+        FeedRoute::Mirror => {
+            if generation_at(&card_path).as_deref() != Some(saved.generation.as_str()) {
+                return gone();
+            }
+            let reply_path = source.join(format!("{}{REPLY_SUFFIX}", saved.id));
+            match std::fs::read(&reply_path) {
+                Ok(existing) => {
+                    return if answer_of(&String::from_utf8_lossy(&existing)).as_deref()
+                        == Some(saved.answer.as_str())
+                    {
+                        Outcome::Delivered(None)
+                    } else {
+                        Outcome::Conflict
+                    };
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Outcome::Failed(err.to_string()),
+            }
+            match write_once(&reply_path, saved.reply.as_bytes()) {
+                Ok(()) => Outcome::Delivered(None),
+                Err(err) if err.code == "feed_already_answered" => Outcome::Conflict,
+                Err(err) => Outcome::Failed(err.message),
+            }
+        }
+        FeedRoute::Hook => {
+            if generation_at(&card_path).as_deref() != Some(saved.generation.as_str()) {
+                return gone();
+            }
+            match run_handler(
+                &source.join("on-reply"),
+                &card_path,
+                saved.reply.as_bytes(),
+                timeout,
+            ) {
+                Ok(output) => Outcome::Delivered(output),
+                Err(failed) if !failed.started => Outcome::Failed(failed.why),
+                Err(failed) => Outcome::Uncertain(failed.why),
+            }
+        }
+        FeedRoute::Pane => {
+            let Ok(card) = serde_json::from_str::<Card>(&saved.card) else {
+                return Outcome::Failed("the saved card can't be read".to_owned());
+            };
+            let Some(asker) = &card.asker else {
+                return Outcome::Failed("the card names no asking pane".to_owned());
+            };
+            let reply: serde_json::Value = serde_json::from_str(&saved.reply).unwrap_or_default();
+            let prompt = card_prompt(
+                &saved.source,
+                &saved.id,
+                Some(&saved.answer),
+                &card,
+                reply["action"].as_str(),
+                reply["text"].as_str(),
+            );
+            match deliver(asker, &prompt, timeout) {
+                Ok(()) => Outcome::Delivered(Some(format!("Sent to {}", asker.name()))),
+                Err(failed) if !failed.started => {
+                    Outcome::Failed(format!("{} {}", asker.name(), failed.why))
+                }
+                Err(failed) => Outcome::Uncertain(format!("{} {}", asker.name(), failed.why)),
+            }
+        }
+    }
+}
+
+/// `feed.recover`: runs again the routes of one managed answer that have not completed.
+/// A route that never started or failed before handing anything over runs again; one
+/// that was interrupted or may have reached the asker runs again only with `confirmed`,
+/// after the operator checked that the asker did not act on it.
 pub(crate) fn recover(
     dir: &Path,
     reference: &str,
     answer: &str,
     confirmed: bool,
-) -> Result<(), ErrorBody> {
+    timeout: Duration,
+    now: OffsetDateTime,
+) -> Result<(Vec<FeedDelivery>, Option<String>), ErrorBody> {
     let (source, id) = reference
         .split_once('/')
         .filter(|(source, id)| is_name(source) && is_name(id))
@@ -308,56 +675,65 @@ pub(crate) fn recover(
     if !store(&source_dir).is_dir() {
         return Err(missing());
     }
-    with_store_lock(&source_dir, || {
-        let Some(saved) = read_saved(&source_dir, source, id, answer) else {
-            return Ok(Err(missing()));
-        };
-        if !saved.mirror
-            || read_receipt(&source_dir, id, answer)
-                .is_some_and(|receipt| receipt.status == FeedReceiptStatus::Done)
-        {
-            return Ok(Err(error(
-                "feed_recovery_unavailable",
-                "this answer is not awaiting a live reply mirror",
-            )));
+    let saved = read_saved(&source_dir, source, id, answer).ok_or_else(missing)?;
+    if saved.routes.is_empty() {
+        return Err(error(
+            "feed_recovery_unavailable",
+            "this answer has no delivery route: its asker reads it with herdr feed reply",
+        ));
+    }
+    if read_receipt(&source_dir, id, answer)
+        .is_some_and(|receipt| receipt.status == FeedReceiptStatus::Done)
+    {
+        return Err(error(
+            "feed_recovery_unavailable",
+            "the asker already recorded a done receipt for this answer",
+        ));
+    }
+    let lock = delivery_lock(&source_dir, id, answer).map_err(write_failed)?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            return Err(error(
+                "feed_delivery_in_progress",
+                "this answer is being handed over right now; try again when that finishes",
+            ));
         }
-        let live = source_dir.join(format!("{id}.json"));
-        if read_capped(&live).ok().as_deref().and_then(generation) != Some(saved.generation) {
-            return Ok(Err(error(
-                "feed_card_changed",
-                "the original live card generation is no longer present",
-            )));
-        }
-        let reply_path = source_dir.join(format!("{id}{REPLY_SUFFIX}"));
-        if reply_path.try_exists()? {
-            let same = std::fs::read_to_string(reply_path)
-                .ok()
-                .as_deref()
-                .and_then(answer_of)
-                .as_deref()
-                == Some(answer);
-            return Ok(if same {
-                Ok(())
-            } else {
-                Err(error(
-                    "feed_already_answered",
-                    "a different live reply already exists",
-                ))
-            });
-        }
-        if path(&source_dir, id, answer, ".handoff").exists() && !confirmed {
-            return Ok(Err(error(
-                "feed_delivery_uncertain",
-                "verify the asker did not already execute the answer before requesting redelivery",
-            )));
-        }
-        let result = publish_mirror(&source_dir, id, answer, saved.reply.as_bytes());
-        if result.is_ok() {
-            let _ = std::fs::remove_file(path(&source_dir, id, answer, ".delivery"));
-        }
-        Ok(result)
-    })
-    .map_err(|err| error("feed_write_failed", err.to_string()))?
+        Err(std::fs::TryLockError::Error(err)) => return Err(write_failed(err)),
+    }
+    // Withdrawn while the lock was being taken.
+    let saved = read_saved(&source_dir, source, id, answer).ok_or_else(missing)?;
+    let stages = read_stages(&source_dir, &saved);
+    let unsure: Vec<&str> = stages
+        .iter()
+        .filter(|stage| {
+            matches!(
+                stage.stage,
+                FeedDeliveryStage::Started | FeedDeliveryStage::Uncertain
+            )
+        })
+        .map(|stage| route_name(stage.route))
+        .collect();
+    if !unsure.is_empty() && !confirmed {
+        return Err(error(
+            "feed_delivery_uncertain",
+            format!(
+                "the {} may already have reached the asker; check that it did not act on this answer, then pass --confirm-not-executed",
+                unsure.join(" and ")
+            ),
+        ));
+    }
+    if stages
+        .iter()
+        .all(|stage| stage.stage == FeedDeliveryStage::Delivered)
+    {
+        return Ok((stages, None));
+    }
+    let run = run_routes(&source_dir, &saved, timeout, now);
+    if let Some(problem) = delivery_problem(&run.stages) {
+        return Err(error("feed_delivery_failed", problem));
+    }
+    Ok((run.stages, run.output))
 }
 
 fn parse_stamp(at: &str) -> Option<i64> {
@@ -397,6 +773,8 @@ pub(super) fn active(state: FeedState) -> bool {
     )
 }
 
+/// Drops answers whose done receipt is older than [`ANSWERED_KEEP`], unless the card or
+/// a reply file for that answer is still live (it would read as unanswered again).
 fn prune(source: &Path, source_name: &str, now: OffsetDateTime) {
     let oldest = now.unix_timestamp() - ANSWERED_KEEP.as_secs() as i64;
     for (answer, id) in saved_keys(source) {
@@ -409,9 +787,9 @@ fn prune(source: &Path, source_name: &str, now: OffsetDateTime) {
         let Some(saved) = read_saved(source, source_name, &id, &answer) else {
             continue;
         };
-        let live = source.join(format!("{id}.json"));
-        let same_live =
-            read_capped(&live).ok().as_deref().and_then(generation) == Some(saved.generation);
+        let same_live = live_paths(source, &id)
+            .iter()
+            .any(|live| generation_at(live).as_deref() == Some(saved.generation.as_str()));
         let live_token = std::fs::read_to_string(source.join(format!("{id}{REPLY_SUFFIX}")))
             .ok()
             .as_deref()
@@ -419,7 +797,7 @@ fn prune(source: &Path, source_name: &str, now: OffsetDateTime) {
         if same_live || live_token.as_deref() == Some(answer.as_str()) {
             continue;
         }
-        for suffix in [".json", ".receipt", ".delivery", ".overdue", ".handoff"] {
+        for suffix in [".json", ".receipt", ".routes", ".overdue", ".lock"] {
             let _ = std::fs::remove_file(path(source, &id, &answer, suffix));
         }
     }
@@ -488,15 +866,7 @@ pub(crate) fn record(
         )?;
         Ok(Ok(receipt))
     })
-    .map_err(|err| error("feed_write_failed", err.to_string()))?
-}
-
-pub(super) fn note_delivery_error(source: &Path, id: &str, answer: &str, text: &str) {
-    if let Err(err) = with_store_lock(source, || {
-        write_private(&path(source, id, answer, ".delivery"), text.as_bytes())
-    }) {
-        tracing::warn!(error = %err, "feed: couldn't keep answer delivery error");
-    }
+    .map_err(write_failed)?
 }
 
 pub(crate) fn claim_overdue(dir: &Path, now: OffsetDateTime) -> Vec<NewCard> {
@@ -553,7 +923,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const CARD: &str = r#"{"title":"Ship?","actions":[{"id":"yes","label":"Yes"}]}"#;
+    const CARD: &str =
+        r#"{"title":"Ship?","receipt_generation":"g1","actions":[{"id":"yes","label":"Yes"}]}"#;
 
     struct TestDir(PathBuf);
 
@@ -673,11 +1044,8 @@ mod tests {
         std::fs::remove_file(source.join("q.reply.json")).unwrap();
         std::fs::write(
             source.join("q.json"),
-            CARD.replace("Ship?", "Ship the next one?").replacen(
-                "{",
-                "{\"receipt_generation\":\"second\",",
-                1,
-            ),
+            CARD.replace("Ship?", "Ship the next one?")
+                .replace("\"g1\"", "\"second\""),
         )
         .unwrap();
         assert!(lookup(dir, "fleet", "q").is_none());
@@ -879,39 +1247,6 @@ mod tests {
     }
 
     #[test]
-    fn recovery_keeps_the_answer_and_distinguishes_pending_from_uncertain_delivery() {
-        let root = TestDir::new();
-        let dir = root.0.as_path();
-        let source = dir.join("fleet");
-        std::fs::create_dir(&source).unwrap();
-        std::fs::write(source.join(".receipt-mode"), b"").unwrap();
-        std::fs::write(source.join("q.json"), CARD).unwrap();
-        let token = answer(dir, "fleet", "q", now());
-        let reply = source.join("q.reply.json");
-        std::fs::remove_file(&reply).unwrap();
-        assert_eq!(
-            recover(dir, "fleet/q", &token, false).unwrap_err().code,
-            "feed_delivery_uncertain"
-        );
-        std::fs::remove_file(path(&source, "q", &token, ".handoff")).unwrap();
-        assert!(list(dir, now())[0].delivery_error.is_some());
-        recover(dir, "fleet/q", &token, false).unwrap();
-        assert_eq!(
-            answer_of(&std::fs::read_to_string(&reply).unwrap()).as_deref(),
-            Some(token.as_str())
-        );
-        assert!(list(dir, now())[0].delivery_error.is_none());
-        std::fs::remove_file(reply).unwrap();
-        std::fs::write(source.join("q.json"), CARD.replace("Ship?", "Edited title")).unwrap();
-        assert_eq!(
-            pending_count(dir, now()),
-            0,
-            "editing the same generation doesn't reopen it"
-        );
-        recover(dir, "fleet/q", &token, true).unwrap();
-    }
-
-    #[test]
     fn done_live_card_does_not_reopen_after_prune() {
         let root = TestDir::new();
         let dir = root.0.as_path();
@@ -936,5 +1271,354 @@ mod tests {
         assert!(claim_overdue(dir, later).is_empty());
         assert_eq!(pending_count(dir, later), 0);
         assert!(path(&source, "q", &token, ".receipt").is_file());
+    }
+
+    fn act_on(dir: &Path, source: &str, id: &str) -> Result<Option<String>, ErrorBody> {
+        act(
+            dir,
+            &FeedActParams {
+                source: source.into(),
+                id: id.into(),
+                action: Some("yes".into()),
+                text: None,
+            },
+            HANDLER_TIMEOUT,
+            now(),
+        )
+    }
+
+    fn served(dir: &Path, id: &str) -> FeedCardInfo {
+        list(dir, now())
+            .into_iter()
+            .find(|card| card.id == id)
+            .unwrap_or_else(|| panic!("{id} is not listed"))
+    }
+
+    #[test]
+    fn a_reused_id_binds_listing_answering_lookup_and_recovery_to_its_generation() {
+        let root = TestDir::new();
+        let dir = root.0.as_path();
+        let source = dir.join("fleet");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join(".receipt-mode"), b"").unwrap();
+        std::fs::write(source.join("q.json"), CARD).unwrap();
+        let first = answer(dir, "fleet", "q", now());
+        let live_reply = source.join("q.reply.json");
+        let mirror: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&live_reply).unwrap()).unwrap();
+        assert_eq!(mirror["receipt_generation"], "g1");
+
+        // A different question under the same id, without a generation: never covered by
+        // the old answer, never answerable, never counted, and the old approval is not its.
+        std::fs::remove_file(&live_reply).unwrap();
+        std::fs::write(
+            source.join("q.json"),
+            r#"{"title":"Delete prod?","actions":[{"id":"yes","label":"Yes"}]}"#,
+        )
+        .unwrap();
+        let unnamed = served(dir, "q");
+        assert_eq!(unnamed.error.as_deref(), Some(MISSING_GENERATION));
+        assert_eq!(unnamed.state, FeedState::Informational);
+        assert_eq!(
+            served(dir, &format!("q/{first}")).state,
+            FeedState::AnsweredWaiting
+        );
+        assert_eq!(pending_count(dir, now()), 0);
+        assert!(new_cards(dir, &dir.join("seen-unnamed"), now()).is_empty());
+        assert!(lookup(dir, "fleet", "q").is_none());
+        assert_eq!(
+            act_on(dir, "fleet", "q").unwrap_err().code,
+            "feed_card_invalid"
+        );
+        // Recovery can't put the old approval beside it either.
+        std::fs::remove_file(path(&source, "q", &first, ".routes")).unwrap();
+        assert_eq!(
+            recover(dir, "fleet/q", &first, false, HANDLER_TIMEOUT, now())
+                .unwrap_err()
+                .code,
+            "feed_delivery_failed"
+        );
+        assert!(!live_reply.exists());
+
+        // Asked again under a new generation while the first answer's reply file is still
+        // there: the stale file hides nothing and is replaced by the new answer.
+        std::fs::write(&live_reply, mirror.to_string()).unwrap();
+        std::fs::write(source.join("q.json"), CARD.replace("\"g1\"", "\"g2\"")).unwrap();
+        let fresh = served(dir, "q");
+        assert_eq!(fresh.state, FeedState::Unanswered);
+        assert!(fresh.reply.is_none());
+        assert_eq!(pending_count(dir, now()), 1);
+        assert!(lookup(dir, "fleet", "q").is_none());
+        let second = answer(dir, "fleet", "q", now());
+        assert_ne!(first, second);
+        assert_eq!(
+            answer_of(&std::fs::read_to_string(&live_reply).unwrap()),
+            Some(second.clone())
+        );
+        assert_eq!(lookup(dir, "fleet", "q").unwrap()["answer"], second);
+
+        // An edit that keeps the generation is the same question: it stays answered.
+        std::fs::write(
+            source.join("q.json"),
+            CARD.replace("\"g1\"", "\"g2\"")
+                .replace("Ship?", "Ship it now?"),
+        )
+        .unwrap();
+        assert_eq!(pending_count(dir, now()), 0);
+        assert_eq!(
+            act_on(dir, "fleet", "q").unwrap_err().code,
+            "feed_already_answered"
+        );
+        // A refused answer leaves no delivery lock behind.
+        assert!(!names(&store(&source))
+            .iter()
+            .any(|name| name.ends_with(".lock")
+                && !name.contains(&first)
+                && !name.contains(&second)));
+
+        // The question asked again under a new generation is pushed as a new card.
+        let seen = dir.join("seen");
+        assert!(
+            new_cards(dir, &seen, now()).is_empty(),
+            "the first look pushes no backlog"
+        );
+        std::fs::write(source.join("q.json"), CARD.replace("\"g1\"", "\"g4\"")).unwrap();
+        std::fs::remove_file(&live_reply).unwrap();
+        let pushed = new_cards(dir, &seen, now());
+        assert_eq!(pushed.len(), 1);
+        assert_eq!(pushed[0].id, "q");
+        assert!(new_cards(dir, &seen, now()).is_empty());
+
+        // A reply file rewritten without its generation is still known by its token.
+        std::fs::write(
+            &live_reply,
+            json!({"answer": first, "action": "yes"}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(source.join("q.json"), CARD.replace("\"g1\"", "\"g3\"")).unwrap();
+        assert_eq!(pending_count(dir, now()), 1);
+    }
+
+    #[test]
+    fn herdr_mints_the_generation_of_every_question_it_writes() {
+        let root = TestDir::new();
+        let dir = root.0.as_path();
+        let source = dir.join("agents");
+        let mut card: serde_json::Value = serde_json::from_str(CARD).unwrap();
+        card["receipt_generation"] = json!("job/42");
+        let blocking = ask_with_mode(dir, "agents", card.clone(), None, now(), true).unwrap();
+        let written: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(waiting_dir(&source).join(format!("{blocking}.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(written["receipt_generation"], blocking.as_str());
+        let token = answer(dir, "agents", &blocking, now());
+        let reply = lookup(dir, "agents", &blocking).unwrap();
+        assert_eq!(reply["answer"], token);
+        assert_eq!(reply["receipt_generation"], blocking.as_str());
+        let plain = ask(dir, "agents", card, None, now()).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(source.join(format!("{plain}.json"))).unwrap())
+                .unwrap();
+        assert_eq!(written["receipt_generation"], plain.as_str());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupted_routes_resume_only_when_nothing_can_run_twice() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = TestDir::new();
+        let dir = root.0.as_path();
+        let source = dir.join("seeding");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join(".receipt-mode"), b"").unwrap();
+        std::fs::write(source.join("q.json"), CARD).unwrap();
+        let handler = source.join("on-reply");
+        let install = |script: &str| {
+            std::fs::write(&handler, script).unwrap();
+            std::fs::set_permissions(&handler, std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        // The hook needs the reply file, so it must never run before it.
+        install("#!/bin/sh\ntest -f \"${1%.json}.reply.json\" || exit 3\necho run >> runs\necho handled\n");
+        let runs =
+            || std::fs::read_to_string(source.join("runs")).map_or(0, |text| text.lines().count());
+
+        // The server stopped right after saving the answer: no route started.
+        create_waiting_dir(&source).unwrap();
+        let card_text = std::fs::read_to_string(source.join("q.json")).unwrap();
+        let token = answer_id(now());
+        let reply = json!({
+            "action": "yes", "at": stamp(now()), "answer": token,
+            "receipt_required": true, "receipt_generation": "g1",
+        })
+        .to_string();
+        let saved = commit(
+            &source,
+            NewAnswer {
+                card_path: &source.join("q.json"),
+                id: "q",
+                card: &card_text,
+                generation: "g1",
+                answer: &token,
+                reply: reply.as_bytes(),
+                routes: vec![FeedRoute::Mirror, FeedRoute::Hook],
+            },
+            now(),
+        )
+        .unwrap();
+        let view = || served(dir, &format!("q/{token}"));
+        assert_eq!(view().state, FeedState::AnsweredWaiting);
+        assert!(view()
+            .delivery
+            .iter()
+            .all(|stage| stage.stage == FeedDeliveryStage::Pending));
+        assert!(view()
+            .delivery_error
+            .unwrap()
+            .contains("has not been handed over"));
+        assert_eq!(pending_count(dir, now()), 0);
+        assert_eq!(
+            act_on(dir, "seeding", "q").unwrap_err().code,
+            "feed_already_answered"
+        );
+        let resume =
+            |confirmed| recover(dir, "seeding/q", &token, confirmed, HANDLER_TIMEOUT, now());
+        // Nothing started, so no confirmation is needed: both routes run, in order.
+        let (stages, output) = resume(false).unwrap();
+        assert!(stages
+            .iter()
+            .all(|stage| stage.stage == FeedDeliveryStage::Delivered));
+        assert_eq!(output.as_deref(), Some("handled"));
+        assert_eq!(runs(), 1);
+        assert!(view().delivery_error.is_none());
+        assert_eq!(
+            resume(true).unwrap().1,
+            None,
+            "a delivered route never runs again"
+        );
+        assert_eq!(runs(), 1);
+
+        // The server stopped while the hook ran: it may have acted.
+        let mut stages = read_stages(&source, &saved);
+        stages[1].stage = FeedDeliveryStage::Started;
+        write_stages(&source, &saved, &stages).unwrap();
+        assert!(view().delivery_error.unwrap().contains("started"));
+        assert_eq!(resume(false).unwrap_err().code, "feed_delivery_uncertain");
+        assert_eq!(runs(), 1);
+        // While a delivery holds the answer, recovery stays out even when confirmed.
+        let held = delivery_lock(&source, "q", &token).unwrap();
+        held.lock().unwrap();
+        assert_eq!(resume(true).unwrap_err().code, "feed_delivery_in_progress");
+        drop(held);
+        resume(true).unwrap();
+        assert_eq!(runs(), 2);
+
+        // A delivery record that can't be read is uncertain, never pending.
+        std::fs::write(path(&source, "q", &token, ".routes"), b"{torn").unwrap();
+        assert!(view()
+            .delivery
+            .iter()
+            .all(|stage| stage.stage == FeedDeliveryStage::Uncertain));
+        assert_eq!(resume(false).unwrap_err().code, "feed_delivery_uncertain");
+
+        // A hook that started and failed may have acted; one that can't start did not.
+        std::fs::write(source.join("r.json"), CARD).unwrap();
+        install("#!/bin/sh\necho run >> runs\necho broker down >&2\nexit 1\n");
+        let failed = answer(dir, "seeding", "r", now());
+        assert_eq!(runs(), 3);
+        let hook = served(dir, &format!("r/{failed}")).delivery[1].clone();
+        assert_eq!(hook.stage, FeedDeliveryStage::Uncertain);
+        assert!(hook.detail.unwrap().contains("broker down"));
+        let resume_r =
+            |confirmed| recover(dir, "seeding/r", &failed, confirmed, HANDLER_TIMEOUT, now());
+        assert_eq!(resume_r(false).unwrap_err().code, "feed_delivery_uncertain");
+        std::fs::remove_file(&handler).unwrap();
+        assert_eq!(resume_r(true).unwrap_err().code, "feed_delivery_failed");
+        assert_eq!(
+            served(dir, &format!("r/{failed}")).delivery[1].stage,
+            FeedDeliveryStage::Failed
+        );
+        install("#!/bin/sh\necho run >> runs\n");
+        resume_r(false).unwrap();
+        assert_eq!(runs(), 4);
+
+        // Once the asker reports done there is nothing left to deliver.
+        record(
+            dir,
+            "seeding/q",
+            &token,
+            FeedReceiptStatus::Done,
+            "Approved draft posted",
+            "judge",
+            now(),
+        )
+        .unwrap();
+        assert_eq!(resume(true).unwrap_err().code, "feed_recovery_unavailable");
+    }
+
+    #[test]
+    fn a_prompt_that_may_have_reached_its_pane_is_not_repeated_without_confirmation() {
+        let root = TestDir::new();
+        let dir = root.0.as_path();
+        let source = dir.join("agents");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join(".receipt-mode"), b"").unwrap();
+        // Under test the executable is the test runner, which refuses the prompt command
+        // after it started: the prompt may have gone in.
+        let asker = json!({"session": "nowhere", "pane_id": "w9:p9", "agent": "jarvis"});
+        let id = ask(
+            dir,
+            "agents",
+            serde_json::from_str(CARD).unwrap(),
+            Some(asker),
+            now(),
+        )
+        .unwrap();
+        let output = act_on(dir, "agents", &id).unwrap().unwrap();
+        assert!(
+            output.contains("pane prompt may not have completed"),
+            "{output}"
+        );
+        let token = lookup(dir, "agents", &id).unwrap()["answer"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let card = served(dir, &format!("{id}/{token}"));
+        assert_eq!(
+            card.delivery
+                .iter()
+                .map(|stage| (stage.route, stage.stage))
+                .collect::<Vec<_>>(),
+            vec![
+                (FeedRoute::Mirror, FeedDeliveryStage::Delivered),
+                (FeedRoute::Pane, FeedDeliveryStage::Uncertain)
+            ]
+        );
+        assert!(card
+            .delivery_error
+            .unwrap()
+            .contains("--confirm-not-executed"));
+        assert_eq!(
+            recover(
+                dir,
+                &format!("agents/{id}"),
+                &token,
+                false,
+                HANDLER_TIMEOUT,
+                now()
+            )
+            .unwrap_err()
+            .code,
+            "feed_delivery_uncertain"
+        );
+        let prompt = card_prompt(
+            "agents",
+            &id,
+            Some(&token),
+            &serde_json::from_str(CARD).unwrap(),
+            Some("yes"),
+            None,
+        );
+        assert!(prompt.contains(&format!("herdr feed done 'agents/{id}' --answer {token}")));
     }
 }

@@ -27,8 +27,51 @@ pub struct FeedCardInfo {
     pub state: FeedState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<FeedReceipt>,
+    /// A readable summary of the first delivery route that has not completed, while the
+    /// answer still waits for its receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_error: Option<String>,
+    /// Each route the server hands a managed answer to, in order, and how far it got.
+    /// Empty for cards that are not managed answers and for `feed ask --wait` answers,
+    /// which the asker reads with `feed.reply`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delivery: Vec<FeedDelivery>,
+}
+
+/// A way the server hands a managed answer to its asker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedRoute {
+    /// `<id>.reply.json` beside the publisher's card.
+    Mirror,
+    /// The source's `on-reply` program.
+    Hook,
+    /// A prompt typed into the asking agent's pane.
+    Pane,
+}
+
+/// How far one delivery route got. Only `pending` and `failed` are known not to have
+/// reached the asker; `started` (interrupted) and `uncertain` may have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedDeliveryStage {
+    Pending,
+    Started,
+    Delivered,
+    Failed,
+    Uncertain,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedDelivery {
+    pub route: FeedRoute,
+    pub stage: FeedDeliveryStage,
+    /// Why a route failed or is uncertain, or what a hook printed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// When the stage was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
 }
 
 /// Lifecycle independent of the owner's read mark. Only Unanswered counts as pending.
@@ -118,6 +161,19 @@ pub struct FeedActParams {
     pub action: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+}
+
+/// Resume the delivery routes of one managed answer that have not completed, on the
+/// Feed server. Routes that never started or failed before handing anything over run
+/// again; one that may have reached the asker runs again only with
+/// `confirm_not_executed`, after the operator checked it did not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedRecoverParams {
+    /// The original SOURCE/ID, not the display ID containing the answer token.
+    pub card: String,
+    pub answer: String,
+    #[serde(default)]
+    pub confirm_not_executed: bool,
 }
 
 /// Apply a receipt to the exact managed answer, on the Feed server.

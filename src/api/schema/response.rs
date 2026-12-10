@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use super::agents::{AgentAnswerStatus, AgentInfo, AgentPromptDelivery};
 use super::common::{ClientWindowTitleReason, NotificationShowReason, NotificationsStatusState};
 use super::events::EventEnvelope;
-use super::feed::{FeedCardInfo, FeedReceipt};
+use super::feed::{FeedCardInfo, FeedDelivery, FeedReceipt};
 use super::gram::GramMessageInfo;
 use super::integrations::{
     IntegrationInstallResult, IntegrationTarget, IntegrationUninstallResult,
@@ -202,6 +202,14 @@ pub enum ResponseResult {
         card: String,
         answer: String,
         receipt: FeedReceipt,
+    },
+    FeedRecovered {
+        card: String,
+        answer: String,
+        delivery: Vec<FeedDelivery>,
+        /// What a hook printed or where a prompt went, when a route ran.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
     },
     AgentView {
         active: bool,

@@ -20,7 +20,7 @@
 
 mod receipts;
 
-pub(crate) use receipts::{claim_overdue, record as record_receipt, recover as recover_delivery};
+pub(crate) use receipts::{claim_overdue, record as record_receipt};
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -34,7 +34,8 @@ use time::OffsetDateTime;
 
 use crate::api::schema::{
     ErrorBody, ErrorResponse, FeedActParams, FeedAskWaitParams, FeedCardInfo, FeedCardRef,
-    FeedMarkParams, FeedReceiptParams, ResponseResult, SuccessResponse,
+    FeedDelivery, FeedMarkParams, FeedReceiptParams, FeedRecoverParams, FeedRoute, ResponseResult,
+    SuccessResponse,
 };
 
 /// A card is served whole, up to this size; a larger one is listed with an error.
@@ -81,7 +82,7 @@ pub(crate) fn list(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
     let oldest = now.unix_timestamp() - ANSWERED_KEEP.as_secs() as i64;
     let mut found = scan_dated(dir);
     let managed = receipts::all(dir);
-    found.retain(|(_, card)| !receipts::covered(&managed, card));
+    receipts::reconcile(dir, &managed, &mut found, now);
     // The answers the scripts' own cards carry now, by source, card and answer id.
     let live: std::collections::HashSet<(String, String, String)> = found
         .iter()
@@ -178,6 +179,7 @@ fn scan_kept(source_dir: &Path, source: &str) -> Vec<(SystemTime, FeedCardInfo, 
                 state: Default::default(),
                 receipt: None,
                 delivery_error: None,
+                delivery: Vec::new(),
             },
             answer.to_owned(),
         ));
@@ -217,13 +219,12 @@ fn answer_of(reply: &str) -> Option<String> {
     reply["answer"].as_str().map(str::to_owned)
 }
 
-/// Every card under `dir`, newest-written first, uncapped.
-fn scan(dir: &Path) -> Vec<FeedCardInfo> {
+/// Every card under `dir`, newest-written first, uncapped, bound to managed answers as
+/// `feed.list` binds them.
+fn scan(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
     let mut found = scan_dated(dir);
-    if found.iter().any(|(_, card)| card.reply.is_none()) {
-        let managed = receipts::all(dir);
-        found.retain(|(_, card)| card.reply.is_some() || !receipts::covered(&managed, card));
-    }
+    let managed = receipts::all(dir);
+    receipts::reconcile(dir, &managed, &mut found, now);
     found.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
     found.into_iter().map(|(_, card)| card).collect()
 }
@@ -274,6 +275,7 @@ fn scan_dated(dir: &Path) -> Vec<(SystemTime, FeedCardInfo)> {
                     state: Default::default(),
                     receipt: None,
                     delivery_error: None,
+                    delivery: Vec::new(),
                 },
             ));
         }
@@ -483,15 +485,16 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 ///
 /// Uncapped: an old open question behind `MAX_CARDS` newer cards still counts.
 pub(crate) fn pending_count(dir: &Path, now: OffsetDateTime) -> usize {
-    scan(dir)
+    scan(dir, now)
         .iter()
         .filter_map(|info| waiting(info, now))
         .count()
 }
 
-/// The card, when it still waits for the owner (see [`pending_count`]).
+/// The card, when it still waits for the owner (see [`pending_count`]). One served with an
+/// error can't be answered.
 fn waiting(info: &FeedCardInfo, now: OffsetDateTime) -> Option<Card> {
-    if info.reply.is_some() {
+    if info.reply.is_some() || info.error.is_some() {
         return None;
     }
     let card = serde_json::from_str::<Card>(info.card.as_deref()?).ok()?;
@@ -528,7 +531,7 @@ pub(crate) fn new_cards(dir: &Path, seen: &Path, now: OffsetDateTime) -> Vec<New
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
             Err(err) => return Err(err),
         };
-        let cards = scan(dir);
+        let cards = scan(dir, now);
         let mut ids: std::collections::BTreeSet<String> = known
             .iter()
             .flat_map(|text| text.lines())
@@ -538,7 +541,7 @@ pub(crate) fn new_cards(dir: &Path, seen: &Path, now: OffsetDateTime) -> Vec<New
         // is skipped (never pushed) rather than pushed on every look.
         let fresh: Vec<FeedCardInfo> = cards
             .into_iter()
-            .map(|info| (format!("{}/{}", info.source, info.id), info))
+            .map(|info| (push_key(&info), info))
             .filter(|(key, _)| !key.contains(['\n', '\r']))
             .filter_map(|(key, info)| ids.insert(key).then_some(info))
             .collect();
@@ -581,6 +584,24 @@ pub(crate) fn new_cards(dir: &Path, seen: &Path, now: OffsetDateTime) -> Vec<New
             })
         })
         .collect()
+}
+
+/// What `new_cards` records for a card: `<source>/<id>`, and the card's generation when it
+/// is not its id, so a question asked again under the same id with a new
+/// `receipt_generation` is new. herdr's own cards use their id as generation and keep
+/// the key they always had.
+fn push_key(info: &FeedCardInfo) -> String {
+    let generation = info
+        .card
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Card>(raw).ok())
+        .and_then(|card| card.generation().map(str::to_owned));
+    match generation {
+        Some(generation) if generation != info.id => {
+            format!("{}/{}@{generation}", info.source, info.id)
+        }
+        _ => format!("{}/{}", info.source, info.id),
+    }
 }
 
 fn with_lock<T>(path: &Path, operation: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
@@ -679,6 +700,41 @@ pub(crate) fn receipt_response(request_id: String, params: &FeedReceiptParams) -
     .expect("feed.receipt response serializes")
 }
 
+/// `feed.recover` on the server that owns the answer (see [`receipts::recover`]).
+pub(crate) fn recover_delivery(
+    dir: &Path,
+    params: &FeedRecoverParams,
+    now: OffsetDateTime,
+) -> Result<(Vec<FeedDelivery>, Option<String>), ErrorBody> {
+    receipts::recover(
+        dir,
+        &params.card,
+        &params.answer,
+        params.confirm_not_executed,
+        HANDLER_TIMEOUT,
+        now,
+    )
+}
+
+pub(crate) fn recover_response(request_id: String, params: &FeedRecoverParams) -> String {
+    match recover_delivery(&feeds_dir(), params, OffsetDateTime::now_utc()) {
+        Ok((delivery, output)) => serde_json::to_string(&SuccessResponse {
+            id: request_id,
+            result: ResponseResult::FeedRecovered {
+                card: params.card.clone(),
+                answer: params.answer.clone(),
+                delivery,
+                output,
+            },
+        }),
+        Err(error) => serde_json::to_string(&ErrorResponse {
+            id: request_id,
+            error,
+        }),
+    }
+    .expect("feed.recover response serializes")
+}
+
 pub(crate) fn ask_wait_response(request_id: String, params: FeedAskWaitParams) -> String {
     let source = params.source.unwrap_or_else(|| "agents".to_owned());
     match ask_with_mode(
@@ -702,8 +758,9 @@ pub(crate) fn ask_wait_response(request_id: String, params: FeedAskWaitParams) -
 }
 
 /// `feed.ask`: writes `card` as `<source>/<id>.json` for the owner to answer, stamped
-/// with `date` (when it has none) and `asker`, the pane the answer goes back to. Returns
-/// the new id. The card must ask something: `actions` (each with an `id` and a
+/// with `date` (when it has none), `asker`, the pane the answer goes back to, and
+/// `receipt_generation`, which herdr mints so an answer binds to this question alone.
+/// Returns the new id. The card must ask something: `actions` (each with an `id` and a
 /// `label`) or `input`.
 pub(crate) fn ask(
     dir: &Path,
@@ -762,11 +819,12 @@ pub(crate) fn ask_with_mode(
         Some(asker) => object.insert("asker".into(), asker),
         None => object.remove("asker"),
     };
+    let id = crate::persist::gram::new_id().replacen("gram-", "ask-", 1);
+    object.insert("receipt_generation".into(), serde_json::json!(id));
     let bytes = serde_json::to_vec_pretty(&card).expect("card serializes");
     if bytes.len() as u64 > CARD_MAX_BYTES {
         return Err(error("invalid_params", "card is larger than 256 KiB"));
     }
-    let id = crate::persist::gram::new_id().replacen("gram-", "ask-", 1);
     let source_dir = dir.join(source);
     std::fs::create_dir_all(&source_dir)
         .map_err(|create| error("feed_write_failed", create.to_string()))?;
@@ -798,8 +856,10 @@ struct Card {
     /// Set by `feed.ask`: the agent waiting for the answer.
     #[serde(default)]
     asker: Option<Asker>,
+    /// Names one question under a reused id in receipt mode. Loose type, so a card that
+    /// writes something else here still parses (and has no valid generation).
     #[serde(default)]
-    receipt_generation: Option<String>,
+    receipt_generation: Option<serde_json::Value>,
     /// What a new card's push says under the title: `summary`, else `body`. Loose
     /// types, so a card that writes something else here still parses.
     #[serde(default)]
@@ -812,6 +872,14 @@ struct Card {
 }
 
 impl Card {
+    /// The card's receipt generation, when it is a plain identifier.
+    fn generation(&self) -> Option<&str> {
+        self.receipt_generation
+            .as_ref()?
+            .as_str()
+            .filter(|generation| is_name(generation))
+    }
+
     fn expired(&self, now: OffsetDateTime) -> bool {
         self.expires.as_deref().is_some_and(|expires| {
             OffsetDateTime::parse(expires, &Rfc3339).is_ok_and(|expires| now >= expires)
@@ -834,9 +902,29 @@ struct Asker {
     agent: String,
 }
 
+impl Asker {
+    fn name(&self) -> &str {
+        if self.agent.is_empty() {
+            &self.pane_id
+        } else {
+            &self.agent
+        }
+    }
+}
+
+/// Why an answer did not reach its asker, and whether the attempt got far enough that it
+/// may have (a program that started, a prompt command that ran).
+struct Undelivered {
+    started: bool,
+    why: String,
+}
+
 /// Checks the answer against the card, writes `<id>.reply.json` once, then runs
 /// `<source>/on-reply <card path>` with the reply on stdin, or delivers a pane prompt.
-/// Failure to deliver does not undo the owner's answer. Neither is a receipt.
+/// In receipt mode (the source's `.receipt-mode`, or a `feed ask --wait` question) the
+/// answer is committed first and bound to the card's `receipt_generation`, and each
+/// route's progress is recorded so `feed.recover` can resume it; failing to deliver
+/// does not undo the answer. Delivery is never a receipt.
 fn act(
     dir: &Path,
     params: &FeedActParams,
@@ -907,127 +995,130 @@ fn act(
         }
     }
 
-    let managed = blocking || receipts::mode_enabled(&source_dir);
-    if managed
-        && card
-            .receipt_generation
-            .as_deref()
-            .is_some_and(|generation| !is_name(generation))
-    {
-        return Err(error(
-            "feed_card_invalid",
-            "receipt_generation must be a nonempty plain identifier of up to 128 bytes",
-        ));
-    }
     let answer = answer_id(now);
-    let mut reply = serde_json::json!({
+    if blocking || receipts::mode_enabled(&source_dir) {
+        let Some(generation) = card.generation() else {
+            return Err(error("feed_card_invalid", receipts::MISSING_GENERATION));
+        };
+        let reply = serde_json::to_vec(&serde_json::json!({
+            "action": params.action,
+            "text": text,
+            "at": stamp(now),
+            "answer": answer,
+            "receipt_required": true,
+            "receipt_generation": generation,
+        }))
+        .expect("reply serializes");
+        if reply.len() as u64 > CARD_MAX_BYTES {
+            return Err(error("invalid_params", "the reply is larger than 256 KiB"));
+        }
+        // A blocking ask's asker reads the answer with `feed.reply`: no other route.
+        let mut routes = Vec::new();
+        if !blocking {
+            routes.push(FeedRoute::Mirror);
+            if is_executable(&handler) {
+                routes.push(FeedRoute::Hook);
+            } else if card.asker.is_some() {
+                routes.push(FeedRoute::Pane);
+            }
+        }
+        return receipts::answer(
+            &source_dir,
+            receipts::NewAnswer {
+                card_path: &card_path,
+                id: &params.id,
+                card: &card_text,
+                generation,
+                answer: &answer,
+                reply: &reply,
+                routes,
+            },
+            now,
+            timeout,
+        );
+    }
+
+    let reply = serde_json::to_vec(&serde_json::json!({
         "action": params.action,
         "text": text,
         "at": stamp(now),
         "answer": answer,
-    });
-    if managed {
-        reply["receipt_required"] = true.into();
+    }))
+    .expect("reply serializes");
+    if receipts::already_committed(&source_dir, &params.id, card.generation()) {
+        return Err(error(
+            "feed_already_answered",
+            "this card was already answered",
+        ));
     }
-    let reply = serde_json::to_vec(&reply).expect("reply serializes");
-    if managed && reply.len() as u64 > CARD_MAX_BYTES {
-        return Err(error("invalid_params", "the reply is larger than 256 KiB"));
-    }
+    // The answer is recorded either way; without what herdr keeps, the card only leaves the
+    // Feed when its script removes it, as it did before.
+    let mut kept = Kept::stage(dir, params, &answer, card_text.as_bytes(), &reply, now)
+        .inspect_err(|err| tracing::warn!(error = %err, "feed: couldn't keep the answered card"))
+        .ok();
     let reply_path = source_dir.join(format!("{}{REPLY_SUFFIX}", params.id));
-    let mut kept = None;
-    let mut mirror_error = None;
-    if managed {
-        mirror_error = receipts::commit(
-            &source_dir,
-            &params.id,
-            &card_text,
-            &answer,
-            &reply,
-            now,
-            !blocking,
-        )?;
-    } else {
-        if receipts::already_committed(&source_dir, &params.id, card.receipt_generation.as_deref())
-        {
-            return Err(error(
-                "feed_already_answered",
-                "this card was already answered",
-            ));
+    if let Err(refused) = write_once(&reply_path, &reply) {
+        if let Some(kept) = &kept {
+            kept.discard();
         }
-        // The managed store is separate; this only prunes legacy records.
-        kept = Kept::stage(dir, params, &answer, card_text.as_bytes(), &reply, now)
-            .inspect_err(
-                |err| tracing::warn!(error = %err, "feed: couldn't keep the answered card"),
-            )
-            .ok();
-        if let Err(refused) = write_once(&reply_path, &reply) {
+        return Err(refused);
+    }
+    if let Some(unpublished) = kept.take_if(|kept| kept.publish().is_err()) {
+        tracing::warn!("feed: couldn't keep the answered card");
+        unpublished.discard();
+    }
+
+    if is_executable(&handler) {
+        return run_handler(&handler, &card_path, &reply, timeout).map_err(|failed| {
+            // What was kept goes first, so it is never listed beside a card open again.
             if let Some(kept) = &kept {
                 kept.discard();
             }
-            return Err(refused);
-        }
-        if let Some(unpublished) = kept.take_if(|kept| kept.publish().is_err()) {
-            tracing::warn!("feed: couldn't keep the answered card");
-            unpublished.discard();
-        }
-    }
-
-    if blocking || mirror_error.is_some() {
-        return Ok(mirror_error);
-    }
-    if is_executable(&handler) {
-        return match run_handler(&handler, &card_path, &reply, timeout) {
-            Ok(output) => Ok(output),
-            Err(message) if managed => {
-                let outcome = format!("Answer saved; on-reply failed: {message}");
-                receipts::note_delivery_error(&source_dir, &params.id, &answer, &outcome);
-                Ok(Some(outcome))
-            }
-            Err(message) => {
-                if let Some(kept) = &kept {
-                    kept.discard();
-                }
-                let _ = std::fs::remove_file(&reply_path);
-                Err(error("feed_handler_failed", message))
-            }
-        };
+            let _ = std::fs::remove_file(&reply_path);
+            error("feed_handler_failed", failed.why)
+        });
     }
     let Some(asker) = &card.asker else {
-        return Ok(mirror_error);
+        return Ok(None);
     };
-    let label = params.action.as_ref().map(|action| {
-        card.actions
-            .iter()
-            .find(|offered| &offered.id == action)
-            .map_or(action.as_str(), |offered| offered.label.as_str())
-    });
-    // Words alone, on a card that offered choices: the owner picked none of them.
-    let label = label.or((!card.actions.is_empty()).then_some("none of the choices you offered"));
-    let prompt = answer_prompt(
+    let prompt = card_prompt(
         &params.source,
         &params.id,
-        managed.then_some(answer.as_str()),
-        &card.title,
-        label,
+        None,
+        &card,
+        params.action.as_deref(),
         text,
     );
-    let agent = if asker.agent.is_empty() {
-        asker.pane_id.as_str()
-    } else {
-        asker.agent.as_str()
-    };
     match deliver(asker, &prompt, timeout) {
-        Ok(()) => Ok(Some(format!("Sent to {agent}"))),
-        Err(why) => {
-            let outcome = format!("Not delivered: {agent} {why}");
-            if managed {
-                receipts::note_delivery_error(&source_dir, &params.id, &answer, &outcome);
-            } else {
-                let _ = set_outcome(&card_path, &outcome);
-            }
+        Ok(()) => Ok(Some(format!("Sent to {}", asker.name()))),
+        // The answer stays: the card is closed with why, rather than left asking.
+        Err(failed) => {
+            let outcome = format!("Not delivered: {} {}", asker.name(), failed.why);
+            let _ = set_outcome(&card_path, &outcome);
             Ok(Some(outcome))
         }
     }
+}
+
+/// The prompt an asking pane gets for the owner's answer to `card`: the label of the
+/// action picked, or that none was, and the owner's words.
+fn card_prompt(
+    source: &str,
+    id: &str,
+    answer: Option<&str>,
+    card: &Card,
+    action: Option<&str>,
+    text: Option<&str>,
+) -> String {
+    let label = action.map(|action| {
+        card.actions
+            .iter()
+            .find(|offered| offered.id == action)
+            .map_or(action, |offered| offered.label.as_str())
+    });
+    // Words alone, on a card that offered choices: the owner picked none of them.
+    let label = label.or((!card.actions.is_empty()).then_some("none of the choices you offered"));
+    answer_prompt(source, id, answer, &card.title, label, text)
 }
 
 /// The prompt the asking agent gets: which card, and what the owner chose and wrote.
@@ -1062,8 +1153,13 @@ fn shell_quote(value: &str) -> String {
 
 /// Submits `prompt` to the asking pane with `herdr --session <session> agent prompt`:
 /// a CLI call rather than in-process, since the asker may be in another session's daemon.
-fn deliver(asker: &Asker, prompt: &str, timeout: Duration) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|exe| format!("couldn't be reached ({exe})"))?;
+fn deliver(asker: &Asker, prompt: &str, timeout: Duration) -> Result<(), Undelivered> {
+    let unstarted = |why: String| Undelivered {
+        started: false,
+        why,
+    };
+    let exe =
+        std::env::current_exe().map_err(|exe| unstarted(format!("couldn't be reached ({exe})")))?;
     let mut child = Command::new(exe)
         .args([
             "--session",
@@ -1080,7 +1176,7 @@ fn deliver(asker: &Asker, prompt: &str, timeout: Duration) -> Result<(), String>
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|spawn| format!("couldn't be reached ({spawn})"))?;
+        .map_err(|spawn| unstarted(format!("couldn't be reached ({spawn})")))?;
     let stdout = drain(child.stdout.take());
     let stderr = drain(child.stderr.take());
     let deadline = Instant::now() + timeout;
@@ -1091,9 +1187,17 @@ fn deliver(asker: &Asker, prompt: &str, timeout: Duration) -> Result<(), String>
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err("didn't take the answer in time".into());
+                return Err(Undelivered {
+                    started: true,
+                    why: "didn't take the answer in time".into(),
+                });
             }
-            Err(wait) => return Err(format!("couldn't be reached ({wait})")),
+            Err(wait) => {
+                return Err(Undelivered {
+                    started: true,
+                    why: format!("couldn't be reached ({wait})"),
+                })
+            }
         }
     };
     let stdout = stdout
@@ -1111,8 +1215,14 @@ fn deliver(asker: &Asker, prompt: &str, timeout: Duration) -> Result<(), String>
     if status.success() && refused.is_none() {
         return Ok(());
     }
+    // An error the prompt command reported means it typed nothing; any other failure
+    // may have come after the prompt went in.
+    let started = refused.is_none();
     let said = refused.unwrap_or_else(|| [stdout.trim(), stderr.trim()].join(" "));
-    Err(format!("couldn't be reached ({})", tail(said.trim())))
+    Err(Undelivered {
+        started,
+        why: format!("couldn't be reached ({})", tail(said.trim())),
+    })
 }
 
 /// Records `outcome` in the card herdr wrote (`feed.ask`), atomically.
@@ -1168,7 +1278,7 @@ fn run_handler(
     card: &Path,
     reply: &[u8],
     timeout: Duration,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, Undelivered> {
     let mut child = Command::new(handler)
         .arg(card)
         .current_dir(handler.parent().unwrap_or(Path::new("/")))
@@ -1176,7 +1286,10 @@ fn run_handler(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|spawn| format!("on-reply didn't start: {spawn}"))?;
+        .map_err(|spawn| Undelivered {
+            started: false,
+            why: format!("on-reply didn't start: {spawn}"),
+        })?;
     if let Some(mut stdin) = child.stdin.take() {
         // A few hundred bytes: the pipe holds them even if the handler never reads.
         let _ = stdin.write_all(reply);
@@ -1191,12 +1304,20 @@ fn run_handler(
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!(
-                    "on-reply ran longer than {} s and was stopped",
-                    timeout.as_secs()
-                ));
+                return Err(Undelivered {
+                    started: true,
+                    why: format!(
+                        "on-reply ran longer than {} s and was stopped",
+                        timeout.as_secs()
+                    ),
+                });
             }
-            Err(wait) => return Err(wait.to_string()),
+            Err(wait) => {
+                return Err(Undelivered {
+                    started: true,
+                    why: wait.to_string(),
+                })
+            }
         }
     };
     // Something the handler left running in the background may still hold its pipes.
@@ -1214,7 +1335,10 @@ fn run_handler(
     } else {
         &stderr
     };
-    Err(format!("on-reply failed ({status}): {}", tail(said)))
+    Err(Undelivered {
+        started: true,
+        why: format!("on-reply failed ({status}): {}", tail(said)),
+    })
 }
 
 /// Reads a pipe to its end (at most 1 MiB) on its own thread, so a chatty handler never
@@ -1890,6 +2014,7 @@ mod tests {
         assert_eq!(written["title"], "Add?");
         assert_eq!(written["date"], NOW);
         assert_eq!(written["asker"], asker);
+        assert_eq!(written["receipt_generation"], id.as_str());
         assert!(written.get("outcome").is_none());
 
         let refused = |card: serde_json::Value, source: &str| {

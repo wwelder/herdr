@@ -3518,6 +3518,27 @@
           ],
           "type": "string"
         },
+        "FeedRecoverParams": {
+          "description": "Resume the delivery routes of one managed answer that have not completed, on the\nFeed server. Routes that never started or failed before handing anything over run\nagain; one that may have reached the asker runs again only with\n`confirm_not_executed`, after the operator checked it did not.",
+          "properties": {
+            "answer": {
+              "type": "string"
+            },
+            "card": {
+              "description": "The original SOURCE/ID, not the display ID containing the answer token.",
+              "type": "string"
+            },
+            "confirm_not_executed": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "card",
+            "answer"
+          ],
+          "type": "object"
+        },
         "FenceExplainParams": {
           "description": "`fence.explain`: how the pane fence treats a pane, and optionally one path in it.",
           "properties": {
@@ -9257,6 +9278,22 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/FeedReceiptParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "feed.recover",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/FeedRecoverParams"
             }
           },
           "required": [
@@ -15790,7 +15827,15 @@
                 "null"
               ]
             },
+            "delivery": {
+              "description": "Each route the server hands a managed answer to, in order, and how far it got.\nEmpty for cards that are not managed answers and for `feed ask --wait` answers,\nwhich the asker reads with `feed.reply`.",
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/FeedDelivery"
+              },
+              "type": "array"
+            },
             "delivery_error": {
+              "description": "A readable summary of the first delivery route that has not completed, while the\nanswer still waits for its receipt.",
               "type": [
                 "string",
                 "null"
@@ -15840,6 +15885,46 @@
           ],
           "type": "object"
         },
+        "FeedDelivery": {
+          "properties": {
+            "at": {
+              "description": "When the stage was recorded.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "detail": {
+              "description": "Why a route failed or is uncertain, or what a hook printed.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "route": {
+              "$ref": "#/schemas/success_response/$defs/FeedRoute"
+            },
+            "stage": {
+              "$ref": "#/schemas/success_response/$defs/FeedDeliveryStage"
+            }
+          },
+          "required": [
+            "route",
+            "stage"
+          ],
+          "type": "object"
+        },
+        "FeedDeliveryStage": {
+          "description": "How far one delivery route got. Only `pending` and `failed` are known not to have\nreached the asker; `started` (interrupted) and `uncertain` may have.",
+          "enum": [
+            "pending",
+            "started",
+            "delivered",
+            "failed",
+            "uncertain"
+          ],
+          "type": "string"
+        },
         "FeedReceipt": {
           "description": "What the asker did with the owner's answer, not an acknowledgement of receipt.",
           "properties": {
@@ -15870,6 +15955,26 @@
             "failed"
           ],
           "type": "string"
+        },
+        "FeedRoute": {
+          "description": "A way the server hands a managed answer to its asker.",
+          "oneOf": [
+            {
+              "const": "mirror",
+              "description": "`<id>.reply.json` beside the publisher's card.",
+              "type": "string"
+            },
+            {
+              "const": "hook",
+              "description": "The source's `on-reply` program.",
+              "type": "string"
+            },
+            {
+              "const": "pane",
+              "description": "A prompt typed into the asking agent's pane.",
+              "type": "string"
+            }
+          ]
         },
         "FeedState": {
           "description": "Lifecycle independent of the owner's read mark. Only Unanswered counts as pending.",
@@ -19783,6 +19888,40 @@
                 "card",
                 "answer",
                 "receipt"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "answer": {
+                  "type": "string"
+                },
+                "card": {
+                  "type": "string"
+                },
+                "delivery": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/FeedDelivery"
+                  },
+                  "type": "array"
+                },
+                "output": {
+                  "description": "What a hook printed or where a prompt went, when a route ran.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "type": {
+                  "const": "feed_recovered",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "card",
+                "answer",
+                "delivery"
               ],
               "type": "object"
             },

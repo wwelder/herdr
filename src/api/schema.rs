@@ -198,6 +198,7 @@ operations::define_operations! {
     FeedPending(EmptyParams) => "feed.pending", false, false;
     FeedReply(FeedCardRef) => "feed.reply", false, false;
     FeedReceipt(FeedReceiptParams) => "feed.receipt", false, false;
+    FeedRecover(FeedRecoverParams) => "feed.recover", false, false;
     PaneSplit(PaneSplitParams) => "pane.split", true, true;
     PaneSwap(PaneSwapParams) => "pane.swap", true, true;
     PaneMove(PaneMoveParams) => "pane.move", true, false;

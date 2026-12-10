@@ -184,11 +184,14 @@ pub(crate) fn start(events: tokio::sync::mpsc::Sender<crate::events::AppEvent>) 
             let can_push = CARD_PUSHES.load(std::sync::atomic::Ordering::Relaxed);
             let mut counted = None;
             if can_push {
-                let added = crate::api::feed::new_cards(
-                    &crate::api::feed::feeds_dir(),
+                let feeds = crate::api::feed::feeds_dir();
+                let now = time::OffsetDateTime::now_utc();
+                let mut alerts = crate::api::feed::new_cards(
+                    &feeds,
                     &crate::config::config_dir().join("feeds-pushed"),
-                    time::OffsetDateTime::now_utc(),
+                    now,
                 );
+                alerts.extend(crate::api::feed::claim_overdue(&feeds, now));
                 let cards = pending_cards();
                 counted = Some(cards);
                 // HerdrUp's icon badge follows the count with the app closed. A new card's
@@ -198,8 +201,8 @@ pub(crate) fn start(events: tokio::sync::mpsc::Sender<crate::events::AppEvent>) 
                 // sends none); the record keeps it to one push.
                 // ponytail: up to one TICK late; a push from feed.ask/act would make it instant.
                 let moved = badge_moved(&dir(), cards);
-                let event = if !added.is_empty() {
-                    Some(crate::events::AppEvent::FeedCardsAdded(added, cards))
+                let event = if !alerts.is_empty() {
+                    Some(crate::events::AppEvent::FeedAlerts(alerts, cards))
                 } else {
                     moved.then_some(crate::events::AppEvent::FeedBadge(cards))
                 };

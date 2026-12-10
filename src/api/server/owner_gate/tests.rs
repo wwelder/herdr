@@ -208,9 +208,13 @@ const TABLE: &[(&str, &str)] = &[
     // Fork: the owner's Feed cards stay off owner browsers.
     ("feed.list", "-"),
     ("feed.ask", "-"),
+    ("feed.ask_wait", "-"),
     ("feed.act", "-"),
     ("feed.mark", "-"),
     ("feed.pending", "-"),
+    ("feed.reply", "-"),
+    ("feed.receipt", "-"),
+    ("feed.recover", "-"),
 ];
 
 #[test]

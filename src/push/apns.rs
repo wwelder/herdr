@@ -80,6 +80,13 @@ fn payload_body_in(notification: &PushNotification, session: &str) -> String {
         None if notification.kind == PushKind::Feed => {
             if let Some(feed) = &notification.feed {
                 payload["feed"] = serde_json::json!(feed.card);
+                if let Some(generation) = &feed.generation {
+                    payload["feed_generation"] = serde_json::json!(generation);
+                }
+                if let Some(answer) = &feed.overdue_answer {
+                    payload["feed_overdue"] = serde_json::json!(true);
+                    payload["feed_answer"] = serde_json::json!(answer);
+                }
                 // Mutable so HerdrUp's notification service hands the count to its widget.
                 payload["pending_cards"] = serde_json::json!(feed.pending);
                 // HerdrUp's icon badge: iOS sets it itself, with the app closed.
@@ -550,18 +557,77 @@ mod tests {
     }
 
     #[test]
+    fn an_overdue_alert_uses_a_try_only_when_it_is_sent_to_a_device() {
+        use super::super::{overdue_key, plan_alerts, unplanned, PushConfig};
+        use crate::persist::devices::RegisteredDevice;
+        let answer = "1800000000-0000000000000001";
+        let mut overdue = sample_notification();
+        overdue.kind = PushKind::Feed;
+        overdue.pane_id = String::new();
+        overdue.feed = Some(super::super::PushFeed {
+            card: format!("fleet/q-1/{answer}"),
+            generation: None,
+            urgent: false,
+            pending: 0,
+            overdue_answer: Some(answer.into()),
+        });
+        let mut new_card = overdue.clone();
+        new_card.feed.as_mut().unwrap().card = "fleet/q-2".into();
+        new_card.feed.as_mut().unwrap().overdue_answer = None;
+        let notifications = vec![new_card, overdue];
+        let claimed: Vec<_> = notifications.iter().filter_map(overdue_key).collect();
+        let key = ("fleet".to_owned(), "q-1".to_owned(), answer.to_owned());
+        assert_eq!(claimed, vec![key.clone()]);
+        let cfg = PushConfig {
+            enabled: true,
+            key_path: Some("/tmp/AuthKey.p8".into()),
+            key_id: Some("ABC123DEFG".into()),
+            team_id: Some("TEAM123456".into()),
+            topic: Some("com.example.herdr".into()),
+            ..PushConfig::default()
+        };
+        let phone = |feed: bool| RegisteredDevice {
+            notify_finishes_mine_only: false,
+            device_token: "token".into(),
+            platform: "ios".into(),
+            notify_needs_input: feed,
+            notify_dies: false,
+            notify_finishes: false,
+            notify_gram: false,
+            muted_panes: Vec::new(),
+            registered_unix_ms: 0,
+            relay_capability: None,
+        };
+        // No phone, or none that takes Feed alerts: the try is given back.
+        for devices in [vec![], vec![phone(false)]] {
+            let plan = plan_alerts(&cfg, &notifications, &devices);
+            assert_eq!(
+                unplanned(claimed.clone(), &notifications, &plan),
+                vec![key.clone()]
+            );
+        }
+        let devices = vec![phone(true)];
+        let plan = plan_alerts(&cfg, &notifications, &devices);
+        assert!(unplanned(claimed, &notifications, &plan).is_empty());
+    }
+
+    #[test]
     fn payload_body_opens_a_new_card_time_sensitive_only_when_urgent() {
         let mut notification = sample_notification();
         notification.kind = PushKind::Feed;
         notification.pane_id = String::new();
         notification.feed = Some(super::super::PushFeed {
             card: "fleet/q-1".into(),
+            generation: Some("g-7".into()),
             urgent: false,
             pending: 3,
+            overdue_answer: None,
         });
         let normal: serde_json::Value =
             serde_json::from_str(&payload_body_in(&notification, "default")).unwrap();
         assert_eq!(normal["feed"], "fleet/q-1");
+        assert_eq!(normal["feed_generation"], "g-7");
+        assert!(normal.get("feed_overdue").is_none());
         assert_eq!(normal["pending_cards"], 3);
         assert_eq!(
             normal["aps"]["badge"], 3,
@@ -581,6 +647,28 @@ mod tests {
         assert_eq!(payload["aps"]["interruption-level"], "time-sensitive");
         assert!(payload.get("gram").is_none());
         assert!(payload.get("kind").is_none());
+    }
+
+    #[test]
+    fn overdue_receipt_alert_links_to_card_without_reply_actions() {
+        let mut notification = sample_notification();
+        notification.kind = PushKind::Feed;
+        notification.feed = Some(super::super::PushFeed {
+            card: "fleet/q/answer".into(),
+            generation: Some("g-1".into()),
+            urgent: false,
+            pending: 0,
+            overdue_answer: Some("answer".into()),
+        });
+        let payload: serde_json::Value =
+            serde_json::from_str(&payload_body_in(&notification, "default")).unwrap();
+        assert_eq!(payload["feed"], "fleet/q/answer");
+        assert_eq!(payload["feed_overdue"], true);
+        assert_eq!(payload["feed_answer"], "answer");
+        assert_eq!(payload["feed_generation"], "g-1");
+        assert_eq!(payload["aps"]["badge"], 0);
+        assert!(payload["aps"].get("category").is_none());
+        assert!(payload.get("herdr_ask").is_none());
     }
 
     #[test]

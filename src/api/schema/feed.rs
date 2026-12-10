@@ -5,11 +5,10 @@ use serde::{Deserialize, Serialize};
 /// or absent with an `error` when it can't be served. `reply` is the text of the
 /// owner's answer (`<id>.reply.json`, written by `feed.act`), when there is one.
 ///
-/// An answered card whose script has since removed it is served from what herdr kept of
-/// it, with the id `<id>/<answer>`, where `<answer>` is the id its reply carries in
-/// `"answer"`. No file is named that, so it is never also a script's card; it cannot be
+/// A managed answer (or a legacy answer whose script removed its card) has the stable
+/// id `<id>/<answer>`, where `<answer>` is the token in the reply. It cannot be
 /// answered again.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FeedCardInfo {
     pub source: String,
     pub id: String,
@@ -24,6 +23,97 @@ pub struct FeedCardInfo {
     /// read marks from an older one, which leaves the field out.
     #[serde(default)]
     pub read: bool,
+    #[serde(default)]
+    pub state: FeedState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<FeedReceipt>,
+    /// The question this card asks or answered, for a live card with a valid
+    /// `receipt_generation` and for every managed answer (whose `id` above is
+    /// `<id>/<answer>`; here it is the question's own id). `feed.act` takes its
+    /// `generation`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<FeedQuestionRef>,
+    /// A managed answer's token, for `feed.receipt` and `feed.recover`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    /// How waking the source's `on-reply` program with a managed answer went. Absent
+    /// when nothing is woken: the asker reads the answer with `feed.reply`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake: Option<FeedWake>,
+}
+
+/// One question, end to end: `feed.list`, `feed.act`, `feed.reply` and a card's push
+/// carry it. `generation` is the card's `receipt_generation`: herdr mints it for the
+/// cards it writes, and a receipt-mode publisher changes it to ask again under one id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedQuestionRef {
+    pub source: String,
+    pub id: String,
+    pub generation: String,
+}
+
+/// Where waking `on-reply` with an answer stands. herdr wakes it at least once: again,
+/// with backoff, until it exits 0 or the answer has a receipt, for a day after the
+/// answer; `feed.recover` wakes it again after that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedWakeStatus {
+    /// Not yet woken, or the last attempt failed and herdr tries again at `next`.
+    Pending,
+    /// `on-reply` took the answer (exited 0). Not a receipt.
+    Woken,
+    /// herdr stopped trying; `feed.recover` wakes it again.
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedWake {
+    pub status: FeedWakeStatus,
+    /// Attempts so far.
+    #[serde(default)]
+    pub attempts: u32,
+    /// When the last attempt started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+    /// When herdr tries again, while pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+    /// What `on-reply` printed, or why the last attempt failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Lifecycle independent of the owner's read mark. Only Unanswered counts as pending.
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedState {
+    Unanswered,
+    AnsweredWaiting,
+    Overdue,
+    Failed,
+    Done,
+    Expired,
+    LegacyAnswered,
+    #[default]
+    Informational,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedReceiptStatus {
+    Done,
+    Failed,
+}
+
+/// What the asker did with the owner's answer, not an acknowledgement of receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedReceipt {
+    pub status: FeedReceiptStatus,
+    pub text: String,
+    pub at: String,
+    pub by: String,
 }
 
 /// One card, by its `source` folder and `id`.
@@ -34,9 +124,9 @@ pub struct FeedCardRef {
 }
 
 /// Parameters for `feed.mark` — the owner has read `cards`, or with `read: false` has not.
-/// The marks are kept on this machine and served by `feed.list`, so every device shows the
-/// same. Any reference `feed.list` serves is taken; a card or source that is not there
-/// (any longer) is not an error, and a kept answered card (`<id>/<answer>`) is always read.
+/// Marks are shared by all devices. Send at most 1000 references per request (each name
+/// at most 256 bytes), in several requests for more. A missing card is not an error. Kept
+/// answers (`<id>/<answer>`) are always read and need no mark.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FeedMarkParams {
     pub cards: Vec<FeedCardRef>,
@@ -62,14 +152,57 @@ pub struct FeedAskParams {
     pub caller_pids: Vec<u32>,
 }
 
+/// Create a question whose asker waits for the answer with `feed.reply` on the selected
+/// server; nothing else hands it over.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedAskWaitParams {
+    pub card: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
 /// Parameters for `feed.act` — the owner answers card `id` of `source`: one of the
 /// card's `actions` by id, and/or `text` when the card takes `input`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FeedActParams {
     pub source: String,
     pub id: String,
+    /// The `question.generation` the app showed. Refused with `feed_card_changed` when
+    /// the card now has another (or none); required in a receipt-mode source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+}
+
+/// Wake the source's `on-reply` program with one managed answer again now, on the Feed
+/// server. The asker acts once per answer token, so another wake is safe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedRecoverParams {
+    /// The original SOURCE/ID, not the display ID containing the answer token.
+    pub card: String,
+    pub answer: String,
+}
+
+/// Parameters for `feed.reply` — the managed answer to question `id` of `source`: to
+/// `generation` when given, else to the generation live under that id, else the newest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedReplyParams {
+    pub source: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<String>,
+}
+
+/// Apply a receipt to the exact managed answer, on the Feed server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedReceiptParams {
+    /// The original SOURCE/ID, not the display ID containing the answer token.
+    pub card: String,
+    pub answer: String,
+    pub status: FeedReceiptStatus,
+    pub text: String,
+    pub by: String,
 }

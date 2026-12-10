@@ -87,8 +87,11 @@ pub(crate) struct PushNotification {
 /// The card a `Feed` alert announces.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PushFeed {
+    pub overdue_answer: Option<String>,
     /// `<source>/<id>`, the deep link HerdrUp opens.
     pub card: String,
+    /// The question's `receipt_generation`, when it has one.
+    pub generation: Option<String>,
     /// The card says `"urgent": true`: a Time Sensitive alert, else a normal one.
     pub urgent: bool,
     /// Cards waiting for the owner, this one included (the Live Activity's `pendingCards`),
@@ -452,15 +455,27 @@ pub(crate) fn sanitized_notification_text(value: &str, max_chars: usize) -> Opti
 /// Best-effort throughout: every failure is logged and swallowed so a slow or
 /// failing push never affects the app loop.
 pub(crate) fn deliver(cfg: PushConfig, mut notifications: Vec<PushNotification>) {
+    // An overdue alert sent to no device does not use up one of its few tries.
+    let claimed: Vec<OverdueKey> = notifications.iter().filter_map(overdue_key).collect();
     keep_sendable(&mut notifications);
     if notifications.is_empty() || !may_deliver(&cfg) {
+        give_back(claimed);
         return;
     }
     ask::attach(&mut notifications);
     let devices = crate::persist::devices::load();
     let plan = plan_alerts(&cfg, &notifications, &devices);
-    prune_device_tokens(send_plan(&cfg, &plan));
-    // New cards' alerts carried the icon badge.
+    give_back(unplanned(claimed, &notifications, &plan));
+    let (gone, delivered) = send_plan_reporting(&cfg, &plan);
+    prune_device_tokens(gone);
+    // An overdue alert that reached a device is not claimed again; one sent that reached
+    // none is, a few times (`feed::claim_overdue`).
+    for index in delivered {
+        if let Some((source, id, answer)) = notifications.get(index).and_then(overdue_key) {
+            crate::api::feed::overdue_sent(&crate::api::feed::feeds_dir(), &source, &id, &answer);
+        }
+    }
+    // Feed alerts carry the current unanswered-only icon badge.
     if let Some(feed) = notifications.iter().find_map(|alert| alert.feed.as_ref()) {
         fleet::badge_sent(feed.pending);
     }
@@ -468,17 +483,76 @@ pub(crate) fn deliver(cfg: PushConfig, mut notifications: Vec<PushNotification>)
     crate::guest::push::deliver(&cfg, &notifications);
 }
 
+/// An overdue alert's `(source, id, answer)`: its `feed` is `source/id/answer`.
+type OverdueKey = (String, String, String);
+
+fn overdue_key(alert: &PushNotification) -> Option<OverdueKey> {
+    let feed = alert.feed.as_ref()?;
+    let answer = feed.overdue_answer.as_deref()?;
+    let (source, rest) = feed.card.split_once('/')?;
+    let id = rest.strip_suffix(&format!("/{answer}"))?;
+    Some((source.to_owned(), id.to_owned(), answer.to_owned()))
+}
+
+/// Of the `claimed` overdue alerts, those `plan` sends to no device.
+fn unplanned(
+    claimed: Vec<OverdueKey>,
+    notifications: &[PushNotification],
+    plan: &AlertPlan<'_>,
+) -> Vec<OverdueKey> {
+    let planned: HashSet<OverdueKey> = plan
+        .direct
+        .iter()
+        .chain(&plan.relayed)
+        .filter_map(|(index, _)| notifications.get(*index).and_then(overdue_key))
+        .collect();
+    claimed
+        .into_iter()
+        .filter(|key| !planned.contains(key))
+        .collect()
+}
+
+/// Gives each claimed overdue alert sent to no device its try back.
+fn give_back(claimed: Vec<OverdueKey>) {
+    if claimed.is_empty() {
+        return;
+    }
+    let feeds = crate::api::feed::feeds_dir();
+    for (source, id, answer) in claimed {
+        crate::api::feed::overdue_unsent(&feeds, &source, &id, &answer);
+    }
+}
+
 /// Send every alert in `plan` over its route. Returns the device tokens APNs
 /// or the relay reported gone, for the caller to prune from its store.
 pub(crate) fn send_plan(cfg: &PushConfig, plan: &AlertPlan<'_>) -> HashSet<String> {
+    send_plan_reporting(cfg, plan).0
+}
+
+/// [`send_plan`], and the payload indexes that reached at least one device.
+fn send_plan_reporting(
+    cfg: &PushConfig,
+    plan: &AlertPlan<'_>,
+) -> (HashSet<String>, HashSet<usize>) {
     let mut gone = HashSet::new();
+    let mut delivered = HashSet::new();
     if !plan.direct.is_empty() {
-        gone.extend(deliver_direct(cfg, &plan.payloads, &plan.direct));
+        gone.extend(deliver_direct(
+            cfg,
+            &plan.payloads,
+            &plan.direct,
+            &mut delivered,
+        ));
     }
     if !plan.relayed.is_empty() {
-        gone.extend(deliver_relay(&cfg.relay_url, &plan.payloads, &plan.relayed));
+        gone.extend(deliver_relay(
+            &cfg.relay_url,
+            &plan.payloads,
+            &plan.relayed,
+            &mut delivered,
+        ));
     }
-    gone
+    (gone, delivered)
 }
 
 /// Every alert one batch sends: each notification's payload once, and each
@@ -524,6 +598,7 @@ fn deliver_direct(
     cfg: &PushConfig,
     payloads: &[String],
     sends: &[(usize, &RegisteredDevice)],
+    delivered: &mut HashSet<usize>,
 ) -> HashSet<String> {
     // Direct routing implies `enabled`, which guarantees these are all `Some`.
     let (Some(key_path), Some(key_id), Some(team_id), Some(topic)) = (
@@ -587,7 +662,9 @@ fn deliver_direct(
             }
         }
         match outcome {
-            DeliveryOutcome::Delivered => {}
+            DeliveryOutcome::Delivered => {
+                delivered.insert(*index);
+            }
             DeliveryOutcome::PruneToken => {
                 tokens_to_prune.insert(device.device_token.clone());
             }
@@ -612,6 +689,7 @@ fn deliver_relay(
     relay_url: &str,
     payloads: &[String],
     sends: &[(usize, &RegisteredDevice)],
+    delivered: &mut HashSet<usize>,
 ) -> HashSet<String> {
     let mut tokens_to_prune: HashSet<String> = HashSet::new();
     for (index, device) in sends {
@@ -621,14 +699,19 @@ fn deliver_relay(
         let Some(capability) = device.relay_capability.as_deref() else {
             continue;
         };
-        if relay::send(
+        match relay::send(
             relay_url,
             capability,
             RelayPushType::Alert,
             &payloads[*index],
-        ) == RelayOutcome::PruneToken
-        {
-            tokens_to_prune.insert(device.device_token.clone());
+        ) {
+            RelayOutcome::PruneToken => {
+                tokens_to_prune.insert(device.device_token.clone());
+            }
+            RelayOutcome::Delivered => {
+                delivered.insert(*index);
+            }
+            RelayOutcome::Transient | RelayOutcome::Rejected => {}
         }
     }
     tokens_to_prune

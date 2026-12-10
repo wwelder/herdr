@@ -128,6 +128,7 @@ pub fn run_server() -> io::Result<()> {
             !server.app.no_session && crate::push::may_deliver(&server.app.state.push_config),
         );
         crate::push::fleet::start(server.app.event_tx.clone());
+        crate::api::feed::start_ticker();
 
         server.run().await
     });
@@ -294,6 +295,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
             !server.app.no_session && crate::push::may_deliver(&server.app.state.push_config),
         );
         crate::push::fleet::start(server.app.event_tx.clone());
+        crate::api::feed::start_ticker();
         server.run().await
     });
 

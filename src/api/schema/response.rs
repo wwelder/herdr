@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use super::agents::{AgentAnswerStatus, AgentInfo, AgentPromptDelivery};
 use super::common::{ClientWindowTitleReason, NotificationShowReason, NotificationsStatusState};
 use super::events::EventEnvelope;
-use super::feed::FeedCardInfo;
+use super::feed::{FeedCardInfo, FeedReceipt, FeedWake};
 use super::gram::GramMessageInfo;
 use super::integrations::{
     IntegrationInstallResult, IntegrationTarget, IntegrationUninstallResult,
@@ -194,6 +194,22 @@ pub enum ResponseResult {
     FeedMarked {},
     FeedPending {
         pending: usize,
+    },
+    FeedReply {
+        reply: Option<serde_json::Value>,
+    },
+    FeedReceipt {
+        card: String,
+        answer: String,
+        receipt: FeedReceipt,
+    },
+    FeedRecovered {
+        card: String,
+        answer: String,
+        wake: FeedWake,
+        /// What `on-reply` printed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
     },
     AgentView {
         active: bool,

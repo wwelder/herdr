@@ -66,8 +66,8 @@ impl App {
                 self.emit_live_activity(true);
                 false
             }
-            AppEvent::FeedCardsAdded(cards, pending) => {
-                self.emit_apns_new_cards(cards, pending);
+            AppEvent::FeedAlerts(cards, pending) => {
+                self.emit_apns_feed_alerts(cards, pending);
                 false
             }
             AppEvent::FeedBadge(cards) => {
@@ -1319,9 +1319,22 @@ impl App {
         crate::push::dispatch(self.state.push_config.clone(), notifications);
     }
 
-    /// HerdrUp's one notification: each new card that waits for the owner, opening it.
-    fn emit_apns_new_cards(&self, cards: Vec<crate::api::feed::NewCard>, pending: usize) {
+    /// HerdrUp alerts for new questions and overdue receipts. A tap opens the card.
+    fn emit_apns_feed_alerts(&self, cards: Vec<crate::api::feed::NewCard>, pending: usize) {
         if self.no_session || !crate::push::may_deliver(&self.state.push_config) {
+            // An overdue alert this server claimed but can't send keeps its try.
+            for card in cards {
+                if let Some(answer) = &card.overdue_answer {
+                    if let Some(id) = card.id.strip_suffix(&format!("/{answer}")) {
+                        crate::api::feed::overdue_unsent(
+                            &crate::api::feed::feeds_dir(),
+                            &card.source,
+                            id,
+                            answer,
+                        );
+                    }
+                }
+            }
             return;
         }
         let notifications = cards
@@ -1344,7 +1357,9 @@ impl App {
                 turn_origin: None,
                 feed: Some(crate::push::PushFeed {
                     card: format!("{}/{}", card.source, card.id),
+                    generation: card.generation,
                     urgent: card.urgent,
+                    overdue_answer: card.overdue_answer,
                     pending,
                 }),
             })
@@ -1954,11 +1969,17 @@ impl App {
                     crate::api::schema::ResponseResult::FeedList { cards },
                 );
             }
-            Method::FeedAct(_) | Method::FeedMark(_) | Method::FeedPending(_) => {
+            Method::FeedAct(_)
+            | Method::FeedMark(_)
+            | Method::FeedPending(_)
+            | Method::FeedAskWait(_)
+            | Method::FeedReply(_)
+            | Method::FeedReceipt(_)
+            | Method::FeedRecover(_) => {
                 return responses::encode_error(
                     request.id,
                     "invalid_request",
-                    "feed.act, feed.mark and feed.pending are handled by the api server",
+                    "this Feed request is handled by the API server",
                 );
             }
             Method::AgentPrompt(_) => {

@@ -3381,6 +3381,13 @@
                 "null"
               ]
             },
+            "generation": {
+              "description": "The `question.generation` the app showed. Refused with `feed_card_changed` when\nthe card now has another (or none); required in a receipt-mode source.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "id": {
               "type": "string"
             },
@@ -3431,6 +3438,22 @@
           ],
           "type": "object"
         },
+        "FeedAskWaitParams": {
+          "description": "Create a question whose asker waits for the answer with `feed.reply` on the selected\nserver; nothing else hands it over.",
+          "properties": {
+            "card": true,
+            "source": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "card"
+          ],
+          "type": "object"
+        },
         "FeedCardRef": {
           "description": "One card, by its `source` folder and `id`.",
           "properties": {
@@ -3448,7 +3471,7 @@
           "type": "object"
         },
         "FeedMarkParams": {
-          "description": "Parameters for `feed.mark` — the owner has read `cards`, or with `read: false` has not.\nThe marks are kept on this machine and served by `feed.list`, so every device shows the\nsame. Any reference `feed.list` serves is taken; a card or source that is not there\n(any longer) is not an error, and a kept answered card (`<id>/<answer>`) is always read.",
+          "description": "Parameters for `feed.mark` — the owner has read `cards`, or with `read: false` has not.\nMarks are shared by all devices. Send at most 1000 references per request (each name\nat most 256 bytes), in several requests for more. A missing card is not an error. Kept\nanswers (`<id>/<answer>`) are always read and need no mark.",
           "properties": {
             "cards": {
               "items": {
@@ -3463,6 +3486,81 @@
           "required": [
             "cards",
             "read"
+          ],
+          "type": "object"
+        },
+        "FeedReceiptParams": {
+          "description": "Apply a receipt to the exact managed answer, on the Feed server.",
+          "properties": {
+            "answer": {
+              "type": "string"
+            },
+            "by": {
+              "type": "string"
+            },
+            "card": {
+              "description": "The original SOURCE/ID, not the display ID containing the answer token.",
+              "type": "string"
+            },
+            "status": {
+              "$ref": "#/schemas/request/$defs/FeedReceiptStatus"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "card",
+            "answer",
+            "status",
+            "text",
+            "by"
+          ],
+          "type": "object"
+        },
+        "FeedReceiptStatus": {
+          "enum": [
+            "done",
+            "failed"
+          ],
+          "type": "string"
+        },
+        "FeedRecoverParams": {
+          "description": "Wake the source's `on-reply` program with one managed answer again now, on the Feed\nserver. The asker acts once per answer token, so another wake is safe.",
+          "properties": {
+            "answer": {
+              "type": "string"
+            },
+            "card": {
+              "description": "The original SOURCE/ID, not the display ID containing the answer token.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "card",
+            "answer"
+          ],
+          "type": "object"
+        },
+        "FeedReplyParams": {
+          "description": "Parameters for `feed.reply` — the managed answer to question `id` of `source`: to\n`generation` when given, else to the generation live under that id, else the newest.",
+          "properties": {
+            "generation": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "source": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "source",
+            "id"
           ],
           "type": "object"
         },
@@ -9135,6 +9233,22 @@
         {
           "properties": {
             "method": {
+              "const": "feed.ask_wait",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/FeedAskWaitParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
               "const": "feed.mark",
               "type": "string"
             },
@@ -9157,6 +9271,54 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/EmptyParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "feed.reply",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/FeedReplyParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "feed.receipt",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/FeedReceiptParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "feed.recover",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/FeedRecoverParams"
             }
           },
           "required": [
@@ -15682,8 +15844,15 @@
           "type": "string"
         },
         "FeedCardInfo": {
-          "description": "One card returned by `feed.list`: `<config>/feeds/<source>/<id>.json`, a JSON\nobject a script wrote for HerdrUp's feed. `card` is the file's text, unparsed,\nor absent with an `error` when it can't be served. `reply` is the text of the\nowner's answer (`<id>.reply.json`, written by `feed.act`), when there is one.\n\nAn answered card whose script has since removed it is served from what herdr kept of\nit, with the id `<id>/<answer>`, where `<answer>` is the id its reply carries in\n`\"answer\"`. No file is named that, so it is never also a script's card; it cannot be\nanswered again.",
+          "description": "One card returned by `feed.list`: `<config>/feeds/<source>/<id>.json`, a JSON\nobject a script wrote for HerdrUp's feed. `card` is the file's text, unparsed,\nor absent with an `error` when it can't be served. `reply` is the text of the\nowner's answer (`<id>.reply.json`, written by `feed.act`), when there is one.\n\nA managed answer (or a legacy answer whose script removed its card) has the stable\nid `<id>/<answer>`, where `<answer>` is the token in the reply. It cannot be\nanswered again.",
           "properties": {
+            "answer": {
+              "description": "A managed answer's token, for `feed.receipt` and `feed.recover`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "card": {
               "type": [
                 "string",
@@ -15699,10 +15868,31 @@
             "id": {
               "type": "string"
             },
+            "question": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/FeedQuestionRef"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The question this card asks or answered, for a live card with a valid\n`receipt_generation` and for every managed answer (whose `id` above is\n`<id>/<answer>`; here it is the question's own id). `feed.act` takes its\n`generation`."
+            },
             "read": {
               "default": false,
               "description": "Whether the owner has dealt with the card on any device: marked read with\n`feed.mark`, or answered. Always sent, so a client can tell a server that keeps\nread marks from an older one, which leaves the field out.",
               "type": "boolean"
+            },
+            "receipt": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/FeedReceipt"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "reply": {
               "type": [
@@ -15712,6 +15902,21 @@
             },
             "source": {
               "type": "string"
+            },
+            "state": {
+              "$ref": "#/schemas/success_response/$defs/FeedState",
+              "default": "informational"
+            },
+            "wake": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/FeedWake"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "How waking the source's `on-reply` program with a managed answer went. Absent\nwhen nothing is woken: the asker reads the answer with `feed.reply`."
             }
           },
           "required": [
@@ -15719,6 +15924,130 @@
             "id"
           ],
           "type": "object"
+        },
+        "FeedQuestionRef": {
+          "description": "One question, end to end: `feed.list`, `feed.act`, `feed.reply` and a card's push\ncarry it. `generation` is the card's `receipt_generation`: herdr mints it for the\ncards it writes, and a receipt-mode publisher changes it to ask again under one id.",
+          "properties": {
+            "generation": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "source": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "source",
+            "id",
+            "generation"
+          ],
+          "type": "object"
+        },
+        "FeedReceipt": {
+          "description": "What the asker did with the owner's answer, not an acknowledgement of receipt.",
+          "properties": {
+            "at": {
+              "type": "string"
+            },
+            "by": {
+              "type": "string"
+            },
+            "status": {
+              "$ref": "#/schemas/success_response/$defs/FeedReceiptStatus"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "text",
+            "at",
+            "by"
+          ],
+          "type": "object"
+        },
+        "FeedReceiptStatus": {
+          "enum": [
+            "done",
+            "failed"
+          ],
+          "type": "string"
+        },
+        "FeedState": {
+          "description": "Lifecycle independent of the owner's read mark. Only Unanswered counts as pending.",
+          "enum": [
+            "unanswered",
+            "answered_waiting",
+            "overdue",
+            "failed",
+            "done",
+            "expired",
+            "legacy_answered",
+            "informational"
+          ],
+          "type": "string"
+        },
+        "FeedWake": {
+          "properties": {
+            "at": {
+              "description": "When the last attempt started.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "attempts": {
+              "default": 0,
+              "description": "Attempts so far.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "detail": {
+              "description": "What `on-reply` printed, or why the last attempt failed.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "next": {
+              "description": "When herdr tries again, while pending.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "$ref": "#/schemas/success_response/$defs/FeedWakeStatus"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "type": "object"
+        },
+        "FeedWakeStatus": {
+          "description": "Where waking `on-reply` with an answer stands. herdr wakes it at least once: again,\nwith backoff, until it exits 0 or the answer has a receipt, for a day after the\nanswer; `feed.recover` wakes it again after that.",
+          "oneOf": [
+            {
+              "const": "pending",
+              "description": "Not yet woken, or the last attempt failed and herdr tries again at `next`.",
+              "type": "string"
+            },
+            {
+              "const": "woken",
+              "description": "`on-reply` took the answer (exited 0). Not a receipt.",
+              "type": "string"
+            },
+            {
+              "const": "failed",
+              "description": "herdr stopped trying; `feed.recover` wakes it again.",
+              "type": "string"
+            }
+          ]
         },
         "FenceAccess": {
           "oneOf": [
@@ -19581,6 +19910,74 @@
               "required": [
                 "type",
                 "pending"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "reply": true,
+                "type": {
+                  "const": "feed_reply",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "answer": {
+                  "type": "string"
+                },
+                "card": {
+                  "type": "string"
+                },
+                "receipt": {
+                  "$ref": "#/schemas/success_response/$defs/FeedReceipt"
+                },
+                "type": {
+                  "const": "feed_receipt",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "card",
+                "answer",
+                "receipt"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "answer": {
+                  "type": "string"
+                },
+                "card": {
+                  "type": "string"
+                },
+                "output": {
+                  "description": "What `on-reply` printed.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "type": {
+                  "const": "feed_recovered",
+                  "type": "string"
+                },
+                "wake": {
+                  "$ref": "#/schemas/success_response/$defs/FeedWake"
+                }
+              },
+              "required": [
+                "type",
+                "card",
+                "answer",
+                "wake"
               ],
               "type": "object"
             },

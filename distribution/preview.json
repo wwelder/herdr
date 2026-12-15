@@ -5,10 +5,10 @@
   "build_id": "2026-12-10-9acfa2ee201a",
   "commit": "9acfa2ee201abdcb252deaa0806fe2c92b6e4407",
   "commit_time": 1796917940,
-  "built_at": "2026-12-15T22:51:09Z",
+  "built_at": "2026-12-15T22:55:31Z",
   "protocol": 22,
   "endpoint_generation": 1,
-  "notes": "Fork preview from master 9acfa2ee (on top of preview-2026-12-07-a0f0383528c5).\n\n- Feed done receipts, server half (#24): in a source that opts in with `feeds/<source>/.receipt-mode`, an answered card stays active (answered and waiting) until its asker records a receipt with `herdr feed done SOURCE/ID --answer TOKEN --text RESULT [--failed]`. `done` moves it to 30-day history; `failed` keeps it active with the asker's explanation; after 15 minutes without a receipt it becomes overdue and the Feed host sends one push. An answer is bound to the generation of the question shown (`feed_card_changed` on a stale tap). Askers read the answer with `herdr feed reply` or wait for it through the server.\n- Nothing changes until a source has the marker, and no source has it yet. Cards posted without waiting keep `receipt_mode: false`, which older servers ignore.\n- Everything in a0f03835 (#22, #23 orchestrator colours; #21 live Claude usage for setup-token homes; #18 HerdrUp icon badge).\n\nThe receipts run in the server: a machine gets them only after its server is handed off to this build.\n\nLinux assets are the files of the manual Build artifacts workflow run 48596317390 (master at 9acfa2ee, ReleaseSafe, SIMD off), the same file r2's Feed-host servers have run since 2026-12-12. The Windows asset comes from run 49665351577 on this tag. macOS assets were built on the Mac with the workflow's settings (ReleaseSafe, SIMD off, preview channel and build id, so `--version` names this build) and signed with the stable identity (herdr#11).",
+  "notes": "Fork preview from master 9acfa2ee (on top of preview-2026-12-07-a0f0383528c5).\n\n- Feed done receipts, server half (#24). An answered question in receipt mode stays active (answered and waiting) until its asker records a receipt with `herdr feed done SOURCE/ID --answer TOKEN --text RESULT [--failed]`. `done` moves it to 30-day history. `failed` keeps it active with the asker's explanation. After 15 minutes without a receipt it becomes overdue and the Feed host sends one push. An answer is bound to the generation of the question shown, so a stale tap gets `feed_card_changed`.\n- A question is in receipt mode in two cases:\n  - **A blocking ask:** `feed ask --wait`, in any source, marked or not. The wait returns the answer and its token (or read it later with `herdr feed reply`), and the asker must record the receipt.\n  - **Any new question in a source with `feeds/<source>/.receipt-mode`:** such a source refuses asks that don't wait (`feed_wait_required`). A card its publisher writes itself must carry a valid `receipt_generation` to be answerable.\n- A question asked without waiting in a source without the marker works as before (reply file, pane prompt). It carries `receipt_mode: false`, which older servers ignore. No source has the marker yet.\n- Everything in a0f03835: #22 and #23 (orchestrator colours), #21 (live Claude usage for setup-token homes) and #18 (HerdrUp icon badge).\n\nThe receipts run in the server: a machine gets them only after its server is handed off to this build.\n\nLinux assets are the files of the manual Build artifacts workflow run 48596317390 (master at 9acfa2ee, ReleaseSafe, SIMD off), the same file r2's Feed-host servers have run since 2026-12-12. The Windows asset comes from run 49665351577 on this tag. macOS assets were built on the Mac with the workflow's settings (ReleaseSafe, SIMD off, preview channel and build id, so `--version` names this build) and signed with the stable identity (herdr#11).",
   "assets": {
     "linux-x86_64": {
       "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-10-9acfa2ee201a/herdr-linux-x86_64",
@@ -42,7 +42,7 @@
       "base_version": "0.9.5",
       "commit": "9acfa2ee201abdcb252deaa0806fe2c92b6e4407",
       "commit_time": 1796917940,
-      "built_at": "2026-12-15T22:51:09Z",
+      "built_at": "2026-12-15T22:55:31Z",
       "protocol": 22,
       "endpoint_generation": 1,
       "tag": "preview-2026-12-10-9acfa2ee201a",

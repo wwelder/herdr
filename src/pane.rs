@@ -1701,11 +1701,6 @@ pub struct PaneRuntime {
     /// and do not count. Lets a caller tell whether anything reached the agent
     /// since a point in time without knowing which path wrote it.
     user_input_seq: AtomicU64,
-    /// When the latest write queued to the PTY input settles: its queue time,
-    /// or for a prompt submission the time its Enter is due. The agent cannot
-    /// have drawn input it has not been given, so its input box is not read
-    /// before this (`agent.prompt`'s `require_empty_composer`).
-    input_settles_at: Cell<Option<std::time::Instant>>,
     // Task handles for deterministic shutdown
     compression: TerminalCompressionTask,
     detect_handle: Option<tokio::task::AbortHandle>,
@@ -1725,6 +1720,7 @@ enum PaneRuntimeIo {
     TestChannel {
         sender: mpsc::Sender<Bytes>,
         resize_tx: watch::Sender<(u16, u16, u32, u32)>,
+        input_ledger: Arc<crate::pty::actor::InputLedger>,
     },
 }
 
@@ -1836,7 +1832,23 @@ impl PaneRuntimeIo {
         match self {
             PaneRuntimeIo::Actor(actor) => actor.try_write_user_input(bytes),
             #[cfg(test)]
-            PaneRuntimeIo::TestChannel { sender, .. } => sender.try_send(bytes),
+            PaneRuntimeIo::TestChannel {
+                sender,
+                input_ledger,
+                ..
+            } => sender.try_send(bytes).map(|()| {
+                // The test's receiver stands in for the PTY: written at once.
+                input_ledger.note_queued();
+                input_ledger.note_written();
+            }),
+        }
+    }
+
+    fn input_ledger_state(&self) -> crate::pty::actor::InputLedgerState {
+        match self {
+            PaneRuntimeIo::Actor(actor) => actor.input_ledger_state(),
+            #[cfg(test)]
+            PaneRuntimeIo::TestChannel { input_ledger, .. } => input_ledger.state(),
         }
     }
 
@@ -1872,9 +1884,15 @@ impl PaneRuntimeIo {
                 }
             }
             #[cfg(test)]
-            PaneRuntimeIo::TestChannel { sender, .. } => {
+            PaneRuntimeIo::TestChannel {
+                sender,
+                input_ledger,
+                ..
+            } => {
                 let _ = deadline;
                 let sender = sender.clone();
+                let input_ledger = Arc::clone(input_ledger);
+                input_ledger.note_queued();
                 let (reply_tx, reply_rx) = std::sync::mpsc::channel();
                 std::thread::spawn(move || {
                     let result = if text.is_empty() {
@@ -1916,6 +1934,7 @@ impl PaneRuntimeIo {
                         }
                         Ok(())
                     });
+                    input_ledger.note_written();
                     let _ = reply_tx.send(result);
                 });
                 Ok(reply_rx)
@@ -2938,7 +2957,6 @@ impl PaneRuntime {
             compression,
             epoch,
             user_input_seq: AtomicU64::new(0),
-            input_settles_at: Cell::new(None),
             detect_handle: Some(detect_handle),
         })
     }
@@ -3624,7 +3642,6 @@ impl PaneRuntime {
             compression,
             epoch,
             user_input_seq: AtomicU64::new(0),
-            input_settles_at: Cell::new(None),
             detect_handle,
         })
     }
@@ -4071,22 +4088,13 @@ impl PaneRuntime {
 
     pub fn try_send_bytes(&self, bytes: Bytes) -> Result<(), mpsc::error::TrySendError<Bytes>> {
         self.user_input_seq.fetch_add(1, Ordering::AcqRel);
-        self.note_input_until(std::time::Instant::now());
         self.io.try_send_bytes(bytes)
     }
 
-    fn note_input_until(&self, settles_at: std::time::Instant) {
-        let latest = self
-            .input_settles_at
-            .get()
-            .map_or(settles_at, |current| current.max(settles_at));
-        self.input_settles_at.set(Some(latest));
-    }
-
-    /// When the latest write queued to the PTY input settles; `None` when
-    /// nothing was ever written through this runtime.
-    pub(crate) fn input_settles_at(&self) -> Option<std::time::Instant> {
-        self.input_settles_at.get()
+    /// Whether user input queued to the PTY is still unwritten, and when the
+    /// writer last finished some (`agent.prompt`'s `require_empty_composer`).
+    pub(crate) fn input_ledger_state(&self) -> crate::pty::actor::InputLedgerState {
+        self.io.input_ledger_state()
     }
 
     /// How many user or API writes reached this runtime's PTY input so far.
@@ -4118,7 +4126,6 @@ impl PaneRuntime {
         guard: Option<crate::pty::SubmissionGuard>,
     ) -> std::io::Result<std::sync::mpsc::Receiver<std::io::Result<()>>> {
         self.user_input_seq.fetch_add(1, Ordering::AcqRel);
-        self.note_input_until(std::time::Instant::now() + delay);
         self.io
             .queue_user_input_submission_guarded(text, enter, delay, deadline, guard)
     }
@@ -4492,6 +4499,7 @@ impl PaneRuntime {
                 io: PaneRuntimeIo::TestChannel {
                     sender: tx,
                     resize_tx,
+                    input_ledger: crate::pty::actor::InputLedger::new(),
                 },
                 current_size: Cell::new((rows, cols, 0, 0)),
                 child_pid: Arc::new(AtomicU32::new(0)),
@@ -4511,7 +4519,6 @@ impl PaneRuntime {
                 compression,
                 epoch: next_pane_epoch(),
                 user_input_seq: AtomicU64::new(0),
-                input_settles_at: Cell::new(None),
                 detect_handle: Some(tokio::spawn(async {}).abort_handle()),
             },
             rx,
@@ -6012,6 +6019,7 @@ mod tests {
             io: PaneRuntimeIo::TestChannel {
                 sender: tx,
                 resize_tx,
+                input_ledger: crate::pty::actor::InputLedger::new(),
             },
             current_size: Cell::new((80, 24, 0, 0)),
             child_pid: Arc::new(AtomicU32::new(0)),
@@ -6028,7 +6036,6 @@ mod tests {
             compression,
             epoch: next_pane_epoch(),
             user_input_seq: AtomicU64::new(0),
-            input_settles_at: Cell::new(None),
             detect_handle: Some(tokio::spawn(async {}).abort_handle()),
         };
 
@@ -6055,6 +6062,7 @@ mod tests {
             io: PaneRuntimeIo::TestChannel {
                 sender: tx,
                 resize_tx,
+                input_ledger: crate::pty::actor::InputLedger::new(),
             },
             current_size: Cell::new((80, 24, 0, 0)),
             child_pid: Arc::new(AtomicU32::new(0)),
@@ -6071,7 +6079,6 @@ mod tests {
             compression,
             epoch: next_pane_epoch(),
             user_input_seq: AtomicU64::new(0),
-            input_settles_at: Cell::new(None),
             detect_handle: Some(tokio::spawn(async {}).abort_handle()),
         };
 

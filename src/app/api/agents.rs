@@ -1740,9 +1740,18 @@ fn input_box_refusal(
             crate::detect::agent_label(agent)
         ));
     }
-    if runtime
-        .input_settles_at()
-        .is_some_and(|settles_at| now < settles_at + INPUT_BOX_SETTLE)
+    // Input the agent has not been given, or was given moments ago, may not
+    // show in its box yet.
+    let input = runtime.input_ledger_state();
+    if input.pending {
+        return Some((
+            "input_box_has_text",
+            format!("agent {target} has input still being written to it; nothing was written"),
+        ));
+    }
+    if input
+        .last_written_at
+        .is_some_and(|written_at| now < written_at + INPUT_BOX_SETTLE)
     {
         return Some((
             "input_box_has_text",
@@ -2651,6 +2660,7 @@ mod tests {
                 wait: None,
                 input_source: None,
                 guest_prompt: None,
+                require_empty_composer: false,
             },
         );
         let success: SuccessResponse = serde_json::from_str(&response).unwrap();
@@ -3410,7 +3420,9 @@ mod tests {
                 success.result,
                 ResponseResult::AgentPrompted { .. }
             ));
-            assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"hello"));
+            // On Windows a Codex prompt also carries a paste boundary key.
+            let text = rx.try_recv().unwrap();
+            assert!(text.starts_with(b"hello"), "{agent:?}: {text:?}");
             assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\r"));
         }
     }
@@ -3476,14 +3488,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn require_empty_check_waits_for_recent_input_to_show() {
+    async fn require_empty_check_waits_for_input_to_be_written_and_show() {
         let (runtime, mut rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
         runtime.test_process_pty_bytes(
             ["earlier output", BOX_RULE, "❯\u{a0}", BOX_RULE, "  footer"]
                 .join("\r\n")
                 .as_bytes(),
         );
-        assert_eq!(runtime.input_settles_at(), None);
+        assert_eq!(runtime.input_ledger_state().last_written_at, None);
         let check = |now| input_box_refusal(&runtime, Agent::Claude, "reviewer", now);
         assert_eq!(check(std::time::Instant::now()), None);
 
@@ -3491,19 +3503,23 @@ mod tests {
         let before = std::time::Instant::now();
         runtime.try_send_bytes(Bytes::from_static(b"x")).unwrap();
         assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"x"));
-        let settles_at = runtime.input_settles_at().expect("input recorded");
-        assert!(settles_at >= before);
-        let (code, _) = check(settles_at).expect("refused while input settles");
+        let written_at = runtime
+            .input_ledger_state()
+            .last_written_at
+            .expect("input recorded");
+        assert!(written_at >= before);
+        let (code, _) = check(written_at).expect("refused while input settles");
         assert_eq!(code, "input_box_has_text");
-        let (code, _) = check(settles_at + INPUT_BOX_SETTLE - Duration::from_millis(1))
+        let (code, _) = check(written_at + INPUT_BOX_SETTLE - Duration::from_millis(1))
             .expect("refused while input settles");
         assert_eq!(code, "input_box_has_text");
         // Once it has had time to show, the box is read.
-        assert_eq!(check(settles_at + INPUT_BOX_SETTLE), None);
+        assert_eq!(check(written_at + INPUT_BOX_SETTLE), None);
 
-        // A submission settles only after its delayed Enter.
+        // A submission is unwritten until its delayed Enter is, however late
+        // the check.
         let before = std::time::Instant::now();
-        let _done = runtime
+        let done = runtime
             .queue_user_input_submission_guarded(
                 Bytes::from_static(b"hi"),
                 Bytes::from_static(b"\r"),
@@ -3512,11 +3528,13 @@ mod tests {
                 None,
             )
             .unwrap();
-        let settles_at = runtime.input_settles_at().expect("submission recorded");
-        assert!(settles_at >= before + AGENT_PROMPT_SUBMIT_DELAY);
-        // An older, earlier-settling write never moves it back.
-        runtime.try_send_bytes(Bytes::from_static(b"y")).unwrap();
-        assert_eq!(runtime.input_settles_at(), Some(settles_at));
+        let (code, message) = check(before + Duration::from_secs(60)).expect("refused");
+        assert_eq!(code, "input_box_has_text");
+        assert!(message.contains("still being written"), "{message}");
+        done.recv().unwrap().unwrap();
+        let state = runtime.input_ledger_state();
+        assert!(!state.pending);
+        assert!(state.last_written_at.expect("written") >= before + AGENT_PROMPT_SUBMIT_DELAY);
     }
 
     #[tokio::test]

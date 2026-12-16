@@ -2366,6 +2366,10 @@ fn maybe_route_to_peer(
         return Some(result);
     }
     let peer_target = peer_route;
+    // The generation the capability checks below answer for: a boot change
+    // after this resets the capabilities and fences the dispatch, so a
+    // decision made for one boot is never sent to another.
+    let stamp = peer_target.stamp();
     // Federated: strip the `<alias>/` prefix so the peer sees its own local id.
     *target = rest;
     // A peer that does not advertise `rename_preconditions` ignores them and
@@ -2554,7 +2558,6 @@ fn maybe_route_to_peer(
         return Some(result);
     }
 
-    let stamp = peer_target.stamp();
     let response = proxy_federated_response(&peer_target, &stamp, request, running);
     let response = if matches!(method, "workspace.get" | "tab.get" | "tab.list") {
         qualify_routed_response(&alias, &peer_target.presentation(&alias), response)

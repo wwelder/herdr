@@ -16,6 +16,9 @@ pub(crate) const INPUT_BOX_AGENTS: [Agent; 3] = [Agent::Claude, Agent::Codex, Ag
 
 /// A rule shorter than this is not taken for the box's edge.
 const MIN_RULE_CELLS: usize = 4;
+/// Non-blank lines allowed below the box: its footer and status lines. More
+/// is a panel or menu drawn under the box, which may take keys meant for it.
+const MAX_LINES_BELOW: usize = 6;
 
 /// One screen cell: its first character (a space when blank) and whether it is
 /// drawn as a hint (faint, or palette grey 8) rather than typed text.
@@ -25,8 +28,8 @@ pub(crate) struct InputBoxCell {
     pub(crate) hint: bool,
 }
 
-/// The rows of a pane's active area, top to bottom, one entry per cell (the
-/// second half of a wide character is left out).
+/// The rows of a pane's physical screen, top to bottom, one entry per cell
+/// (the second half of a wide character is left out).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct InputBoxFrame {
     pub(crate) lines: Vec<Vec<InputBoxCell>>,
@@ -41,7 +44,8 @@ pub(crate) enum InputBoxReading {
     Empty,
     /// The box holds typed text.
     HasText,
-    /// No whole box is on screen (a dialog, a box taller than the screen).
+    /// No single, whole, bottom-most box is on screen: a dialog, a box taller
+    /// than the screen, a panel under the box, or two boxes.
     NotFound,
     /// herdr does not know this kind's box.
     Unsupported,
@@ -56,15 +60,16 @@ pub(crate) fn input_box_glyph(agent: Agent) -> Option<char> {
     }
 }
 
-/// Reads the last input box on screen, the one nearest the bottom.
+/// Reads the input box on screen. Only one box may be drawn, with no more
+/// than a footer below it: anything else could be an old box left on screen
+/// while the live one is hidden or drawn differently, so it is not read.
 pub(crate) fn read_input_box(agent: Agent, lines: &[Vec<InputBoxCell>]) -> InputBoxReading {
     let Some(glyph) = input_box_glyph(agent) else {
         return InputBoxReading::Unsupported;
     };
-    let Some(top) = (0..lines.len().saturating_sub(1))
-        .rev()
-        .find(|&row| is_rule(&lines[row]) && opens_box(&lines[row + 1], glyph))
-    else {
+    let mut tops = (0..lines.len().saturating_sub(1))
+        .filter(|&row| is_rule(&lines[row]) && opens_box(&lines[row + 1], glyph));
+    let (Some(top), None) = (tops.next(), tops.next()) else {
         return InputBoxReading::NotFound;
     };
     // Draft lines are indented, so the first rule from the first column after
@@ -73,6 +78,18 @@ pub(crate) fn read_input_box(agent: Agent, lines: &[Vec<InputBoxCell>]) -> Input
     let Some(bottom) = (top + 2..lines.len()).find(|&row| is_rule(&lines[row])) else {
         return InputBoxReading::NotFound;
     };
+    // A footer has no rule: one below the box edges another box or a dialog,
+    // and the box above it may be an old one.
+    let below = &lines[bottom + 1..];
+    if below.iter().any(|line| is_rule(line))
+        || below
+            .iter()
+            .filter(|line| line.iter().any(|cell| !cell.ch.is_whitespace()))
+            .count()
+            > MAX_LINES_BELOW
+    {
+        return InputBoxReading::NotFound;
+    }
     let typed = lines[top + 1..bottom]
         .iter()
         .enumerate()
@@ -176,12 +193,44 @@ mod tests {
     }
 
     #[test]
-    fn the_box_nearest_the_bottom_is_read() {
-        let mut lines = boxed(&["❯ old draft"]);
+    fn two_boxes_on_screen_are_not_read() {
+        // An old box left on screen could stand in for a live one that is
+        // hidden or drawn in a way this reader does not know.
+        let mut lines = boxed(&["❯ {hint}"]);
         lines.extend(boxed(&["❯ {hint}"]));
         assert_eq!(
             read_input_box(Agent::Claude, &lines),
+            InputBoxReading::NotFound
+        );
+        let mut lines = boxed(&["❯ {hint}"]);
+        lines.extend(screen(&format!("{RULE}\n❯✻ redrawn differently\n{RULE}")));
+        assert_eq!(
+            read_input_box(Agent::Claude, &lines),
+            InputBoxReading::NotFound
+        );
+    }
+
+    #[test]
+    fn the_box_must_be_at_the_bottom_under_at_most_a_footer() {
+        let with_below = |below: usize, blank: usize| {
+            let mut text = vec![
+                "output above".to_string(),
+                RULE.to_string(),
+                "> ".to_string(),
+                RULE.to_string(),
+            ];
+            text.extend((0..below).map(|n| format!("  line {n}")));
+            text.extend((0..blank).map(|_| String::new()));
+            screen(&text.join("\n"))
+        };
+        assert_eq!(
+            read_input_box(Agent::Antigravity, &with_below(MAX_LINES_BELOW, 10)),
             InputBoxReading::Empty
+        );
+        // agy's help panel opens under an empty box and takes keys.
+        assert_eq!(
+            read_input_box(Agent::Antigravity, &with_below(MAX_LINES_BELOW + 1, 0)),
+            InputBoxReading::NotFound
         );
     }
 

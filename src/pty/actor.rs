@@ -18,6 +18,83 @@ impl std::fmt::Debug for SubmissionGuard {
     }
 }
 
+/// What a pane's PTY writer has done with the user input queued to it, for
+/// `agent.prompt`'s `require_empty_composer`: an agent cannot have drawn input
+/// that is still queued, nor input written moments ago. The queueing side
+/// counts each accepted write or submission; the writer counts each one it
+/// finished (written, withheld or failed; a submission once its Enter is), and
+/// when.
+#[derive(Debug)]
+pub(crate) struct InputLedger {
+    base: std::time::Instant,
+    queued: std::sync::atomic::AtomicU64,
+    written: std::sync::atomic::AtomicU64,
+    /// Nanoseconds after `base` when `written` last moved, plus one; 0 = never.
+    last_written: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InputLedgerState {
+    /// Some queued input is not written yet.
+    pub(crate) pending: bool,
+    /// When the writer last finished queued input.
+    pub(crate) last_written_at: Option<std::time::Instant>,
+}
+
+impl InputLedger {
+    pub(crate) fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            base: std::time::Instant::now(),
+            queued: std::sync::atomic::AtomicU64::new(0),
+            written: std::sync::atomic::AtomicU64::new(0),
+            last_written: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    /// One write or submission was accepted into the writer's queue.
+    pub(crate) fn note_queued(&self) {
+        self.queued
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The writer finished one queued write or submission. The Unix actor
+    /// reports through [`Self::note_written_through`] instead.
+    #[cfg(any(windows, test))]
+    pub(crate) fn note_written(&self) {
+        self.stamp();
+        self.written
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The writer finished everything it received, `received` items in all.
+    pub(crate) fn note_written_through(&self, received: u64) {
+        if self.written.load(std::sync::atomic::Ordering::SeqCst) < received {
+            self.stamp();
+            self.written
+                .store(received, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn stamp(&self) {
+        let nanos = u64::try_from(self.base.elapsed().as_nanos()).unwrap_or(u64::MAX - 1);
+        self.last_written
+            .store(nanos + 1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn state(&self) -> InputLedgerState {
+        // `written` first: its writer stamps the time before moving it.
+        let written = self.written.load(std::sync::atomic::Ordering::SeqCst);
+        let last_written = self.last_written.load(std::sync::atomic::Ordering::SeqCst);
+        let queued = self.queued.load(std::sync::atomic::Ordering::SeqCst);
+        InputLedgerState {
+            pending: written < queued,
+            last_written_at: last_written
+                .checked_sub(1)
+                .map(|nanos| self.base + std::time::Duration::from_nanos(nanos)),
+        }
+    }
+}
+
 #[cfg(unix)]
 mod unix;
 
@@ -84,11 +161,14 @@ mod windows {
             reply: oneshot::Sender<std::io::Result<()>>,
             enter_completion: Option<std_mpsc::Sender<()>>,
         },
+        /// Every user write queued before this one is written.
+        UserInputWritten(Arc<super::InputLedger>),
     }
 
     struct InputAcceptance {
         accepting: bool,
         enter_completion: Option<std_mpsc::Receiver<()>>,
+        ledger: Arc<super::InputLedger>,
     }
 
     enum PtyIoControlCommand {
@@ -110,16 +190,19 @@ mod windows {
             &self,
             bytes: Bytes,
         ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
-            if !self
-                .accepting
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .accepting
-            {
-                return Err(mpsc::error::TrySendError::Closed(bytes));
-            }
+            let ledger = {
+                let accepting = self
+                    .accepting
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if !accepting.accepting {
+                    return Err(mpsc::error::TrySendError::Closed(bytes));
+                }
+                Arc::clone(&accepting.ledger)
+            };
             self.data_tx
                 .try_send(PtyIoDataCommand::WriteUserInput(bytes))
+                .map(|()| ledger.note_queued())
                 .map_err(|err| match err {
                     mpsc::error::TrySendError::Full(command) => {
                         let PtyIoDataCommand::WriteUserInput(bytes) = command else {
@@ -173,7 +256,17 @@ mod windows {
                         std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pty actor closed")
                     }
                 })?;
+            accepting.ledger.note_queued();
             Ok(reply_rx)
+        }
+
+        /// What the writer has done with the user input queued through this handle.
+        pub(crate) fn input_ledger_state(&self) -> super::InputLedgerState {
+            self.accepting
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .ledger
+                .state()
         }
 
         pub(crate) fn write_terminal_response(&self, response: impl FnOnce() -> Option<Bytes>) {
@@ -248,6 +341,7 @@ mod windows {
             let accepting = Arc::new(Mutex::new(InputAcceptance {
                 accepting: !initially_quiesced,
                 enter_completion: None,
+                ledger: crate::pty::actor::InputLedger::new(),
             }));
 
             crate::thread_spawn::spawn_named("herdr-pty-writer", move || {
@@ -343,6 +437,10 @@ mod windows {
         for command in write_rx {
             let result = match command {
                 PtyIoWriteCommand::Write(bytes) => write_and_flush(writer, &bytes),
+                PtyIoWriteCommand::UserInputWritten(ledger) => {
+                    ledger.note_written();
+                    continue;
+                }
                 PtyIoWriteCommand::SubmissionPart {
                     bytes,
                     deadline,
@@ -381,7 +479,17 @@ mod windows {
         while let Some(command) = data_rx.recv().await {
             match command {
                 PtyIoDataCommand::WriteUserInput(bytes) => {
-                    if write_tx.send(PtyIoWriteCommand::Write(bytes)).is_err() {
+                    let ledger = Arc::clone(
+                        &accepting
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .ledger,
+                    );
+                    if write_tx.send(PtyIoWriteCommand::Write(bytes)).is_err()
+                        || write_tx
+                            .send(PtyIoWriteCommand::UserInputWritten(ledger))
+                            .is_err()
+                    {
                         break;
                     }
                 }
@@ -463,6 +571,12 @@ mod windows {
                                 .store(true, std::sync::atomic::Ordering::SeqCst);
                         }
                     }
+                    // Its Enter is written, or it never will be.
+                    accepting
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .ledger
+                        .note_written();
                     let failed = result.as_ref().is_err_and(|err| {
                         !matches!(
                             err.kind(),
@@ -538,6 +652,7 @@ mod windows {
             Arc::new(Mutex::new(InputAcceptance {
                 accepting,
                 enter_completion: None,
+                ledger: crate::pty::actor::InputLedger::new(),
             }))
         }
 

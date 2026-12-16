@@ -487,8 +487,9 @@ pub(crate) fn command() -> Command {
             .after_help(concat!(
                 "A blocked agent or visible modal rejects input before any PTY write. ",
                 "With --require-empty-composer, so does an input box holding typed text ",
-                "(input_box_has_text) or one Herdr cannot read (input_box_unread; it ",
-                "reads claude, codex and agy). ",
+                "or input not yet shown (input_box_has_text), or one Herdr cannot read ",
+                "(input_box_unread; it reads claude, codex and agy, and the server must ",
+                "advertise prompt_require_empty_composer). ",
                 "Otherwise Herdr writes text+Enter first. With --wait it observes ",
                 "submission and, if verified, the requested agent state. A proven ",
                 "submission returns delivery=submitted. If observation stalls or ",

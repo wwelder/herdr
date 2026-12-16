@@ -2118,7 +2118,7 @@
               "description": "`app` when a HerdrUp client sends for the owner (owner connection\nonly); absent for scripts, the CLI and other agents."
             },
             "require_empty_composer": {
-              "description": "Write nothing unless the agent's input box is on screen and empty,\nread in the step that queues the prompt: a prompt submits whatever\nis already in the box with it. Refused with `input_box_has_text`\nwhen the box holds typed text or input reached the pane too\nrecently to show, and with `input_box_unread` when no box can be\nread (a dialog, a mid-redraw frame, or a kind herdr cannot read).\nServers that honour it advertise\n`capabilities.prompt_require_empty_composer` and list the kinds\nthey read in `prompt_require_empty_composer_agents`; older ones\nignore it and write over a draft, so a caller must see the\ncapability before relying on it.",
+              "description": "Write nothing unless the agent's input box is on screen and empty,\nread in the step that queues the prompt: a prompt submits whatever\nis already in the box with it. Refused with `input_box_has_text`\nwhen the box holds typed text, or input to the pane is still being\nwritten or was written too recently to show; with\n`input_box_unread` when no single box sits at the bottom of the\nscreen (a dialog, a panel under the box, a mid-redraw frame) or\nherdr cannot read the kind's box.\nServers that honour it advertise\n`capabilities.prompt_require_empty_composer` and list the kinds\nthey read in `prompt_require_empty_composer_agents`; older ones\nignore it and write over a draft, so a caller must see the\ncapability before relying on it.",
               "type": "boolean"
             },
             "target": {

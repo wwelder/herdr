@@ -2429,8 +2429,8 @@ impl GhosttyPaneTerminal {
         }
     }
 
-    /// The active area's rows with each cell's hint styling, for reading an
-    /// agent's input box. Not for hot paths: every cell costs a style lookup.
+    /// The physical screen's rows with each cell's hint styling, for reading
+    /// an agent's input box. Not for hot paths: every cell costs a style lookup.
     pub(crate) fn input_box_frame(&self) -> crate::terminal::InputBoxFrame {
         let Ok(core) = self.core.lock() else {
             return crate::terminal::InputBoxFrame::default();
@@ -3351,12 +3351,12 @@ fn ghostty_extract_selection(
 fn ghostty_input_box_lines(
     terminal: &crate::ghostty::Terminal,
 ) -> Result<Vec<Vec<crate::terminal::InputBoxCell>>, crate::ghostty::Error> {
+    // The physical screen only: scrollback can hold an old box.
+    let total_rows = terminal.total_rows()?;
     let rows = usize::from(terminal.rows()?);
-    let Some((start, end, _)) = ghostty_recent_read_range(terminal, rows)? else {
-        return Ok(Vec::new());
-    };
-    let mut lines = Vec::with_capacity(end.saturating_sub(start).saturating_add(1));
-    for y in start..=end {
+    let start = total_rows.saturating_sub(rows);
+    let mut lines = Vec::with_capacity(total_rows - start);
+    for y in start..total_rows {
         let mut line = Vec::new();
         terminal.for_each_screen_row_styled_cell(y as u32, |wide, graphemes, style| {
             if wide == crate::ghostty::CellWide::SpacerTail {

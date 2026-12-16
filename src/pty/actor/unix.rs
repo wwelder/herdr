@@ -100,6 +100,7 @@ pub(crate) struct PtyIoActorHandle {
     controls: Arc<Mutex<SharedPtyControls>>,
     response_order: Arc<Mutex<()>>,
     input_guard: crate::platform::PtyInputGuard,
+    input_ledger: Arc<super::InputLedger>,
 }
 
 #[derive(Debug)]
@@ -128,6 +129,7 @@ impl PtyIoActorHandle {
             .try_send(PtyIoDataCommand::WriteUserInput(bytes))
         {
             Ok(()) => {
+                self.input_ledger.note_queued();
                 self.wake_actor();
                 Ok(())
             }
@@ -190,8 +192,14 @@ impl PtyIoActorHandle {
                     std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pty actor closed")
                 }
             })?;
+        self.input_ledger.note_queued();
         self.wake_actor();
         Ok(reply_rx)
+    }
+
+    /// What the writer has done with the user input queued through this handle.
+    pub(crate) fn input_ledger_state(&self) -> super::InputLedgerState {
+        self.input_ledger.state()
     }
 
     pub(crate) fn write_terminal_response(&self, response: impl FnOnce() -> Option<Bytes>) {
@@ -412,6 +420,7 @@ impl PtyIoActor {
         let controls = Arc::new(Mutex::new(SharedPtyControls::default()));
         let response_order = Arc::new(Mutex::new(()));
         let file = Arc::new(std::fs::File::from(config.master_fd));
+        let input_ledger = super::InputLedger::new();
         let handle = PtyIoActorHandle {
             data_tx,
             control_tx,
@@ -420,6 +429,7 @@ impl PtyIoActor {
             controls: Arc::clone(&controls),
             response_order: Arc::clone(&response_order),
             input_guard: crate::platform::PtyInputGuard::new(&file),
+            input_ledger: Arc::clone(&input_ledger),
         };
 
         let mut runner = PtyIoActorRunner {
@@ -442,6 +452,8 @@ impl PtyIoActor {
             on_read: config.on_read,
             on_reader_exit: config.on_reader_exit,
             poll_observer,
+            input_ledger,
+            input_received: 0,
         };
         std::thread::Builder::new()
             .name(format!("herdr-pty-{}", config.pane_id))
@@ -476,6 +488,9 @@ struct PtyIoActorRunner {
     on_read: ReadCallback,
     on_reader_exit: Option<ReaderExitCallback>,
     poll_observer: Option<std_mpsc::Sender<()>>,
+    input_ledger: Arc<super::InputLedger>,
+    /// Data commands taken off the queue so far.
+    input_received: u64,
 }
 
 struct ActiveSubmission {
@@ -522,6 +537,15 @@ impl PtyIoActorRunner {
             });
         }
     }
+    /// With no submission running and nothing left to write, every data
+    /// command taken off the queue is finished: commands are not taken while a
+    /// submission runs.
+    fn publish_input_written(&self) {
+        if self.active_submission.is_none() && self.pending_writes.is_empty() {
+            self.input_ledger.note_written_through(self.input_received);
+        }
+    }
+
     fn fail_pending_writes(&mut self, kind: std::io::ErrorKind, message: &'static str) {
         self.pending_writes.clear();
         self.current_write_offset = 0;
@@ -549,6 +573,7 @@ impl PtyIoActorRunner {
                 }
             }
             self.schedule_submission_enter();
+            self.publish_input_written();
             if self.active_submission.is_none() && self.pending_handoff.is_some() {
                 continue;
             }
@@ -661,6 +686,7 @@ impl PtyIoActorRunner {
     }
 
     fn handle_data_command(&mut self, command: PtyIoDataCommand) -> bool {
+        self.input_received += 1;
         match command {
             PtyIoDataCommand::WriteUserInput(bytes) => {
                 if self.state == ActorState::Running {
@@ -1195,6 +1221,8 @@ mod tests {
             on_read: Box::new(|_| PtyReadResult::empty()),
             on_reader_exit: None,
             poll_observer: None,
+            input_ledger: crate::pty::actor::InputLedger::new(),
+            input_received: 0,
         };
         (runner, peer)
     }
@@ -1235,6 +1263,82 @@ mod tests {
         let mut buf = [0u8; 5];
         peer.read_exact(&mut buf).expect("peer receives write");
         assert_eq!(&buf, b"hello");
+        handle.shutdown();
+    }
+
+    /// Wait until the actor reports all queued input written.
+    fn wait_for_input_written(handle: &PtyIoActorHandle) -> crate::pty::actor::InputLedgerState {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let state = handle.input_ledger_state();
+            if !state.pending {
+                return state;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "queued input never reported written"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Input the PTY has not taken yet, or a submission whose Enter is still
+    /// due, stays pending however long it waits; the ledger moves only once
+    /// the actor wrote it.
+    #[test]
+    fn actor_ledger_reports_input_pending_until_written() {
+        let (handle, mut peer, _read_rx) = actor_with_socket_pair(false);
+        let fresh = handle.input_ledger_state();
+        assert!(!fresh.pending);
+        assert_eq!(fresh.last_written_at, None);
+
+        // More than the socket buffers hold, with nobody reading: backlogged.
+        let backlog = Bytes::from(vec![b'x'; 4 * 1024 * 1024]);
+        let backlog_len = backlog.len();
+        handle
+            .try_write_user_input(backlog)
+            .expect("write command accepted");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            handle.input_ledger_state().pending,
+            "backlogged write is pending"
+        );
+        let reader = std::thread::spawn(move || {
+            let mut received = vec![0; backlog_len];
+            peer.read_exact(&mut received).expect("peer drains backlog");
+            peer
+        });
+        let mut peer = reader.join().expect("reader joins");
+        let drained = Instant::now();
+        let written = wait_for_input_written(&handle);
+        assert!(written.last_written_at.is_some());
+
+        // A submission is pending through its Enter delay.
+        let delay = Duration::from_millis(300);
+        let completion = handle
+            .queue_user_input_submission(
+                Bytes::from_static(b"hi"),
+                Bytes::from_static(b"\r"),
+                delay,
+            )
+            .expect("submission queues");
+        let mut text = [0u8; 2];
+        peer.read_exact(&mut text).expect("peer receives text");
+        assert!(
+            handle.input_ledger_state().pending,
+            "pending until its Enter"
+        );
+        let mut enter = [0u8; 1];
+        peer.read_exact(&mut enter).expect("peer receives enter");
+        completion
+            .recv()
+            .expect("actor reports submission")
+            .expect("submission completes");
+        let written = wait_for_input_written(&handle);
+        assert!(
+            written.last_written_at.expect("written") >= drained + delay,
+            "the Enter, not the text, finishes a submission"
+        );
         handle.shutdown();
     }
 
@@ -1727,6 +1831,7 @@ mod tests {
             controls: Arc::clone(&controls),
             response_order: Arc::new(Mutex::new(())),
             input_guard: Default::default(),
+            input_ledger: crate::pty::actor::InputLedger::new(),
         };
 
         handle.resize(20, 80, 8, 16, vec![Bytes::from_static(b"old")]);
@@ -1798,6 +1903,8 @@ mod tests {
             }),
             on_reader_exit: None,
             poll_observer: None,
+            input_ledger: crate::pty::actor::InputLedger::new(),
+            input_received: 0,
         };
         let handle = PtyIoActorHandle {
             data_tx,
@@ -1807,6 +1914,7 @@ mod tests {
             controls,
             response_order,
             input_guard: crate::platform::PtyInputGuard::new(&runner.file),
+            input_ledger: crate::pty::actor::InputLedger::new(),
         };
         let (changed_tx, changed_rx) = std_mpsc::channel();
         let (continue_tx, continue_rx) = std_mpsc::channel();
@@ -1877,6 +1985,7 @@ mod tests {
             controls: Arc::new(Mutex::new(SharedPtyControls::default())),
             response_order: Arc::new(Mutex::new(())),
             input_guard: Default::default(),
+            input_ledger: crate::pty::actor::InputLedger::new(),
         };
 
         let handoff = std::thread::spawn(move || handle.begin_handoff(Duration::from_secs(1)));
@@ -1929,6 +2038,8 @@ mod tests {
             on_read: Box::new(|_| PtyReadResult::empty()),
             on_reader_exit: None,
             poll_observer: None,
+            input_ledger: crate::pty::actor::InputLedger::new(),
+            input_received: 0,
         };
 
         runner.begin_handoff().expect("handoff drains queued write");

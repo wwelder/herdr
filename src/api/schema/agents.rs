@@ -489,9 +489,11 @@ cli_params! {
         /// Write nothing unless the agent's input box is on screen and empty,
         /// read in the step that queues the prompt: a prompt submits whatever
         /// is already in the box with it. Refused with `input_box_has_text`
-        /// when the box holds typed text or input reached the pane too
-        /// recently to show, and with `input_box_unread` when no box can be
-        /// read (a dialog, a mid-redraw frame, or a kind herdr cannot read).
+        /// when the box holds typed text, or input to the pane is still being
+        /// written or was written too recently to show; with
+        /// `input_box_unread` when no single box sits at the bottom of the
+        /// screen (a dialog, a panel under the box, a mid-redraw frame) or
+        /// herdr cannot read the kind's box.
         /// Servers that honour it advertise
         /// `capabilities.prompt_require_empty_composer` and list the kinds
         /// they read in `prompt_require_empty_composer_agents`; older ones

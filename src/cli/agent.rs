@@ -993,11 +993,32 @@ fn agent_avatar_get(params: bindings::AvatarGet) -> std::io::Result<i32> {
 }
 
 fn agent_prompt(params: AgentPromptParams) -> std::io::Result<i32> {
-    let response = super::send_request(&Request {
+    let guarded = params.require_empty_composer;
+    let request = Request {
         id: "cli:agent:prompt".into(),
         method: Method::AgentPrompt(params),
-    })?;
-    super::print_response(&response)
+    };
+    if !guarded {
+        return super::print_response(&super::send_request(&request)?);
+    }
+    // A server without the capability ignores the option and would write
+    // over the draft, so a guarded prompt is never sent to it.
+    if let Some(response) = super::send_request_if_supported(&request, |capabilities| {
+        capabilities.prompt_require_empty_composer
+    })? {
+        return super::print_response(&response);
+    }
+    let refused = ErrorResponse {
+        id: request.id,
+        error: ErrorBody {
+            code: "input_box_unread".into(),
+            message: format!(
+                "the server at {} does not support --require-empty-composer, so it cannot check the agent's input box; nothing was written; update it",
+                super::target::socket_label()
+            ),
+        },
+    };
+    super::print_response(&serde_json::to_value(refused).map_err(std::io::Error::other)?)
 }
 
 fn agent_send_keys(params: AgentSendKeysParams) -> std::io::Result<i32> {

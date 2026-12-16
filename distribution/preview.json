@@ -2,75 +2,75 @@
   "schema_version": 2,
   "channel": "preview",
   "base_version": "0.9.5",
-  "build_id": "2026-12-10-9acfa2ee201a",
-  "commit": "9acfa2ee201abdcb252deaa0806fe2c92b6e4407",
-  "commit_time": 1796917940,
-  "built_at": "2026-12-15T22:55:31Z",
+  "build_id": "2026-12-16-80d3b087ce19",
+  "commit": "80d3b087ce193949c5a2e03b30356e106be0f31d",
+  "commit_time": 1797415352,
+  "built_at": "2026-12-16T10:15:18Z",
   "protocol": 22,
   "endpoint_generation": 1,
-  "notes": "Fork preview from master 9acfa2ee (on top of preview-2026-12-07-a0f0383528c5).\n\n- Feed done receipts, server half (#24). An answered question in receipt mode stays active (answered and waiting) until its asker records a receipt with `herdr feed done SOURCE/ID --answer TOKEN --text RESULT [--failed]`. `done` moves it to 30-day history. `failed` keeps it active with the asker's explanation. After 15 minutes without a receipt it becomes overdue and the Feed host sends one push. An answer is bound to the generation of the question shown, so a stale tap gets `feed_card_changed`.\n- A question is in receipt mode in two cases:\n  - **A blocking ask:** `feed ask --wait`, in any source, marked or not. The wait returns the answer and its token (or read it later with `herdr feed reply`), and the asker must record the receipt.\n  - **Any new question in a source with `feeds/<source>/.receipt-mode`:** such a source refuses asks that don't wait (`feed_wait_required`). A card its publisher writes itself must carry a valid `receipt_generation` to be answerable.\n- A question asked without waiting in a source without the marker works as before (reply file, pane prompt). It carries `receipt_mode: false`, which older servers ignore. No source has the marker yet.\n- Everything in a0f03835: #22 and #23 (orchestrator colours), #21 (live Claude usage for setup-token homes) and #18 (HerdrUp icon badge).\n\nThe receipts run in the server: a machine gets them only after its server is handed off to this build.\n\nLinux assets are the files of the manual Build artifacts workflow run 48596317390 (master at 9acfa2ee, ReleaseSafe, SIMD off), the same file r2's Feed-host servers have run since 2026-12-12. The Windows asset comes from run 49665351577 on this tag. macOS assets were built on the Mac with the workflow's settings (ReleaseSafe, SIMD off, preview channel and build id, so `--version` names this build) and signed with the stable identity (herdr#11).",
+  "notes": "Fork preview from master 80d3b087 (on top of preview-2026-12-10-9acfa2ee201a).\n\n- Feed card images (#26). `herdr feed ask --image PATH` (up to 4, each a whole PNG or JPEG of at most 5 MiB, read from the asking machine) attaches images to a card, with or without `--wait`. The server checks each image by decoding it, keeps it with its question under `<source>/.herdr/images/<id>/`, and serves it to HerdrUp with `feed.image`, verified against its sha256. The images stay while any record of the question does (card, waiting question, kept answer, receipt, snapshot). An ask without images is unchanged. A server older than this preview refuses an ask with images; the CLI says so and posts nothing.\n- #25: the manifest of preview-2026-12-10-9acfa2ee201a.\n\nThe images are served by the server: a machine shows them in HerdrUp only after its server is handed off to this build. HerdrUp TestFlight builds iOS 20261216014433 / Mac 20261216014826 show them.\n\nLinux and Windows assets come from the manual Build artifacts workflow run 49770669327 on this tag (ReleaseSafe, SIMD off). macOS assets were built on the Mac with the workflow's settings (ReleaseSafe, SIMD off, preview channel and build id) and signed with the stable identity (herdr#11).",
   "assets": {
     "linux-x86_64": {
-      "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-10-9acfa2ee201a/herdr-linux-x86_64",
-      "sha256": "757fa28dd6320e179e7904dbe484eeb41d0c38f06b6dffa5cca54f12b5b1746d",
-      "size": 50372760
+      "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-16-80d3b087ce19/herdr-linux-x86_64",
+      "sha256": "de295950432da963ff687cd693d98549a2e4893251fe9d8d400ad5f7cafb66bd",
+      "size": 50680280
     },
     "linux-aarch64": {
-      "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-10-9acfa2ee201a/herdr-linux-aarch64",
-      "sha256": "65a78bb04face5be5384fcb0c3d72a90a795d95cc93882bede474dfbcc6e46e0",
-      "size": 46230448
+      "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-16-80d3b087ce19/herdr-linux-aarch64",
+      "sha256": "309860a86df745dc698819d17faec92127a7cd367f80384bc4d5cef4cad589b2",
+      "size": 46060232
     },
     "macos-x86_64": {
-      "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-10-9acfa2ee201a/herdr-macos-x86_64",
-      "sha256": "d0694cee7b5244ecbc7fb00d1a8fdf248d299039bcaa3faf7820e308a99e7673",
-      "size": 43252192
+      "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-16-80d3b087ce19/herdr-macos-x86_64",
+      "sha256": "2f26a9d6d691fbfddff7ad7d3d1c1adc47714c1d8cb12a016f8bdb7c17ffcac2",
+      "size": 43023856
     },
     "macos-aarch64": {
-      "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-10-9acfa2ee201a/herdr-macos-aarch64",
-      "sha256": "f2a6598a9913649f86b5ba35d3f05762a332d68fb7d7311c7401d0bb7a4bb081",
-      "size": 39145344
+      "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-16-80d3b087ce19/herdr-macos-aarch64",
+      "sha256": "ccabf08aa8b473a4f70804c90051d6f39c5445d3b128ad96131dc7462a684e0b",
+      "size": 39184512
     },
     "windows-x86_64": {
-      "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-10-9acfa2ee201a/herdr-windows-x86_64.zip",
-      "sha256": "fd648a9d653aac73ed1cdacd5a00b2c23089182a111a8a4e9c1425437937fdba",
-      "size": 15140027,
+      "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-16-80d3b087ce19/herdr-windows-x86_64.zip",
+      "sha256": "fea11f4062242ed841e897ea4d963e515be2cca0b78e0d921619499963f3b7ed",
+      "size": 15165197,
       "format": "zip"
     }
   },
   "builds": {
-    "2026-12-10-9acfa2ee201a": {
+    "2026-12-16-80d3b087ce19": {
       "base_version": "0.9.5",
-      "commit": "9acfa2ee201abdcb252deaa0806fe2c92b6e4407",
-      "commit_time": 1796917940,
-      "built_at": "2026-12-15T22:55:31Z",
+      "commit": "80d3b087ce193949c5a2e03b30356e106be0f31d",
+      "commit_time": 1797415352,
+      "built_at": "2026-12-16T10:15:18Z",
       "protocol": 22,
       "endpoint_generation": 1,
-      "tag": "preview-2026-12-10-9acfa2ee201a",
+      "tag": "preview-2026-12-16-80d3b087ce19",
       "assets": {
         "linux-x86_64": {
-          "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-10-9acfa2ee201a/herdr-linux-x86_64",
-          "sha256": "757fa28dd6320e179e7904dbe484eeb41d0c38f06b6dffa5cca54f12b5b1746d",
-          "size": 50372760
+          "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-16-80d3b087ce19/herdr-linux-x86_64",
+          "sha256": "de295950432da963ff687cd693d98549a2e4893251fe9d8d400ad5f7cafb66bd",
+          "size": 50680280
         },
         "linux-aarch64": {
-          "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-10-9acfa2ee201a/herdr-linux-aarch64",
-          "sha256": "65a78bb04face5be5384fcb0c3d72a90a795d95cc93882bede474dfbcc6e46e0",
-          "size": 46230448
+          "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-16-80d3b087ce19/herdr-linux-aarch64",
+          "sha256": "309860a86df745dc698819d17faec92127a7cd367f80384bc4d5cef4cad589b2",
+          "size": 46060232
         },
         "macos-x86_64": {
-          "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-10-9acfa2ee201a/herdr-macos-x86_64",
-          "sha256": "d0694cee7b5244ecbc7fb00d1a8fdf248d299039bcaa3faf7820e308a99e7673",
-          "size": 43252192
+          "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-16-80d3b087ce19/herdr-macos-x86_64",
+          "sha256": "2f26a9d6d691fbfddff7ad7d3d1c1adc47714c1d8cb12a016f8bdb7c17ffcac2",
+          "size": 43023856
         },
         "macos-aarch64": {
-          "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-10-9acfa2ee201a/herdr-macos-aarch64",
-          "sha256": "f2a6598a9913649f86b5ba35d3f05762a332d68fb7d7311c7401d0bb7a4bb081",
-          "size": 39145344
+          "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-16-80d3b087ce19/herdr-macos-aarch64",
+          "sha256": "ccabf08aa8b473a4f70804c90051d6f39c5445d3b128ad96131dc7462a684e0b",
+          "size": 39184512
         },
         "windows-x86_64": {
-          "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-10-9acfa2ee201a/herdr-windows-x86_64.zip",
-          "sha256": "fd648a9d653aac73ed1cdacd5a00b2c23089182a111a8a4e9c1425437937fdba",
-          "size": 15140027,
+          "url": "https://github.com/wwelder/herdr/releases/download/preview-2026-12-16-80d3b087ce19/herdr-windows-x86_64.zip",
+          "sha256": "fea11f4062242ed841e897ea4d963e515be2cca0b78e0d921619499963f3b7ed",
+          "size": 15165197,
           "format": "zip"
         }
       }

@@ -405,6 +405,18 @@ impl TerminalRuntime {
         self.0.composer_frame()
     }
 
+    pub(crate) fn input_box_frame(&self) -> crate::terminal::InputBoxFrame {
+        self.0.input_box_frame()
+    }
+
+    pub(crate) fn input_ledger_state(&self) -> crate::pty::actor::InputLedgerState {
+        self.0.input_ledger_state()
+    }
+
+    pub(crate) fn unread_input_bytes(&self) -> Option<usize> {
+        self.0.unread_input_bytes()
+    }
+
     pub(crate) fn detection_content_seq(&self) -> u64 {
         self.0.detection_content_seq()
     }

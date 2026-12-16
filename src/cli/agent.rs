@@ -75,7 +75,8 @@ pub(super) fn run_agent_command(args: &[String]) -> std::io::Result<i32> {
         Operation::AvatarSet(params) => agent_avatar_set(params),
         Operation::AvatarGet(params) => agent_avatar_get(params),
         Operation::Wait(params) => agent_wait(params),
-        Operation::Prompt(params) => agent_prompt(params),
+        Operation::Prompt(params) => agent_prompt(params, false),
+        Operation::PromptIntoEmptyBox(params) => agent_prompt(params, true),
         Operation::Start(params) => agent_start(params),
         Operation::Restart(params) => agent_restart(params),
         Operation::TransferSession(params) => agent_transfer_session(params),
@@ -992,12 +993,37 @@ fn agent_avatar_get(params: bindings::AvatarGet) -> std::io::Result<i32> {
     Ok(0)
 }
 
-fn agent_prompt(params: AgentPromptParams) -> std::io::Result<i32> {
-    let response = super::send_request(&Request {
+fn agent_prompt(params: AgentPromptParams, into_empty_box: bool) -> std::io::Result<i32> {
+    let request = Request {
         id: "cli:agent:prompt".into(),
-        method: Method::AgentPrompt(params),
-    })?;
+        method: Method::agent_prompt(params, into_empty_box),
+    };
+    let response = super::send_request(&request)?;
+    // A server older than the method cannot parse it and writes nothing.
+    if into_empty_box && is_unknown_empty_box_prompt(&response) {
+        let refused = ErrorResponse {
+            id: request.id,
+            error: ErrorBody {
+                code: "input_box_unread".into(),
+                message: format!(
+                    "the server at {} does not serve agent.prompt_into_empty_box, so it cannot check the agent's input box; nothing was written; update it",
+                    super::target::socket_label()
+                ),
+            },
+        };
+        return super::print_response(
+            &serde_json::to_value(refused).map_err(std::io::Error::other)?,
+        );
+    }
     super::print_response(&response)
+}
+
+/// A server's answer to a method it does not know.
+fn is_unknown_empty_box_prompt(response: &serde_json::Value) -> bool {
+    response["error"]["code"] == "invalid_request"
+        && response["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("agent.prompt_into_empty_box"))
 }
 
 fn agent_send_keys(params: AgentSendKeysParams) -> std::io::Result<i32> {

@@ -203,6 +203,7 @@ mod tests {
             "agent.mark_done",
             "agent.start",
             "agent.prompt",
+            "agent.prompt_into_empty_box",
             "agent.send_keys",
             "agent.answer",
             "agent.answer_form",

@@ -322,11 +322,17 @@ fn project_pong(result: ResponseResult) -> Option<serde_json::Value> {
     // Only what this gate itself serves; the owner's capability set stays
     // private. `ask_form`: a guest answers form asks with `agent.answer_form`;
     // `ask_dismiss`: it cancels a pending ask with `agent.dismiss_ask`.
+    // `agent_prompt_into_empty_box`: it may prompt its agent only into an
+    // empty input box, for the kinds listed.
+    let empty_box_agents: Vec<&str> = crate::terminal::INPUT_BOX_AGENTS
+        .iter()
+        .map(|&agent| crate::detect::agent_label(agent))
+        .collect();
     Some(serde_json::json!({
         "type": "pong",
         "version": version,
         "protocol": protocol,
-        "capabilities": {"agent_transcript": true, "agent_avatar": true, "gram_thumbnails": true, "ask_form": true, "ask_dismiss": true, "agent_topics": true, "agent_transcript_topic": true, "agent_topic_suggestions": true, "transcript_relay_entries": true, "transcript_agy": true},
+        "capabilities": {"agent_transcript": true, "agent_avatar": true, "gram_thumbnails": true, "ask_form": true, "ask_dismiss": true, "agent_topics": true, "agent_transcript_topic": true, "agent_topic_suggestions": true, "transcript_relay_entries": true, "transcript_agy": true, "agent_prompt_into_empty_box": true, "agent_prompt_into_empty_box_agents": empty_box_agents},
     }))
 }
 
@@ -710,6 +716,7 @@ fn serve_request(
     if is_revoked(guest, live) {
         return revoked(stream);
     }
+    let into_empty_box = matches!(request.method, Method::AgentPromptIntoEmptyBox(_));
     match request.method {
         Method::Ping(params) => {
             let response = handle_request(
@@ -977,7 +984,7 @@ fn serve_request(
                 Some(&mut watch),
             )
         }
-        Method::AgentPrompt(mut params) => {
+        Method::AgentPrompt(mut params) | Method::AgentPromptIntoEmptyBox(mut params) => {
             if params.text.len() > PROMPT_MAX_BYTES {
                 return write_text_line_allow_disconnect(
                     stream,
@@ -1009,8 +1016,16 @@ fn serve_request(
                 name: guest.name.clone(),
                 raw_text,
             });
-            let response = prompt_agent(id.clone(), params, stream, api_tx, event_hub, running)?
-                .map(|response| guest_reply(&id, &response, project_prompted));
+            let response = prompt_agent(
+                id.clone(),
+                params,
+                into_empty_box,
+                stream,
+                api_tx,
+                event_hub,
+                running,
+            )?
+            .map(|response| guest_reply(&id, &response, project_prompted));
             finish_wait_response(stream, response, &id, method, false)
         }
         Method::AgentAnswer(mut params) => {
@@ -2217,6 +2232,32 @@ pub(super) mod tests {
         assert_eq!(audit[0].event, GuestAuditEvent::Prompt);
         assert_eq!(audit[0].text.as_deref(), Some("Jerry: x"));
         assert_eq!(audit.last().unwrap().event, GuestAuditEvent::Accepted);
+    }
+
+    /// A guest may call `agent.prompt_into_empty_box` on its granted agent
+    /// as it calls `agent.prompt`: audited, and the app reads the box before
+    /// anything is written (this harness's agent shows no box it reads, so
+    /// nothing is). Any other pane is refused at the gate.
+    #[test]
+    fn a_guest_prompt_into_an_empty_box_is_gated_like_a_prompt() {
+        let harness = start("empty-box");
+        let guest = harness.admit();
+        let lines = harness.call(
+            &guest,
+            json!({"id": "p1", "method": "agent.prompt_into_empty_box", "params": {"target": guest.grant.terminal_id, "text": "x"}}),
+        );
+        assert_eq!(code(&lines), "input_box_unread", "{lines:?}");
+        assert!(harness.pty_text(0, Duration::from_millis(400)).is_empty());
+        let audit = crate::guest::audit::read(&guest.dir, Some(&guest.guest_id), None, 10).unwrap();
+        assert_eq!(audit[0].event, GuestAuditEvent::Prompt);
+        assert_eq!(audit[0].text.as_deref(), Some("x"));
+
+        let lines = harness.call(
+            &guest,
+            json!({"id": "p2", "method": "agent.prompt_into_empty_box", "params": {"target": harness.pane_ids[1], "text": "x"}}),
+        );
+        assert_eq!(code(&lines), "guest_forbidden", "{lines:?}");
+        assert!(harness.pty_text(1, Duration::from_millis(100)).is_empty());
     }
 
     #[test]
@@ -4628,7 +4669,7 @@ pub(super) mod tests {
         );
         assert_eq!(
             pong[0]["result"]["capabilities"],
-            json!({"agent_transcript": true, "agent_avatar": true, "gram_thumbnails": true, "ask_form": true, "ask_dismiss": true, "agent_topics": true, "agent_transcript_topic": true, "agent_topic_suggestions": true, "transcript_relay_entries": true, "transcript_agy": true}),
+            json!({"agent_transcript": true, "agent_avatar": true, "gram_thumbnails": true, "ask_form": true, "ask_dismiss": true, "agent_topics": true, "agent_transcript_topic": true, "agent_topic_suggestions": true, "transcript_relay_entries": true, "transcript_agy": true, "agent_prompt_into_empty_box": true, "agent_prompt_into_empty_box_agents": ["claude", "codex", "agy"]}),
             "only what the gate serves"
         );
 

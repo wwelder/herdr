@@ -12,6 +12,13 @@ use crate::app::App;
 use super::responses::{encode_error, encode_error_body, encode_success};
 
 const AGENT_PROMPT_SUBMIT_DELAY: Duration = Duration::from_millis(300);
+/// Input written to a pane less than this long ago may not show in its agent's
+/// input box yet, so `agent.prompt_into_empty_box` does not read the box until
+/// then. Other output does not shorten it: an agent may update its title or a
+/// spinner before it draws a key it read.
+const INPUT_BOX_QUIET: Duration = Duration::from_secs(2);
+/// Reads of the input box tried while the agent is mid-redraw.
+const INPUT_BOX_READS: usize = 3;
 /// How long an armed `when_idle` Topics switch waits after the agent's idle
 /// transition before it may relaunch: well past [`AGENT_PROMPT_SUBMIT_DELAY`], so
 /// input arriving around a stale idle report moves the pane's input mark (or the
@@ -457,10 +464,12 @@ impl App {
         request: crate::api::schema::Request,
         respond_to: std::sync::mpsc::Sender<String>,
     ) -> bool {
-        let crate::api::schema::Method::AgentPrompt(params) = request.method else {
-            return false;
+        let (params, into_empty_box) = match request.method {
+            crate::api::schema::Method::AgentPrompt(params) => (params, false),
+            crate::api::schema::Method::AgentPromptIntoEmptyBox(params) => (params, true),
+            _ => return false,
         };
-        let validated = match self.validate_agent_prompt(request.id, &params) {
+        let validated = match self.validate_agent_prompt(request.id, &params, into_empty_box) {
             Ok(validated) => validated,
             Err(response) => {
                 let _ = respond_to.send(response);
@@ -1228,10 +1237,13 @@ impl App {
     }
 
     /// Runs every check that can reject a prompt without touching the pane.
+    /// `into_empty_box`: `agent.prompt_into_empty_box`, which also refuses
+    /// unless the agent's input box is on screen and empty.
     fn validate_agent_prompt(
         &self,
         id: String,
         params: &AgentPromptParams,
+        into_empty_box: bool,
     ) -> Result<ValidatedAgentPrompt, String> {
         if params.text.is_empty() {
             return Err(encode_error(
@@ -1309,6 +1321,18 @@ impl App {
                     params.target
                 ),
             ));
+        }
+        if into_empty_box {
+            // Every PTY write is queued from this thread, so nothing can be
+            // queued between this read and the prompt's own write.
+            if let Some((code, message)) = input_box_refusal(
+                runtime,
+                expected_agent,
+                &params.target,
+                std::time::Instant::now(),
+            ) {
+                return Err(encode_error(id, code, message));
+            }
         }
         let Some(agent) = self.agent_info(resolved.ws_idx, resolved.pane_id) else {
             return Err(agent_not_found(id, &params.target));
@@ -1704,6 +1728,75 @@ struct ValidatedAgentPrompt {
     pane_id: crate::layout::PaneId,
     expected_agent: crate::detect::Agent,
     agent: crate::api::schema::AgentInfo,
+}
+
+/// Why `agent.prompt_into_empty_box` refuses a prompt to `target` now, as an
+/// error code and message; `None` when its input box is on screen and empty.
+fn input_box_refusal(
+    runtime: &crate::terminal::TerminalRuntime,
+    agent: crate::detect::Agent,
+    target: &str,
+    now: std::time::Instant,
+) -> Option<(&'static str, String)> {
+    use crate::terminal::InputBoxReading;
+
+    let unread = |why: String| Some(("input_box_unread", format!("{why}; nothing was written")));
+    if !crate::terminal::INPUT_BOX_AGENTS.contains(&agent) {
+        return unread(format!(
+            "herdr cannot read the input box of a {} agent",
+            crate::detect::agent_label(agent)
+        ));
+    }
+    // Input the agent has not been given, has not read, or may not have drawn
+    // yet may be a draft its box does not show.
+    let unshown = |why: String| Some(("input_box_has_text", format!("{why}; nothing was written")));
+    let input = runtime.input_ledger_state();
+    if input.pending {
+        return unshown(format!(
+            "agent {target} has input still being written to it"
+        ));
+    }
+    if runtime
+        .unread_input_bytes()
+        .is_some_and(|unread| unread > 0)
+    {
+        return unshown(format!(
+            "agent {target} has not read all the input sent to it"
+        ));
+    }
+    if input
+        .last_edit_written_at
+        .is_some_and(|written_at| now < written_at + INPUT_BOX_QUIET)
+    {
+        return unshown(format!(
+            "agent {target} was sent input less than {} s ago, which its input box may not show yet",
+            INPUT_BOX_QUIET.as_secs()
+        ));
+    }
+    let mut frame = runtime.input_box_frame();
+    for _ in 1..INPUT_BOX_READS {
+        if frame.frame_stable {
+            break;
+        }
+        frame = runtime.input_box_frame();
+    }
+    if !frame.frame_stable {
+        return unread(format!("agent {target} was redrawing its screen"));
+    }
+    match crate::terminal::read_input_box(agent, &frame.lines, frame.cursor) {
+        InputBoxReading::Empty => None,
+        InputBoxReading::HasText => Some((
+            "input_box_has_text",
+            format!("agent {target}'s input box holds typed text; nothing was written"),
+        )),
+        InputBoxReading::NotFound => unread(format!(
+            "agent {target}'s input box is not on its screen with the cursor in it (a dialog, a panel or viewer, or a box taller than the pane)"
+        )),
+        InputBoxReading::Unsupported => unread(format!(
+            "herdr cannot read the input box of a {} agent",
+            crate::detect::agent_label(agent)
+        )),
+    }
 }
 
 fn agent_not_ready(id: String, target: &str) -> String {
@@ -3250,6 +3343,294 @@ mod tests {
             .is_err(),
             "blocked prompt wrote or scheduled terminal input"
         );
+    }
+
+    /// An idle `agent` named `reviewer` whose screen shows `screen` (lines
+    /// joined with CRLF), with the receiving end of its PTY input.
+    fn app_with_agent_screen(
+        agent: Agent,
+        screen: &[&str],
+    ) -> (App, tokio::sync::mpsc::Receiver<Bytes>) {
+        let mut app = app_with_agent();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_agent_name("reviewer".into());
+        terminal.set_detected_state(Some(agent), AgentState::Idle);
+        let (runtime, rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        runtime.test_process_pty_bytes(screen.join("\r\n").as_bytes());
+        app.state.insert_test_runtime(pane_id, runtime);
+        (app, rx)
+    }
+
+    /// `agent.prompt_into_empty_box` to `reviewer`, answered.
+    fn into_empty_box_prompt(app: &mut App, text: &str) -> String {
+        let (respond_to, response_rx) = std::sync::mpsc::channel();
+        assert!(app.handle_deferred_agent_api_request(
+            crate::api::schema::Request {
+                id: "req".into(),
+                method: crate::api::schema::Method::AgentPromptIntoEmptyBox(AgentPromptParams {
+                    input_source: None,
+                    guest_prompt: None,
+                    target: "reviewer".into(),
+                    text: text.into(),
+                    wait: None,
+                }),
+            },
+            respond_to,
+        ));
+        response_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("agent.prompt_into_empty_box answers")
+    }
+
+    const BOX_RULE: &str = "────────────────────────────────────────";
+
+    async fn assert_nothing_written(rx: &mut tokio::sync::mpsc::Receiver<Bytes>) {
+        assert!(
+            tokio::time::timeout(
+                AGENT_PROMPT_SUBMIT_DELAY + Duration::from_millis(100),
+                rx.recv()
+            )
+            .await
+            .is_err(),
+            "a refused prompt wrote terminal input"
+        );
+    }
+
+    #[tokio::test]
+    async fn into_empty_box_prompt_writes_into_a_box_that_shows_only_its_hint() {
+        for (agent, hint_line) in [
+            (
+                Agent::Claude,
+                "❯\u{a0}\x1b[2mTry \"refactor <filepath>\"\x1b[0m",
+            ),
+            (
+                Agent::Codex,
+                "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m",
+            ),
+            (
+                Agent::Antigravity,
+                "\x1b[94m>\x1b[39m \x1b[90mAuto mode: edits\x1b[39m",
+            ),
+            (Agent::Antigravity, "\x1b[94m>\x1b[39m "),
+        ] {
+            // The agent leaves the cursor after its glyph (row 3, column 3).
+            let (mut app, mut rx) = app_with_agent_screen(
+                agent,
+                &[
+                    "earlier output",
+                    BOX_RULE,
+                    hint_line,
+                    BOX_RULE,
+                    "  footer\x1b[3;3H",
+                ],
+            );
+            let response = into_empty_box_prompt(&mut app, "hello");
+            let success: SuccessResponse = serde_json::from_str(&response)
+                .unwrap_or_else(|err| panic!("{agent:?} {hint_line:?}: {err}: {response}"));
+            assert!(matches!(
+                success.result,
+                ResponseResult::AgentPrompted { .. }
+            ));
+            // On Windows a Codex prompt also carries a paste boundary key.
+            let text = rx.try_recv().unwrap();
+            assert!(text.starts_with(b"hello"), "{agent:?}: {text:?}");
+            assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\r"));
+        }
+    }
+
+    #[tokio::test]
+    async fn into_empty_box_prompt_refuses_a_draft_and_records_nothing() {
+        for (agent, box_lines) in [
+            (
+                Agent::Claude,
+                vec!["❯\u{a0}half typed\x1b[2m suggestion\x1b[0m"],
+            ),
+            (Agent::Codex, vec!["› ", "  second line"]),
+            (Agent::Antigravity, vec!["\x1b[94m>\x1b[39m hello world"]),
+        ] {
+            let mut screen = vec!["earlier output", BOX_RULE];
+            screen.extend(box_lines);
+            screen.extend([BOX_RULE, "  footer"]);
+            let (mut app, mut rx) = app_with_agent_screen(agent, &screen);
+            let response = into_empty_box_prompt(&mut app, "hello");
+            let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response)
+                .unwrap_or_else(|err| panic!("{agent:?}: {err}: {response}"));
+            assert_eq!(error.error.code, "input_box_has_text", "{agent:?}");
+            assert_nothing_written(&mut rx).await;
+            // No writer claim, so the draft is not reported as the prompt's.
+            let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+            let agent_info = app.agent_info(0, pane_id).unwrap();
+            assert_eq!(agent_info.composer.attempt_id, None, "{agent:?}");
+            assert_ne!(
+                agent_info.composer.evidence.provenance,
+                crate::api::schema::ComposerProvenance::AgentPrompt
+            );
+        }
+    }
+
+    /// An idle agy agent that left a background task running lists it in a
+    /// tray between rules below its box; the box is read as usual.
+    #[tokio::test]
+    async fn into_empty_box_prompt_reads_agys_box_above_its_task_tray() {
+        for (glyph_line, draft) in [
+            ("\x1b[94m>\x1b[39m ", false),
+            ("\x1b[94m>\x1b[39m fix the build", true),
+        ] {
+            // The agent leaves the cursor after its glyph (row 4, column 3).
+            let (mut app, mut rx) = app_with_agent_screen(
+                Agent::Antigravity,
+                &[
+                    "Waiting for completion.",
+                    "",
+                    BOX_RULE,
+                    glyph_line,
+                    BOX_RULE,
+                    "  ● [07:44:58] ssh -o ConnectTimeout=8 -o... running",
+                    BOX_RULE,
+                    "? for shortcuts                 Gemini 4 Neon · high\x1b[4;3H",
+                ],
+            );
+            let response = into_empty_box_prompt(&mut app, "hello");
+            if draft {
+                let error: crate::api::schema::ErrorResponse =
+                    serde_json::from_str(&response).unwrap();
+                assert_eq!(error.error.code, "input_box_has_text", "{response}");
+                assert_nothing_written(&mut rx).await;
+            } else {
+                let success: SuccessResponse = serde_json::from_str(&response)
+                    .unwrap_or_else(|err| panic!("{err}: {response}"));
+                assert!(matches!(
+                    success.result,
+                    ResponseResult::AgentPrompted { .. }
+                ));
+                assert!(rx.try_recv().unwrap().starts_with(b"hello"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn into_empty_box_prompt_refuses_an_empty_box_without_the_cursor() {
+        // A viewer or panel that takes keys hides the cursor or moves it.
+        for cursor in ["\x1b[?25l\x1b[3;3H", "\x1b[5;1H", "\x1b[1;3H"] {
+            let footer = format!("  footer{cursor}");
+            let (mut app, mut rx) = app_with_agent_screen(
+                Agent::Claude,
+                &["earlier output", BOX_RULE, "❯\u{a0}", BOX_RULE, &footer],
+            );
+            let response = into_empty_box_prompt(&mut app, "hello");
+            let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response)
+                .unwrap_or_else(|err| panic!("{cursor:?}: {err}: {response}"));
+            assert_eq!(error.error.code, "input_box_unread", "{cursor:?}");
+            assert_nothing_written(&mut rx).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn into_empty_box_prompt_refuses_unread_without_a_box_or_a_known_kind() {
+        let (mut app, mut rx) = app_with_agent_screen(
+            Agent::Antigravity,
+            &[
+                "Do you trust the contents of this project?",
+                "> Yes, I trust this folder",
+                "  No, exit",
+            ],
+        );
+        let response = into_empty_box_prompt(&mut app, "hello");
+        let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(error.error.code, "input_box_unread");
+        assert_nothing_written(&mut rx).await;
+
+        let (mut app, mut rx) = app_with_agent_screen(
+            Agent::OpenCode,
+            &["earlier output", BOX_RULE, "> ", BOX_RULE],
+        );
+        let response = into_empty_box_prompt(&mut app, "hello");
+        let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
+        assert_eq!(error.error.code, "input_box_unread");
+        assert!(
+            error.error.message.contains("opencode"),
+            "{}",
+            error.error.message
+        );
+        assert_nothing_written(&mut rx).await;
+    }
+
+    #[tokio::test]
+    async fn into_empty_box_check_waits_two_seconds_after_input_whatever_is_drawn() {
+        let (runtime, mut rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        let draw = || {
+            runtime.test_process_pty_bytes(
+                [
+                    "\x1b[H\x1b[2Jearlier output",
+                    BOX_RULE,
+                    "❯\u{a0}",
+                    BOX_RULE,
+                    "  footer\x1b[3;3H",
+                ]
+                .join("\r\n")
+                .as_bytes(),
+            );
+        };
+        draw();
+        assert_eq!(runtime.input_ledger_state().last_edit_written_at, None);
+        let check = |now| input_box_refusal(&runtime, Agent::Claude, "reviewer", now);
+        assert_eq!(check(std::time::Instant::now()), None);
+
+        // A key, then a redraw that does not show it (a title or spinner
+        // update): the box is not read until the quiet period is over.
+        let before = std::time::Instant::now();
+        runtime.try_send_bytes(Bytes::from_static(b"x")).unwrap();
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"x"));
+        let written_at = runtime
+            .input_ledger_state()
+            .last_edit_written_at
+            .expect("input recorded");
+        assert!(written_at >= before);
+        draw();
+        for at in [
+            written_at,
+            written_at + Duration::from_millis(300),
+            written_at + INPUT_BOX_QUIET - Duration::from_millis(1),
+        ] {
+            let (code, message) = check(at).expect("refused within the quiet period");
+            assert_eq!(code, "input_box_has_text");
+            assert!(message.contains("less than 2 s ago"), "{message}");
+        }
+        assert_eq!(check(written_at + INPUT_BOX_QUIET), None);
+
+        // A focus report edits nothing, so it starts no quiet period.
+        runtime.test_process_pty_bytes(b"\x1b[?1004h");
+        assert!(runtime.try_send_focus_event(crate::ghostty::FocusEvent::Gained));
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\x1b[I"));
+        assert_eq!(
+            runtime.input_ledger_state().last_edit_written_at,
+            Some(written_at)
+        );
+        assert_eq!(check(written_at + INPUT_BOX_QUIET), None);
+
+        // A submission is unwritten until its delayed Enter is, however late
+        // the check.
+        let before = std::time::Instant::now();
+        let done = runtime
+            .queue_user_input_submission_guarded(
+                Bytes::from_static(b"hi"),
+                Bytes::from_static(b"\r"),
+                AGENT_PROMPT_SUBMIT_DELAY,
+                None,
+                None,
+            )
+            .unwrap();
+        let (code, message) = check(before + Duration::from_secs(60)).expect("refused");
+        assert_eq!(code, "input_box_has_text");
+        assert!(message.contains("still being written"), "{message}");
+        done.recv().unwrap().unwrap();
+        let state = runtime.input_ledger_state();
+        assert!(!state.pending);
+        assert!(state.last_edit_written_at.expect("written") >= before + AGENT_PROMPT_SUBMIT_DELAY);
     }
 
     #[tokio::test]

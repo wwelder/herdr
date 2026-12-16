@@ -20,6 +20,7 @@ fn params(args: &[&str]) -> serde_json::Value {
         Operation::Rename(params) => Method::AgentRename(params),
         Operation::Wait(params) => Method::AgentWait(params),
         Operation::Prompt(params) => Method::AgentPrompt(params),
+        Operation::PromptIntoEmptyBox(params) => Method::AgentPromptIntoEmptyBox(params),
         Operation::Start(params) => Method::AgentStart(params),
         Operation::Restart(params) => Method::AgentRestart(params),
         Operation::Archive(params) => Method::AgentArchive(params),

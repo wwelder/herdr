@@ -47,6 +47,7 @@ const CHAT: &[&str] = &[
     "agent.read",
     "agent.transcript",
     "agent.prompt",
+    "agent.prompt_into_empty_box",
     "agent.answer",
     "agent.answer_form",
     "agent.dismiss_ask",
@@ -163,6 +164,8 @@ const CHAT_CAPABILITIES: &[&str] = &[
     "gram_thumbnails",
     "owner_browser_origin",
     "prompt_log",
+    "agent_prompt_into_empty_box",
+    "agent_prompt_into_empty_box_agents",
 ];
 const TERMINAL_CAPABILITIES: &[&str] = &[
     "pane_input_stream",
@@ -310,7 +313,7 @@ fn chat_target(method: &Method) -> Result<Option<&str>, ()> {
         Method::AgentAvatarGet(params) => &params.target,
         Method::AgentRead(params) => &params.target,
         Method::AgentTranscript(params) => &params.target,
-        Method::AgentPrompt(params) => &params.target,
+        Method::AgentPrompt(params) | Method::AgentPromptIntoEmptyBox(params) => &params.target,
         Method::AgentAnswer(params) => &params.target,
         Method::AgentAnswerForm(params) => &params.target,
         Method::AgentDismissAsk(params) => &params.target,
@@ -407,6 +410,7 @@ fn serve_request(
         agent_terminal: None,
         last_check: Mutex::new(Instant::now()),
     };
+    let into_empty_box = matches!(request.method, Method::AgentPromptIntoEmptyBox(_));
     match request.method {
         Method::Ping(params) => {
             let response = handle_request(
@@ -438,7 +442,7 @@ fn serve_request(
             params.lines = Some(params.lines.unwrap_or(READ_MAX_LINES).min(READ_MAX_LINES));
             pass(stream, id, Method::AgentRead(params), api_tx)
         }
-        Method::AgentPrompt(params) => {
+        Method::AgentPrompt(params) | Method::AgentPromptIntoEmptyBox(params) => {
             if params.text.len() > PROMPT_MAX_BYTES {
                 write_text_line_allow_disconnect(
                     stream,
@@ -450,7 +454,15 @@ fn serve_request(
                 )?;
                 return Ok(false);
             }
-            let response = prompt_agent(id.clone(), params, stream, api_tx, event_hub, running)?;
+            let response = prompt_agent(
+                id.clone(),
+                params,
+                into_empty_box,
+                stream,
+                api_tx,
+                event_hub,
+                running,
+            )?;
             finish_wait_response(stream, response, &id, method, false)?;
             Ok(false)
         }

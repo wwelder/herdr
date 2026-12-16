@@ -9082,6 +9082,23 @@
           "type": "object"
         },
         {
+          "description": "`agent.prompt` that writes nothing unless the agent's input box is on\nscreen and empty. Its own method, so a server without the check\nrejects it instead of writing over a draft.",
+          "properties": {
+            "method": {
+              "const": "agent.prompt_into_empty_box",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/AgentPromptParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "method": {
               "const": "agent.wait",
@@ -22488,6 +22505,18 @@
               "default": false,
               "description": "Supports `agent.groups.get`/`agent.groups.set` (owner folders and stars).",
               "type": "boolean"
+            },
+            "agent_prompt_into_empty_box": {
+              "default": false,
+              "description": "Serves `agent.prompt_into_empty_box`, which writes nothing unless the\nagent's input box is on screen and empty and refuses with\n`input_box_has_text` or `input_box_unread`. Informational: a server\nwithout it rejects the method rather than writing.",
+              "type": "boolean"
+            },
+            "agent_prompt_into_empty_box_agents": {
+              "description": "Agent kinds (as `AgentInfo.agent` names them) whose input box this\nserver reads for `agent.prompt_into_empty_box`. A prompt to any other\nkind is refused with `input_box_unread`.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "agent_session_transfer": {
               "default": false,

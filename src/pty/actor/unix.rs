@@ -73,6 +73,8 @@ pub(crate) struct PtyIoActorConfig {
 
 enum PtyIoDataCommand {
     WriteUserInput(Bytes),
+    /// A focus report: written like user input, but edits no input box.
+    WriteReport(Bytes),
     SubmitUserInput {
         text: Bytes,
         enter: Bytes,
@@ -100,6 +102,63 @@ pub(crate) struct PtyIoActorHandle {
     controls: Arc<Mutex<SharedPtyControls>>,
     response_order: Arc<Mutex<()>>,
     input_guard: crate::platform::PtyInputGuard,
+    input_ledger: Arc<super::InputLedger>,
+    /// The PTY master, to ask the kernel what the program has not read.
+    master: std::sync::Weak<std::fs::File>,
+}
+
+/// Bytes written to a PTY's master that the program on the other side has not
+/// read yet: they sit in the terminal's input queue, which `FIONREAD` on the
+/// slave counts. The slave is opened only for the question, without becoming
+/// anyone's controlling terminal, and closed at once. `None` where the
+/// platform has no way to open it, or the PTY is gone.
+pub(crate) fn pty_unread_input_bytes(master: &std::fs::File) -> Option<usize> {
+    use std::os::fd::AsRawFd;
+
+    let slave = open_pty_slave(master.as_raw_fd())?;
+    let mut unread: libc::c_int = 0;
+    // SAFETY: FIONREAD writes one c_int.
+    if unsafe { libc::ioctl(slave.as_raw_fd(), libc::FIONREAD, &mut unread) } != 0 {
+        return None;
+    }
+    usize::try_from(unread).ok()
+}
+
+const PTY_SLAVE_QUERY_FLAGS: libc::c_int =
+    libc::O_RDONLY | libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_CLOEXEC;
+
+#[cfg(target_os = "linux")]
+fn open_pty_slave(master: std::os::fd::RawFd) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+
+    // SAFETY: TIOCGPTPEER opens the master's peer and returns its new
+    // descriptor, or -1.
+    let fd = unsafe { libc::ioctl(master, libc::TIOCGPTPEER, PTY_SLAVE_QUERY_FLAGS) };
+    // SAFETY: a non-negative result is a descriptor nothing else owns.
+    (fd >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(target_os = "macos")]
+fn open_pty_slave(master: std::os::fd::RawFd) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+
+    // _IOR('t', 83, char[128]): the slave's device path.
+    const TIOCPTYGNAME: libc::c_ulong = 0x4080_7453;
+    let mut name = [0 as libc::c_char; 128];
+    // SAFETY: TIOCPTYGNAME writes a NUL-terminated path of at most 128 bytes.
+    if unsafe { libc::ioctl(master, TIOCPTYGNAME, name.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    name[127] = 0;
+    // SAFETY: `name` is NUL-terminated.
+    let fd = unsafe { libc::open(name.as_ptr(), PTY_SLAVE_QUERY_FLAGS) };
+    // SAFETY: a non-negative result is a descriptor nothing else owns.
+    (fd >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn open_pty_slave(_master: std::os::fd::RawFd) -> Option<std::os::fd::OwnedFd> {
+    None
 }
 
 #[derive(Debug)]
@@ -116,32 +175,46 @@ impl PtyIoActorHandle {
         &self,
         bytes: Bytes,
     ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+        self.try_write(PtyIoDataCommand::WriteUserInput(bytes))
+    }
+
+    /// Queue a focus report, which edits no input box.
+    pub(crate) fn try_write_report(
+        &self,
+        bytes: Bytes,
+    ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+        self.try_write(PtyIoDataCommand::WriteReport(bytes))
+    }
+
+    fn try_write(&self, command: PtyIoDataCommand) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+        let returned = |command: PtyIoDataCommand| -> Bytes {
+            match command {
+                PtyIoDataCommand::WriteUserInput(bytes) | PtyIoDataCommand::WriteReport(bytes) => {
+                    bytes
+                }
+                PtyIoDataCommand::SubmitUserInput { .. } => {
+                    unreachable!("queued write returned another command")
+                }
+            }
+        };
         let user_writes = self
             .user_writes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if !user_writes.accepting {
-            return Err(mpsc::error::TrySendError::Closed(bytes));
+            return Err(mpsc::error::TrySendError::Closed(returned(command)));
         }
-        match self
-            .data_tx
-            .try_send(PtyIoDataCommand::WriteUserInput(bytes))
-        {
+        match self.data_tx.try_send(command) {
             Ok(()) => {
+                self.input_ledger.note_queued();
                 self.wake_actor();
                 Ok(())
             }
             Err(mpsc::error::TrySendError::Full(command)) => {
-                let PtyIoDataCommand::WriteUserInput(bytes) = command else {
-                    unreachable!("queued write returned another command")
-                };
-                Err(mpsc::error::TrySendError::Full(bytes))
+                Err(mpsc::error::TrySendError::Full(returned(command)))
             }
             Err(mpsc::error::TrySendError::Closed(command)) => {
-                let PtyIoDataCommand::WriteUserInput(bytes) = command else {
-                    unreachable!("queued write returned another command")
-                };
-                Err(mpsc::error::TrySendError::Closed(bytes))
+                Err(mpsc::error::TrySendError::Closed(returned(command)))
             }
         }
     }
@@ -190,8 +263,20 @@ impl PtyIoActorHandle {
                     std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pty actor closed")
                 }
             })?;
+        self.input_ledger.note_queued();
         self.wake_actor();
         Ok(reply_rx)
+    }
+
+    /// What the writer has done with the user input queued through this handle.
+    pub(crate) fn input_ledger_state(&self) -> super::InputLedgerState {
+        self.input_ledger.state()
+    }
+
+    /// Bytes written to the PTY that the program on it has not read yet, where
+    /// the platform can tell (Linux, macOS).
+    pub(crate) fn unread_input_bytes(&self) -> Option<usize> {
+        pty_unread_input_bytes(self.master.upgrade()?.as_ref())
     }
 
     pub(crate) fn write_terminal_response(&self, response: impl FnOnce() -> Option<Bytes>) {
@@ -412,6 +497,7 @@ impl PtyIoActor {
         let controls = Arc::new(Mutex::new(SharedPtyControls::default()));
         let response_order = Arc::new(Mutex::new(()));
         let file = Arc::new(std::fs::File::from(config.master_fd));
+        let input_ledger = super::InputLedger::new();
         let handle = PtyIoActorHandle {
             data_tx,
             control_tx,
@@ -420,6 +506,8 @@ impl PtyIoActor {
             controls: Arc::clone(&controls),
             response_order: Arc::clone(&response_order),
             input_guard: crate::platform::PtyInputGuard::new(&file),
+            input_ledger: Arc::clone(&input_ledger),
+            master: Arc::downgrade(&file),
         };
 
         let mut runner = PtyIoActorRunner {
@@ -442,6 +530,9 @@ impl PtyIoActor {
             on_read: config.on_read,
             on_reader_exit: config.on_reader_exit,
             poll_observer,
+            input_ledger,
+            input_received: 0,
+            last_edit_received: 0,
         };
         std::thread::Builder::new()
             .name(format!("herdr-pty-{}", config.pane_id))
@@ -476,6 +567,12 @@ struct PtyIoActorRunner {
     on_read: ReadCallback,
     on_reader_exit: Option<ReaderExitCallback>,
     poll_observer: Option<std_mpsc::Sender<()>>,
+    input_ledger: Arc<super::InputLedger>,
+    /// Data commands taken off the queue so far.
+    input_received: u64,
+    /// The count of the last data command that may edit the agent's input
+    /// box (every one but a focus report).
+    last_edit_received: u64,
 }
 
 struct ActiveSubmission {
@@ -522,6 +619,16 @@ impl PtyIoActorRunner {
             });
         }
     }
+    /// With no submission running and nothing left to write, every data
+    /// command taken off the queue is finished: commands are not taken while a
+    /// submission runs.
+    fn publish_input_written(&self) {
+        if self.active_submission.is_none() && self.pending_writes.is_empty() {
+            self.input_ledger
+                .note_written_through(self.input_received, self.last_edit_received);
+        }
+    }
+
     fn fail_pending_writes(&mut self, kind: std::io::ErrorKind, message: &'static str) {
         self.pending_writes.clear();
         self.current_write_offset = 0;
@@ -549,6 +656,7 @@ impl PtyIoActorRunner {
                 }
             }
             self.schedule_submission_enter();
+            self.publish_input_written();
             if self.active_submission.is_none() && self.pending_handoff.is_some() {
                 continue;
             }
@@ -661,8 +769,12 @@ impl PtyIoActorRunner {
     }
 
     fn handle_data_command(&mut self, command: PtyIoDataCommand) -> bool {
+        self.input_received += 1;
+        if !matches!(command, PtyIoDataCommand::WriteReport(_)) {
+            self.last_edit_received = self.input_received;
+        }
         match command {
-            PtyIoDataCommand::WriteUserInput(bytes) => {
+            PtyIoDataCommand::WriteUserInput(bytes) | PtyIoDataCommand::WriteReport(bytes) => {
                 if self.state == ActorState::Running {
                     self.enqueue_write(bytes);
                 }
@@ -1195,6 +1307,9 @@ mod tests {
             on_read: Box::new(|_| PtyReadResult::empty()),
             on_reader_exit: None,
             poll_observer: None,
+            input_ledger: crate::pty::actor::InputLedger::new(),
+            input_received: 0,
+            last_edit_received: 0,
         };
         (runner, peer)
     }
@@ -1236,6 +1351,168 @@ mod tests {
         peer.read_exact(&mut buf).expect("peer receives write");
         assert_eq!(&buf, b"hello");
         handle.shutdown();
+    }
+
+    /// Wait until the actor reports all queued input written.
+    fn wait_for_input_written(handle: &PtyIoActorHandle) -> crate::pty::actor::InputLedgerState {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let state = handle.input_ledger_state();
+            if !state.pending {
+                return state;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "queued input never reported written"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Input the PTY has not taken yet, or a submission whose Enter is still
+    /// due, stays pending however long it waits; the ledger moves only once
+    /// the actor wrote it.
+    #[test]
+    fn actor_ledger_reports_input_pending_until_written() {
+        let (handle, mut peer, _read_rx) = actor_with_socket_pair(false);
+        let fresh = handle.input_ledger_state();
+        assert!(!fresh.pending);
+        assert_eq!(fresh.last_edit_written_at, None);
+
+        // More than the socket buffers hold, with nobody reading: backlogged.
+        let backlog = Bytes::from(vec![b'x'; 4 * 1024 * 1024]);
+        let backlog_len = backlog.len();
+        handle
+            .try_write_user_input(backlog)
+            .expect("write command accepted");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            handle.input_ledger_state().pending,
+            "backlogged write is pending"
+        );
+        let reader = std::thread::spawn(move || {
+            let mut received = vec![0; backlog_len];
+            peer.read_exact(&mut received).expect("peer drains backlog");
+            peer
+        });
+        let mut peer = reader.join().expect("reader joins");
+        let drained = Instant::now();
+        let written = wait_for_input_written(&handle);
+        assert!(written.last_edit_written_at.is_some());
+
+        // A submission is pending through its Enter delay.
+        let delay = Duration::from_millis(300);
+        let completion = handle
+            .queue_user_input_submission(
+                Bytes::from_static(b"hi"),
+                Bytes::from_static(b"\r"),
+                delay,
+            )
+            .expect("submission queues");
+        let mut text = [0u8; 2];
+        peer.read_exact(&mut text).expect("peer receives text");
+        assert!(
+            handle.input_ledger_state().pending,
+            "pending until its Enter"
+        );
+        let mut enter = [0u8; 1];
+        peer.read_exact(&mut enter).expect("peer receives enter");
+        completion
+            .recv()
+            .expect("actor reports submission")
+            .expect("submission completes");
+        let written = wait_for_input_written(&handle);
+        assert!(
+            written.last_edit_written_at.expect("written") >= drained + delay,
+            "the Enter, not the text, finishes a submission"
+        );
+
+        // A focus report is written and no longer pending, but edits nothing.
+        let edited = written.last_edit_written_at;
+        handle
+            .try_write_report(Bytes::from_static(b"\x1b[I"))
+            .expect("report accepted");
+        let mut report = [0u8; 3];
+        peer.read_exact(&mut report)
+            .expect("peer receives the report");
+        assert_eq!(&report, b"\x1b[I");
+        let written = wait_for_input_written(&handle);
+        assert_eq!(written.last_edit_written_at, edited);
+        handle.shutdown();
+    }
+
+    /// A raw-mode PTY, as agents set theirs: input counts byte by byte.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn raw_pty() -> (std::fs::File, std::fs::File) {
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        let (mut master, mut slave) = (0, 0);
+        // SAFETY: openpty fills in two new descriptors.
+        let opened = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: openpty returned descriptors nothing else owns.
+        let (master, slave) = unsafe {
+            (
+                std::fs::File::from_raw_fd(master),
+                std::fs::File::from_raw_fd(slave),
+            )
+        };
+        let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: tcgetattr fills the termios on success.
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave.as_raw_fd(), termios.as_mut_ptr()) },
+            0
+        );
+        // SAFETY: initialised by tcgetattr above.
+        let mut termios = unsafe { termios.assume_init() };
+        termios.c_lflag &= !(libc::ICANON | libc::ECHO);
+        // SAFETY: a valid termios for the slave's descriptor.
+        assert_eq!(
+            unsafe { libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &termios) },
+            0
+        );
+        (master, slave)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn pty_unread_input_bytes_counts_what_the_program_has_not_read() {
+        use std::io::{Read as _, Write as _};
+
+        let (mut master, mut slave) = raw_pty();
+        assert_eq!(pty_unread_input_bytes(&master), Some(0));
+        master.write_all(b"draft").expect("write to the master");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pty_unread_input_bytes(&master) != Some(5) {
+            assert!(
+                Instant::now() < deadline,
+                "unread: {:?}",
+                pty_unread_input_bytes(&master)
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut read = [0u8; 5];
+        slave.read_exact(&mut read).expect("the program reads");
+        assert_eq!(&read, b"draft");
+        assert_eq!(pty_unread_input_bytes(&master), Some(0));
+        // The query leaves the program's end alone: it still reads and writes.
+        master.write_all(b"x").expect("write to the master");
+        let mut more = [0u8; 1];
+        slave
+            .read_exact(&mut more)
+            .expect("the program reads again");
+        slave.write_all(b"y").expect("the program writes");
+        let mut echoed = [0u8; 1];
+        master.read_exact(&mut echoed).expect("the master reads");
+        assert_eq!(&echoed, b"y");
     }
 
     #[test]
@@ -1727,6 +2004,8 @@ mod tests {
             controls: Arc::clone(&controls),
             response_order: Arc::new(Mutex::new(())),
             input_guard: Default::default(),
+            input_ledger: crate::pty::actor::InputLedger::new(),
+            master: std::sync::Weak::new(),
         };
 
         handle.resize(20, 80, 8, 16, vec![Bytes::from_static(b"old")]);
@@ -1798,6 +2077,9 @@ mod tests {
             }),
             on_reader_exit: None,
             poll_observer: None,
+            input_ledger: crate::pty::actor::InputLedger::new(),
+            input_received: 0,
+            last_edit_received: 0,
         };
         let handle = PtyIoActorHandle {
             data_tx,
@@ -1807,6 +2089,8 @@ mod tests {
             controls,
             response_order,
             input_guard: crate::platform::PtyInputGuard::new(&runner.file),
+            input_ledger: crate::pty::actor::InputLedger::new(),
+            master: std::sync::Weak::new(),
         };
         let (changed_tx, changed_rx) = std_mpsc::channel();
         let (continue_tx, continue_rx) = std_mpsc::channel();
@@ -1877,6 +2161,8 @@ mod tests {
             controls: Arc::new(Mutex::new(SharedPtyControls::default())),
             response_order: Arc::new(Mutex::new(())),
             input_guard: Default::default(),
+            input_ledger: crate::pty::actor::InputLedger::new(),
+            master: std::sync::Weak::new(),
         };
 
         let handoff = std::thread::spawn(move || handle.begin_handoff(Duration::from_secs(1)));
@@ -1929,6 +2215,9 @@ mod tests {
             on_read: Box::new(|_| PtyReadResult::empty()),
             on_reader_exit: None,
             poll_observer: None,
+            input_ledger: crate::pty::actor::InputLedger::new(),
+            input_received: 0,
+            last_edit_received: 0,
         };
 
         runner.begin_handoff().expect("handoff drains queued write");

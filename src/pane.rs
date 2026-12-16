@@ -1720,6 +1720,7 @@ enum PaneRuntimeIo {
     TestChannel {
         sender: mpsc::Sender<Bytes>,
         resize_tx: watch::Sender<(u16, u16, u32, u32)>,
+        input_ledger: Arc<crate::pty::actor::InputLedger>,
     },
 }
 
@@ -1831,7 +1832,57 @@ impl PaneRuntimeIo {
         match self {
             PaneRuntimeIo::Actor(actor) => actor.try_write_user_input(bytes),
             #[cfg(test)]
-            PaneRuntimeIo::TestChannel { sender, .. } => sender.try_send(bytes),
+            PaneRuntimeIo::TestChannel { .. } => {
+                self.try_send_test(bytes, crate::pty::actor::InputKind::Edit)
+            }
+        }
+    }
+
+    /// Queue a focus report, which edits no input box.
+    fn try_send_report(&self, bytes: Bytes) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+        match self {
+            PaneRuntimeIo::Actor(actor) => actor.try_write_report(bytes),
+            #[cfg(test)]
+            PaneRuntimeIo::TestChannel { .. } => {
+                self.try_send_test(bytes, crate::pty::actor::InputKind::Report)
+            }
+        }
+    }
+
+    /// The test's receiver stands in for the PTY: written at once.
+    #[cfg(test)]
+    fn try_send_test(
+        &self,
+        bytes: Bytes,
+        kind: crate::pty::actor::InputKind,
+    ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+        let PaneRuntimeIo::TestChannel {
+            sender,
+            input_ledger,
+            ..
+        } = self
+        else {
+            unreachable!("only the test channel is written directly")
+        };
+        sender.try_send(bytes).map(|()| {
+            input_ledger.note_queued();
+            input_ledger.note_written(kind);
+        })
+    }
+
+    fn input_ledger_state(&self) -> crate::pty::actor::InputLedgerState {
+        match self {
+            PaneRuntimeIo::Actor(actor) => actor.input_ledger_state(),
+            #[cfg(test)]
+            PaneRuntimeIo::TestChannel { input_ledger, .. } => input_ledger.state(),
+        }
+    }
+
+    fn unread_input_bytes(&self) -> Option<usize> {
+        match self {
+            PaneRuntimeIo::Actor(actor) => actor.unread_input_bytes(),
+            #[cfg(test)]
+            PaneRuntimeIo::TestChannel { .. } => None,
         }
     }
 
@@ -1867,9 +1918,15 @@ impl PaneRuntimeIo {
                 }
             }
             #[cfg(test)]
-            PaneRuntimeIo::TestChannel { sender, .. } => {
+            PaneRuntimeIo::TestChannel {
+                sender,
+                input_ledger,
+                ..
+            } => {
                 let _ = deadline;
                 let sender = sender.clone();
+                let input_ledger = Arc::clone(input_ledger);
+                input_ledger.note_queued();
                 let (reply_tx, reply_rx) = std::sync::mpsc::channel();
                 std::thread::spawn(move || {
                     let result = if text.is_empty() {
@@ -1911,6 +1968,7 @@ impl PaneRuntimeIo {
                         }
                         Ok(())
                     });
+                    input_ledger.note_written(crate::pty::actor::InputKind::Edit);
                     let _ = reply_tx.send(result);
                 });
                 Ok(reply_rx)
@@ -3898,6 +3956,14 @@ impl PaneRuntime {
         (frame, after)
     }
 
+    pub(crate) fn input_box_frame(&self) -> crate::terminal::InputBoxFrame {
+        let before = self.detection_content_seq.load(Ordering::Acquire);
+        let mut frame = self.terminal.input_box_frame();
+        let after = self.detection_content_seq.load(Ordering::Acquire);
+        frame.frame_stable &= before == after;
+        frame
+    }
+
     pub(crate) fn detection_content_seq(&self) -> u64 {
         self.detection_content_seq.load(Ordering::Acquire)
     }
@@ -4059,6 +4125,19 @@ impl PaneRuntime {
         self.io.try_send_bytes(bytes)
     }
 
+    /// Whether user input queued to the PTY is still unwritten, and when the
+    /// writer last finished some that may edit the input box
+    /// (`agent.prompt_into_empty_box`).
+    pub(crate) fn input_ledger_state(&self) -> crate::pty::actor::InputLedgerState {
+        self.io.input_ledger_state()
+    }
+
+    /// Bytes the program has not read from its PTY input, where the platform
+    /// can tell (`agent.prompt_into_empty_box`).
+    pub(crate) fn unread_input_bytes(&self) -> Option<usize> {
+        self.io.unread_input_bytes()
+    }
+
     /// How many user or API writes reached this runtime's PTY input so far.
     pub(crate) fn user_input_seq(&self) -> u64 {
         self.user_input_seq.load(Ordering::Acquire)
@@ -4115,7 +4194,8 @@ impl PaneRuntime {
         let Ok(bytes) = crate::ghostty::encode_focus(event) else {
             return false;
         };
-        if let Err(err) = self.try_send_bytes(Bytes::from(bytes)) {
+        self.user_input_seq.fetch_add(1, Ordering::AcqRel);
+        if let Err(err) = self.io.try_send_report(Bytes::from(bytes)) {
             warn!(err = %err, ?event, "failed to forward pane focus event");
         }
         true
@@ -4461,6 +4541,7 @@ impl PaneRuntime {
                 io: PaneRuntimeIo::TestChannel {
                     sender: tx,
                     resize_tx,
+                    input_ledger: crate::pty::actor::InputLedger::new(),
                 },
                 current_size: Cell::new((rows, cols, 0, 0)),
                 child_pid: Arc::new(AtomicU32::new(0)),
@@ -5980,6 +6061,7 @@ mod tests {
             io: PaneRuntimeIo::TestChannel {
                 sender: tx,
                 resize_tx,
+                input_ledger: crate::pty::actor::InputLedger::new(),
             },
             current_size: Cell::new((80, 24, 0, 0)),
             child_pid: Arc::new(AtomicU32::new(0)),
@@ -6022,6 +6104,7 @@ mod tests {
             io: PaneRuntimeIo::TestChannel {
                 sender: tx,
                 resize_tx,
+                input_ledger: crate::pty::actor::InputLedger::new(),
             },
             current_size: Cell::new((80, 24, 0, 0)),
             child_pid: Arc::new(AtomicU32::new(0)),

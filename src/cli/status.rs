@@ -464,6 +464,8 @@ mod tests {
                 transcript_relay_entries: false,
                 transcript_agy: false,
                 prompt_log: false,
+                agent_prompt_into_empty_box: false,
+                agent_prompt_into_empty_box_agents: Vec::new(),
             }),
         }
     }

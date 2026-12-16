@@ -233,4 +233,15 @@ pub struct ServerCapabilities {
     /// `prompt_log.changed` subscription event.
     #[serde(default)]
     pub prompt_log: bool,
+    /// Serves `agent.prompt_into_empty_box`, which writes nothing unless the
+    /// agent's input box is on screen and empty and refuses with
+    /// `input_box_has_text` or `input_box_unread`. Informational: a server
+    /// without it rejects the method rather than writing.
+    #[serde(default)]
+    pub agent_prompt_into_empty_box: bool,
+    /// Agent kinds (as `AgentInfo.agent` names them) whose input box this
+    /// server reads for `agent.prompt_into_empty_box`. A prompt to any other
+    /// kind is refused with `input_box_unread`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_prompt_into_empty_box_agents: Vec<String>,
 }

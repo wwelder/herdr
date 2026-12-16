@@ -135,6 +135,7 @@ const READ: &[&str] = &[
 
 const TALK: &[&str] = &[
     "agent.prompt",
+    "agent.prompt_into_empty_box",
     "agent.answer",
     "agent.answer_form",
     "agent.dismiss_ask",

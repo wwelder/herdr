@@ -1,6 +1,7 @@
 mod composer;
 mod history_read;
 mod id;
+mod input_box;
 mod runtime;
 mod runtime_registry;
 pub mod state;
@@ -13,6 +14,9 @@ pub(crate) use composer::{
 };
 pub(crate) use history_read::{merge_scrolled_up, snapshot_text, ScreenSnapshot, UpwardMerge};
 pub use id::TerminalId;
+pub(crate) use input_box::{
+    read_input_box, InputBoxCell, InputBoxCursor, InputBoxFrame, InputBoxReading, INPUT_BOX_AGENTS,
+};
 pub use runtime::TerminalRuntime;
 pub(crate) use runtime_registry::TerminalRuntimeRegistry;
 pub use state::{

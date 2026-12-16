@@ -1324,6 +1324,35 @@ impl Terminal {
         Ok(())
     }
 
+    /// Like `for_each_screen_row_cell`, with each cell's style. For one-off
+    /// reads of a few rows; every cell costs a style lookup.
+    pub fn for_each_screen_row_styled_cell(
+        &self,
+        row: u32,
+        mut visit: impl FnMut(CellWide, &[u32], CellStyle),
+    ) -> Result<(), Error> {
+        if row as usize >= self.total_rows()? {
+            return Ok(());
+        }
+        let cols = self.cols()?;
+        let mut grid_ref = self.grid_ref(ghostty_screen_point(0, row))?;
+        let mut graphemes = Vec::new();
+        for x in 0..cols {
+            grid_ref.x = x;
+            let wide = grid_ref_wide(&grid_ref)?;
+            grid_ref_graphemes_into(&grid_ref, &mut graphemes)?;
+            let mut style = ffi::GhosttyStyle {
+                size: mem::size_of::<ffi::GhosttyStyle>(),
+                ..Default::default()
+            };
+            unsafe {
+                ffi::ghostty_grid_ref_style(&grid_ref, &mut style).into_result()?;
+            }
+            visit(wide, &graphemes, style.into());
+        }
+        Ok(())
+    }
+
     pub fn screen_text_rows_range(
         &self,
         start_row: usize,
@@ -1764,6 +1793,16 @@ impl Terminal {
 
     pub fn cursor_y(&self) -> Result<u16, Error> {
         self.get_u16(ffi::GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_CURSOR_Y)
+    }
+
+    /// The cursor's column (0-indexed), whatever the viewport shows.
+    pub fn cursor_x(&self) -> Result<u16, Error> {
+        self.get_u16(ffi::GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_CURSOR_X)
+    }
+
+    /// Whether the program shows the cursor (DEC mode 25).
+    pub fn cursor_visible(&self) -> Result<bool, Error> {
+        self.get_bool(ffi::GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_CURSOR_VISIBLE)
     }
 
     pub fn effective_foreground_color(&self) -> Result<Option<RgbColor>, Error> {

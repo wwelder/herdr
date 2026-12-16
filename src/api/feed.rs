@@ -168,6 +168,7 @@ pub(crate) fn list(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
         .map(|(_, mut card)| {
             card.read =
                 card.reply.is_some() || marks.contains(&(card.source.clone(), card.id.clone()));
+            card.images = images::held(dir, &card);
             card
         })
         .collect()
@@ -937,14 +938,11 @@ fn ask_inner(
     }
     let id = crate::persist::gram::new_id().replacen("gram-", "ask-", 1);
     object.insert("receipt_generation".into(), serde_json::json!(id));
-    // The images `feed.ask_images` took are listed under herdr's own key, never the card's
-    // `images`: a card's own field (from before images, or a publisher's) is written as
-    // given and is never shown as attachments. The key is herdr's alone, so a card that
-    // brings one loses it.
-    object.remove(images::CARD_KEY);
+    // An ask with images lists what `feed.ask_images` took, in place of any the card
+    // brought; an ask without is written as it always was.
     if let Some(images) = images {
         object.insert(
-            images::CARD_KEY.into(),
+            "images".into(),
             serde_json::Value::Array(images.entries.clone()),
         );
     }

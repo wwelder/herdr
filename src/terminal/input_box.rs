@@ -11,7 +11,9 @@
 //! focus, all three show the cursor in it: in an empty box, right after the
 //! glyph and its space. Viewers and panels that take keys hide the cursor or
 //! move it, so an empty box counts only with the cursor there. Codex may
-//! animate that space with a sparkle, which is not typed text.
+//! animate that space with a sparkle, which is not typed text. agy lists the
+//! background tasks and subagents still running in a tray between rules
+//! directly below the box, one `●` row each; the tray takes no keys.
 
 use crate::detect::Agent;
 
@@ -27,6 +29,8 @@ const MAX_LINES_BELOW: usize = 6;
 const EMPTY_BOX_CURSOR_COLUMN: u16 = 2;
 /// What Codex may draw in place of the space after its glyph.
 const CODEX_SPARKLES: [char; 8] = ['⠁', '⠂', '⠄', '⠈', '⠐', '⠠', '⡀', '⢀'];
+/// Rows allowed in agy's task tray, between the box and its footer.
+const MAX_TRAY_ROWS: usize = 6;
 
 /// One screen cell: its first character (a space when blank) and whether it is
 /// drawn as a hint (faint, or palette grey 8) rather than typed text.
@@ -104,8 +108,13 @@ pub(crate) fn read_input_box(
         return InputBoxReading::NotFound;
     };
     // A footer has no rule: one below the box edges another box or a dialog,
-    // and the box above it may be an old one.
-    let below = &lines[bottom + 1..];
+    // and the box above it may be an old one. agy's task tray is the one
+    // panel allowed, closed by its own rule.
+    let footer_after = match agent {
+        Agent::Antigravity => agy_tray_end(lines, bottom).unwrap_or(bottom),
+        _ => bottom,
+    };
+    let below = &lines[footer_after + 1..];
     if below.iter().any(|line| is_rule(line))
         || below
             .iter()
@@ -135,6 +144,29 @@ pub(crate) fn read_input_box(
 
 fn is_rule(line: &[InputBoxCell]) -> bool {
     line.iter().take_while(|cell| cell.ch == '─').count() >= MIN_RULE_CELLS
+}
+
+/// agy's tray of running background tasks and subagents: rows like
+/// `  ● [07:44:58] npm run dev running` or `  ● Agent(<name>) …` directly
+/// below the box's closing rule, then a rule of its own. Returns that rule's
+/// row. Any other row before the rule, or more than [`MAX_TRAY_ROWS`] rows,
+/// is no tray.
+fn agy_tray_end(lines: &[Vec<InputBoxCell>], box_bottom: usize) -> Option<usize> {
+    let rows = lines[box_bottom + 1..]
+        .iter()
+        .take_while(|line| is_tray_row(line))
+        .count();
+    let end = box_bottom + 1 + rows;
+    ((1..=MAX_TRAY_ROWS).contains(&rows) && lines.get(end).is_some_and(|line| is_rule(line)))
+        .then_some(end)
+}
+
+fn is_tray_row(line: &[InputBoxCell]) -> bool {
+    let mut cells = line
+        .iter()
+        .skip_while(|cell| cell.ch == ' ')
+        .map(|cell| cell.ch);
+    cells.next() == Some('●') && cells.next() == Some(' ')
 }
 
 fn opens_box(line: &[InputBoxCell], agent: Agent, glyph: char) -> bool {
@@ -386,6 +418,89 @@ mod tests {
         assert_eq!(read(Agent::Claude, &lines), InputBoxReading::NotFound);
         let short = screen("───\n❯ \n───");
         assert_eq!(read(Agent::Claude, &short), InputBoxReading::NotFound);
+    }
+
+    /// agy's idle screens with background work left running, from
+    /// `detect::manifest` tests (agy 1.5.23 and later), with `BOX` for the box's
+    /// glyph line.
+    const AGY_TRAY_SCREENS: [&str; 4] = [
+        // Narrow pane: the tray row is cut short.
+        "Waiting for completion.\n\n────────────────────────────────────────────────────\nBOX\n────────────────────────────────────────────────────\n  ● [07:44:58] ssh -o ConnectTimeout=8 -o... running\n────────────────────────────────────────────────────\n? for shortcuts                 Gemini 4 Neon · high",
+        // Wide pane: the count is in the footer and there is no tray.
+        "────────────────────────────────────────────────────\nBOX\n────────────────────────────────────────────────────\n? for shortcuts        Gemini 4 Neon · high · 1 task(s) · /tasks",
+        // w1D on r2, 2026-12-02: a turn left `http.server` running.
+        "      • Not verified: Real speakers and real touch hardware.\n\n\n────────────────────────────────────────────────────\nBOX\n────────────────────────────────────────────────────\n  ● [15:44:37] python3 -m http.server 3070 --bind 100.94.170.15 --directory game running\n────────────────────────────────────────────────────\n? for shortcuts                                    auto · Gemini 4 Neon · medium · 1 task(s) · /tasks",
+        // 44 columns, a subagent still running.
+        "  STARTED\n\n────────────────────────────────────────────\nBOX\n────────────────────────────────────────────\n  ● Agent(self: Background Sleeper)  . · 10s\n────────────────────────────────────────────\n? for shortcuts   auto · Gemini 4 Neon · low",
+    ];
+
+    #[test]
+    fn agys_task_tray_is_not_a_draft() {
+        for fixture in AGY_TRAY_SCREENS {
+            for (glyph_line, expected) in [
+                (">", InputBoxReading::Empty),
+                ("> ", InputBoxReading::Empty),
+                (
+                    "> {Auto mode: edits & safe commands auto-...}",
+                    InputBoxReading::Empty,
+                ),
+                ("> fix the build", InputBoxReading::HasText),
+            ] {
+                let lines = screen(&fixture.replace("BOX", glyph_line));
+                assert_eq!(
+                    read(Agent::Antigravity, &lines),
+                    expected,
+                    "{glyph_line:?} over {fixture:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_agys_own_tray_rows_may_sit_between_the_box_and_its_footer() {
+        let agy = |below: &[&str]| {
+            let mut text = vec!["output above", RULE, ">", RULE];
+            text.extend_from_slice(below);
+            read(Agent::Antigravity, &screen(&text.join("\n")))
+        };
+        let task = "  ● [07:44:58] npm run dev running";
+        let footer = "? for shortcuts";
+        assert_eq!(agy(&[task, task, RULE, footer]), InputBoxReading::Empty);
+        // A menu, a dialog or any other row between rules is a panel.
+        for other in [
+            "  ↑/↓ Navigate · enter Select · tab Complete",
+            "  ○ [07:44:58] npm run dev running",
+            "  ●[07:44:58] npm run dev running",
+            "",
+        ] {
+            assert_eq!(
+                agy(&[task, other, RULE, footer]),
+                InputBoxReading::NotFound,
+                "{other:?}"
+            );
+            assert_eq!(
+                agy(&[other, RULE, footer]),
+                InputBoxReading::NotFound,
+                "{other:?}"
+            );
+        }
+        // Nothing but the footer below the tray's rule.
+        assert_eq!(agy(&[task, RULE, footer, RULE]), InputBoxReading::NotFound);
+        assert_eq!(
+            agy(&[task, RULE, task, RULE, footer]),
+            InputBoxReading::NotFound
+        );
+        assert_eq!(
+            agy(&[&[task; 7][..], &[RULE, footer]].concat()),
+            InputBoxReading::NotFound
+        );
+        assert_eq!(
+            agy(&[&[task; 6][..], &[RULE, footer]].concat()),
+            InputBoxReading::Empty
+        );
+        // Only agy draws a tray.
+        let claude = screen(&["output above", RULE, "❯ ", RULE, task, RULE, footer].join("\n"));
+        assert_eq!(read(Agent::Claude, &claude), InputBoxReading::NotFound);
     }
 
     #[test]

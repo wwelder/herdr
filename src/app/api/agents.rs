@@ -3472,6 +3472,46 @@ mod tests {
         }
     }
 
+    /// An idle agy agent that left a background task running lists it in a
+    /// tray between rules below its box; the box is read as usual.
+    #[tokio::test]
+    async fn into_empty_box_prompt_reads_agys_box_above_its_task_tray() {
+        for (glyph_line, draft) in [
+            ("\x1b[94m>\x1b[39m ", false),
+            ("\x1b[94m>\x1b[39m fix the build", true),
+        ] {
+            // The agent leaves the cursor after its glyph (row 4, column 3).
+            let (mut app, mut rx) = app_with_agent_screen(
+                Agent::Antigravity,
+                &[
+                    "Waiting for completion.",
+                    "",
+                    BOX_RULE,
+                    glyph_line,
+                    BOX_RULE,
+                    "  ● [07:44:58] ssh -o ConnectTimeout=8 -o... running",
+                    BOX_RULE,
+                    "? for shortcuts                 Gemini 4 Neon · high\x1b[4;3H",
+                ],
+            );
+            let response = into_empty_box_prompt(&mut app, "hello");
+            if draft {
+                let error: crate::api::schema::ErrorResponse =
+                    serde_json::from_str(&response).unwrap();
+                assert_eq!(error.error.code, "input_box_has_text", "{response}");
+                assert_nothing_written(&mut rx).await;
+            } else {
+                let success: SuccessResponse = serde_json::from_str(&response)
+                    .unwrap_or_else(|err| panic!("{err}: {response}"));
+                assert!(matches!(
+                    success.result,
+                    ResponseResult::AgentPrompted { .. }
+                ));
+                assert!(rx.try_recv().unwrap().starts_with(b"hello"));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn into_empty_box_prompt_refuses_an_empty_box_without_the_cursor() {
         // A viewer or panel that takes keys hides the cursor or moves it.

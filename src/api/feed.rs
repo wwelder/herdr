@@ -725,9 +725,10 @@ pub(crate) fn image_response(request_id: String, params: &FeedImageParams) -> St
 
 /// Takes the staged uploads a `feed.ask_images` names ([`images::claim`]).
 pub(crate) fn claim_images(
+    source: &str,
     uploads: &[crate::api::schema::FeedImageUpload],
 ) -> Result<PendingImages, ErrorBody> {
-    images::claim(&feeds_dir(), uploads)
+    images::claim(&feeds_dir(), source, uploads)
 }
 
 pub(crate) const MAX_CARD_IMAGES: usize = images::MAX_IMAGES;
@@ -922,7 +923,17 @@ fn ask_inner(
             .map_err(|parse| error("invalid_params", format!("expires: {parse}")))?;
     }
     object.remove("outcome");
-    // Only herdr lists a card's images, from what `feed.ask_images` took.
+    // Only herdr lists a card's images, from what `feed.ask_images` took: a card that brings
+    // its own is refused rather than posted without them.
+    let brings_images = object.get("images").is_some_and(|listed| {
+        !listed.is_null() && listed.as_array().is_none_or(|list| !list.is_empty())
+    });
+    if brings_images && images.is_none() {
+        return Err(error(
+            "invalid_params",
+            "images: attach them with `herdr feed ask --image` (feed.ask_images); a card's own `images` are not taken",
+        ));
+    }
     object.remove("images");
     object
         .entry("date")

@@ -2017,7 +2017,8 @@ fn handle_principal_connection(
         // The images are checked and taken here, off the app loop; the ask goes on as
         // `feed.ask` or `feed.ask_wait` with them.
         Method::FeedAskImages(params) => {
-            let response = match crate::api::feed::claim_images(&params.images) {
+            let source = params.source.as_deref().unwrap_or("agents");
+            let response = match crate::api::feed::claim_images(source, &params.images) {
                 Err(error) => serde_json::to_string(&crate::api::schema::ErrorResponse {
                     id: request_id.clone(),
                     error,

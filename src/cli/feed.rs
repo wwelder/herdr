@@ -3,8 +3,7 @@ use std::time::{Duration, Instant};
 
 use crate::api::schema::{
     FeedAskImagesParams, FeedAskParams, FeedAskWaitParams, FeedImageUpload, FeedReceiptParams,
-    FeedReceiptStatus, FeedRecoverParams, FeedReplyParams, GramUploadChunkParams,
-    GramUploadDiscardParams, Method, Request,
+    FeedReceiptStatus, FeedRecoverParams, FeedReplyParams, Method, Request,
 };
 use serde_json::{json, Value};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
@@ -240,8 +239,18 @@ fn ask_command(flags: &[String]) -> std::io::Result<i32> {
         .and_then(|raw| OffsetDateTime::parse(raw, &Rfc3339).ok());
     // A distinct method fails closed on an older daemon, even if the daemon
     // changes between status probing and request dispatch.
+    let brings_images = card["images"]
+        .as_array()
+        .is_some_and(|list| !list.is_empty());
+    if brings_images && args.images.is_empty() {
+        eprintln!(
+            "{}",
+            json!({"error": {"code": "invalid_params", "message": "images: attach them with --image; a card's own `images` are not taken"}})
+        );
+        return Ok(1);
+    }
     let method = if !args.images.is_empty() {
-        let images = match upload_images(&args.images, deadline) {
+        let images = match upload_images(&args.images) {
             Ok(images) => images,
             Err(refused) => {
                 eprintln!("{}", json!({"error": refused}));
@@ -349,11 +358,7 @@ fn older_server(response: Value, uploads: &[String]) -> Value {
     if response.get("error").is_none() {
         return response;
     }
-    for upload_id in uploads {
-        let _ = request(Method::GramUploadDiscard(GramUploadDiscardParams {
-            upload_id: upload_id.clone(),
-        }));
-    }
+    discard_uploads(uploads);
     let unknown = response["error"]["message"]
         .as_str()
         .is_some_and(|message| message.contains("unknown variant `feed.ask_images`"));
@@ -364,19 +369,29 @@ fn older_server(response: Value, uploads: &[String]) -> Value {
         "the herdr server here is too old for card images; update it and restart it. Nothing was posted."}})
 }
 
-/// Uploads each image the asker named through Gram's upload staging, for `feed.ask_images`,
-/// which checks them. Read here, as the asker: only a regular file of at most 5 MiB.
-fn upload_images(
-    paths: &[String],
-    deadline: Option<Instant>,
-) -> Result<Vec<FeedImageUpload>, Value> {
+fn discard_uploads(uploads: &[String]) {
+    for upload_id in uploads {
+        let _ = crate::persist::gram_files::discard_staged(upload_id);
+    }
+}
+
+/// Stages each image the asker named in this machine's Gram upload staging, for
+/// `feed.ask_images`, which checks them. Written here, not over the socket: the Feed server
+/// is this machine's, while `gram.upload_chunk` may be relayed to another, and a file write
+/// does not wait on a server. Read as the asker: only a regular file of at most 5 MiB. One
+/// that fails discards every upload begun.
+fn upload_images(paths: &[String]) -> Result<Vec<FeedImageUpload>, Value> {
     const MAX_BYTES: u64 = 5 * 1024 * 1024;
-    let refused = |code: &str, message: String| json!({"code": code, "message": message});
-    let mut images = Vec::new();
+    let mut images: Vec<FeedImageUpload> = Vec::new();
+    let mut begun: Vec<String> = Vec::new();
+    let refuse = |code: &str, message: String, begun: &[String]| {
+        discard_uploads(begun);
+        json!({"code": code, "message": message})
+    };
     for path in paths {
         let path = std::path::Path::new(path);
         let shown = path.display();
-        let bytes = (|| {
+        let read = (|| {
             // Checked before opening: a FIFO would block the open.
             if !std::fs::metadata(path)?.is_file() {
                 return Err(std::io::Error::other("not a file"));
@@ -386,31 +401,34 @@ fn upload_images(
                 .take(MAX_BYTES + 1)
                 .read_to_end(&mut bytes)?;
             Ok(bytes)
-        })()
-        .map_err(|err| refused("feed_image_refused", format!("{shown}: {err}")))?;
-        if bytes.len() as u64 > MAX_BYTES {
-            return Err(refused(
-                "feed_image_refused",
-                format!("{shown}: larger than 5 MiB"),
-            ));
-        }
-        let upload_id = format!("feed-{}", crate::persist::gram::new_id());
-        for (index, piece) in bytes.chunks(512 * 1024).enumerate() {
-            let method = Method::GramUploadChunk(GramUploadChunkParams {
-                upload_id: upload_id.clone(),
-                offset: (index * 512 * 1024) as u64,
-                data_base64: base64::Engine::encode(
-                    &base64::engine::general_purpose::STANDARD,
-                    piece,
-                ),
-            });
-            let answer = match deadline {
-                Some(deadline) => request_until(method, deadline),
-                None => request(method),
+        })();
+        let bytes = match read {
+            Ok(bytes) if bytes.len() as u64 <= MAX_BYTES => bytes,
+            Ok(_) => {
+                return Err(refuse(
+                    "feed_image_refused",
+                    format!("{shown}: larger than 5 MiB"),
+                    &begun,
+                ))
             }
-            .map_err(|err| refused("feed_image_upload_failed", err.to_string()))?;
-            if let Some(error) = answer.get("error") {
-                return Err(error.clone());
+            Err(err) => {
+                return Err(refuse(
+                    "feed_image_refused",
+                    format!("{shown}: {err}"),
+                    &begun,
+                ))
+            }
+        };
+        let upload_id = format!("feed-{}", crate::persist::gram::new_id());
+        begun.push(upload_id.clone());
+        for (index, piece) in bytes.chunks(512 * 1024).enumerate() {
+            let offset = (index * 512 * 1024) as u64;
+            if let Err(err) = crate::persist::gram_files::append_chunk(&upload_id, offset, piece) {
+                return Err(refuse(
+                    "feed_image_upload_failed",
+                    format!("{shown}: {err}"),
+                    &begun,
+                ));
             }
         }
         images.push(FeedImageUpload {

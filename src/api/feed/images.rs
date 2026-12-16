@@ -4,13 +4,15 @@
 //! (`gram.upload_chunk`: owner-only, budgeted, swept when abandoned) and asks with
 //! `feed.ask_images`, a method an older server refuses, so a card is never posted with
 //! images its server cannot show. On the API thread, [`claim`] takes each staged upload,
-//! checks that it is an image (by its bytes) of at most [`MAX_IMAGE_BYTES`], and moves it
-//! into a new folder of its own under `.herdr-pending`. The ask then renames that folder to
-//! the question's `<source>/.herdr/images/<id>/` ([`attach`]) in the same step that writes
-//! the card, whose `images` herdr sets alone: `[{sha256, mime, size, name}]`.
+//! checks that it is an image (by its bytes) of at most [`MAX_IMAGE_BYTES`], and writes the
+//! checked bytes into a new owner-only folder `.pending-<pid>-<nanos>` beside the question
+//! folders, so the last step never crosses a volume. The ask then renames that folder to the
+//! question's `<source>/.herdr/images/<id>/` ([`attach`]) in the same step that writes the
+//! card, whose `images` herdr sets alone: `[{sha256, mime, size, name}]`. A card that brings
+//! its own `images` is refused.
 //!
 //! The app fetches the bytes with `feed.image {source, id, sha256}`, which opens nothing but
-//! that folder's `<64 hex digits>` file, and checks them against the hash. No path a caller
+//! that folder's `<64 hex digits>` file and serves it only when it still hashes to that. No path a caller
 //! wrote is opened, and no card makes anyone fetch from the web.
 //!
 //! The folder lives as long as any record of its question does: the card, the waiting
@@ -40,7 +42,7 @@ const ATTACH_GRACE: Duration = Duration::from_secs(10 * 60);
 const PENDING_KEEP: Duration = Duration::from_secs(60 * 60);
 /// How often the ticker looks for folders whose question is gone.
 const PRUNE_EVERY: Duration = Duration::from_secs(10 * 60);
-const PENDING_DIR: &str = ".herdr-pending";
+const PENDING_PREFIX: &str = ".pending-";
 const IMAGES_DIR: &str = "images";
 
 /// An ask's images, checked and moved out of staging, waiting for the ask's id. Travels
@@ -106,37 +108,57 @@ fn plain_name(name: &str) -> String {
         .collect()
 }
 
-/// Takes the staged uploads `images` names into a new pending folder, each checked: a
-/// regular file, an image by its bytes, at most [`MAX_IMAGE_BYTES`]. Runs on the API thread.
-/// Nothing is left behind when one is refused.
-pub(crate) fn claim(feeds: &Path, images: &[FeedImageUpload]) -> Result<PendingImages, ErrorBody> {
+/// Takes the staged uploads `images` names into a new pending folder of `source`, each
+/// checked: a regular file, an image by its bytes, at most [`MAX_IMAGE_BYTES`]. Runs on the
+/// API thread. Nothing is left behind when one is refused.
+pub(crate) fn claim(
+    feeds: &Path,
+    source: &str,
+    images: &[FeedImageUpload],
+) -> Result<PendingImages, ErrorBody> {
     claim_with(
         feeds,
+        source,
         images,
         crate::persist::gram_files::staged_upload_path,
     )
 }
 
+/// `<source_dir>/.herdr/images`, made owner-only, every folder of it a real one: a link
+/// there would let an ask write where `feed.image` and pruning never look.
+fn images_dir(source_dir: &Path) -> std::io::Result<PathBuf> {
+    let state = source_dir.join(STATE_DIR);
+    let images = state.join(IMAGES_DIR);
+    for dir in [&state, &images] {
+        private_dir(dir)?;
+        if !is_real_dir(dir) {
+            return Err(std::io::Error::other(format!(
+                "{} is not a directory",
+                dir.display()
+            )));
+        }
+    }
+    Ok(images)
+}
+
 fn claim_with(
     feeds: &Path,
+    source: &str,
     images: &[FeedImageUpload],
     staged: impl Fn(&str) -> Option<PathBuf>,
 ) -> Result<PendingImages, ErrorBody> {
     let invalid = |message: String| error("invalid_params", format!("images: {message}"));
+    if !is_name(source) {
+        return Err(error("invalid_params", "source must be a plain file name"));
+    }
     if images.is_empty() || images.len() > MAX_IMAGES {
         return Err(invalid(format!("between 1 and {MAX_IMAGES}")));
     }
     let failed = |err: std::io::Error| error("feed_write_failed", err.to_string());
-    std::fs::create_dir_all(feeds).map_err(failed)?;
-    let pending_root = feeds.join(PENDING_DIR);
-    private_dir(&pending_root).map_err(failed)?;
-    if !is_real_dir(&pending_root) {
-        return Err(failed(std::io::Error::other(
-            "the pending folder is not a directory",
-        )));
-    }
-    let dir = pending_root.join(format!(
-        "pending-{}-{}",
+    let source_dir = feeds.join(source);
+    std::fs::create_dir_all(&source_dir).map_err(failed)?;
+    let dir = images_dir(&source_dir).map_err(failed)?.join(format!(
+        "{PENDING_PREFIX}{}-{}",
         std::process::id(),
         SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -181,16 +203,17 @@ fn claim_with(
         })?;
         let sha256 = hex(&Sha256::digest(&bytes));
         let target = pending.dir.join(&sha256);
-        if target.exists() {
-            // The same image twice: listed once.
-            let _ = std::fs::remove_file(&path);
-            return Ok(());
+        // The same image twice is listed once. Otherwise the bytes just checked are written
+        // to a new owner-only file: nothing of the staged file (its mode, its volume) carries
+        // over, and what is stored is what was checked.
+        if !target.exists() {
+            let mut file = crate::platform::create_private_file(&target).map_err(failed)?;
+            std::io::Write::write_all(&mut file, &bytes).map_err(failed)?;
+            pending.entries.push(json!({
+                "sha256": sha256, "mime": mime, "size": bytes.len(), "name": shown,
+            }));
         }
-        // Staging and feeds are both under the config folder: one filesystem.
-        std::fs::rename(&path, &target).map_err(failed)?;
-        pending.entries.push(json!({
-            "sha256": sha256, "mime": mime, "size": bytes.len(), "name": shown,
-        }));
+        let _ = std::fs::remove_file(&path);
         Ok(())
     };
     if let Err(refused) = images.iter().try_for_each(&mut take) {
@@ -200,16 +223,14 @@ fn claim_with(
     Ok(pending)
 }
 
-/// Moves `pending` into the folder of question `id` in `source_dir`. The caller writes the
-/// card next and removes the folder ([`detach`]) when that fails.
+/// Moves `pending` into the folder of question `id` in `source_dir`, beside it in the same
+/// folder. The caller writes the card next and removes the folder ([`detach`]) when that
+/// fails.
 pub(crate) fn attach(source_dir: &Path, id: &str, pending: &PendingImages) -> std::io::Result<()> {
-    let state = source_dir.join(STATE_DIR);
-    private_dir(&state)?;
-    let images = state.join(IMAGES_DIR);
-    private_dir(&images)?;
-    if !is_real_dir(&images) {
+    let images = images_dir(source_dir)?;
+    if pending.dir.parent() != Some(images.as_path()) {
         return Err(std::io::Error::other(
-            "the images folder is not a directory",
+            "the images were taken for another source",
         ));
     }
     std::fs::rename(&pending.dir, images.join(id))
@@ -248,24 +269,25 @@ pub(crate) fn chunk(
     if !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
         return Err(gone());
     }
-    let mut file = File::open(&path).map_err(|_| gone())?;
-    let size = file.metadata().map_err(|_| gone())?.len();
-    let mut head = [0u8; 16];
-    let read = file.read(&mut head).map_err(|_| gone())?;
-    let mime = sniff(&head[..read]).ok_or_else(gone)?;
-    if size > MAX_IMAGE_BYTES {
+    if std::fs::symlink_metadata(&path).map_or(true, |meta| meta.len() > MAX_IMAGE_BYTES) {
         return Err(gone());
     }
+    // Served only while it is still the image the card lists.
+    let mut bytes = Vec::new();
+    File::open(&path)
+        .and_then(|file| file.take(MAX_IMAGE_BYTES + 1).read_to_end(&mut bytes))
+        .map_err(|_| gone())?;
+    if hex(&Sha256::digest(&bytes)) != sha256 {
+        return Err(gone());
+    }
+    let mime = sniff(&bytes).ok_or_else(gone)?;
+    let size = bytes.len() as u64;
     if offset > size {
         return Err(error("invalid_params", "offset exceeds the image's size"));
     }
-    std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(offset))
-        .map_err(|seek| error("feed_image_error", seek.to_string()))?;
-    let mut bytes = Vec::new();
-    file.take(CHUNK_BYTES)
-        .read_to_end(&mut bytes)
-        .map_err(|read| error("feed_image_error", read.to_string()))?;
-    Ok((mime, size, bytes))
+    let start = offset as usize;
+    let end = (start + CHUNK_BYTES as usize).min(bytes.len());
+    Ok((mime, size, bytes[start..end].to_vec()))
 }
 
 /// Runs [`prune`] at most once per [`PRUNE_EVERY`] per process.
@@ -282,7 +304,8 @@ pub(crate) fn prune_now_and_then(feeds: &Path) {
 }
 
 /// Removes each question's image folder once no record of the question is left, and the
-/// pending folders asks that died left behind. Only folders herdr made, by their names.
+/// pending folders asks that died left behind. Only the names herdr gives (`ask-…` and
+/// `.pending-<pid>-<nanos>`), in herdr's own real folders.
 pub(crate) fn prune(feeds: &Path, now: SystemTime) {
     let older = |path: &Path, keep: Duration| {
         std::fs::symlink_metadata(path)
@@ -295,31 +318,43 @@ pub(crate) fn prune(feeds: &Path, now: SystemTime) {
         if !is_real_dir(&source_dir.join(STATE_DIR)) || !is_real_dir(&images) {
             continue;
         }
-        for id in names(&images) {
-            let folder = images.join(&id);
-            if is_name(&id)
-                && is_real_dir(&folder)
-                && older(&folder, ATTACH_GRACE)
-                && !has_record(&source_dir, &id)
-            {
+        let Ok(entries) = std::fs::read_dir(&images) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let folder = entry.path();
+            if !is_real_dir(&folder) {
+                continue;
+            }
+            let remove = if is_pending_name(&name) {
+                older(&folder, PENDING_KEEP)
+            } else {
+                is_question_name(&name)
+                    && older(&folder, ATTACH_GRACE)
+                    && !has_record(&source_dir, &name)
+            };
+            if remove {
                 let _ = std::fs::remove_dir_all(folder);
             }
         }
     }
-    let pending = feeds.join(PENDING_DIR);
-    if !is_real_dir(&pending) {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(&pending) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let ours = entry.file_name().to_string_lossy().starts_with("pending-");
-        if ours && is_real_dir(&path) && older(&path, PENDING_KEEP) {
-            let _ = std::fs::remove_dir_all(path);
-        }
-    }
+}
+
+/// An id `feed.ask` mints: `ask-` and the rest of a plain name.
+fn is_question_name(name: &str) -> bool {
+    name.starts_with("ask-") && is_name(name)
+}
+
+/// `.pending-<pid>-<nanos>`, as [`claim`] names a pending folder.
+fn is_pending_name(name: &str) -> bool {
+    name.strip_prefix(PENDING_PREFIX)
+        .and_then(|rest| rest.split_once('-'))
+        .is_some_and(|(pid, nanos)| {
+            [pid, nanos]
+                .iter()
+                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        })
 }
 
 /// Whether any record of question `id` is left in `source_dir`: its card, its waiting
@@ -342,8 +377,11 @@ fn has_record(source_dir: &Path, id: &str) -> bool {
         super::receipts::waiting_dir(source_dir).join(&card),
     ]
     .iter()
-    .any(|path| std::fs::symlink_metadata(path).is_ok())
-        || any(&state, &|name| name.ends_with(&kept))
+    // Only "not there" is no record: any other error keeps the images.
+    .any(|path| {
+        std::fs::symlink_metadata(path)
+            .map_or_else(|err| err.kind() != std::io::ErrorKind::NotFound, |_| true)
+    }) || any(&state, &|name| name.ends_with(&kept))
         || any(&store, &|name| name.ends_with(&kept))
         || any(&store.join(super::receipts::CARDS), &|name| {
             name.ends_with(&snapshot)
@@ -389,6 +427,7 @@ mod tests {
         stage(&root, "u2", PNG);
         let pending = claim_with(
             &feeds,
+            "kg",
             &[upload("u1", "/tmp/shot.png"), upload("u2", "again.png")],
             staging(&root),
         )
@@ -402,9 +441,21 @@ mod tests {
             "the same image twice is listed once, by its plain name"
         );
         assert!(!root.join("staging/u1").exists(), "staging is taken");
+        assert_eq!(
+            pending.dir.parent(),
+            Some(feeds.join("kg/.herdr/images").as_path())
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                (mode(&pending.dir), mode(&pending.dir.join(&sha256))),
+                (0o700, 0o600)
+            );
+        }
 
         let source = feeds.join("kg");
-        std::fs::create_dir_all(&source).unwrap();
         attach(&source, "ask-1", &pending).unwrap();
         assert!(!pending.dir.exists());
         let (mime, size, bytes) = chunk(&feeds, "kg", "ask-1", &sha256, 0).unwrap();
@@ -428,6 +479,7 @@ mod tests {
         // Kept while any record of the question is: here a kept answer copy.
         let later = SystemTime::now() + ATTACH_GRACE + Duration::from_secs(60);
         std::fs::write(source.join(".herdr/1797-ab@ask-1.json"), "{}").unwrap();
+        std::fs::create_dir_all(source.join(".herdr/images/thumbnails")).unwrap();
         prune(&feeds, later);
         assert!(chunk(&feeds, "kg", "ask-1", &sha256, 0).is_ok());
         std::fs::remove_file(source.join(".herdr/1797-ab@ask-1.json")).unwrap();
@@ -441,17 +493,59 @@ mod tests {
             chunk(&feeds, "kg", "ask-1", &sha256, 0).unwrap_err().code,
             "not_found"
         );
+        assert!(
+            source.join(".herdr/images/thumbnails").exists(),
+            "not a name herdr gives"
+        );
     }
 
     #[test]
-    fn an_ask_with_images_lists_them_and_a_plain_ask_cannot() {
+    fn an_image_changed_after_its_ask_is_not_served() {
+        let root = temp_dir("changed");
+        let feeds = root.join("feeds");
+        stage(&root, "c1", PNG);
+        let pending = claim_with(&feeds, "kg", &[upload("c1", "a.png")], staging(&root)).unwrap();
+        attach(&feeds.join("kg"), "ask-1", &pending).unwrap();
+        let sha256 = hex(&Sha256::digest(PNG));
+        let mut other = PNG.to_vec();
+        other.push(1);
+        std::fs::write(feeds.join("kg/.herdr/images/ask-1").join(&sha256), other).unwrap();
+        assert_eq!(
+            chunk(&feeds, "kg", "ask-1", &sha256, 0).unwrap_err().code,
+            "not_found"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_state_folder_is_refused_before_anything_is_written() {
+        let root = temp_dir("linked");
+        let feeds = root.join("feeds");
+        std::fs::create_dir_all(feeds.join("kg")).unwrap();
+        std::fs::create_dir_all(root.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere"), feeds.join("kg/.herdr")).unwrap();
+        stage(&root, "l1", PNG);
+        assert!(claim_with(&feeds, "kg", &[upload("l1", "a.png")], staging(&root)).is_err());
+        assert!(std::fs::read_dir(root.join("elsewhere"))
+            .unwrap()
+            .next()
+            .is_none());
+    }
+
+    #[test]
+    fn an_ask_with_images_lists_them_and_a_card_cannot_bring_its_own() {
         let root = temp_dir("ask");
         let feeds = root.join("feeds");
         let now = time::OffsetDateTime::now_utc();
-        let card = json!({"title": "Which?", "actions": [{"id": "a", "label": "A"}],
-                          "images": [{"sha256": "0".repeat(64)}]});
+        let card = json!({"title": "Which?", "actions": [{"id": "a", "label": "A"}]});
         stage(&root, "ask-u1", PNG);
-        let pending = claim_with(&feeds, &[upload("ask-u1", "shot.png")], staging(&root)).unwrap();
+        let pending = claim_with(
+            &feeds,
+            "kg",
+            &[upload("ask-u1", "shot.png")],
+            staging(&root),
+        )
+        .unwrap();
         let sha256 = hex(&Sha256::digest(PNG));
         let id = super::super::ask_with_images(
             &feeds,
@@ -469,18 +563,28 @@ mod tests {
         assert_eq!(written["images"][0]["sha256"], sha256.as_str());
         assert_eq!(chunk(&feeds, "kg", &id, &sha256, 0).unwrap().2, PNG);
 
-        // A caller's own `images` are dropped: only `feed.ask_images` lists any.
-        let plain =
-            super::super::ask_with_images(&feeds, "kg", card.clone(), None, now, false, None)
-                .unwrap();
-        let written: Value =
-            serde_json::from_slice(&std::fs::read(feeds.join(format!("kg/{plain}.json"))).unwrap())
-                .unwrap();
-        assert!(written.get("images").is_none());
+        // A card's own `images` are refused: only `feed.ask_images` lists any.
+        let mut forged = card.clone();
+        forged["images"] = json!([{"sha256": "0".repeat(64)}]);
+        assert_eq!(
+            super::super::ask_with_images(&feeds, "kg", forged, None, now, false, None)
+                .unwrap_err()
+                .code,
+            "invalid_params"
+        );
+        let mut empty = card.clone();
+        empty["images"] = json!([]);
+        assert!(super::super::ask_with_images(&feeds, "kg", empty, None, now, false, None).is_ok());
 
         // A refused ask takes its images away with it.
         stage(&root, "ask-u2", PNG);
-        let pending = claim_with(&feeds, &[upload("ask-u2", "shot.png")], staging(&root)).unwrap();
+        let pending = claim_with(
+            &feeds,
+            "kg",
+            &[upload("ask-u2", "shot.png")],
+            staging(&root),
+        )
+        .unwrap();
         let dir = pending.dir.clone();
         assert!(super::super::ask_with_images(
             &feeds,
@@ -532,6 +636,7 @@ mod tests {
         stage(&root, "text", b"<html>not an image</html>");
         let refused = claim_with(
             &feeds,
+            "kg",
             &[upload("good", "a.png"), upload("text", "b.png")],
             staging(&root),
         )
@@ -541,21 +646,24 @@ mod tests {
             "{}",
             refused.message
         );
-        assert_eq!(names(&feeds.join(PENDING_DIR)), Vec::<String>::new());
+        let images = feeds.join("kg/.herdr/images");
+        assert!(std::fs::read_dir(&images).unwrap().next().is_none());
 
         let mut big = PNG.to_vec();
         big.resize(MAX_IMAGE_BYTES as usize + 1, 0);
         stage(&root, "big", &big);
         assert!(
-            claim_with(&feeds, &[upload("big", "big.png")], staging(&root))
+            claim_with(&feeds, "kg", &[upload("big", "big.png")], staging(&root))
                 .unwrap_err()
                 .message
                 .contains("larger than")
         );
-        assert!(claim_with(&feeds, &[upload("missing", "x.png")], staging(&root)).is_err());
-        assert!(claim_with(&feeds, &[], staging(&root)).is_err());
+        assert!(claim_with(&feeds, "kg", &[upload("missing", "x.png")], staging(&root)).is_err());
+        assert!(claim_with(&feeds, "kg", &[], staging(&root)).is_err());
+        assert!(claim_with(&feeds, "../x", &[upload("good", "a")], staging(&root)).is_err());
         assert!(claim_with(
             &feeds,
+            "kg",
             &vec![upload("good", "a"); MAX_IMAGES + 1],
             staging(&root)
         )
@@ -565,19 +673,21 @@ mod tests {
     #[test]
     fn only_herdrs_pending_folders_are_swept() {
         let feeds = temp_dir("pending");
-        let root = feeds.join(PENDING_DIR);
-        std::fs::create_dir_all(root.join("pending-1-2")).unwrap();
-        std::fs::create_dir_all(root.join("mine")).unwrap();
+        let images = feeds.join("kg/.herdr/images");
+        for name in [".pending-1-2", ".pending-export", "mine"] {
+            std::fs::create_dir_all(images.join(name)).unwrap();
+        }
         prune(
             &feeds,
             SystemTime::now() + PENDING_KEEP + Duration::from_secs(60),
         );
-        let left: Vec<String> = std::fs::read_dir(&root)
+        let mut left: Vec<String> = std::fs::read_dir(&images)
             .unwrap()
             .flatten()
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(left, vec!["mine".to_owned()]);
+        left.sort();
+        assert_eq!(left, vec![".pending-export".to_owned(), "mine".to_owned()]);
     }
 
     #[test]

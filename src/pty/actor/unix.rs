@@ -101,6 +101,62 @@ pub(crate) struct PtyIoActorHandle {
     response_order: Arc<Mutex<()>>,
     input_guard: crate::platform::PtyInputGuard,
     input_ledger: Arc<super::InputLedger>,
+    /// The PTY master, to ask the kernel what the program has not read.
+    master: std::sync::Weak<std::fs::File>,
+}
+
+/// Bytes written to a PTY's master that the program on the other side has not
+/// read yet: they sit in the terminal's input queue, which `FIONREAD` on the
+/// slave counts. The slave is opened only for the question, without becoming
+/// anyone's controlling terminal, and closed at once. `None` where the
+/// platform has no way to open it, or the PTY is gone.
+pub(crate) fn pty_unread_input_bytes(master: &std::fs::File) -> Option<usize> {
+    use std::os::fd::AsRawFd;
+
+    let slave = open_pty_slave(master.as_raw_fd())?;
+    let mut unread: libc::c_int = 0;
+    // SAFETY: FIONREAD writes one c_int.
+    if unsafe { libc::ioctl(slave.as_raw_fd(), libc::FIONREAD, &mut unread) } != 0 {
+        return None;
+    }
+    usize::try_from(unread).ok()
+}
+
+const PTY_SLAVE_QUERY_FLAGS: libc::c_int =
+    libc::O_RDONLY | libc::O_NOCTTY | libc::O_NONBLOCK | libc::O_CLOEXEC;
+
+#[cfg(target_os = "linux")]
+fn open_pty_slave(master: std::os::fd::RawFd) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+
+    // SAFETY: TIOCGPTPEER opens the master's peer and returns its new
+    // descriptor, or -1.
+    let fd = unsafe { libc::ioctl(master, libc::TIOCGPTPEER, PTY_SLAVE_QUERY_FLAGS) };
+    // SAFETY: a non-negative result is a descriptor nothing else owns.
+    (fd >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(target_os = "macos")]
+fn open_pty_slave(master: std::os::fd::RawFd) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+
+    // _IOR('t', 83, char[128]): the slave's device path.
+    const TIOCPTYGNAME: libc::c_ulong = 0x4080_7453;
+    let mut name = [0 as libc::c_char; 128];
+    // SAFETY: TIOCPTYGNAME writes a NUL-terminated path of at most 128 bytes.
+    if unsafe { libc::ioctl(master, TIOCPTYGNAME, name.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    name[127] = 0;
+    // SAFETY: `name` is NUL-terminated.
+    let fd = unsafe { libc::open(name.as_ptr(), PTY_SLAVE_QUERY_FLAGS) };
+    // SAFETY: a non-negative result is a descriptor nothing else owns.
+    (fd >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn open_pty_slave(_master: std::os::fd::RawFd) -> Option<std::os::fd::OwnedFd> {
+    None
 }
 
 #[derive(Debug)]
@@ -200,6 +256,12 @@ impl PtyIoActorHandle {
     /// What the writer has done with the user input queued through this handle.
     pub(crate) fn input_ledger_state(&self) -> super::InputLedgerState {
         self.input_ledger.state()
+    }
+
+    /// Bytes written to the PTY that the program on it has not read yet, where
+    /// the platform can tell (Linux, macOS).
+    pub(crate) fn unread_input_bytes(&self) -> Option<usize> {
+        pty_unread_input_bytes(self.master.upgrade()?.as_ref())
     }
 
     pub(crate) fn write_terminal_response(&self, response: impl FnOnce() -> Option<Bytes>) {
@@ -430,6 +492,7 @@ impl PtyIoActor {
             response_order: Arc::clone(&response_order),
             input_guard: crate::platform::PtyInputGuard::new(&file),
             input_ledger: Arc::clone(&input_ledger),
+            master: Arc::downgrade(&file),
         };
 
         let mut runner = PtyIoActorRunner {
@@ -886,6 +949,7 @@ impl PtyIoActorRunner {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let result = (self.on_read)(&buf[..n]);
+                self.input_ledger.note_output();
                 self.controls
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1339,7 +1403,95 @@ mod tests {
             written.last_written_at.expect("written") >= drained + delay,
             "the Enter, not the text, finishes a submission"
         );
+        assert!(
+            !written.output_since_written,
+            "nothing drawn after the Enter"
+        );
+        // Output the program writes after the input counts as drawn.
+        {
+            use std::io::Write as _;
+            peer.write_all(b"echo").expect("peer writes output");
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !handle.input_ledger_state().output_since_written {
+            assert!(Instant::now() < deadline, "output after the input is noted");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         handle.shutdown();
+    }
+
+    /// A raw-mode PTY, as agents set theirs: input counts byte by byte.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn raw_pty() -> (std::fs::File, std::fs::File) {
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        let (mut master, mut slave) = (0, 0);
+        // SAFETY: openpty fills in two new descriptors.
+        let opened = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: openpty returned descriptors nothing else owns.
+        let (master, slave) = unsafe {
+            (
+                std::fs::File::from_raw_fd(master),
+                std::fs::File::from_raw_fd(slave),
+            )
+        };
+        let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: tcgetattr fills the termios on success.
+        assert_eq!(
+            unsafe { libc::tcgetattr(slave.as_raw_fd(), termios.as_mut_ptr()) },
+            0
+        );
+        // SAFETY: initialised by tcgetattr above.
+        let mut termios = unsafe { termios.assume_init() };
+        termios.c_lflag &= !(libc::ICANON | libc::ECHO);
+        // SAFETY: a valid termios for the slave's descriptor.
+        assert_eq!(
+            unsafe { libc::tcsetattr(slave.as_raw_fd(), libc::TCSANOW, &termios) },
+            0
+        );
+        (master, slave)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn pty_unread_input_bytes_counts_what_the_program_has_not_read() {
+        use std::io::{Read as _, Write as _};
+
+        let (mut master, mut slave) = raw_pty();
+        assert_eq!(pty_unread_input_bytes(&master), Some(0));
+        master.write_all(b"draft").expect("write to the master");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pty_unread_input_bytes(&master) != Some(5) {
+            assert!(
+                Instant::now() < deadline,
+                "unread: {:?}",
+                pty_unread_input_bytes(&master)
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut read = [0u8; 5];
+        slave.read_exact(&mut read).expect("the program reads");
+        assert_eq!(&read, b"draft");
+        assert_eq!(pty_unread_input_bytes(&master), Some(0));
+        // The query leaves the program's end alone: it still reads and writes.
+        master.write_all(b"x").expect("write to the master");
+        let mut more = [0u8; 1];
+        slave
+            .read_exact(&mut more)
+            .expect("the program reads again");
+        slave.write_all(b"y").expect("the program writes");
+        let mut echoed = [0u8; 1];
+        master.read_exact(&mut echoed).expect("the master reads");
+        assert_eq!(&echoed, b"y");
     }
 
     #[test]
@@ -1832,6 +1984,7 @@ mod tests {
             response_order: Arc::new(Mutex::new(())),
             input_guard: Default::default(),
             input_ledger: crate::pty::actor::InputLedger::new(),
+            master: std::sync::Weak::new(),
         };
 
         handle.resize(20, 80, 8, 16, vec![Bytes::from_static(b"old")]);
@@ -1915,6 +2068,7 @@ mod tests {
             response_order,
             input_guard: crate::platform::PtyInputGuard::new(&runner.file),
             input_ledger: crate::pty::actor::InputLedger::new(),
+            master: std::sync::Weak::new(),
         };
         let (changed_tx, changed_rx) = std_mpsc::channel();
         let (continue_tx, continue_rx) = std_mpsc::channel();
@@ -1986,6 +2140,7 @@ mod tests {
             response_order: Arc::new(Mutex::new(())),
             input_guard: Default::default(),
             input_ledger: crate::pty::actor::InputLedger::new(),
+            master: std::sync::Weak::new(),
         };
 
         let handoff = std::thread::spawn(move || handle.begin_handoff(Duration::from_secs(1)));

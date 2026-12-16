@@ -23,7 +23,8 @@ impl std::fmt::Debug for SubmissionGuard {
 /// that is still queued, nor input written moments ago. The queueing side
 /// counts each accepted write or submission; the writer counts each one it
 /// finished (written, withheld or failed; a submission once its Enter is), and
-/// when.
+/// when. The reader notes when output last arrived, so a check can tell
+/// whether the agent drew anything after the last input.
 #[derive(Debug)]
 pub(crate) struct InputLedger {
     base: std::time::Instant,
@@ -31,6 +32,8 @@ pub(crate) struct InputLedger {
     written: std::sync::atomic::AtomicU64,
     /// Nanoseconds after `base` when `written` last moved, plus one; 0 = never.
     last_written: std::sync::atomic::AtomicU64,
+    /// Nanoseconds after `base` when output last arrived, plus one; 0 = never.
+    last_output: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +42,8 @@ pub(crate) struct InputLedgerState {
     pub(crate) pending: bool,
     /// When the writer last finished queued input.
     pub(crate) last_written_at: Option<std::time::Instant>,
+    /// Output arrived after the last input was written.
+    pub(crate) output_since_written: bool,
 }
 
 impl InputLedger {
@@ -48,6 +53,7 @@ impl InputLedger {
             queued: std::sync::atomic::AtomicU64::new(0),
             written: std::sync::atomic::AtomicU64::new(0),
             last_written: std::sync::atomic::AtomicU64::new(0),
+            last_output: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -67,6 +73,7 @@ impl InputLedger {
     }
 
     /// The writer finished everything it received, `received` items in all.
+    #[cfg(unix)]
     pub(crate) fn note_written_through(&self, received: u64) {
         if self.written.load(std::sync::atomic::Ordering::SeqCst) < received {
             self.stamp();
@@ -75,10 +82,19 @@ impl InputLedger {
         }
     }
 
+    /// The program wrote output to the pane.
+    pub(crate) fn note_output(&self) {
+        self.last_output
+            .store(self.now(), std::sync::atomic::Ordering::SeqCst);
+    }
+
     fn stamp(&self) {
-        let nanos = u64::try_from(self.base.elapsed().as_nanos()).unwrap_or(u64::MAX - 1);
         self.last_written
-            .store(nanos + 1, std::sync::atomic::Ordering::SeqCst);
+            .store(self.now(), std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn now(&self) -> u64 {
+        u64::try_from(self.base.elapsed().as_nanos()).unwrap_or(u64::MAX - 1) + 1
     }
 
     pub(crate) fn state(&self) -> InputLedgerState {
@@ -86,12 +102,45 @@ impl InputLedger {
         let written = self.written.load(std::sync::atomic::Ordering::SeqCst);
         let last_written = self.last_written.load(std::sync::atomic::Ordering::SeqCst);
         let queued = self.queued.load(std::sync::atomic::Ordering::SeqCst);
+        let last_output = self.last_output.load(std::sync::atomic::Ordering::SeqCst);
         InputLedgerState {
             pending: written < queued,
             last_written_at: last_written
                 .checked_sub(1)
                 .map(|nanos| self.base + std::time::Duration::from_nanos(nanos)),
+            output_since_written: last_written != 0 && last_output > last_written,
         }
+    }
+}
+
+#[cfg(test)]
+mod input_ledger_tests {
+    use super::InputLedger;
+
+    #[test]
+    fn output_counts_only_after_the_last_written_input() {
+        let ledger = InputLedger::new();
+        ledger.note_output();
+        let state = ledger.state();
+        assert!(!state.output_since_written, "no input written yet");
+        assert!(!state.pending);
+
+        ledger.note_queued();
+        assert!(ledger.state().pending);
+        ledger.note_written();
+        let state = ledger.state();
+        assert!(!state.pending);
+        assert!(!state.output_since_written, "output came before the input");
+
+        ledger.note_output();
+        assert!(ledger.state().output_since_written);
+
+        ledger.note_queued();
+        ledger.note_written();
+        assert!(
+            !ledger.state().output_since_written,
+            "newer input not drawn"
+        );
     }
 }
 
@@ -269,6 +318,11 @@ mod windows {
                 .state()
         }
 
+        /// ConPTY offers no way to see what the program has not read.
+        pub(crate) fn unread_input_bytes(&self) -> Option<usize> {
+            None
+        }
+
         pub(crate) fn write_terminal_response(&self, response: impl FnOnce() -> Option<Bytes>) {
             let _order = self
                 .response_order
@@ -362,6 +416,12 @@ mod windows {
                 let write_tx = write_tx.clone();
                 let response_order = Arc::clone(&response_order);
                 let accepting = Arc::clone(&accepting);
+                let ledger = Arc::clone(
+                    &accepting
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .ledger,
+                );
                 crate::thread_spawn::spawn_named("herdr-pty-reader", move || {
                     let mut buf = [0u8; 8192];
                     loop {
@@ -372,6 +432,7 @@ mod windows {
                                     .lock()
                                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                                 let result = on_read(&buf[..n]);
+                                ledger.note_output();
                                 if result.terminal_responses.into_iter().any(|response| {
                                     write_tx.send(PtyIoWriteCommand::Write(response)).is_err()
                                 }) {

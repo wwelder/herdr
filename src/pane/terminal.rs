@@ -2442,6 +2442,7 @@ impl GhosttyPaneTerminal {
         match ghostty_input_box_lines(&core.terminal) {
             Ok(lines) => crate::terminal::InputBoxFrame {
                 lines,
+                cursor: ghostty_input_box_cursor(&core.terminal),
                 frame_stable: !synchronized_output_active,
             },
             Err(_) => crate::terminal::InputBoxFrame::default(),
@@ -3346,6 +3347,18 @@ fn ghostty_extract_selection(
     let ((start_row, start_col), (end_row, end_col)) = selection.ordered_cells();
     core.terminal
         .read_text_screen((start_col, start_row), (end_col, end_row), false)
+}
+
+/// The cursor in the active area, as the program left it: not the settled
+/// cursor drawn for the viewport, which may be scrolled back or lag a move.
+fn ghostty_input_box_cursor(
+    terminal: &crate::ghostty::Terminal,
+) -> Option<crate::terminal::InputBoxCursor> {
+    Some(crate::terminal::InputBoxCursor {
+        x: terminal.cursor_x().ok()?,
+        y: terminal.cursor_y().ok()?,
+        visible: terminal.cursor_visible().ok()?,
+    })
 }
 
 fn ghostty_input_box_lines(

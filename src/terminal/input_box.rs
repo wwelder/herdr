@@ -7,7 +7,10 @@
 //! from the first column, a line that starts in the first column with the
 //! agent's prompt glyph, the draft's further lines indented, and a closing rule
 //! from the first column. An empty box shows a hint drawn faint or in palette
-//! grey 8; typed text is never drawn that way.
+//! grey 8; typed text is never drawn that way. While the box has the agent's
+//! focus, all three show the cursor in it: in an empty box, right after the
+//! glyph and its space. Viewers and panels that take keys hide the cursor or
+//! move it, so an empty box counts only with the cursor there.
 
 use crate::detect::Agent;
 
@@ -19,6 +22,8 @@ const MIN_RULE_CELLS: usize = 4;
 /// Non-blank lines allowed below the box: its footer and status lines. More
 /// is a panel or menu drawn under the box, which may take keys meant for it.
 const MAX_LINES_BELOW: usize = 6;
+/// Where an empty, focused box holds the cursor: after the glyph and a space.
+const EMPTY_BOX_CURSOR_COLUMN: u16 = 2;
 
 /// One screen cell: its first character (a space when blank) and whether it is
 /// drawn as a hint (faint, or palette grey 8) rather than typed text.
@@ -28,11 +33,20 @@ pub(crate) struct InputBoxCell {
     pub(crate) hint: bool,
 }
 
+/// The terminal's cursor, in the same rows as [`InputBoxFrame::lines`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InputBoxCursor {
+    pub(crate) x: u16,
+    pub(crate) y: u16,
+    pub(crate) visible: bool,
+}
+
 /// The rows of a pane's physical screen, top to bottom, one entry per cell
-/// (the second half of a wide character is left out).
+/// (the second half of a wide character is left out), and its cursor.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct InputBoxFrame {
     pub(crate) lines: Vec<Vec<InputBoxCell>>,
+    pub(crate) cursor: Option<InputBoxCursor>,
     /// False while the agent was mid-redraw (synchronized output) or new
     /// output arrived during the read.
     pub(crate) frame_stable: bool,
@@ -40,12 +54,14 @@ pub(crate) struct InputBoxFrame {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InputBoxReading {
-    /// The box is on screen whole and holds nothing but its hint.
+    /// The box is on screen whole, holds nothing but its hint, and has the
+    /// cursor.
     Empty,
     /// The box holds typed text.
     HasText,
-    /// No single, whole, bottom-most box is on screen: a dialog, a box taller
-    /// than the screen, a panel under the box, or two boxes.
+    /// No single, whole, bottom-most box is on screen (a dialog, a box taller
+    /// than the screen, a panel under the box, two boxes), or an empty one
+    /// does not have the cursor.
     NotFound,
     /// herdr does not know this kind's box.
     Unsupported,
@@ -62,8 +78,14 @@ pub(crate) fn input_box_glyph(agent: Agent) -> Option<char> {
 
 /// Reads the input box on screen. Only one box may be drawn, with no more
 /// than a footer below it: anything else could be an old box left on screen
-/// while the live one is hidden or drawn differently, so it is not read.
-pub(crate) fn read_input_box(agent: Agent, lines: &[Vec<InputBoxCell>]) -> InputBoxReading {
+/// while the live one is hidden or drawn differently, so it is not read. An
+/// empty box must also hold the cursor, the agent's own sign that keys go to
+/// it; typed text in the box is a draft wherever the cursor is.
+pub(crate) fn read_input_box(
+    agent: Agent,
+    lines: &[Vec<InputBoxCell>],
+    cursor: Option<InputBoxCursor>,
+) -> InputBoxReading {
     let Some(glyph) = input_box_glyph(agent) else {
         return InputBoxReading::Unsupported;
     };
@@ -95,10 +117,15 @@ pub(crate) fn read_input_box(agent: Agent, lines: &[Vec<InputBoxCell>]) -> Input
         .enumerate()
         .flat_map(|(index, line)| line.iter().skip(usize::from(index == 0)))
         .any(|cell| !cell.hint && !cell.ch.is_whitespace());
+    let focused = cursor.is_some_and(|cursor| {
+        cursor.visible && usize::from(cursor.y) == top + 1 && cursor.x == EMPTY_BOX_CURSOR_COLUMN
+    });
     if typed {
         InputBoxReading::HasText
-    } else {
+    } else if focused {
         InputBoxReading::Empty
+    } else {
+        InputBoxReading::NotFound
     }
 }
 
@@ -135,6 +162,25 @@ mod tests {
 
     const RULE: &str = "──────────";
 
+    /// Where a focused, empty box holds the cursor: after the glyph of the
+    /// last box on screen.
+    fn focused(agent: Agent, lines: &[Vec<InputBoxCell>]) -> Option<InputBoxCursor> {
+        let glyph = input_box_glyph(agent)?;
+        let row = (1..lines.len())
+            .rev()
+            .find(|&row| is_rule(&lines[row - 1]) && opens_box(&lines[row], glyph))?;
+        Some(InputBoxCursor {
+            x: EMPTY_BOX_CURSOR_COLUMN,
+            y: u16::try_from(row).unwrap(),
+            visible: true,
+        })
+    }
+
+    /// Reads the screen as an agent with its box focused would show it.
+    fn read(agent: Agent, lines: &[Vec<InputBoxCell>]) -> InputBoxReading {
+        read_input_box(agent, lines, focused(agent, lines))
+    }
+
     fn boxed(body: &[&str]) -> Vec<Vec<InputBoxCell>> {
         let mut text = vec!["output above", RULE];
         text.extend_from_slice(body);
@@ -146,34 +192,68 @@ mod tests {
     fn a_bare_glyph_or_a_hint_is_an_empty_box() {
         for body in ["❯\u{a0}", "❯", "❯ {Try \"refactor <filepath>\"}"] {
             assert_eq!(
-                read_input_box(Agent::Claude, &boxed(&[body])),
+                read(Agent::Claude, &boxed(&[body])),
                 InputBoxReading::Empty,
                 "{body}"
             );
         }
         assert_eq!(
-            read_input_box(Agent::Antigravity, &boxed(&["> {Auto mode: edits}"])),
+            read(Agent::Antigravity, &boxed(&["> {Auto mode: edits}"])),
             InputBoxReading::Empty
         );
         assert_eq!(
-            read_input_box(Agent::Codex, &boxed(&["› {Ask Codex to do anything}"])),
+            read(Agent::Codex, &boxed(&["› {Ask Codex to do anything}"])),
             InputBoxReading::Empty
+        );
+    }
+
+    #[test]
+    fn an_empty_box_counts_only_with_the_cursor_in_it() {
+        let lines = boxed(&["❯ {Try \"refactor <filepath>\"}"]);
+        let at = focused(Agent::Claude, &lines).unwrap();
+        assert_eq!(
+            read_input_box(Agent::Claude, &lines, Some(at)),
+            InputBoxReading::Empty
+        );
+        // A viewer or panel that takes keys hides the cursor or moves it.
+        for cursor in [
+            None,
+            Some(InputBoxCursor {
+                visible: false,
+                ..at
+            }),
+            Some(InputBoxCursor { y: at.y + 2, ..at }),
+            Some(InputBoxCursor { y: at.y - 2, ..at }),
+            Some(InputBoxCursor { x: 0, ..at }),
+            Some(InputBoxCursor { x: 9, ..at }),
+        ] {
+            assert_eq!(
+                read_input_box(Agent::Claude, &lines, cursor),
+                InputBoxReading::NotFound,
+                "{cursor:?}"
+            );
+        }
+        // Typed text is a draft wherever the cursor is.
+        let lines = boxed(&["❯ half typed"]);
+        assert_eq!(
+            read_input_box(Agent::Claude, &lines, None),
+            InputBoxReading::HasText
         );
     }
 
     #[test]
     fn typed_text_on_any_line_of_the_box_is_a_draft() {
         assert_eq!(
-            read_input_box(Agent::Codex, &boxed(&["› hello"])),
+            read(Agent::Codex, &boxed(&["› hello"])),
             InputBoxReading::HasText
         );
         assert_eq!(
-            read_input_box(Agent::Antigravity, &boxed(&[">", "   more words"])),
+            read(Agent::Antigravity, &boxed(&[">", "   more words"])),
             InputBoxReading::HasText
         );
         // Typed text followed by a hint is still typed text.
         assert_eq!(
-            read_input_box(Agent::Claude, &boxed(&["❯ half typed{ suggestion}"])),
+            read(Agent::Claude, &boxed(&["❯ half typed{ suggestion}"])),
             InputBoxReading::HasText
         );
     }
@@ -183,11 +263,11 @@ mod tests {
         // An indented rule is draft text, not the box's bottom; the real
         // bottom follows, so a draft whose last line is a rule is still read.
         assert_eq!(
-            read_input_box(Agent::Claude, &boxed(&["❯", &format!("  {RULE}")])),
+            read(Agent::Claude, &boxed(&["❯", &format!("  {RULE}")])),
             InputBoxReading::HasText
         );
         assert_eq!(
-            read_input_box(Agent::Codex, &boxed(&["› draft", "  › quoted"])),
+            read(Agent::Codex, &boxed(&["› draft", "  › quoted"])),
             InputBoxReading::HasText
         );
     }
@@ -198,16 +278,10 @@ mod tests {
         // hidden or drawn in a way this reader does not know.
         let mut lines = boxed(&["❯ {hint}"]);
         lines.extend(boxed(&["❯ {hint}"]));
-        assert_eq!(
-            read_input_box(Agent::Claude, &lines),
-            InputBoxReading::NotFound
-        );
+        assert_eq!(read(Agent::Claude, &lines), InputBoxReading::NotFound);
         let mut lines = boxed(&["❯ {hint}"]);
         lines.extend(screen(&format!("{RULE}\n❯✻ redrawn differently\n{RULE}")));
-        assert_eq!(
-            read_input_box(Agent::Claude, &lines),
-            InputBoxReading::NotFound
-        );
+        assert_eq!(read(Agent::Claude, &lines), InputBoxReading::NotFound);
     }
 
     #[test]
@@ -224,12 +298,12 @@ mod tests {
             screen(&text.join("\n"))
         };
         assert_eq!(
-            read_input_box(Agent::Antigravity, &with_below(MAX_LINES_BELOW, 10)),
+            read(Agent::Antigravity, &with_below(MAX_LINES_BELOW, 10)),
             InputBoxReading::Empty
         );
         // agy's help panel opens under an empty box and takes keys.
         assert_eq!(
-            read_input_box(Agent::Antigravity, &with_below(MAX_LINES_BELOW + 1, 0)),
+            read(Agent::Antigravity, &with_below(MAX_LINES_BELOW + 1, 0)),
             InputBoxReading::NotFound
         );
     }
@@ -238,7 +312,7 @@ mod tests {
     fn no_whole_box_is_not_found() {
         // A dialog's option line is not preceded by a rule.
         assert_eq!(
-            read_input_box(
+            read(
                 Agent::Antigravity,
                 &screen("Do you trust this folder?\n> Yes, I trust this folder\n  No, exit")
             ),
@@ -246,7 +320,7 @@ mod tests {
         );
         // The bottom of the box is off screen.
         assert_eq!(
-            read_input_box(
+            read(
                 Agent::Claude,
                 &screen(&format!("{RULE}\n❯ \n  still typing"))
             ),
@@ -254,38 +328,29 @@ mod tests {
         );
         // Another agent's glyph is not this agent's box.
         assert_eq!(
-            read_input_box(Agent::Claude, &boxed(&["› hello"])),
+            read(Agent::Claude, &boxed(&["› hello"])),
             InputBoxReading::NotFound
         );
         // The glyph must stand alone at the start of the line.
         assert_eq!(
-            read_input_box(Agent::Antigravity, &boxed(&[">>"])),
+            read(Agent::Antigravity, &boxed(&[">>"])),
             InputBoxReading::NotFound
         );
-        assert_eq!(
-            read_input_box(Agent::Claude, &[]),
-            InputBoxReading::NotFound
-        );
+        assert_eq!(read(Agent::Claude, &[]), InputBoxReading::NotFound);
     }
 
     #[test]
     fn a_rule_must_start_in_the_first_column() {
         let lines = screen(&format!(" {RULE}\n❯ \n{RULE}"));
-        assert_eq!(
-            read_input_box(Agent::Claude, &lines),
-            InputBoxReading::NotFound
-        );
+        assert_eq!(read(Agent::Claude, &lines), InputBoxReading::NotFound);
         let short = screen("───\n❯ \n───");
-        assert_eq!(
-            read_input_box(Agent::Claude, &short),
-            InputBoxReading::NotFound
-        );
+        assert_eq!(read(Agent::Claude, &short), InputBoxReading::NotFound);
     }
 
     #[test]
     fn kinds_without_a_known_box_are_unsupported() {
         assert_eq!(
-            read_input_box(Agent::Omp, &boxed(&["> hello"])),
+            read(Agent::Omp, &boxed(&["> hello"])),
             InputBoxReading::Unsupported
         );
         for agent in INPUT_BOX_AGENTS {

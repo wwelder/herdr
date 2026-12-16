@@ -12,9 +12,13 @@ use crate::app::App;
 use super::responses::{encode_error, encode_error_body, encode_success};
 
 const AGENT_PROMPT_SUBMIT_DELAY: Duration = Duration::from_millis(300);
-/// Input queued to a pane less than this long ago may not show in its agent's
+/// Input written to a pane less than this long ago may not show in its agent's
 /// input box yet, so `require_empty_composer` does not read the box until then.
 const INPUT_BOX_SETTLE: Duration = Duration::from_millis(250);
+/// After input is written, `require_empty_composer` waits for the agent to draw
+/// something before reading its box, but no longer than this: a key that
+/// changes nothing (Backspace in an empty box) draws nothing.
+const INPUT_BOX_ECHO_WAIT: Duration = Duration::from_secs(2);
 /// Reads of the input box tried while the agent is mid-redraw.
 const INPUT_BOX_READS: usize = 3;
 /// How long an armed `when_idle` Topics switch waits after the agent's idle
@@ -1740,25 +1744,34 @@ fn input_box_refusal(
             crate::detect::agent_label(agent)
         ));
     }
-    // Input the agent has not been given, or was given moments ago, may not
-    // show in its box yet.
+    // Input the agent has not been given, has not read, or has not drawn may
+    // be a draft its box does not show yet.
+    let unshown = |why: String| Some(("input_box_has_text", format!("{why}; nothing was written")));
     let input = runtime.input_ledger_state();
     if input.pending {
-        return Some((
-            "input_box_has_text",
-            format!("agent {target} has input still being written to it; nothing was written"),
+        return unshown(format!(
+            "agent {target} has input still being written to it"
         ));
     }
-    if input
-        .last_written_at
-        .is_some_and(|written_at| now < written_at + INPUT_BOX_SETTLE)
+    if runtime
+        .unread_input_bytes()
+        .is_some_and(|unread| unread > 0)
     {
-        return Some((
-            "input_box_has_text",
-            format!(
-                "agent {target} was sent input moments ago, which its input box may not show yet; nothing was written"
-            ),
+        return unshown(format!(
+            "agent {target} has not read all the input sent to it"
         ));
+    }
+    if let Some(written_at) = input.last_written_at {
+        if now < written_at + INPUT_BOX_SETTLE {
+            return unshown(format!(
+                "agent {target} was sent input moments ago, which its input box may not show yet"
+            ));
+        }
+        if !input.output_since_written && now < written_at + INPUT_BOX_ECHO_WAIT {
+            return unshown(format!(
+                "agent {target} has drawn nothing since input was last sent to it, so its input box may not show that input yet"
+            ));
+        }
     }
     let mut frame = runtime.input_box_frame();
     for _ in 1..INPUT_BOX_READS {
@@ -1770,14 +1783,14 @@ fn input_box_refusal(
     if !frame.frame_stable {
         return unread(format!("agent {target} was redrawing its screen"));
     }
-    match crate::terminal::read_input_box(agent, &frame.lines) {
+    match crate::terminal::read_input_box(agent, &frame.lines, frame.cursor) {
         InputBoxReading::Empty => None,
         InputBoxReading::HasText => Some((
             "input_box_has_text",
             format!("agent {target}'s input box holds typed text; nothing was written"),
         )),
         InputBoxReading::NotFound => unread(format!(
-            "agent {target}'s input box is not on its screen (a dialog, or a box taller than the pane)"
+            "agent {target}'s input box is not on its screen with the cursor in it (a dialog, a panel or viewer, or a box taller than the pane)"
         )),
         InputBoxReading::Unsupported => unread(format!(
             "herdr cannot read the input box of a {} agent",
@@ -3409,9 +3422,16 @@ mod tests {
             ),
             (Agent::Antigravity, "\x1b[94m>\x1b[39m "),
         ] {
+            // The agent leaves the cursor after its glyph (row 3, column 3).
             let (mut app, mut rx) = app_with_agent_screen(
                 agent,
-                &["earlier output", BOX_RULE, hint_line, BOX_RULE, "  footer"],
+                &[
+                    "earlier output",
+                    BOX_RULE,
+                    hint_line,
+                    BOX_RULE,
+                    "  footer\x1b[3;3H",
+                ],
             );
             let response = require_empty_prompt(&mut app, "hello");
             let success: SuccessResponse = serde_json::from_str(&response)
@@ -3458,6 +3478,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn require_empty_prompt_refuses_an_empty_box_without_the_cursor() {
+        // A viewer or panel that takes keys hides the cursor or moves it.
+        for cursor in ["\x1b[?25l\x1b[3;3H", "\x1b[5;1H", "\x1b[1;3H"] {
+            let footer = format!("  footer{cursor}");
+            let (mut app, mut rx) = app_with_agent_screen(
+                Agent::Claude,
+                &["earlier output", BOX_RULE, "❯\u{a0}", BOX_RULE, &footer],
+            );
+            let response = require_empty_prompt(&mut app, "hello");
+            let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response)
+                .unwrap_or_else(|err| panic!("{cursor:?}: {err}: {response}"));
+            assert_eq!(error.error.code, "input_box_unread", "{cursor:?}");
+            assert_nothing_written(&mut rx).await;
+        }
+    }
+
+    #[tokio::test]
     async fn require_empty_prompt_refuses_unread_without_a_box_or_a_known_kind() {
         let (mut app, mut rx) = app_with_agent_screen(
             Agent::Antigravity,
@@ -3490,11 +3527,20 @@ mod tests {
     #[tokio::test]
     async fn require_empty_check_waits_for_input_to_be_written_and_show() {
         let (runtime, mut rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
-        runtime.test_process_pty_bytes(
-            ["earlier output", BOX_RULE, "❯\u{a0}", BOX_RULE, "  footer"]
+        let draw = || {
+            runtime.test_process_pty_bytes(
+                [
+                    "\x1b[H\x1b[2Jearlier output",
+                    BOX_RULE,
+                    "❯\u{a0}",
+                    BOX_RULE,
+                    "  footer\x1b[3;3H",
+                ]
                 .join("\r\n")
                 .as_bytes(),
-        );
+            );
+        };
+        draw();
         assert_eq!(runtime.input_ledger_state().last_written_at, None);
         let check = |now| input_box_refusal(&runtime, Agent::Claude, "reviewer", now);
         assert_eq!(check(std::time::Instant::now()), None);
@@ -3513,7 +3559,18 @@ mod tests {
         let (code, _) = check(written_at + INPUT_BOX_SETTLE - Duration::from_millis(1))
             .expect("refused while input settles");
         assert_eq!(code, "input_box_has_text");
-        // Once it has had time to show, the box is read.
+        // Until the agent draws something, its box may not show the input.
+        let (code, message) = check(written_at + INPUT_BOX_SETTLE).expect("refused undrawn");
+        assert_eq!(code, "input_box_has_text");
+        assert!(message.contains("drawn nothing"), "{message}");
+        let (code, _) = check(written_at + INPUT_BOX_ECHO_WAIT - Duration::from_millis(1))
+            .expect("refused undrawn");
+        assert_eq!(code, "input_box_has_text");
+        // A key that changes nothing draws nothing, so the wait is bounded.
+        assert_eq!(check(written_at + INPUT_BOX_ECHO_WAIT), None);
+        // Once the agent has drawn, the box is read after the settle time.
+        draw();
+        assert!(runtime.input_ledger_state().output_since_written);
         assert_eq!(check(written_at + INPUT_BOX_SETTLE), None);
 
         // A submission is unwritten until its delayed Enter is, however late

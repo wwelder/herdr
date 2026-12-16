@@ -1852,6 +1852,14 @@ impl PaneRuntimeIo {
         }
     }
 
+    fn unread_input_bytes(&self) -> Option<usize> {
+        match self {
+            PaneRuntimeIo::Actor(actor) => actor.unread_input_bytes(),
+            #[cfg(test)]
+            PaneRuntimeIo::TestChannel { .. } => None,
+        }
+    }
+
     fn write_terminal_response(&self, response: impl FnOnce() -> Option<Bytes>) {
         match self {
             PaneRuntimeIo::Actor(actor) => actor.write_terminal_response(response),
@@ -4097,6 +4105,12 @@ impl PaneRuntime {
         self.io.input_ledger_state()
     }
 
+    /// Bytes the program has not read from its PTY input, where the platform
+    /// can tell (`agent.prompt`'s `require_empty_composer`).
+    pub(crate) fn unread_input_bytes(&self) -> Option<usize> {
+        self.io.unread_input_bytes()
+    }
+
     /// How many user or API writes reached this runtime's PTY input so far.
     pub(crate) fn user_input_seq(&self) -> u64 {
         self.user_input_seq.load(Ordering::Acquire)
@@ -4460,6 +4474,10 @@ impl PaneRuntime {
         let result = self.terminal.process_pty_bytes(self.pane_id, 0, bytes, &tx);
         self.content_seq.fetch_add(1, Ordering::Release);
         self.compression.wake();
+        // As the PTY reader would note it.
+        if let PaneRuntimeIo::TestChannel { input_ledger, .. } = &self.io {
+            input_ledger.note_output();
+        }
         result.terminal_responses
     }
 

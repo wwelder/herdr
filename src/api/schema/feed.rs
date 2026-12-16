@@ -40,6 +40,22 @@ pub struct FeedCardInfo {
     /// when nothing is woken: the asker reads the answer with `feed.reply`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake: Option<FeedWake>,
+    /// The images herdr holds for this card's question (`feed.ask_images`), for
+    /// `feed.image`, read from herdr's own folder for the question; a card's own `images`
+    /// field is publisher data and is never listed. Always sent, empty when there are
+    /// none, so a client can tell a server that lists them from an older one, which
+    /// leaves the field out.
+    #[serde(default)]
+    pub images: Vec<FeedCardImage>,
+}
+
+/// One image of a card's question, as `feed.list` lists it ([`FeedCardInfo::images`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedCardImage {
+    pub sha256: String,
+    pub mime: String,
+    pub size: u64,
+    pub name: String,
 }
 
 /// One question, end to end: `feed.list`, `feed.act`, `feed.reply` and a card's push

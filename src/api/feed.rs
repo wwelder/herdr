@@ -168,6 +168,7 @@ pub(crate) fn list(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
         .map(|(_, mut card)| {
             card.read =
                 card.reply.is_some() || marks.contains(&(card.source.clone(), card.id.clone()));
+            card.images = images::held(dir, &card);
             card
         })
         .collect()

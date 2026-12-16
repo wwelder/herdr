@@ -84,7 +84,6 @@ pub(crate) fn feeds_dir() -> PathBuf {
 pub(crate) fn start_ticker() {
     let spawned = crate::thread_spawn::spawn_named("herdr-feed", || loop {
         receipts::tick(&feeds_dir(), OffsetDateTime::now_utc());
-        images::prune_now_and_then(&feeds_dir());
         std::thread::sleep(TICK);
     });
     if let Err(err) = spawned {

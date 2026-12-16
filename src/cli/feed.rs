@@ -249,23 +249,6 @@ fn ask_command(flags: &[String]) -> std::io::Result<i32> {
                 }
             }
         }
-        // An older server takes the card but cannot serve its images: ask it for one first.
-        if let Some(first) = images.first() {
-            let probe = request(Method::FeedImage(FeedImageParams {
-                sha256: first["sha256"].as_str().unwrap_or_default().to_owned(),
-                offset: first["size"].as_u64().unwrap_or_default(),
-            }))?;
-            if let Some(refused) = probe.get("error") {
-                eprintln!(
-                    "{}",
-                    json!({"error": {"code": "feed_images_unsupported", "message": format!(
-                        "the herdr server here cannot show this card's images; update it and restart it ({})",
-                        refused["code"].as_str().unwrap_or("no answer")
-                    )}})
-                );
-                return Ok(1);
-            }
-        }
         match card.as_object_mut() {
             Some(object) => {
                 object.insert("images".into(), Value::Array(images));
@@ -274,6 +257,38 @@ fn ask_command(flags: &[String]) -> std::io::Result<i32> {
                 eprintln!("the card on stdin is not a JSON object");
                 return Ok(usage());
             }
+        }
+    }
+    // An older server takes a card's images but cannot serve them: ask it for one first,
+    // whether `--image` or the card on stdin listed them.
+    if let Some(first) = card["images"].as_array().and_then(|images| images.first()) {
+        let probe = Method::FeedImage(FeedImageParams {
+            sha256: first["sha256"].as_str().unwrap_or_default().to_owned(),
+            offset: first["size"].as_u64().unwrap_or_default(),
+        });
+        let answer = match deadline {
+            Some(deadline) => match request_until(probe, deadline) {
+                Ok(answer) => answer,
+                Err(_) if Instant::now() >= deadline => {
+                    println!(
+                        "{}",
+                        json!({"error": {"code": "feed_wait_timeout", "message": "the Feed server did not answer in time; nothing was posted"}})
+                    );
+                    return Ok(1);
+                }
+                Err(err) => return Err(err),
+            },
+            None => request(probe)?,
+        };
+        if let Some(refused) = answer.get("error") {
+            eprintln!(
+                "{}",
+                json!({"error": {"code": "feed_images_unsupported", "message": format!(
+                    "the herdr server here cannot show this card's images; update it and restart it ({})",
+                    refused["code"].as_str().unwrap_or("no answer")
+                )}})
+            );
+            return Ok(1);
         }
     }
     let expires = card["expires"]

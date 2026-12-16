@@ -1,43 +1,37 @@
 //! Images on Feed cards. `herdr feed ask --image PATH` copies each image the asker names,
 //! after checking it is one (by its bytes, not its name) and small enough, into the feeds
-//! folder's hidden, owner-only `.images/<sha256>`, and lists it in the card's `images` as
+//! folder's owner-only `.herdr-images/<sha256>`, and lists it in the card's `images` as
 //! `{sha256, mime, size, name}`. The app fetches the bytes with `feed.image`, which reads
-//! nothing but `.images/<64 hex digits>`: no path a caller wrote is ever opened by the
-//! server, and no card makes anyone fetch from the web.
+//! nothing but `.herdr-images/<64 hex digits>`, and checks them against the sha256: no path a
+//! caller wrote is ever opened by the server, and no card makes anyone fetch from the web.
 //!
-//! The answered copies of a card keep its JSON, so its images stay in the owner's history.
-//! An image is kept [`KEEP`] after the last ask that listed it, longer than an answered
-//! card's history ([`super::ANSWERED_KEEP`]); the Feed ticker then removes it. Nothing reads
-//! the cards for this: they live in several stores (receipt records hold them inside), and a
-//! scan that missed one would delete an image a card still shows.
-//! ponytail: a card older than KEEP that is still open shows its images as gone.
+//! herdr never removes a stored image, so a card shows its images for as long as any of its
+//! copies is listed (the answered ones, receipt records), wherever they are kept. The store
+//! has a quota ([`STORE_MAX_BYTES`]) instead: staging is refused once it is full.
+//! ponytail: no automatic cleanup; when the quota is reached in practice, remove an image
+//! together with the last card record that lists it (in `receipts` and the legacy copies).
 
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-use super::{error, private_dir, write_private};
+use super::{error, write_private};
 use crate::api::schema::ErrorBody;
 
 /// Images on one card.
 pub(crate) const MAX_IMAGES: usize = 4;
 /// Bytes in one image.
 pub(crate) const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
+/// Bytes of all stored images on this machine.
+const STORE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Bytes `feed.image` returns at a time.
 const CHUNK_BYTES: u64 = 512 * 1024;
-/// How long an image is kept after the last ask that listed it.
-const KEEP: Duration = Duration::from_secs(90 * 24 * 60 * 60);
-/// How long a temp file a staging that died left behind is kept.
-const TEMP_KEEP: Duration = Duration::from_secs(24 * 60 * 60);
-/// How often the ticker looks for expired images.
-const PRUNE_EVERY: Duration = Duration::from_secs(60 * 60);
 
 fn images_dir(feeds: &Path) -> PathBuf {
-    feeds.join(".images")
+    feeds.join(".herdr-images")
 }
 
 /// The image type of `bytes`, by their first bytes; nil when they are no image the app shows.
@@ -69,55 +63,58 @@ fn is_sha256(name: &str) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// The image store, held: an owner-only directory (never a symlink) and its lock, which keeps
-/// staging, an ask's check and pruning apart, in every process that shares the folder.
-struct Store {
-    dir: PathBuf,
-    _lock: File,
+/// The store, made owner-only: created 0700, or, when it is there, a real directory of this
+/// user's that is set to 0700 again (a restored copy may have come back readable).
+fn private_store(feeds: &Path) -> std::io::Result<PathBuf> {
+    let dir = images_dir(feeds);
+    std::fs::create_dir_all(feeds)?;
+    match crate::platform::create_remote_private_dir(&dir) {
+        Err(exists) if exists.kind() == std::io::ErrorKind::AlreadyExists => {}
+        created => created?,
+    }
+    let meta = std::fs::symlink_metadata(&dir)?;
+    if !meta.is_dir() {
+        return Err(std::io::Error::other(format!(
+            "{} is not a directory",
+            dir.display()
+        )));
+    }
+    owner_only(&dir, &meta, 0o700)?;
+    Ok(dir)
 }
 
-impl Store {
-    fn open(feeds: &Path, create: bool) -> std::io::Result<Self> {
-        let dir = images_dir(feeds);
-        if create {
-            std::fs::create_dir_all(feeds)?;
-            private_dir(&dir)?;
-        }
-        if !std::fs::symlink_metadata(&dir)?.is_dir() {
-            return Err(std::io::Error::other(format!(
-                "{} is not a directory",
-                dir.display()
-            )));
-        }
-        let lock_path = dir.join(".lock");
-        let lock = match crate::platform::create_private_file(&lock_path) {
-            Err(exists) if exists.kind() == std::io::ErrorKind::AlreadyExists => {
-                File::options().write(true).open(&lock_path)?
-            }
-            created => created?,
-        };
-        lock.lock()?;
-        Ok(Self { dir, _lock: lock })
+/// Sets `path` to `mode` when it belongs to this user; refuses one that belongs to another.
+#[cfg(unix)]
+fn owner_only(path: &Path, meta: &std::fs::Metadata, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    // SAFETY: getuid has no preconditions and cannot fail.
+    if meta.uid() != unsafe { libc::getuid() } {
+        return Err(std::io::Error::other(format!(
+            "{} belongs to another user",
+            path.display()
+        )));
     }
+    if meta.mode() & 0o777 != mode {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
+}
 
-    /// The image stored under `sha256`, whole, when it is a file that holds those bytes.
-    fn read(&self, sha256: &str) -> Option<Vec<u8>> {
-        let path = self.dir.join(sha256);
-        let meta = std::fs::symlink_metadata(&path).ok()?;
-        if !meta.is_file() || meta.len() > MAX_IMAGE_BYTES {
-            return None;
-        }
-        let bytes = std::fs::read(&path).ok()?;
-        (hex(&Sha256::digest(&bytes)) == sha256).then_some(bytes)
-    }
+/// Windows: the store inherits the private ACL of the account's config folder.
+#[cfg(not(unix))]
+fn owner_only(_path: &Path, _meta: &std::fs::Metadata, _mode: u32) -> std::io::Result<()> {
+    Ok(())
+}
 
-    /// Marks the image as just asked with, which restarts its [`KEEP`].
-    fn touch(&self, sha256: &str) -> std::io::Result<()> {
-        File::options()
-            .append(true)
-            .open(self.dir.join(sha256))?
-            .set_modified(SystemTime::now())
+/// The bytes stored under `sha256` in `dir`, when it is a file that holds exactly those.
+fn read_verified(dir: &Path, sha256: &str) -> Option<Vec<u8>> {
+    let path = dir.join(sha256);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_IMAGE_BYTES {
+        return None;
     }
+    let bytes = std::fs::read(&path).ok()?;
+    (hex(&Sha256::digest(&bytes)) == sha256).then_some(bytes)
 }
 
 /// Copies the image at `path` into the feeds folder `feeds` and returns its `images` entry.
@@ -148,15 +145,29 @@ pub(crate) fn stage(feeds: &Path, path: &Path) -> Result<Value, String> {
     let mime = sniff(&bytes)
         .ok_or_else(|| format!("{shown}: not a PNG, JPEG, GIF, WebP or HEIC image"))?;
     let sha256 = hex(&Sha256::digest(&bytes));
-    let store =
-        Store::open(feeds, true).map_err(|open| format!("the Feed's image store: {open}"))?;
-    // A stored file that no longer holds these bytes is replaced, atomically.
-    let stored = if store.read(&sha256).is_some() {
-        store.touch(&sha256)
+    let store_error = |err: std::io::Error| format!("the Feed's image store: {err}");
+    let dir = private_store(feeds).map_err(store_error)?;
+    let target = dir.join(&sha256);
+    if read_verified(&dir, &sha256).is_some() {
+        let meta = std::fs::symlink_metadata(&target).map_err(store_error)?;
+        owner_only(&target, &meta, 0o600).map_err(store_error)?;
     } else {
-        write_private(&store.dir.join(&sha256), &bytes)
-    };
-    stored.map_err(|write| format!("the Feed's image store: {write}"))?;
+        let used: u64 = std::fs::read_dir(&dir)
+            .map_err(store_error)?
+            .flatten()
+            .filter_map(|entry| entry.metadata().ok())
+            .map(|meta| meta.len())
+            .sum();
+        if used + bytes.len() as u64 > STORE_MAX_BYTES {
+            return Err(format!(
+                "the Feed's image store {} is full ({} GiB)",
+                dir.display(),
+                STORE_MAX_BYTES / 1024 / 1024 / 1024
+            ));
+        }
+        // New, or damaged: written whole, owner-only, in one rename.
+        write_private(&target, &bytes).map_err(store_error)?;
+    }
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -164,10 +175,10 @@ pub(crate) fn stage(feeds: &Path, path: &Path) -> Result<Value, String> {
     Ok(json!({"sha256": sha256, "mime": mime, "size": bytes.len(), "name": name}))
 }
 
-/// `feed.ask`'s check of a card's `images`: at most [`MAX_IMAGES`], each one staged in the
-/// feeds folder with the bytes its sha256 names. Each entry is rewritten from the stored
-/// file (type by its bytes, its real size, a plain name), so the app never trusts what the
-/// card claims, and each image's [`KEEP`] restarts.
+/// `feed.ask`'s check of a card's `images`: at most [`MAX_IMAGES`], each one stored on this
+/// machine. Each entry is rewritten from the stored file (type by its bytes, its size, a
+/// plain name), so the app never trusts what the card claims. Cheap (no hashing): it runs
+/// on the app's loop; staging checked the bytes, and the app checks them again.
 pub(crate) fn check(feeds: &Path, card: &mut Map<String, Value>) -> Result<(), ErrorBody> {
     let Some(images) = card.get("images") else {
         return Ok(());
@@ -179,11 +190,6 @@ pub(crate) fn check(feeds: &Path, card: &mut Map<String, Value>) -> Result<(), E
     if images.len() > MAX_IMAGES {
         return Err(invalid(format!("at most {MAX_IMAGES}")));
     }
-    if images.is_empty() {
-        return Ok(());
-    }
-    let store = Store::open(feeds, false)
-        .map_err(|_| invalid("none is staged on this machine (`herdr feed ask --image`)".into()))?;
     let mut checked = Vec::with_capacity(images.len());
     for image in images {
         let sha256 = image["sha256"].as_str().unwrap_or_default();
@@ -192,13 +198,8 @@ pub(crate) fn check(feeds: &Path, card: &mut Map<String, Value>) -> Result<(), E
                 "each needs the sha256 of an image staged by `herdr feed ask --image`".into(),
             ));
         }
-        let bytes = store
-            .read(sha256)
+        let (mime, size) = describe(feeds, sha256)
             .ok_or_else(|| invalid(format!("{sha256} is not staged on this machine")))?;
-        let mime = sniff(&bytes).ok_or_else(|| invalid(format!("{sha256} is not an image")))?;
-        store
-            .touch(sha256)
-            .map_err(|touch| error("feed_write_failed", touch.to_string()))?;
         let name: String = image["name"]
             .as_str()
             .unwrap_or_default()
@@ -209,14 +210,37 @@ pub(crate) fn check(feeds: &Path, card: &mut Map<String, Value>) -> Result<(), E
             .filter(|char| !char.is_control())
             .take(200)
             .collect();
-        checked.push(json!({"sha256": sha256, "mime": mime, "size": bytes.len(), "name": name}));
+        checked.push(json!({"sha256": sha256, "mime": mime, "size": size, "name": name}));
     }
     card.insert("images".into(), Value::Array(checked));
     Ok(())
 }
 
-/// One chunk of a staged image for `feed.image`: its type, whole size, and the bytes from
-/// `offset`, at most [`CHUNK_BYTES`]. Only `.images/<64 hex digits>` is ever opened.
+/// A stored image's type (by its first bytes) and size, and the open file; nil unless it is
+/// a regular file in a real store directory.
+fn open_stored(feeds: &Path, sha256: &str) -> Option<(&'static str, u64, File)> {
+    let dir = images_dir(feeds);
+    if !is_sha256(sha256) || !std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
+        return None;
+    }
+    let path = dir.join(sha256);
+    if !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+        return None;
+    }
+    let mut file = File::open(&path).ok()?;
+    let size = file.metadata().ok()?.len();
+    let mut head = [0u8; 16];
+    let read = file.read(&mut head).ok()?;
+    let mime = sniff(&head[..read])?;
+    (size <= MAX_IMAGE_BYTES).then_some((mime, size, file))
+}
+
+fn describe(feeds: &Path, sha256: &str) -> Option<(&'static str, u64)> {
+    open_stored(feeds, sha256).map(|(mime, size, _)| (mime, size))
+}
+
+/// One chunk of a stored image for `feed.image`: its type, whole size, and the bytes from
+/// `offset`, at most [`CHUNK_BYTES`]. Only `.herdr-images/<64 hex digits>` is ever opened.
 pub(crate) fn chunk(
     feeds: &Path,
     sha256: &str,
@@ -228,23 +252,8 @@ pub(crate) fn chunk(
             "sha256 must be 64 lowercase hex digits",
         ));
     }
-    let gone = || error("not_found", "no such image on this machine");
-    let dir = images_dir(feeds);
-    if !std::fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
-        return Err(gone());
-    }
-    let path = dir.join(sha256);
-    if !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
-        return Err(gone());
-    }
-    let mut file = File::open(&path).map_err(|_| gone())?;
-    let size = file.metadata().map_err(|_| gone())?.len();
-    if size > MAX_IMAGE_BYTES {
-        return Err(gone());
-    }
-    let mut head = [0u8; 16];
-    let read = file.read(&mut head).map_err(|_| gone())?;
-    let mime = sniff(&head[..read]).ok_or_else(gone)?;
+    let (mime, size, mut file) = open_stored(feeds, sha256)
+        .ok_or_else(|| error("not_found", "no such image on this machine"))?;
     if offset > size {
         return Err(error("invalid_params", "offset exceeds the image's size"));
     }
@@ -255,62 +264,6 @@ pub(crate) fn chunk(
         .read_to_end(&mut bytes)
         .map_err(|read| error("feed_image_error", read.to_string()))?;
     Ok((mime, size, bytes))
-}
-
-/// Runs [`prune`] at most once per [`PRUNE_EVERY`] per process.
-pub(crate) fn prune_now_and_then(feeds: &Path) {
-    static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
-    {
-        let mut last = LAST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if last.is_some_and(|at| at.elapsed() < PRUNE_EVERY) {
-            return;
-        }
-        *last = Some(Instant::now());
-    }
-    prune(feeds, SystemTime::now());
-}
-
-/// Removes the images last asked with more than [`KEEP`] ago, and staging temp files older
-/// than [`TEMP_KEEP`]. Only names herdr gives: anything else in the folder is left alone.
-pub(crate) fn prune(feeds: &Path, now: SystemTime) {
-    let Ok(store) = Store::open(feeds, false) else {
-        return;
-    };
-    let Ok(entries) = std::fs::read_dir(&store.dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let keep = if is_sha256(&name) {
-            KEEP
-        } else if is_staging_temp(&name) {
-            TEMP_KEEP
-        } else {
-            continue;
-        };
-        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
-            continue;
-        };
-        let expired = meta
-            .modified()
-            .is_ok_and(|at| now.duration_since(at).unwrap_or_default() > keep);
-        if meta.is_file() && expired {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
-}
-
-/// `.<sha256>.<pid>.tmp`, what [`write_private`] stages an image through.
-fn is_staging_temp(name: &str) -> bool {
-    let Some(rest) = name
-        .strip_prefix('.')
-        .and_then(|rest| rest.strip_suffix(".tmp"))
-    else {
-        return false;
-    };
-    rest.split_once('.').is_some_and(|(sha256, pid)| {
-        is_sha256(sha256) && !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit())
-    })
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -332,7 +285,7 @@ mod tests {
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
 
     #[test]
-    fn an_image_is_staged_checked_served_and_expires() {
+    fn an_image_is_staged_checked_and_served() {
         let feeds = temp_dir("flow");
         let shot = feeds.join("shot.png");
         std::fs::write(&shot, PNG).unwrap();
@@ -340,13 +293,6 @@ mod tests {
         assert_eq!(entry["mime"], "image/png");
         assert_eq!(entry["name"], "shot.png");
         let sha256 = entry["sha256"].as_str().unwrap().to_owned();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode(&images_dir(&feeds)), 0o700);
-            assert_eq!(mode(&images_dir(&feeds).join(&sha256)), 0o600);
-        }
 
         // The card's claims are replaced with the file's facts; a path in the name is cut.
         let mut card = json!({"images": [{"sha256": sha256, "mime": "text/html", "size": 1, "name": "/etc/x.png"}]});
@@ -366,18 +312,35 @@ mod tests {
             chunk(&feeds, "../shot.png", 0).unwrap_err().code,
             "invalid_params"
         );
+        assert_eq!(
+            chunk(&feeds, &"0".repeat(64), 0).unwrap_err().code,
+            "not_found"
+        );
+    }
 
-        // Kept until KEEP after its last ask; files herdr did not name are left alone.
-        std::fs::write(images_dir(&feeds).join("notes.txt"), b"mine").unwrap();
-        prune(&feeds, SystemTime::now() + KEEP / 2);
-        assert!(chunk(&feeds, &sha256, 0).is_ok());
-        prune(&feeds, SystemTime::now() + KEEP + Duration::from_secs(60));
-        assert_eq!(chunk(&feeds, &sha256, 0).unwrap_err().code, "not_found");
-        assert!(images_dir(&feeds).join("notes.txt").exists());
+    #[cfg(unix)]
+    #[test]
+    fn the_store_is_owner_only_even_when_restored_readable() {
+        use std::os::unix::fs::PermissionsExt;
+        let feeds = temp_dir("private");
+        let shot = feeds.join("shot.png");
+        std::fs::write(&shot, PNG).unwrap();
+        let sha256 = stage(&feeds, &shot).unwrap()["sha256"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let dir = images_dir(&feeds);
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&dir), mode(&dir.join(&sha256))), (0o700, 0o600));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(dir.join(&sha256), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        stage(&feeds, &shot).unwrap();
+        assert_eq!((mode(&dir), mode(&dir.join(&sha256))), (0o700, 0o600));
     }
 
     #[test]
-    fn a_damaged_stored_image_is_replaced_not_trusted() {
+    fn a_damaged_stored_image_is_replaced_when_staged_again() {
         let feeds = temp_dir("damaged");
         let shot = feeds.join("shot.png");
         std::fs::write(&shot, PNG).unwrap();
@@ -388,15 +351,8 @@ mod tests {
         let mut other = PNG.to_vec();
         other.push(1);
         std::fs::write(images_dir(&feeds).join(&sha256), &other).unwrap();
-        let mut card = json!({"images": [{"sha256": sha256}]});
-        assert!(
-            check(&feeds, card.as_object_mut().unwrap()).is_err(),
-            "bytes that are not the hash"
-        );
         stage(&feeds, &shot).unwrap();
         assert_eq!(chunk(&feeds, &sha256, 0).unwrap().2, PNG);
-        let mut card = json!({"images": [{"sha256": sha256}]});
-        assert!(check(&feeds, card.as_object_mut().unwrap()).is_ok());
     }
 
     #[test]
@@ -439,14 +395,6 @@ mod tests {
         let path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
         assert!(stage(&feeds, &fifo).unwrap_err().contains("not a file"));
-    }
-
-    #[test]
-    fn only_herdrs_temp_names_count_as_temp() {
-        let sha256 = "a".repeat(64);
-        assert!(is_staging_temp(&format!(".{sha256}.123.tmp")));
-        assert!(!is_staging_temp(".lock"));
-        assert!(!is_staging_temp(&format!(".{sha256}.x.tmp")));
     }
 
     #[test]

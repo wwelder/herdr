@@ -923,18 +923,6 @@ fn ask_inner(
             .map_err(|parse| error("invalid_params", format!("expires: {parse}")))?;
     }
     object.remove("outcome");
-    // Only herdr lists a card's images, from what `feed.ask_images` took: a card that brings
-    // its own is refused rather than posted without them.
-    let brings_images = object.get("images").is_some_and(|listed| {
-        !listed.is_null() && listed.as_array().is_none_or(|list| !list.is_empty())
-    });
-    if brings_images && images.is_none() {
-        return Err(error(
-            "invalid_params",
-            "images: attach them with `herdr feed ask --image` (feed.ask_images); a card's own `images` are not taken",
-        ));
-    }
-    object.remove("images");
     object
         .entry("date")
         .or_insert_with(|| serde_json::json!(stamp(now)));
@@ -949,6 +937,8 @@ fn ask_inner(
     }
     let id = crate::persist::gram::new_id().replacen("gram-", "ask-", 1);
     object.insert("receipt_generation".into(), serde_json::json!(id));
+    // An ask with images lists what `feed.ask_images` took, in place of any the card
+    // brought; an ask without is written as it always was.
     if let Some(images) = images {
         object.insert(
             "images".into(),

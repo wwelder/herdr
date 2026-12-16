@@ -239,16 +239,6 @@ fn ask_command(flags: &[String]) -> std::io::Result<i32> {
         .and_then(|raw| OffsetDateTime::parse(raw, &Rfc3339).ok());
     // A distinct method fails closed on an older daemon, even if the daemon
     // changes between status probing and request dispatch.
-    let brings_images = card["images"]
-        .as_array()
-        .is_some_and(|list| !list.is_empty());
-    if brings_images && args.images.is_empty() {
-        eprintln!(
-            "{}",
-            json!({"error": {"code": "invalid_params", "message": "images: attach them with --image; a card's own `images` are not taken"}})
-        );
-        return Ok(1);
-    }
     let method = if !args.images.is_empty() {
         let images = match upload_images(&args.images) {
             Ok(images) => images,

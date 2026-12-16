@@ -4,12 +4,13 @@
 //! (`gram.upload_chunk`: owner-only, budgeted, swept when abandoned) and asks with
 //! `feed.ask_images`, a method an older server refuses, so a card is never posted with
 //! images its server cannot show. On the API thread, [`claim`] takes each staged upload,
-//! checks that it is an image (by its bytes) of at most [`MAX_IMAGE_BYTES`], and writes the
+//! checks that it is a whole PNG or JPEG of at most [`MAX_IMAGE_BYTES`] ([`whole_image`]:
+//! decoded to its last row, and ending as such a file ends), and writes the
 //! checked bytes into a new owner-only folder `.pending-<pid>-<nanos>` beside the question
 //! folders, so the last step never crosses a volume. The ask then renames that folder to the
 //! question's `<source>/.herdr/images/<id>/` ([`attach`]) in the same step that writes the
-//! card, whose `images` herdr sets alone: `[{sha256, mime, size, name}]`. A card that brings
-//! its own `images` is refused.
+//! card, whose `images` herdr sets: `[{sha256, mime, size, name}]`. An ask without images is
+//! written exactly as before.
 //!
 //! The app fetches the bytes with `feed.image {source, id, sha256}`, which opens nothing but
 //! that folder's `<64 hex digits>` file and serves it only when it still hashes to that. No path a caller
@@ -60,26 +61,30 @@ impl PendingImages {
     }
 }
 
-/// The image type of `bytes`, by their first bytes; nil when they are no image the app shows.
+/// The image type of `bytes`, PNG or JPEG, by their first bytes: the types herdr can decode.
 pub(crate) fn sniff(bytes: &[u8]) -> Option<&'static str> {
-    let at = |offset: usize, magic: &[u8]| bytes.get(offset..offset + magic.len()) == Some(magic);
-    if at(0, b"\x89PNG\r\n\x1a\n") {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("image/png")
-    } else if at(0, b"\xff\xd8\xff") {
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
         Some("image/jpeg")
-    } else if at(0, b"GIF87a") || at(0, b"GIF89a") {
-        Some("image/gif")
-    } else if at(0, b"RIFF") && at(8, b"WEBP") {
-        Some("image/webp")
-    } else if at(4, b"ftyp")
-        && ["heic", "heix", "mif1", "msf1"]
-            .iter()
-            .any(|brand| at(8, brand.as_bytes()))
-    {
-        Some("image/heic")
     } else {
         None
     }
+}
+
+/// The type of `bytes` when they are a whole PNG or JPEG: they end as one ends (a PNG with
+/// its `IEND` chunk, a JPEG with its end-of-image marker) and decode to the last row, within
+/// Gram's thumbnail limits. A cut-off or damaged file is refused.
+// ponytail: a full decode on the API thread, bounded by 5 MiB and 50 MP; a render permit
+// if asks with images ever come in bursts.
+fn whole_image(bytes: &[u8]) -> Option<&'static str> {
+    let mime = sniff(bytes)?;
+    let ends = match mime {
+        "image/png" => bytes.ends_with(b"\0\0\0\0IEND\xaeB`\x82"),
+        _ => bytes.ends_with(b"\xff\xd9"),
+    };
+    (ends && crate::gram_thumbnail::render(bytes, crate::gram_thumbnail::MIN_MAX_PX).is_ok())
+        .then_some(mime)
 }
 
 fn is_sha256(name: &str) -> bool {
@@ -196,11 +201,8 @@ fn claim_with(
         if bytes.len() as u64 > MAX_IMAGE_BYTES {
             return Err(too_big());
         }
-        let mime = sniff(&bytes).ok_or_else(|| {
-            invalid(format!(
-                "{shown} is not a PNG, JPEG, GIF, WebP or HEIC image"
-            ))
-        })?;
+        let mime = whole_image(&bytes)
+            .ok_or_else(|| invalid(format!("{shown} is not a whole PNG or JPEG image")))?;
         let sha256 = hex(&Sha256::digest(&bytes));
         let target = pending.dir.join(&sha256);
         // The same image twice is listed once. Otherwise the bytes just checked are written
@@ -400,7 +402,8 @@ mod tests {
         dir
     }
 
-    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+    /// A whole 2x2 PNG.
+    const PNG: &[u8] = b"\x89PNG\x0d\x0a\x1a\x0a\x00\x00\x00\x0dIHDR\x00\x00\x00\x02\x00\x00\x00\x02\x08\x02\x00\x00\x00\xfd\xd4\x9as\x00\x00\x00\x11IDATx\xdac\xf8\xcf\xc0\x00D\x0c`\xf2?\x00\x1b\xf2\x03\xfd\x8e\x08\xd4\xaf\x00\x00\x00\x00IEND\xaeB`\x82";
 
     fn upload(id: &str, name: &str) -> FeedImageUpload {
         FeedImageUpload {
@@ -563,18 +566,35 @@ mod tests {
         assert_eq!(written["images"][0]["sha256"], sha256.as_str());
         assert_eq!(chunk(&feeds, "kg", &id, &sha256, 0).unwrap().2, PNG);
 
-        // A card's own `images` are refused: only `feed.ask_images` lists any.
-        let mut forged = card.clone();
-        forged["images"] = json!([{"sha256": "0".repeat(64)}]);
-        assert_eq!(
-            super::super::ask_with_images(&feeds, "kg", forged, None, now, false, None)
-                .unwrap_err()
-                .code,
-            "invalid_params"
-        );
-        let mut empty = card.clone();
-        empty["images"] = json!([]);
-        assert!(super::super::ask_with_images(&feeds, "kg", empty, None, now, false, None).is_ok());
+        // An ask without images is written as it always was, `images` field and all; with
+        // images, herdr's list takes the place of the card's.
+        let mut own = card.clone();
+        own["images"] = json!([{"sha256": "0".repeat(64)}, "anything"]);
+        let plain =
+            super::super::ask_with_images(&feeds, "kg", own.clone(), None, now, false, None)
+                .unwrap();
+        let written: Value =
+            serde_json::from_slice(&std::fs::read(feeds.join(format!("kg/{plain}.json"))).unwrap())
+                .unwrap();
+        assert_eq!(written["images"], own["images"]);
+        assert!(!feeds.join("kg/.herdr/images").join(&plain).exists());
+        stage(&root, "ask-u3", PNG);
+        let pending = claim_with(
+            &feeds,
+            "kg",
+            &[upload("ask-u3", "shot.png")],
+            staging(&root),
+        )
+        .unwrap();
+        let replaced =
+            super::super::ask_with_images(&feeds, "kg", own, None, now, false, Some(pending))
+                .unwrap();
+        let written: Value = serde_json::from_slice(
+            &std::fs::read(feeds.join(format!("kg/{replaced}.json"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(written["images"].as_array().map(Vec::len), Some(1));
+        assert_eq!(written["images"][0]["sha256"], sha256.as_str());
 
         // A refused ask takes its images away with it.
         stage(&root, "ask-u2", PNG);
@@ -634,6 +654,7 @@ mod tests {
         let feeds = root.join("feeds");
         stage(&root, "good", PNG);
         stage(&root, "text", b"<html>not an image</html>");
+        stage(&root, "cut", &PNG[..PNG.len() - 12]);
         let refused = claim_with(
             &feeds,
             "kg",
@@ -642,11 +663,22 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            refused.message.contains("b.png is not a PNG"),
+            refused.message.contains("b.png is not a whole PNG or JPEG"),
             "{}",
             refused.message
         );
         let images = feeds.join("kg/.herdr/images");
+        assert!(std::fs::read_dir(&images).unwrap().next().is_none());
+        stage(&root, "good", PNG);
+        assert!(claim_with(
+            &feeds,
+            "kg",
+            &[upload("good", "a.png"), upload("cut", "c.png")],
+            staging(&root)
+        )
+        .unwrap_err()
+        .message
+        .contains("c.png is not a whole"));
         assert!(std::fs::read_dir(&images).unwrap().next().is_none());
 
         let mut big = PNG.to_vec();
@@ -691,16 +723,31 @@ mod tests {
     }
 
     #[test]
-    fn types_are_told_by_their_bytes() {
-        assert_eq!(sniff(b"\xff\xd8\xff\xe0"), Some("image/jpeg"));
-        assert_eq!(sniff(b"GIF89a..."), Some("image/gif"));
-        assert_eq!(sniff(b"RIFF\0\0\0\0WEBPVP8 "), Some("image/webp"));
-        assert_eq!(sniff(b"\0\0\0\x18ftypheic\0\0"), Some("image/heic"));
-        assert_eq!(
-            sniff(b"\0\0\0\x18ftypisom\0\0"),
-            None,
-            "an MP4 is not an image"
-        );
-        assert_eq!(sniff(b"%PDF-1.7"), None);
+    fn only_a_whole_png_or_jpeg_is_taken() {
+        assert_eq!(whole_image(PNG), Some("image/png"));
+        let jpeg = crate::gram_thumbnail::tests::jpeg_of(8, 8);
+        assert_eq!(whole_image(&jpeg), Some("image/jpeg"));
+        // Cut off anywhere, or its pixel data damaged: refused.
+        for cut in [PNG.len() - 1, PNG.len() - 12, PNG.len() / 2] {
+            assert_eq!(whole_image(&PNG[..cut]), None, "PNG cut at {cut}");
+        }
+        for cut in [jpeg.len() - 1, jpeg.len() / 2] {
+            assert_eq!(whole_image(&jpeg[..cut]), None, "JPEG cut at {cut}");
+        }
+        let idat = PNG.windows(4).position(|w| w == b"IDAT").unwrap();
+        let mut damaged = PNG.to_vec();
+        damaged[idat + 6] ^= 0xff;
+        assert_eq!(whole_image(&damaged), None, "damaged pixel data");
+        let mut header_only = PNG[..idat - 4].to_vec();
+        header_only.extend_from_slice(&PNG[PNG.len() - 12..]);
+        assert_eq!(whole_image(&header_only), None, "no pixel data");
+        for other in [
+            &b"GIF89a..."[..],
+            b"RIFF\0\0\0\0WEBPVP8 ",
+            b"\0\0\0\x18ftypheic\0\0",
+            b"%PDF-1.7",
+        ] {
+            assert_eq!(whole_image(other), None);
+        }
     }
 }

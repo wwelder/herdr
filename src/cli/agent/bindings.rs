@@ -435,6 +435,8 @@ pub(crate) enum Operation {
     Forget(AgentForgetParams),
     Wait(AgentWaitParams),
     Prompt(AgentPromptParams),
+    /// `agent prompt --require-empty-composer`: `agent.prompt_into_empty_box`.
+    PromptIntoEmptyBox(AgentPromptParams),
     Start(AgentStartParams),
     Restart(AgentRestartParams),
     TransferSession(TransferSession),
@@ -483,13 +485,17 @@ pub(crate) fn command() -> Command {
         .subcommand(avatar_command())
         .subcommand(leaf("prompt", AgentPromptProjection::arguments(), "Submit a prompt to an agent")
             .args(AgentPromptWaitProjection::arguments().into_iter().map(|arg| arg.requires("wait")))
+            .arg(clap::Arg::new(REQUIRE_EMPTY_COMPOSER)
+                .long(REQUIRE_EMPTY_COMPOSER)
+                .action(clap::ArgAction::SetTrue)
+                .help("Write nothing unless the agent's input box is on screen and empty (agent.prompt_into_empty_box)"))
             .override_usage("herdr agent prompt <TARGET> <TEXT> [OPTIONS]")
             .after_help(concat!(
                 "A blocked agent or visible modal rejects input before any PTY write. ",
                 "With --require-empty-composer, so does an input box holding typed text ",
-                "or input not yet shown (input_box_has_text), or one Herdr cannot read ",
-                "(input_box_unread; it reads claude, codex and agy, and the server must ",
-                "advertise prompt_require_empty_composer). ",
+                "or input sent less than 2 s ago (input_box_has_text), or one Herdr cannot ",
+                "read (input_box_unread; it reads claude, codex and agy, and a server ",
+                "without agent.prompt_into_empty_box refuses it the same way). ",
                 "Otherwise Herdr writes text+Enter first. With --wait it observes ",
                 "submission and, if verified, the requested agent state. A proven ",
                 "submission returns delivery=submitted. If observation stalls or ",
@@ -516,6 +522,8 @@ pub(crate) fn command() -> Command {
         .subcommand(leaf("explain", ExplainProjection::arguments(), "Explain agent detection state")
             .group(ArgGroup::new("explain_source").args(["target", "file"]).required(true)))
 }
+
+const REQUIRE_EMPTY_COMPOSER: &str = "require-empty-composer";
 
 pub(crate) fn from_matches(matches: &ArgMatches) -> Result<Operation, ParseError> {
     let Some((name, matches)) = matches.subcommand() else {
@@ -549,7 +557,11 @@ pub(crate) fn from_matches(matches: &ArgMatches) -> Result<Operation, ParseError
             if params.wait.is_some() {
                 params.wait = Some(AgentPromptWaitProjection::from_matches(matches)?);
             }
-            Operation::Prompt(params)
+            if matches.get_flag(REQUIRE_EMPTY_COMPOSER) {
+                Operation::PromptIntoEmptyBox(params)
+            } else {
+                Operation::Prompt(params)
+            }
         }
         "start" => Operation::Start(AgentStartProjection::from_matches(matches)?),
         "restart" => Operation::Restart(RestartProjection::from_matches(matches)?),

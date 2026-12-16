@@ -19,31 +19,42 @@ impl std::fmt::Debug for SubmissionGuard {
 }
 
 /// What a pane's PTY writer has done with the user input queued to it, for
-/// `agent.prompt`'s `require_empty_composer`: an agent cannot have drawn input
-/// that is still queued, nor input written moments ago. The queueing side
-/// counts each accepted write or submission; the writer counts each one it
-/// finished (written, withheld or failed; a submission once its Enter is), and
-/// when. The reader notes when output last arrived, so a check can tell
-/// whether the agent drew anything after the last input.
+/// `agent.prompt_into_empty_box`: an agent cannot have drawn input that is
+/// still queued, nor input written moments ago. The queueing side counts each
+/// accepted write or submission; the writer counts each one it finished
+/// (written, withheld or failed; a submission once its Enter is), and when it
+/// last finished one that may edit the agent's input box. Every input may
+/// (Up recalls history into the box, Tab completes), except a focus report.
 #[derive(Debug)]
 pub(crate) struct InputLedger {
     base: std::time::Instant,
     queued: std::sync::atomic::AtomicU64,
     written: std::sync::atomic::AtomicU64,
-    /// Nanoseconds after `base` when `written` last moved, plus one; 0 = never.
-    last_written: std::sync::atomic::AtomicU64,
-    /// Nanoseconds after `base` when output last arrived, plus one; 0 = never.
-    last_output: std::sync::atomic::AtomicU64,
+    /// Input items through this count were stamped in `last_edit_written`.
+    #[cfg(unix)]
+    edits_stamped: std::sync::atomic::AtomicU64,
+    /// Nanoseconds after `base` when input that may edit the box was last
+    /// written, plus one; 0 = never.
+    last_edit_written: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct InputLedgerState {
     /// Some queued input is not written yet.
     pub(crate) pending: bool,
-    /// When the writer last finished queued input.
-    pub(crate) last_written_at: Option<std::time::Instant>,
-    /// Output arrived after the last input was written.
-    pub(crate) output_since_written: bool,
+    /// When the writer last finished input that may edit the input box.
+    pub(crate) last_edit_written_at: Option<std::time::Instant>,
+}
+
+/// Whether a write may change what an agent's input box holds. The Unix
+/// actor tells by its command instead.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InputKind {
+    /// Keys, pastes, prompts: anything the agent may put in its box.
+    Edit,
+    /// A focus report, which only tells the program it gained or lost focus.
+    Report,
 }
 
 impl InputLedger {
@@ -52,8 +63,9 @@ impl InputLedger {
             base: std::time::Instant::now(),
             queued: std::sync::atomic::AtomicU64::new(0),
             written: std::sync::atomic::AtomicU64::new(0),
-            last_written: std::sync::atomic::AtomicU64::new(0),
-            last_output: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(unix)]
+            edits_stamped: std::sync::atomic::AtomicU64::new(0),
+            last_edit_written: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -66,81 +78,75 @@ impl InputLedger {
     /// The writer finished one queued write or submission. The Unix actor
     /// reports through [`Self::note_written_through`] instead.
     #[cfg(any(windows, test))]
-    pub(crate) fn note_written(&self) {
-        self.stamp();
+    pub(crate) fn note_written(&self, kind: InputKind) {
+        if kind == InputKind::Edit {
+            self.stamp();
+        }
         self.written
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// The writer finished everything it received, `received` items in all.
+    /// The writer finished everything it received, `received` items in all,
+    /// the last one that may edit the box being item `last_edit`.
     #[cfg(unix)]
-    pub(crate) fn note_written_through(&self, received: u64) {
-        if self.written.load(std::sync::atomic::Ordering::SeqCst) < received {
+    pub(crate) fn note_written_through(&self, received: u64, last_edit: u64) {
+        // Stamp before moving `written`: a reader that sees the input written
+        // then also sees when.
+        if self.edits_stamped.load(std::sync::atomic::Ordering::SeqCst) < last_edit {
             self.stamp();
+            self.edits_stamped
+                .store(last_edit, std::sync::atomic::Ordering::SeqCst);
+        }
+        if self.written.load(std::sync::atomic::Ordering::SeqCst) < received {
             self.written
                 .store(received, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
-    /// The program wrote output to the pane.
-    pub(crate) fn note_output(&self) {
-        self.last_output
-            .store(self.now(), std::sync::atomic::Ordering::SeqCst);
-    }
-
     fn stamp(&self) {
-        self.last_written
-            .store(self.now(), std::sync::atomic::Ordering::SeqCst);
-    }
-
-    fn now(&self) -> u64 {
-        u64::try_from(self.base.elapsed().as_nanos()).unwrap_or(u64::MAX - 1) + 1
+        let now = u64::try_from(self.base.elapsed().as_nanos()).unwrap_or(u64::MAX - 1) + 1;
+        self.last_edit_written
+            .store(now, std::sync::atomic::Ordering::SeqCst);
     }
 
     pub(crate) fn state(&self) -> InputLedgerState {
         // `written` first: its writer stamps the time before moving it.
         let written = self.written.load(std::sync::atomic::Ordering::SeqCst);
-        let last_written = self.last_written.load(std::sync::atomic::Ordering::SeqCst);
+        let last_edit_written = self
+            .last_edit_written
+            .load(std::sync::atomic::Ordering::SeqCst);
         let queued = self.queued.load(std::sync::atomic::Ordering::SeqCst);
-        let last_output = self.last_output.load(std::sync::atomic::Ordering::SeqCst);
         InputLedgerState {
             pending: written < queued,
-            last_written_at: last_written
+            last_edit_written_at: last_edit_written
                 .checked_sub(1)
                 .map(|nanos| self.base + std::time::Duration::from_nanos(nanos)),
-            output_since_written: last_written != 0 && last_output > last_written,
         }
     }
 }
 
 #[cfg(test)]
 mod input_ledger_tests {
-    use super::InputLedger;
+    use super::{InputKind, InputLedger};
 
     #[test]
-    fn output_counts_only_after_the_last_written_input() {
+    fn a_focus_report_is_written_without_counting_as_an_edit() {
         let ledger = InputLedger::new();
-        ledger.note_output();
-        let state = ledger.state();
-        assert!(!state.output_since_written, "no input written yet");
-        assert!(!state.pending);
+        assert_eq!(ledger.state().last_edit_written_at, None);
 
         ledger.note_queued();
-        assert!(ledger.state().pending);
-        ledger.note_written();
+        assert!(ledger.state().pending, "a queued report is still pending");
+        ledger.note_written(InputKind::Report);
         let state = ledger.state();
         assert!(!state.pending);
-        assert!(!state.output_since_written, "output came before the input");
-
-        ledger.note_output();
-        assert!(ledger.state().output_since_written);
+        assert_eq!(state.last_edit_written_at, None, "a report edits nothing");
 
         ledger.note_queued();
-        ledger.note_written();
-        assert!(
-            !ledger.state().output_since_written,
-            "newer input not drawn"
-        );
+        ledger.note_written(InputKind::Edit);
+        let edited = ledger.state().last_edit_written_at.expect("an edit");
+        ledger.note_queued();
+        ledger.note_written(InputKind::Report);
+        assert_eq!(ledger.state().last_edit_written_at, Some(edited));
     }
 }
 
@@ -192,6 +198,8 @@ mod windows {
 
     enum PtyIoDataCommand {
         WriteUserInput(Bytes),
+        /// A focus report: written like user input, but edits no input box.
+        WriteReport(Bytes),
         SubmitUserInput {
             text: Bytes,
             enter: Bytes,
@@ -211,7 +219,7 @@ mod windows {
             enter_completion: Option<std_mpsc::Sender<()>>,
         },
         /// Every user write queued before this one is written.
-        UserInputWritten(Arc<super::InputLedger>),
+        UserInputWritten(Arc<super::InputLedger>, super::InputKind),
     }
 
     struct InputAcceptance {
@@ -239,6 +247,22 @@ mod windows {
             &self,
             bytes: Bytes,
         ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+            self.try_write(bytes, super::InputKind::Edit)
+        }
+
+        /// Queue a focus report, which edits no input box.
+        pub(crate) fn try_write_report(
+            &self,
+            bytes: Bytes,
+        ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+            self.try_write(bytes, super::InputKind::Report)
+        }
+
+        fn try_write(
+            &self,
+            bytes: Bytes,
+            kind: super::InputKind,
+        ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
             let ledger = {
                 let accepting = self
                     .accepting
@@ -249,21 +273,28 @@ mod windows {
                 }
                 Arc::clone(&accepting.ledger)
             };
+            let command = match kind {
+                super::InputKind::Edit => PtyIoDataCommand::WriteUserInput(bytes),
+                super::InputKind::Report => PtyIoDataCommand::WriteReport(bytes),
+            };
+            let returned = |command: PtyIoDataCommand| -> Bytes {
+                match command {
+                    PtyIoDataCommand::WriteUserInput(bytes)
+                    | PtyIoDataCommand::WriteReport(bytes) => bytes,
+                    PtyIoDataCommand::SubmitUserInput { .. } => {
+                        unreachable!("queued write returned another command")
+                    }
+                }
+            };
             self.data_tx
-                .try_send(PtyIoDataCommand::WriteUserInput(bytes))
+                .try_send(command)
                 .map(|()| ledger.note_queued())
                 .map_err(|err| match err {
                     mpsc::error::TrySendError::Full(command) => {
-                        let PtyIoDataCommand::WriteUserInput(bytes) = command else {
-                            unreachable!("queued write returned another command")
-                        };
-                        mpsc::error::TrySendError::Full(bytes)
+                        mpsc::error::TrySendError::Full(returned(command))
                     }
                     mpsc::error::TrySendError::Closed(command) => {
-                        let PtyIoDataCommand::WriteUserInput(bytes) = command else {
-                            unreachable!("queued write returned another command")
-                        };
-                        mpsc::error::TrySendError::Closed(bytes)
+                        mpsc::error::TrySendError::Closed(returned(command))
                     }
                 })
         }
@@ -416,12 +447,6 @@ mod windows {
                 let write_tx = write_tx.clone();
                 let response_order = Arc::clone(&response_order);
                 let accepting = Arc::clone(&accepting);
-                let ledger = Arc::clone(
-                    &accepting
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .ledger,
-                );
                 crate::thread_spawn::spawn_named("herdr-pty-reader", move || {
                     let mut buf = [0u8; 8192];
                     loop {
@@ -432,7 +457,6 @@ mod windows {
                                     .lock()
                                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                                 let result = on_read(&buf[..n]);
-                                ledger.note_output();
                                 if result.terminal_responses.into_iter().any(|response| {
                                     write_tx.send(PtyIoWriteCommand::Write(response)).is_err()
                                 }) {
@@ -498,8 +522,8 @@ mod windows {
         for command in write_rx {
             let result = match command {
                 PtyIoWriteCommand::Write(bytes) => write_and_flush(writer, &bytes),
-                PtyIoWriteCommand::UserInputWritten(ledger) => {
-                    ledger.note_written();
+                PtyIoWriteCommand::UserInputWritten(ledger, kind) => {
+                    ledger.note_written(kind);
                     continue;
                 }
                 PtyIoWriteCommand::SubmissionPart {
@@ -532,6 +556,26 @@ mod windows {
         }
     }
 
+    /// Hand a queued write to the writer, which marks it written in the
+    /// ledger once it got there. False when the writer is gone.
+    fn forward_user_write(
+        write_tx: &std_mpsc::Sender<PtyIoWriteCommand>,
+        accepting: &Mutex<InputAcceptance>,
+        bytes: Bytes,
+        kind: super::InputKind,
+    ) -> bool {
+        let ledger = Arc::clone(
+            &accepting
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .ledger,
+        );
+        write_tx.send(PtyIoWriteCommand::Write(bytes)).is_ok()
+            && write_tx
+                .send(PtyIoWriteCommand::UserInputWritten(ledger, kind))
+                .is_ok()
+    }
+
     async fn run_input_forwarder(
         data_rx: &mut mpsc::Receiver<PtyIoDataCommand>,
         write_tx: std_mpsc::Sender<PtyIoWriteCommand>,
@@ -540,17 +584,12 @@ mod windows {
         while let Some(command) = data_rx.recv().await {
             match command {
                 PtyIoDataCommand::WriteUserInput(bytes) => {
-                    let ledger = Arc::clone(
-                        &accepting
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .ledger,
-                    );
-                    if write_tx.send(PtyIoWriteCommand::Write(bytes)).is_err()
-                        || write_tx
-                            .send(PtyIoWriteCommand::UserInputWritten(ledger))
-                            .is_err()
-                    {
+                    if !forward_user_write(&write_tx, &accepting, bytes, super::InputKind::Edit) {
+                        break;
+                    }
+                }
+                PtyIoDataCommand::WriteReport(bytes) => {
+                    if !forward_user_write(&write_tx, &accepting, bytes, super::InputKind::Report) {
                         break;
                     }
                 }
@@ -637,7 +676,7 @@ mod windows {
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .ledger
-                        .note_written();
+                        .note_written(super::InputKind::Edit);
                     let failed = result.as_ref().is_err_and(|err| {
                         !matches!(
                             err.kind(),

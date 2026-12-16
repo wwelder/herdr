@@ -142,8 +142,6 @@ struct PeerRouteState {
     pane_send_text_bracketed: AtomicBool,
     /// The peer's latest poll advertised `pane_send_bracketed_text`.
     pane_send_bracketed_text: AtomicBool,
-    /// The peer's latest poll advertised `prompt_require_empty_composer`.
-    prompt_require_empty_composer: AtomicBool,
     /// The peer's latest poll advertised `transcript_relay_entries`.
     transcript_relay_entries: AtomicBool,
 }
@@ -174,7 +172,6 @@ impl PeerRoute {
                 agent_topic_suggestions: AtomicBool::new(false),
                 pane_send_text_bracketed: AtomicBool::new(false),
                 pane_send_bracketed_text: AtomicBool::new(false),
-                prompt_require_empty_composer: AtomicBool::new(false),
                 transcript_relay_entries: AtomicBool::new(false),
             }),
             presentation: None,
@@ -251,10 +248,6 @@ impl PeerRoute {
             capabilities.is_some_and(|capabilities| capabilities.pane_send_bracketed_text),
             Ordering::Release,
         );
-        self.state.prompt_require_empty_composer.store(
-            capabilities.is_some_and(|capabilities| capabilities.prompt_require_empty_composer),
-            Ordering::Release,
-        );
         self.state.transcript_relay_entries.store(
             capabilities.is_some_and(|capabilities| capabilities.transcript_relay_entries),
             Ordering::Release,
@@ -310,15 +303,6 @@ impl PeerRoute {
     /// Whether the peer is known to serve `pane.send_bracketed_text`.
     pub(crate) fn pane_send_bracketed_text(&self) -> bool {
         self.state.pane_send_bracketed_text.load(Ordering::Acquire)
-    }
-
-    /// Whether the peer is known to honour `require_empty_composer` on
-    /// `agent.prompt`. An unpolled peer, or one whose boot changed since its
-    /// last poll, is not.
-    pub(crate) fn prompt_require_empty_composer(&self) -> bool {
-        self.state
-            .prompt_require_empty_composer
-            .load(Ordering::Acquire)
     }
 
     /// Whether the peer is known to honour `relay_entries` on `agent.transcript`.
@@ -462,9 +446,6 @@ impl PeerRoute {
                     .store(false, Ordering::Release);
                 self.state
                     .pane_send_bracketed_text
-                    .store(false, Ordering::Release);
-                self.state
-                    .prompt_require_empty_composer
                     .store(false, Ordering::Release);
                 self.state
                     .transcript_relay_entries

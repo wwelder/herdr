@@ -710,6 +710,7 @@ fn serve_request(
     if is_revoked(guest, live) {
         return revoked(stream);
     }
+    let into_empty_box = matches!(request.method, Method::AgentPromptIntoEmptyBox(_));
     match request.method {
         Method::Ping(params) => {
             let response = handle_request(
@@ -977,7 +978,7 @@ fn serve_request(
                 Some(&mut watch),
             )
         }
-        Method::AgentPrompt(mut params) => {
+        Method::AgentPrompt(mut params) | Method::AgentPromptIntoEmptyBox(mut params) => {
             if params.text.len() > PROMPT_MAX_BYTES {
                 return write_text_line_allow_disconnect(
                     stream,
@@ -1009,8 +1010,16 @@ fn serve_request(
                 name: guest.name.clone(),
                 raw_text,
             });
-            let response = prompt_agent(id.clone(), params, stream, api_tx, event_hub, running)?
-                .map(|response| guest_reply(&id, &response, project_prompted));
+            let response = prompt_agent(
+                id.clone(),
+                params,
+                into_empty_box,
+                stream,
+                api_tx,
+                event_hub,
+                running,
+            )?
+            .map(|response| guest_reply(&id, &response, project_prompted));
             finish_wait_response(stream, response, &id, method, false)
         }
         Method::AgentAnswer(mut params) => {

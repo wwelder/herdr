@@ -178,6 +178,10 @@ operations::define_operations! {
     AgentMarkDone(AgentTarget) => "agent.mark_done", true, false;
     AgentStart(AgentStartParams) => "agent.start", true, false;
     AgentPrompt(AgentPromptParams) => "agent.prompt", true, false;
+    /// `agent.prompt` that writes nothing unless the agent's input box is on
+    /// screen and empty. Its own method, so a server without the check
+    /// rejects it instead of writing over a draft.
+    AgentPromptIntoEmptyBox(AgentPromptParams) => "agent.prompt_into_empty_box", true, false;
     AgentWait(AgentWaitParams) => "agent.wait", false, false;
     AgentAnswer(AgentAnswerParams) => "agent.answer", true, false;
     AgentAnswerForm(AgentAnswerFormParams) => "agent.answer_form", true, false;
@@ -317,6 +321,26 @@ operations::define_operations! {
 }
 
 impl Method {
+    /// `agent.prompt` for `params`, or `agent.prompt_into_empty_box` when
+    /// `into_empty_box`.
+    pub(crate) fn agent_prompt(params: AgentPromptParams, into_empty_box: bool) -> Self {
+        if into_empty_box {
+            Self::AgentPromptIntoEmptyBox(params)
+        } else {
+            Self::AgentPrompt(params)
+        }
+    }
+
+    /// The parameters of `agent.prompt` or `agent.prompt_into_empty_box`, and
+    /// whether it is the latter.
+    pub(crate) fn as_agent_prompt(&self) -> Option<(&AgentPromptParams, bool)> {
+        match self {
+            Self::AgentPrompt(params) => Some((params, false)),
+            Self::AgentPromptIntoEmptyBox(params) => Some((params, true)),
+            _ => None,
+        }
+    }
+
     /// One of the `agent.topics.*` methods.
     pub(crate) fn is_agent_topics(&self) -> bool {
         matches!(
@@ -351,7 +375,9 @@ impl Method {
     /// carries one: a gate that knows who is writing says so itself.
     pub(crate) fn set_input_source(&mut self, source: Option<InputSource>) {
         match self {
-            Self::AgentPrompt(params) => params.input_source = source,
+            Self::AgentPrompt(params) | Self::AgentPromptIntoEmptyBox(params) => {
+                params.input_source = source;
+            }
             Self::AgentSendKeys(params) => params.input_source = source,
             Self::PaneSendText(params) => params.input_source = source,
             Self::PaneSendBracketedText(params) => params.input_source = source,

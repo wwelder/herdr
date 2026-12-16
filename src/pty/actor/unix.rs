@@ -73,6 +73,8 @@ pub(crate) struct PtyIoActorConfig {
 
 enum PtyIoDataCommand {
     WriteUserInput(Bytes),
+    /// A focus report: written like user input, but edits no input box.
+    WriteReport(Bytes),
     SubmitUserInput {
         text: Bytes,
         enter: Bytes,
@@ -173,33 +175,46 @@ impl PtyIoActorHandle {
         &self,
         bytes: Bytes,
     ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+        self.try_write(PtyIoDataCommand::WriteUserInput(bytes))
+    }
+
+    /// Queue a focus report, which edits no input box.
+    pub(crate) fn try_write_report(
+        &self,
+        bytes: Bytes,
+    ) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+        self.try_write(PtyIoDataCommand::WriteReport(bytes))
+    }
+
+    fn try_write(&self, command: PtyIoDataCommand) -> Result<(), mpsc::error::TrySendError<Bytes>> {
+        let returned = |command: PtyIoDataCommand| -> Bytes {
+            match command {
+                PtyIoDataCommand::WriteUserInput(bytes) | PtyIoDataCommand::WriteReport(bytes) => {
+                    bytes
+                }
+                PtyIoDataCommand::SubmitUserInput { .. } => {
+                    unreachable!("queued write returned another command")
+                }
+            }
+        };
         let user_writes = self
             .user_writes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if !user_writes.accepting {
-            return Err(mpsc::error::TrySendError::Closed(bytes));
+            return Err(mpsc::error::TrySendError::Closed(returned(command)));
         }
-        match self
-            .data_tx
-            .try_send(PtyIoDataCommand::WriteUserInput(bytes))
-        {
+        match self.data_tx.try_send(command) {
             Ok(()) => {
                 self.input_ledger.note_queued();
                 self.wake_actor();
                 Ok(())
             }
             Err(mpsc::error::TrySendError::Full(command)) => {
-                let PtyIoDataCommand::WriteUserInput(bytes) = command else {
-                    unreachable!("queued write returned another command")
-                };
-                Err(mpsc::error::TrySendError::Full(bytes))
+                Err(mpsc::error::TrySendError::Full(returned(command)))
             }
             Err(mpsc::error::TrySendError::Closed(command)) => {
-                let PtyIoDataCommand::WriteUserInput(bytes) = command else {
-                    unreachable!("queued write returned another command")
-                };
-                Err(mpsc::error::TrySendError::Closed(bytes))
+                Err(mpsc::error::TrySendError::Closed(returned(command)))
             }
         }
     }
@@ -517,6 +532,7 @@ impl PtyIoActor {
             poll_observer,
             input_ledger,
             input_received: 0,
+            last_edit_received: 0,
         };
         std::thread::Builder::new()
             .name(format!("herdr-pty-{}", config.pane_id))
@@ -554,6 +570,9 @@ struct PtyIoActorRunner {
     input_ledger: Arc<super::InputLedger>,
     /// Data commands taken off the queue so far.
     input_received: u64,
+    /// The count of the last data command that may edit the agent's input
+    /// box (every one but a focus report).
+    last_edit_received: u64,
 }
 
 struct ActiveSubmission {
@@ -605,7 +624,8 @@ impl PtyIoActorRunner {
     /// submission runs.
     fn publish_input_written(&self) {
         if self.active_submission.is_none() && self.pending_writes.is_empty() {
-            self.input_ledger.note_written_through(self.input_received);
+            self.input_ledger
+                .note_written_through(self.input_received, self.last_edit_received);
         }
     }
 
@@ -750,8 +770,11 @@ impl PtyIoActorRunner {
 
     fn handle_data_command(&mut self, command: PtyIoDataCommand) -> bool {
         self.input_received += 1;
+        if !matches!(command, PtyIoDataCommand::WriteReport(_)) {
+            self.last_edit_received = self.input_received;
+        }
         match command {
-            PtyIoDataCommand::WriteUserInput(bytes) => {
+            PtyIoDataCommand::WriteUserInput(bytes) | PtyIoDataCommand::WriteReport(bytes) => {
                 if self.state == ActorState::Running {
                     self.enqueue_write(bytes);
                 }
@@ -949,7 +972,6 @@ impl PtyIoActorRunner {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let result = (self.on_read)(&buf[..n]);
-                self.input_ledger.note_output();
                 self.controls
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1287,6 +1309,7 @@ mod tests {
             poll_observer: None,
             input_ledger: crate::pty::actor::InputLedger::new(),
             input_received: 0,
+            last_edit_received: 0,
         };
         (runner, peer)
     }
@@ -1354,7 +1377,7 @@ mod tests {
         let (handle, mut peer, _read_rx) = actor_with_socket_pair(false);
         let fresh = handle.input_ledger_state();
         assert!(!fresh.pending);
-        assert_eq!(fresh.last_written_at, None);
+        assert_eq!(fresh.last_edit_written_at, None);
 
         // More than the socket buffers hold, with nobody reading: backlogged.
         let backlog = Bytes::from(vec![b'x'; 4 * 1024 * 1024]);
@@ -1375,7 +1398,7 @@ mod tests {
         let mut peer = reader.join().expect("reader joins");
         let drained = Instant::now();
         let written = wait_for_input_written(&handle);
-        assert!(written.last_written_at.is_some());
+        assert!(written.last_edit_written_at.is_some());
 
         // A submission is pending through its Enter delay.
         let delay = Duration::from_millis(300);
@@ -1400,23 +1423,21 @@ mod tests {
             .expect("submission completes");
         let written = wait_for_input_written(&handle);
         assert!(
-            written.last_written_at.expect("written") >= drained + delay,
+            written.last_edit_written_at.expect("written") >= drained + delay,
             "the Enter, not the text, finishes a submission"
         );
-        assert!(
-            !written.output_since_written,
-            "nothing drawn after the Enter"
-        );
-        // Output the program writes after the input counts as drawn.
-        {
-            use std::io::Write as _;
-            peer.write_all(b"echo").expect("peer writes output");
-        }
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !handle.input_ledger_state().output_since_written {
-            assert!(Instant::now() < deadline, "output after the input is noted");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+
+        // A focus report is written and no longer pending, but edits nothing.
+        let edited = written.last_edit_written_at;
+        handle
+            .try_write_report(Bytes::from_static(b"\x1b[I"))
+            .expect("report accepted");
+        let mut report = [0u8; 3];
+        peer.read_exact(&mut report)
+            .expect("peer receives the report");
+        assert_eq!(&report, b"\x1b[I");
+        let written = wait_for_input_written(&handle);
+        assert_eq!(written.last_edit_written_at, edited);
         handle.shutdown();
     }
 
@@ -2058,6 +2079,7 @@ mod tests {
             poll_observer: None,
             input_ledger: crate::pty::actor::InputLedger::new(),
             input_received: 0,
+            last_edit_received: 0,
         };
         let handle = PtyIoActorHandle {
             data_tx,
@@ -2195,6 +2217,7 @@ mod tests {
             poll_observer: None,
             input_ledger: crate::pty::actor::InputLedger::new(),
             input_received: 0,
+            last_edit_received: 0,
         };
 
         runner.begin_handoff().expect("handoff drains queued write");

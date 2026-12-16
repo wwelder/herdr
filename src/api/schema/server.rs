@@ -233,16 +233,15 @@ pub struct ServerCapabilities {
     /// `prompt_log.changed` subscription event.
     #[serde(default)]
     pub prompt_log: bool,
-    /// `agent.prompt` honours `require_empty_composer`: it writes nothing
-    /// unless the agent's input box is on screen and empty, and refuses with
-    /// `input_box_has_text` or `input_box_unread`. Older servers ignore the
-    /// field and write over a draft, so clients must not send a prompt that
-    /// relies on it there.
+    /// Serves `agent.prompt_into_empty_box`, which writes nothing unless the
+    /// agent's input box is on screen and empty and refuses with
+    /// `input_box_has_text` or `input_box_unread`. Informational: a server
+    /// without it rejects the method rather than writing.
     #[serde(default)]
-    pub prompt_require_empty_composer: bool,
+    pub agent_prompt_into_empty_box: bool,
     /// Agent kinds (as `AgentInfo.agent` names them) whose input box this
-    /// server reads for `require_empty_composer`. A prompt to any other kind
-    /// with the option is refused with `input_box_unread`.
+    /// server reads for `agent.prompt_into_empty_box`. A prompt to any other
+    /// kind is refused with `input_box_unread`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub prompt_require_empty_composer_agents: Vec<String>,
+    pub agent_prompt_into_empty_box_agents: Vec<String>,
 }

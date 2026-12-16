@@ -284,8 +284,8 @@ pub(crate) fn default_capabilities() -> Option<ServerCapabilities> {
         transcript_relay_entries: true,
         transcript_agy: true,
         prompt_log: true,
-        prompt_require_empty_composer: true,
-        prompt_require_empty_composer_agents: crate::terminal::INPUT_BOX_AGENTS
+        agent_prompt_into_empty_box: true,
+        agent_prompt_into_empty_box_agents: crate::terminal::INPUT_BOX_AGENTS
             .iter()
             .map(|&agent| crate::detect::agent_label(agent).to_string())
             .collect(),
@@ -1165,6 +1165,27 @@ fn unknown_transcript_as_unsupported(alias: &str, line: String) -> String {
     }
 }
 
+/// A peer older than `agent.prompt_into_empty_box` cannot parse the request
+/// and answers `invalid_request` without writing anything; the caller learns
+/// that the peer cannot check the input box.
+fn unknown_empty_box_prompt_as_unread(alias: &str, line: String) -> String {
+    match serde_json::from_str::<ErrorResponse>(&line) {
+        Ok(error)
+            if error.error.code == "invalid_request"
+                && error.error.message.contains("agent.prompt_into_empty_box") =>
+        {
+            error_response_json(
+                error.id,
+                "input_box_unread",
+                format!(
+                    "machine {alias} does not serve agent.prompt_into_empty_box, so it cannot check the agent's input box; nothing was written; update Herdr there"
+                ),
+            )
+        }
+        _ => line,
+    }
+}
+
 fn qualify_routed_response(alias: &str, presentation: &PeerPresentation, line: String) -> String {
     let Ok(response) = serde_json::from_str::<SuccessResponse>(&line) else {
         return line;
@@ -1981,6 +2002,19 @@ fn handle_principal_connection(
             let response = prompt_agent(
                 request_id.clone(),
                 params,
+                false,
+                &mut stream,
+                api_tx,
+                event_hub,
+                running,
+            )?;
+            finish_wait_response(&mut stream, response, &request_id, method, changes_ui)
+        }
+        Method::AgentPromptIntoEmptyBox(params) => {
+            let response = prompt_agent(
+                request_id.clone(),
+                params,
+                true,
                 &mut stream,
                 api_tx,
                 event_hub,
@@ -2169,7 +2203,9 @@ fn routable_target_mut(method: &mut Method) -> Option<&mut String> {
         return None;
     }
     match method {
-        Method::AgentPrompt(params) => Some(&mut params.target),
+        Method::AgentPrompt(params) | Method::AgentPromptIntoEmptyBox(params) => {
+            Some(&mut params.target)
+        }
         Method::AgentSendKeys(params) => Some(&mut params.target),
         Method::AgentGet(params) => Some(&mut params.target),
         Method::AgentRead(params) => Some(&mut params.target),
@@ -2366,10 +2402,6 @@ fn maybe_route_to_peer(
         return Some(result);
     }
     let peer_target = peer_route;
-    // The generation the capability checks below answer for: a boot change
-    // after this resets the capabilities and fences the dispatch, so a
-    // decision made for one boot is never sent to another.
-    let stamp = peer_target.stamp();
     // Federated: strip the `<alias>/` prefix so the peer sees its own local id.
     *target = rest;
     // A peer that does not advertise `rename_preconditions` ignores them and
@@ -2423,32 +2455,6 @@ fn maybe_route_to_peer(
                 request_id,
                 method,
                 "bracketed_paste_unavailable",
-                changes_ui,
-            ),
-            Err(err) => crate::logging::api_request_failed(request_id, method, &err.to_string()),
-        }
-        return Some(result);
-    }
-    // A peer that does not advertise `prompt_require_empty_composer` ignores
-    // the option and writes the prompt over whatever is in the input box.
-    if matches!(&request.method, Method::AgentPrompt(params) if params.require_empty_composer)
-        && !peer_target.prompt_require_empty_composer()
-    {
-        let response = ErrorResponse {
-            id: request_id.to_owned(),
-            error: ErrorBody {
-                code: "input_box_unread".into(),
-                message: format!(
-                    "machine {alias} has not advertised prompt_require_empty_composer, so it cannot check the agent's input box; nothing was written; update Herdr there"
-                ),
-            },
-        };
-        let result = write_json_line_allow_disconnect(stream, &response);
-        match &result {
-            Ok(()) => crate::logging::api_request_completed(
-                request_id,
-                method,
-                "input_box_unread",
                 changes_ui,
             ),
             Err(err) => crate::logging::api_request_failed(request_id, method, &err.to_string()),
@@ -2558,11 +2564,14 @@ fn maybe_route_to_peer(
         return Some(result);
     }
 
+    let stamp = peer_target.stamp();
     let response = proxy_federated_response(&peer_target, &stamp, request, running);
     let response = if matches!(method, "workspace.get" | "tab.get" | "tab.list") {
         qualify_routed_response(&alias, &peer_target.presentation(&alias), response)
     } else if method == "agent.transcript" {
         unknown_transcript_as_unsupported(&alias, response)
+    } else if method == "agent.prompt_into_empty_box" {
+        unknown_empty_box_prompt_as_unread(&alias, response)
     } else {
         response
     };
@@ -3629,7 +3638,6 @@ fn caller_timeout_dispatch_uses_timeout_error() {
         Request {
             id: "prompt-timeout".into(),
             method: Method::AgentPrompt(crate::api::schema::AgentPromptParams {
-                require_empty_composer: false,
                 input_source: None,
                 guest_prompt: None,
                 target: "reviewer".into(),
@@ -4244,8 +4252,8 @@ mod tests {
                 transcript_relay_entries: false,
                 transcript_agy: false,
                 prompt_log: false,
-                prompt_require_empty_composer: false,
-                prompt_require_empty_composer_agents: Vec::new(),
+                agent_prompt_into_empty_box: false,
+                agent_prompt_into_empty_box_agents: Vec::new(),
             }),
             None,
             None,
@@ -5116,7 +5124,7 @@ mod tests {
     /// Clients check this before sending `pane.send_text` with `bracketed`,
     /// which older servers ignore (they write the text unwrapped).
     #[test]
-    fn ping_advertises_prompt_require_empty_composer_and_its_agents() {
+    fn ping_advertises_agent_prompt_into_empty_box_and_its_agents() {
         let (tx, _rx) = mpsc::unbounded_channel();
         let response = handle_request(
             Request {
@@ -5131,9 +5139,9 @@ mod tests {
         );
         let value: serde_json::Value = serde_json::from_str(&response).unwrap();
         let capabilities = &value["result"]["capabilities"];
-        assert_eq!(capabilities["prompt_require_empty_composer"], true);
+        assert_eq!(capabilities["agent_prompt_into_empty_box"], true);
         assert_eq!(
-            capabilities["prompt_require_empty_composer_agents"],
+            capabilities["agent_prompt_into_empty_box_agents"],
             serde_json::json!(["claude", "codex", "agy"])
         );
     }
@@ -5859,6 +5867,7 @@ mod federation_tests {
             ("feed.receipt", Denied),
             ("feed.recover", Denied),
             ("agent.prompt", AllowedAt(Interact)),
+            ("agent.prompt_into_empty_box", AllowedAt(Interact)),
             ("agent.wait", AllowedAt(Observe)),
             ("agent.answer", AllowedAt(Admin)),
             ("agent.answer_form", AllowedAt(Admin)),
@@ -6049,7 +6058,6 @@ mod federation_tests {
             &mut prompt,
             "prompt",
             Method::AgentPrompt(AgentPromptParams {
-                require_empty_composer: false,
                 input_source: None,
                 guest_prompt: None,
                 target: "a".into(),
@@ -6145,7 +6153,6 @@ mod federation_tests {
             &mut stream,
             "prompt",
             Method::AgentPrompt(AgentPromptParams {
-                require_empty_composer: false,
                 input_source: None,
                 guest_prompt: None,
                 target: "a".into(),
@@ -8278,7 +8285,6 @@ mod federation_tests {
     fn routable_target_mut_selects_the_proxyable_target_field() {
         // Agent methods carry the target in `target`; a rewrite is reflected.
         let mut prompt = Method::AgentPrompt(AgentPromptParams {
-            require_empty_composer: false,
             input_source: None,
             guest_prompt: None,
             target: "remote/a".into(),
@@ -8904,50 +8910,81 @@ mod federation_tests {
         assert_eq!(peer.seen.lock().expect("seen lock").len(), 2);
     }
 
-    /// A require-empty `agent.prompt` reaches a peer that advertises
-    /// `prompt_require_empty_composer`. An older peer would ignore the option
-    /// and write over the agent's draft, so there it is refused at home and
-    /// never forwarded; plain prompts still are.
+    /// `agent.prompt_into_empty_box` is forwarded as itself whatever the
+    /// peer's last poll advertised: a peer without it rejects the method,
+    /// so no capability check (and no boot it could be stale for) decides.
     #[test]
-    fn proxy_sends_require_empty_prompts_only_to_a_peer_advertising_it() {
+    fn proxy_forwards_agent_prompt_into_empty_box_as_itself() {
         let sent = serde_json::json!({"id": "p1", "result": {"type": "ok"}}).to_string();
-        let guarded = serde_json::json!({
-            "id": "p1",
-            "method": "agent.prompt",
-            "params": {"target": "remote/w1:p1", "text": "hello", "require_empty_composer": true},
-        });
-
-        let (peer, route) =
-            polled_rename_peer(default_capabilities().expect("capabilities"), sent.clone());
-        let mut home = drive_home_routes(HashMap::from([("remote".to_string(), route)]));
-        assert_eq!(home_roundtrip(&mut home, guarded.clone()), sent);
-        let seen = peer.seen.lock().expect("seen lock");
-        let forwarded: serde_json::Value = serde_json::from_str(&seen[1]).unwrap();
-        assert_eq!(
-            forwarded["params"],
-            serde_json::json!({"target": "w1:p1", "text": "hello", "require_empty_composer": true})
-        );
-
         let old_peer = ServerCapabilities {
-            prompt_require_empty_composer: false,
+            agent_prompt_into_empty_box: false,
             ..default_capabilities().expect("capabilities")
         };
         let (peer, route) = polled_rename_peer(old_peer, sent.clone());
-        let home = || drive_home_routes(HashMap::from([("remote".to_string(), route.clone())]));
-        let mut refused = home();
-        let response: serde_json::Value =
-            serde_json::from_str(&home_roundtrip(&mut refused, guarded)).unwrap();
-        assert_eq!(response["error"]["code"], "input_box_unread", "{response}");
-        assert!(refused.api_rx.try_recv().is_err());
-        assert_eq!(peer.seen.lock().expect("seen lock").len(), 1);
-
-        let mut plain = home();
+        let mut home = drive_home_routes(HashMap::from([("remote".to_string(), route)]));
         let response = home_roundtrip(
-            &mut plain,
-            serde_json::json!({"id": "p1", "method": "agent.prompt", "params": {"target": "remote/w1:p1", "text": "hello"}}),
+            &mut home,
+            serde_json::json!({
+                "id": "p1",
+                "method": "agent.prompt_into_empty_box",
+                "params": {"target": "remote/w1:p1", "text": "hello"},
+            }),
         );
         assert_eq!(response, sent);
-        assert_eq!(peer.seen.lock().expect("seen lock").len(), 2);
+        assert!(home.api_rx.try_recv().is_err(), "nothing ran on the home");
+        let seen = peer.seen.lock().expect("seen lock");
+        let forwarded: serde_json::Value = serde_json::from_str(&seen[1]).unwrap();
+        assert_eq!(forwarded["method"], "agent.prompt_into_empty_box");
+        assert_eq!(
+            forwarded["params"],
+            serde_json::json!({"target": "w1:p1", "text": "hello"})
+        );
+    }
+
+    #[test]
+    fn a_peer_too_old_for_agent_prompt_into_empty_box_answers_input_box_unread() {
+        // An older peer cannot parse the method, says `invalid_request` and
+        // writes nothing.
+        let peer = start_proxy_peer(move |request, mut sock| {
+            let parsed: serde_json::Value = serde_json::from_str(request).unwrap();
+            let reply = error_response_json(
+                parsed["id"].as_str().unwrap().into(),
+                "invalid_request",
+                "invalid request: unknown variant `agent.prompt_into_empty_box`, expected one of `ping`"
+                    .into(),
+            );
+            writeln!(sock, "{reply}").unwrap();
+            let _ = sock.flush();
+        });
+        let registry = || {
+            HashMap::from([(
+                "remote".to_string(),
+                ConnectionTarget::Tcp {
+                    addr: peer.addr,
+                    token: Some("tok".into()),
+                },
+            )])
+        };
+        let mut home = drive_home(registry());
+        let response = home_roundtrip(
+            &mut home,
+            serde_json::json!({"id": "old", "method": "agent.prompt_into_empty_box",
+                "params": {"target": "remote/builder", "text": "hello"}}),
+        );
+        let value: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(value["id"], "old");
+        assert_eq!(value["error"]["code"], "input_box_unread", "{value}");
+        assert!(home.api_rx.try_recv().is_err(), "nothing ran on the home");
+
+        // A plain prompt keeps the peer's verdict untouched.
+        let mut home = drive_home(registry());
+        let response = home_roundtrip(
+            &mut home,
+            serde_json::json!({"id": "r", "method": "agent.prompt",
+                "params": {"target": "remote/builder", "text": "hello"}}),
+        );
+        let value: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(value["error"]["code"], "invalid_request");
     }
 
     /// `pane.send_bracketed_text` reaches a peer that advertises

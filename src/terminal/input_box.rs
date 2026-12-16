@@ -1,6 +1,6 @@
-//! Reads an agent's input box from a screen snapshot, for `agent.prompt`'s
-//! `require_empty_composer`: a prompt submits whatever already sits in the box
-//! together with its own text.
+//! Reads an agent's input box from a screen snapshot, for
+//! `agent.prompt_into_empty_box`: a prompt submits whatever already sits in the
+//! box together with its own text.
 //!
 //! Claude Code, Codex and Antigravity (agy) draw the box the same way (checked
 //! live with Claude Code 2.1.349, Codex 0.177.1 and agy 1.5.32): a rule of `─`
@@ -10,7 +10,8 @@
 //! grey 8; typed text is never drawn that way. While the box has the agent's
 //! focus, all three show the cursor in it: in an empty box, right after the
 //! glyph and its space. Viewers and panels that take keys hide the cursor or
-//! move it, so an empty box counts only with the cursor there.
+//! move it, so an empty box counts only with the cursor there. Codex may
+//! animate that space with a sparkle, which is not typed text.
 
 use crate::detect::Agent;
 
@@ -24,6 +25,8 @@ const MIN_RULE_CELLS: usize = 4;
 const MAX_LINES_BELOW: usize = 6;
 /// Where an empty, focused box holds the cursor: after the glyph and a space.
 const EMPTY_BOX_CURSOR_COLUMN: u16 = 2;
+/// What Codex may draw in place of the space after its glyph.
+const CODEX_SPARKLES: [char; 8] = ['⠁', '⠂', '⠄', '⠈', '⠐', '⠠', '⡀', '⢀'];
 
 /// One screen cell: its first character (a space when blank) and whether it is
 /// drawn as a hint (faint, or palette grey 8) rather than typed text.
@@ -90,7 +93,7 @@ pub(crate) fn read_input_box(
         return InputBoxReading::Unsupported;
     };
     let mut tops = (0..lines.len().saturating_sub(1))
-        .filter(|&row| is_rule(&lines[row]) && opens_box(&lines[row + 1], glyph));
+        .filter(|&row| is_rule(&lines[row]) && opens_box(&lines[row + 1], agent, glyph));
     let (Some(top), None) = (tops.next(), tops.next()) else {
         return InputBoxReading::NotFound;
     };
@@ -115,7 +118,8 @@ pub(crate) fn read_input_box(
     let typed = lines[top + 1..bottom]
         .iter()
         .enumerate()
-        .flat_map(|(index, line)| line.iter().skip(usize::from(index == 0)))
+        // The glyph line's first two cells are the glyph and its separator.
+        .flat_map(|(index, line)| line.iter().skip(if index == 0 { 2 } else { 0 }))
         .any(|cell| !cell.hint && !cell.ch.is_whitespace());
     let focused = cursor.is_some_and(|cursor| {
         cursor.visible && usize::from(cursor.y) == top + 1 && cursor.x == EMPTY_BOX_CURSOR_COLUMN
@@ -133,9 +137,11 @@ fn is_rule(line: &[InputBoxCell]) -> bool {
     line.iter().take_while(|cell| cell.ch == '─').count() >= MIN_RULE_CELLS
 }
 
-fn opens_box(line: &[InputBoxCell], glyph: char) -> bool {
+fn opens_box(line: &[InputBoxCell], agent: Agent, glyph: char) -> bool {
     line.first().is_some_and(|cell| cell.ch == glyph)
-        && line.get(1).is_none_or(|cell| cell.ch.is_whitespace())
+        && line.get(1).is_none_or(|cell| {
+            cell.ch.is_whitespace() || (agent == Agent::Codex && CODEX_SPARKLES.contains(&cell.ch))
+        })
 }
 
 #[cfg(test)]
@@ -168,7 +174,7 @@ mod tests {
         let glyph = input_box_glyph(agent)?;
         let row = (1..lines.len())
             .rev()
-            .find(|&row| is_rule(&lines[row - 1]) && opens_box(&lines[row], glyph))?;
+            .find(|&row| is_rule(&lines[row - 1]) && opens_box(&lines[row], agent, glyph))?;
         Some(InputBoxCursor {
             x: EMPTY_BOX_CURSOR_COLUMN,
             y: u16::try_from(row).unwrap(),
@@ -205,6 +211,41 @@ mod tests {
             read(Agent::Codex, &boxed(&["› {Ask Codex to do anything}"])),
             InputBoxReading::Empty
         );
+    }
+
+    /// Codex may animate the space after `›` with a sparkle (herdr's Codex
+    /// manifest knows the same eight); the sparkle is not typed text.
+    #[test]
+    fn a_codex_sparkle_after_the_glyph_is_not_text() {
+        for sparkle in CODEX_SPARKLES {
+            assert_eq!(
+                read(Agent::Codex, &boxed(&[&format!("›{sparkle}")])),
+                InputBoxReading::Empty,
+                "{sparkle}"
+            );
+            assert_eq!(
+                read(
+                    Agent::Codex,
+                    &boxed(&[&format!("›{sparkle}{{Ask Codex to do anything}}")])
+                ),
+                InputBoxReading::Empty,
+                "{sparkle}"
+            );
+            assert_eq!(
+                read(Agent::Codex, &boxed(&[&format!("›{sparkle}unsent draft")])),
+                InputBoxReading::HasText,
+                "{sparkle}"
+            );
+        }
+        // Another braille cell, or a sparkle after another agent's glyph,
+        // opens no box.
+        for (agent, body) in [(Agent::Codex, "›⠋"), (Agent::Claude, "❯⠁")] {
+            assert_eq!(
+                read(agent, &boxed(&[body])),
+                InputBoxReading::NotFound,
+                "{body}"
+            );
+        }
     }
 
     #[test]

@@ -173,9 +173,11 @@ pub(super) fn wait_for_agent(
     }
 }
 
+/// `agent.prompt`, or `agent.prompt_into_empty_box` when `into_empty_box`.
 pub(super) fn prompt_agent(
     request_id: String,
     params: crate::api::schema::AgentPromptParams,
+    into_empty_box: bool,
     stream: &mut ApiStream,
     api_tx: &ApiRequestSender,
     event_hub: &EventHub,
@@ -184,6 +186,7 @@ pub(super) fn prompt_agent(
     prompt_agent_with_effect_timeout(
         request_id,
         params,
+        into_empty_box,
         stream,
         api_tx,
         event_hub,
@@ -192,9 +195,11 @@ pub(super) fn prompt_agent(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prompt_agent_with_effect_timeout(
     request_id: String,
     mut params: crate::api::schema::AgentPromptParams,
+    into_empty_box: bool,
     stream: &mut ApiStream,
     api_tx: &ApiRequestSender,
     event_hub: &EventHub,
@@ -205,7 +210,7 @@ fn prompt_agent_with_effect_timeout(
         return Ok(Some(dispatch_to_app_with_timeout(
             Request {
                 id: request_id,
-                method: Method::AgentPrompt(params),
+                method: Method::agent_prompt(params, into_empty_box),
             },
             api_tx,
             None,
@@ -238,7 +243,7 @@ fn prompt_agent_with_effect_timeout(
     let last_event_sequence = event_hub.current_sequence();
     let prompt_request = Request {
         id: request_id.clone(),
-        method: Method::AgentPrompt(params),
+        method: Method::agent_prompt(params, into_empty_box),
     };
     #[cfg(windows)]
     let prompt_response = dispatch_to_app_with_caller_timeout(
@@ -1272,7 +1277,6 @@ mod tests {
         let response = prompt_agent_with_effect_timeout(
             name.into(),
             crate::api::schema::AgentPromptParams {
-                require_empty_composer: false,
                 input_source: None,
                 guest_prompt: None,
                 target: "reviewer".into(),
@@ -1283,6 +1287,7 @@ mod tests {
                     submission_deadline: None,
                 }),
             },
+            false,
             &mut client,
             &api_tx,
             &EventHub::default(),

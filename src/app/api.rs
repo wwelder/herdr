@@ -1984,7 +1984,7 @@ impl App {
                     "this Feed request is handled by the API server",
                 );
             }
-            Method::AgentPrompt(_) => {
+            Method::AgentPrompt(_) | Method::AgentPromptIntoEmptyBox(_) => {
                 return responses::encode_error(
                     request.id,
                     "invalid_request",

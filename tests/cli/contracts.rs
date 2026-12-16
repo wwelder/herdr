@@ -772,21 +772,27 @@ fn text_operands_keep_flag_shaped_words_like_the_legacy_cli() {
     }
 }
 
-/// The fake server's ping, like a server older than `require_empty_composer`,
-/// does not advertise `prompt_require_empty_composer`. It would ignore the
-/// option and write over the agent's draft, so the CLI refuses before sending
-/// and exits non-zero. A plain prompt still goes through to it.
+/// `--require-empty-composer` sends `agent.prompt_into_empty_box`. A server
+/// older than the method cannot parse it, writes nothing and answers
+/// `invalid_request`; the CLI reports `input_box_unread` and exits non-zero.
 #[test]
-fn agent_prompt_refuses_require_empty_composer_the_server_does_not_advertise() {
+fn agent_prompt_require_empty_composer_sends_its_own_method() {
+    let args = [
+        "agent",
+        "prompt",
+        "w1:p1",
+        "hello",
+        "--require-empty-composer",
+    ];
+    assert_request(
+        &args,
+        json!({"id":"cli:agent:prompt","method":"agent.prompt_into_empty_box","params":{"target":"w1:p1","text":"hello"}}),
+    );
+
     let captured = capture(
-        &[
-            "agent",
-            "prompt",
-            "w1:p1",
-            "hello",
-            "--require-empty-composer",
-        ],
-        json!({"id": "cli:agent:prompt", "result": {"type": "ok"}}),
+        &args,
+        json!({"id": "cli:agent:prompt", "error": {"code": "invalid_request",
+            "message": "invalid request: unknown variant `agent.prompt_into_empty_box`, expected one of `ping`"}}),
     );
     assert_eq!(
         captured.output.status.code(),
@@ -794,17 +800,11 @@ fn agent_prompt_refuses_require_empty_composer_the_server_does_not_advertise() {
         "{:?}",
         captured.output
     );
-    let methods: Vec<&Value> = captured
-        .requests
-        .iter()
-        .map(|request| &request["method"])
-        .collect();
-    assert_eq!(methods, [&json!("ping")]);
     assert!(captured.output.stdout.is_empty());
     let refused: Value = serde_json::from_slice(&captured.output.stderr).unwrap();
     assert_eq!(refused["error"]["code"], "input_box_unread", "{refused}");
     let message = refused["error"]["message"].as_str().unwrap();
-    assert!(message.contains("--require-empty-composer"), "{message}");
+    assert!(message.contains("agent.prompt_into_empty_box"), "{message}");
 
     assert_request(
         &["agent", "prompt", "w1:p1", "hello"],

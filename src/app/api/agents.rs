@@ -13,12 +13,10 @@ use super::responses::{encode_error, encode_error_body, encode_success};
 
 const AGENT_PROMPT_SUBMIT_DELAY: Duration = Duration::from_millis(300);
 /// Input written to a pane less than this long ago may not show in its agent's
-/// input box yet, so `require_empty_composer` does not read the box until then.
-const INPUT_BOX_SETTLE: Duration = Duration::from_millis(250);
-/// After input is written, `require_empty_composer` waits for the agent to draw
-/// something before reading its box, but no longer than this: a key that
-/// changes nothing (Backspace in an empty box) draws nothing.
-const INPUT_BOX_ECHO_WAIT: Duration = Duration::from_secs(2);
+/// input box yet, so `agent.prompt_into_empty_box` does not read the box until
+/// then. Other output does not shorten it: an agent may update its title or a
+/// spinner before it draws a key it read.
+const INPUT_BOX_QUIET: Duration = Duration::from_secs(2);
 /// Reads of the input box tried while the agent is mid-redraw.
 const INPUT_BOX_READS: usize = 3;
 /// How long an armed `when_idle` Topics switch waits after the agent's idle
@@ -466,10 +464,12 @@ impl App {
         request: crate::api::schema::Request,
         respond_to: std::sync::mpsc::Sender<String>,
     ) -> bool {
-        let crate::api::schema::Method::AgentPrompt(params) = request.method else {
-            return false;
+        let (params, into_empty_box) = match request.method {
+            crate::api::schema::Method::AgentPrompt(params) => (params, false),
+            crate::api::schema::Method::AgentPromptIntoEmptyBox(params) => (params, true),
+            _ => return false,
         };
-        let validated = match self.validate_agent_prompt(request.id, &params) {
+        let validated = match self.validate_agent_prompt(request.id, &params, into_empty_box) {
             Ok(validated) => validated,
             Err(response) => {
                 let _ = respond_to.send(response);
@@ -1237,10 +1237,13 @@ impl App {
     }
 
     /// Runs every check that can reject a prompt without touching the pane.
+    /// `into_empty_box`: `agent.prompt_into_empty_box`, which also refuses
+    /// unless the agent's input box is on screen and empty.
     fn validate_agent_prompt(
         &self,
         id: String,
         params: &AgentPromptParams,
+        into_empty_box: bool,
     ) -> Result<ValidatedAgentPrompt, String> {
         if params.text.is_empty() {
             return Err(encode_error(
@@ -1319,7 +1322,7 @@ impl App {
                 ),
             ));
         }
-        if params.require_empty_composer {
+        if into_empty_box {
             // Every PTY write is queued from this thread, so nothing can be
             // queued between this read and the prompt's own write.
             if let Some((code, message)) = input_box_refusal(
@@ -1727,8 +1730,8 @@ struct ValidatedAgentPrompt {
     agent: crate::api::schema::AgentInfo,
 }
 
-/// Why `require_empty_composer` refuses a prompt to `target` now, as an error
-/// code and message; `None` when its input box is on screen and empty.
+/// Why `agent.prompt_into_empty_box` refuses a prompt to `target` now, as an
+/// error code and message; `None` when its input box is on screen and empty.
 fn input_box_refusal(
     runtime: &crate::terminal::TerminalRuntime,
     agent: crate::detect::Agent,
@@ -1744,8 +1747,8 @@ fn input_box_refusal(
             crate::detect::agent_label(agent)
         ));
     }
-    // Input the agent has not been given, has not read, or has not drawn may
-    // be a draft its box does not show yet.
+    // Input the agent has not been given, has not read, or may not have drawn
+    // yet may be a draft its box does not show.
     let unshown = |why: String| Some(("input_box_has_text", format!("{why}; nothing was written")));
     let input = runtime.input_ledger_state();
     if input.pending {
@@ -1761,17 +1764,14 @@ fn input_box_refusal(
             "agent {target} has not read all the input sent to it"
         ));
     }
-    if let Some(written_at) = input.last_written_at {
-        if now < written_at + INPUT_BOX_SETTLE {
-            return unshown(format!(
-                "agent {target} was sent input moments ago, which its input box may not show yet"
-            ));
-        }
-        if !input.output_since_written && now < written_at + INPUT_BOX_ECHO_WAIT {
-            return unshown(format!(
-                "agent {target} has drawn nothing since input was last sent to it, so its input box may not show that input yet"
-            ));
-        }
+    if input
+        .last_edit_written_at
+        .is_some_and(|written_at| now < written_at + INPUT_BOX_QUIET)
+    {
+        return unshown(format!(
+            "agent {target} was sent input less than {} s ago, which its input box may not show yet",
+            INPUT_BOX_QUIET.as_secs()
+        ));
     }
     let mut frame = runtime.input_box_frame();
     for _ in 1..INPUT_BOX_READS {
@@ -2673,7 +2673,6 @@ mod tests {
                 wait: None,
                 input_source: None,
                 guest_prompt: None,
-                require_empty_composer: false,
             },
         );
         let success: SuccessResponse = serde_json::from_str(&response).unwrap();
@@ -2774,7 +2773,6 @@ mod tests {
             &mut app,
             "req",
             AgentPromptParams {
-                require_empty_composer: false,
                 input_source: None,
                 guest_prompt: None,
                 target: public_pane_id,
@@ -2820,7 +2818,6 @@ mod tests {
             &mut app,
             "req-raw",
             AgentPromptParams {
-                require_empty_composer: false,
                 input_source: None,
                 guest_prompt: None,
                 target: "reviewer".into(),
@@ -2846,7 +2843,6 @@ mod tests {
             &mut app,
             "req-label",
             AgentPromptParams {
-                require_empty_composer: false,
                 input_source: None,
                 guest_prompt: None,
                 target: "opencode".into(),
@@ -3035,7 +3031,6 @@ mod tests {
             &mut app,
             "req",
             AgentPromptParams {
-                require_empty_composer: false,
                 input_source: None,
                 guest_prompt: None,
                 target,
@@ -3117,7 +3112,6 @@ mod tests {
             &mut app,
             "req-a",
             AgentPromptParams {
-                require_empty_composer: false,
                 input_source: None,
                 guest_prompt: None,
                 target: target.clone(),
@@ -3141,7 +3135,6 @@ mod tests {
             &mut app,
             "req-b",
             AgentPromptParams {
-                require_empty_composer: false,
                 input_source: None,
                 guest_prompt: None,
                 target,
@@ -3195,7 +3188,6 @@ mod tests {
             &mut app,
             "req",
             AgentPromptParams {
-                require_empty_composer: false,
                 input_source: None,
                 guest_prompt: None,
                 target,
@@ -3261,7 +3253,6 @@ mod tests {
             &mut app,
             "req",
             AgentPromptParams {
-                require_empty_composer: false,
                 input_source: None,
                 guest_prompt: None,
                 target: "reviewer".into(),
@@ -3298,7 +3289,6 @@ mod tests {
                 &mut app,
                 "req",
                 AgentPromptParams {
-                    require_empty_composer: false,
                     input_source: None,
                     guest_prompt: None,
                     target: target.into(),
@@ -3334,7 +3324,6 @@ mod tests {
             &mut app,
             "req",
             AgentPromptParams {
-                require_empty_composer: false,
                 input_source: None,
                 guest_prompt: None,
                 target: "reviewer".into(),
@@ -3376,19 +3365,25 @@ mod tests {
         (app, rx)
     }
 
-    fn require_empty_prompt(app: &mut App, text: &str) -> String {
-        run_deferred_agent_prompt(
-            app,
-            "req",
-            AgentPromptParams {
-                require_empty_composer: true,
-                input_source: None,
-                guest_prompt: None,
-                target: "reviewer".into(),
-                text: text.into(),
-                wait: None,
+    /// `agent.prompt_into_empty_box` to `reviewer`, answered.
+    fn into_empty_box_prompt(app: &mut App, text: &str) -> String {
+        let (respond_to, response_rx) = std::sync::mpsc::channel();
+        assert!(app.handle_deferred_agent_api_request(
+            crate::api::schema::Request {
+                id: "req".into(),
+                method: crate::api::schema::Method::AgentPromptIntoEmptyBox(AgentPromptParams {
+                    input_source: None,
+                    guest_prompt: None,
+                    target: "reviewer".into(),
+                    text: text.into(),
+                    wait: None,
+                }),
             },
-        )
+            respond_to,
+        ));
+        response_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("agent.prompt_into_empty_box answers")
     }
 
     const BOX_RULE: &str = "────────────────────────────────────────";
@@ -3406,7 +3401,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn require_empty_prompt_writes_into_a_box_that_shows_only_its_hint() {
+    async fn into_empty_box_prompt_writes_into_a_box_that_shows_only_its_hint() {
         for (agent, hint_line) in [
             (
                 Agent::Claude,
@@ -3433,7 +3428,7 @@ mod tests {
                     "  footer\x1b[3;3H",
                 ],
             );
-            let response = require_empty_prompt(&mut app, "hello");
+            let response = into_empty_box_prompt(&mut app, "hello");
             let success: SuccessResponse = serde_json::from_str(&response)
                 .unwrap_or_else(|err| panic!("{agent:?} {hint_line:?}: {err}: {response}"));
             assert!(matches!(
@@ -3448,7 +3443,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn require_empty_prompt_refuses_a_draft_and_records_nothing() {
+    async fn into_empty_box_prompt_refuses_a_draft_and_records_nothing() {
         for (agent, box_lines) in [
             (
                 Agent::Claude,
@@ -3461,7 +3456,7 @@ mod tests {
             screen.extend(box_lines);
             screen.extend([BOX_RULE, "  footer"]);
             let (mut app, mut rx) = app_with_agent_screen(agent, &screen);
-            let response = require_empty_prompt(&mut app, "hello");
+            let response = into_empty_box_prompt(&mut app, "hello");
             let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response)
                 .unwrap_or_else(|err| panic!("{agent:?}: {err}: {response}"));
             assert_eq!(error.error.code, "input_box_has_text", "{agent:?}");
@@ -3478,7 +3473,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn require_empty_prompt_refuses_an_empty_box_without_the_cursor() {
+    async fn into_empty_box_prompt_refuses_an_empty_box_without_the_cursor() {
         // A viewer or panel that takes keys hides the cursor or moves it.
         for cursor in ["\x1b[?25l\x1b[3;3H", "\x1b[5;1H", "\x1b[1;3H"] {
             let footer = format!("  footer{cursor}");
@@ -3486,7 +3481,7 @@ mod tests {
                 Agent::Claude,
                 &["earlier output", BOX_RULE, "❯\u{a0}", BOX_RULE, &footer],
             );
-            let response = require_empty_prompt(&mut app, "hello");
+            let response = into_empty_box_prompt(&mut app, "hello");
             let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response)
                 .unwrap_or_else(|err| panic!("{cursor:?}: {err}: {response}"));
             assert_eq!(error.error.code, "input_box_unread", "{cursor:?}");
@@ -3495,7 +3490,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn require_empty_prompt_refuses_unread_without_a_box_or_a_known_kind() {
+    async fn into_empty_box_prompt_refuses_unread_without_a_box_or_a_known_kind() {
         let (mut app, mut rx) = app_with_agent_screen(
             Agent::Antigravity,
             &[
@@ -3504,7 +3499,7 @@ mod tests {
                 "  No, exit",
             ],
         );
-        let response = require_empty_prompt(&mut app, "hello");
+        let response = into_empty_box_prompt(&mut app, "hello");
         let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
         assert_eq!(error.error.code, "input_box_unread");
         assert_nothing_written(&mut rx).await;
@@ -3513,7 +3508,7 @@ mod tests {
             Agent::OpenCode,
             &["earlier output", BOX_RULE, "> ", BOX_RULE],
         );
-        let response = require_empty_prompt(&mut app, "hello");
+        let response = into_empty_box_prompt(&mut app, "hello");
         let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();
         assert_eq!(error.error.code, "input_box_unread");
         assert!(
@@ -3525,7 +3520,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn require_empty_check_waits_for_input_to_be_written_and_show() {
+    async fn into_empty_box_check_waits_two_seconds_after_input_whatever_is_drawn() {
         let (runtime, mut rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
         let draw = || {
             runtime.test_process_pty_bytes(
@@ -3541,37 +3536,41 @@ mod tests {
             );
         };
         draw();
-        assert_eq!(runtime.input_ledger_state().last_written_at, None);
+        assert_eq!(runtime.input_ledger_state().last_edit_written_at, None);
         let check = |now| input_box_refusal(&runtime, Agent::Claude, "reviewer", now);
         assert_eq!(check(std::time::Instant::now()), None);
 
-        // A keystroke the agent has not drawn yet.
+        // A key, then a redraw that does not show it (a title or spinner
+        // update): the box is not read until the quiet period is over.
         let before = std::time::Instant::now();
         runtime.try_send_bytes(Bytes::from_static(b"x")).unwrap();
         assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"x"));
         let written_at = runtime
             .input_ledger_state()
-            .last_written_at
+            .last_edit_written_at
             .expect("input recorded");
         assert!(written_at >= before);
-        let (code, _) = check(written_at).expect("refused while input settles");
-        assert_eq!(code, "input_box_has_text");
-        let (code, _) = check(written_at + INPUT_BOX_SETTLE - Duration::from_millis(1))
-            .expect("refused while input settles");
-        assert_eq!(code, "input_box_has_text");
-        // Until the agent draws something, its box may not show the input.
-        let (code, message) = check(written_at + INPUT_BOX_SETTLE).expect("refused undrawn");
-        assert_eq!(code, "input_box_has_text");
-        assert!(message.contains("drawn nothing"), "{message}");
-        let (code, _) = check(written_at + INPUT_BOX_ECHO_WAIT - Duration::from_millis(1))
-            .expect("refused undrawn");
-        assert_eq!(code, "input_box_has_text");
-        // A key that changes nothing draws nothing, so the wait is bounded.
-        assert_eq!(check(written_at + INPUT_BOX_ECHO_WAIT), None);
-        // Once the agent has drawn, the box is read after the settle time.
         draw();
-        assert!(runtime.input_ledger_state().output_since_written);
-        assert_eq!(check(written_at + INPUT_BOX_SETTLE), None);
+        for at in [
+            written_at,
+            written_at + Duration::from_millis(300),
+            written_at + INPUT_BOX_QUIET - Duration::from_millis(1),
+        ] {
+            let (code, message) = check(at).expect("refused within the quiet period");
+            assert_eq!(code, "input_box_has_text");
+            assert!(message.contains("less than 2 s ago"), "{message}");
+        }
+        assert_eq!(check(written_at + INPUT_BOX_QUIET), None);
+
+        // A focus report edits nothing, so it starts no quiet period.
+        runtime.test_process_pty_bytes(b"\x1b[?1004h");
+        assert!(runtime.try_send_focus_event(crate::ghostty::FocusEvent::Gained));
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\x1b[I"));
+        assert_eq!(
+            runtime.input_ledger_state().last_edit_written_at,
+            Some(written_at)
+        );
+        assert_eq!(check(written_at + INPUT_BOX_QUIET), None);
 
         // A submission is unwritten until its delayed Enter is, however late
         // the check.
@@ -3591,7 +3590,7 @@ mod tests {
         done.recv().unwrap().unwrap();
         let state = runtime.input_ledger_state();
         assert!(!state.pending);
-        assert!(state.last_written_at.expect("written") >= before + AGENT_PROMPT_SUBMIT_DELAY);
+        assert!(state.last_edit_written_at.expect("written") >= before + AGENT_PROMPT_SUBMIT_DELAY);
     }
 
     #[tokio::test]
@@ -3615,7 +3614,6 @@ mod tests {
             &mut app,
             "req",
             AgentPromptParams {
-                require_empty_composer: false,
                 input_source: None,
                 guest_prompt: None,
                 target: "reviewer".into(),
@@ -3699,7 +3697,6 @@ mod tests {
             &mut app,
             "req-pending",
             AgentPromptParams {
-                require_empty_composer: false,
                 input_source: None,
                 guest_prompt: None,
                 target: "reviewer".into(),
@@ -6363,7 +6360,6 @@ mod tests {
             &mut app,
             "prompt",
             AgentPromptParams {
-                require_empty_composer: false,
                 target: "ordinals".into(),
                 text: "publish the next lenscale build".into(),
                 wait: None,
@@ -6490,7 +6486,6 @@ mod tests {
             &mut app,
             "prompt",
             AgentPromptParams {
-                require_empty_composer: false,
                 target: "ordinals".into(),
                 text: "now the changelog".into(),
                 wait: None,
@@ -9134,7 +9129,6 @@ mod tests {
                     &mut self.app,
                     "prompt",
                     AgentPromptParams {
-                        require_empty_composer: false,
                         target: self.pane.clone(),
                         text: text.into(),
                         wait: None,
@@ -9301,7 +9295,6 @@ mod tests {
                 &mut h.app,
                 "prompt",
                 AgentPromptParams {
-                    require_empty_composer: false,
                     target: h.pane.clone(),
                     text: "continue".into(),
                     wait: None,
@@ -9364,7 +9357,6 @@ mod tests {
                 &mut h.app,
                 "prompt",
                 AgentPromptParams {
-                    require_empty_composer: false,
                     target: h.pane.clone(),
                     text: "one more".into(),
                     wait: None,

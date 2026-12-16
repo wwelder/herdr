@@ -428,7 +428,6 @@ fn handle_request(
             let request = Request {
                 id: "reverse:agent.prompt".into(),
                 method: Method::AgentPrompt(AgentPromptParams {
-                    require_empty_composer: false,
                     input_source: None,
                     guest_prompt: None,
                     target: target_agent.pane_id.clone(),

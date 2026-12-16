@@ -2695,8 +2695,8 @@ mod tests {
                 transcript_relay_entries: false,
                 transcript_agy: false,
                 prompt_log: false,
-                prompt_require_empty_composer: false,
-                prompt_require_empty_composer_agents: Vec::new(),
+                agent_prompt_into_empty_box: false,
+                agent_prompt_into_empty_box_agents: Vec::new(),
             }),
         };
         let missing_baseline = crate::api::RuntimeStatus {
@@ -2809,8 +2809,8 @@ mod tests {
                     transcript_relay_entries: false,
                     transcript_agy: false,
                     prompt_log: false,
-                    prompt_require_empty_composer: false,
-                    prompt_require_empty_composer_agents: Vec::new(),
+                    agent_prompt_into_empty_box: false,
+                    agent_prompt_into_empty_box_agents: Vec::new(),
                 }),
             },
         };
@@ -3110,8 +3110,8 @@ mod tests {
                     transcript_relay_entries: false,
                     transcript_agy: false,
                     prompt_log: false,
-                    prompt_require_empty_composer: false,
-                    prompt_require_empty_composer_agents: Vec::new(),
+                    agent_prompt_into_empty_box: false,
+                    agent_prompt_into_empty_box_agents: Vec::new(),
                 }),
             },
         };

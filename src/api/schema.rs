@@ -193,10 +193,14 @@ operations::define_operations! {
     FeedAct(FeedActParams) => "feed.act", false, false;
     FeedAsk(FeedAskParams) => "feed.ask", false, false;
     FeedAskWait(FeedAskWaitParams) => "feed.ask_wait", false, false;
+    /// `feed.ask`/`feed.ask_wait` with images uploaded through `gram.upload_chunk`.
+    FeedAskImages(FeedAskImagesParams) => "feed.ask_images", false, false;
     FeedMark(FeedMarkParams) => "feed.mark", false, false;
     /// How many cards on this machine still wait for the owner, as `herdr feed pending`.
     FeedPending(EmptyParams) => "feed.pending", false, false;
     FeedReply(FeedReplyParams) => "feed.reply", false, false;
+    /// A chunk of an image a Feed card lists, by its sha256.
+    FeedImage(FeedImageParams) => "feed.image", false, false;
     FeedReceipt(FeedReceiptParams) => "feed.receipt", false, false;
     FeedRecover(FeedRecoverParams) => "feed.recover", false, false;
     PaneSplit(PaneSplitParams) => "pane.split", true, true;

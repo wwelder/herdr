@@ -198,6 +198,14 @@ pub enum ResponseResult {
     FeedReply {
         reply: Option<serde_json::Value>,
     },
+    /// One chunk of a Feed card's image; `size` is the whole image's.
+    FeedImage {
+        sha256: String,
+        mime: String,
+        size: u64,
+        offset: u64,
+        data_base64: String,
+    },
     FeedReceipt {
         card: String,
         answer: String,

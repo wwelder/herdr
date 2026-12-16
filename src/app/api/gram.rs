@@ -1236,6 +1236,9 @@ impl App {
                 .is_some_and(|pid| params.caller_pids.contains(&pid))
         });
         if let (Some(pane), None) = (claimed, caller) {
+            if let Some(images) = &params.pending_images {
+                images.discard();
+            }
             return encode_error(
                 id,
                 "feed_caller_unverified",
@@ -1252,12 +1255,14 @@ impl App {
             serde_json::json!({"session": place.session, "pane_id": place.pane_id, "agent": agent})
         });
         let source = params.source.unwrap_or_else(|| "agents".to_owned());
-        let card_id = match crate::api::feed::ask(
+        let card_id = match crate::api::feed::ask_with_images(
             &crate::api::feed::feeds_dir(),
             &source,
             params.card,
             asker,
             time::OffsetDateTime::now_utc(),
+            false,
+            params.pending_images,
         ) {
             Ok(card_id) => card_id,
             Err(error) => return super::responses::encode_error_body(id, error),

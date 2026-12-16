@@ -25,7 +25,7 @@ use serde::Serialize;
 
 const STORE: &str = "receipts";
 /// Under the store: the answered card as `on-reply` gets it, `<answer>@<id>/<id>.json`.
-const CARDS: &str = "cards";
+pub(super) const CARDS: &str = "cards";
 /// The format of a stored answer. One in another format is listed with an error, refuses
 /// new answers to its id and is never pruned, so nothing it decided is lost or repeated.
 const VERSION: u32 = 1;
@@ -203,7 +203,7 @@ fn live_paths(source: &Path, id: &str) -> [PathBuf; 2] {
     ]
 }
 
-fn store(source: &Path) -> PathBuf {
+pub(super) fn store(source: &Path) -> PathBuf {
     source.join(STATE_DIR).join(STORE)
 }
 

@@ -2014,6 +2014,53 @@ fn handle_principal_connection(
             let response = crate::api::feed::ask_wait_response(request_id.clone(), params);
             finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
         }
+        // The images are checked and taken here, off the app loop; the ask goes on as
+        // `feed.ask` or `feed.ask_wait` with them.
+        Method::FeedAskImages(params) => {
+            let source = params.source.as_deref().unwrap_or("agents");
+            let response = match crate::api::feed::claim_images(source, &params.images) {
+                Err(error) => serde_json::to_string(&crate::api::schema::ErrorResponse {
+                    id: request_id.clone(),
+                    error,
+                })
+                .expect("feed.ask_images error serializes"),
+                Ok(pending) if params.wait => crate::api::feed::ask_wait_response(
+                    request_id.clone(),
+                    crate::api::schema::FeedAskWaitParams {
+                        card: params.card,
+                        source: params.source,
+                        pending_images: Some(pending),
+                    },
+                ),
+                Ok(pending) => handle_request(
+                    Request {
+                        id: request_id.clone(),
+                        method: Method::FeedAsk(crate::api::schema::FeedAskParams {
+                            card: params.card,
+                            source: params.source,
+                            caller_pane_id: params.caller_pane_id,
+                            caller_pids: match &stream {
+                                ApiStream::Local(local) => {
+                                    crate::platform::local_stream_peer_lineage(local)
+                                }
+                                _ => Vec::new(),
+                            },
+                            pending_images: Some(pending),
+                        }),
+                    },
+                    api_tx,
+                    capabilities,
+                    server_stop,
+                    None,
+                    None,
+                ),
+            };
+            finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
+        }
+        Method::FeedImage(params) => {
+            let response = crate::api::feed::image_response(request_id.clone(), &params);
+            finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
+        }
         Method::FeedReply(params) => {
             let response = crate::api::feed::reply_response(request_id.clone(), &params);
             finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
@@ -5747,6 +5794,8 @@ mod federation_tests {
             ("feed.mark", Denied),
             ("feed.pending", Denied),
             ("feed.reply", Denied),
+            ("feed.image", Denied),
+            ("feed.ask_images", Denied),
             ("feed.receipt", Denied),
             ("feed.recover", Denied),
             ("agent.prompt", AllowedAt(Interact)),

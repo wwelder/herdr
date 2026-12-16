@@ -1974,6 +1974,8 @@ impl App {
             | Method::FeedPending(_)
             | Method::FeedAskWait(_)
             | Method::FeedReply(_)
+            | Method::FeedImage(_)
+            | Method::FeedAskImages(_)
             | Method::FeedReceipt(_)
             | Method::FeedRecover(_) => {
                 return responses::encode_error(

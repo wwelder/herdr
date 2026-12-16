@@ -2,13 +2,13 @@ use std::io::Read;
 use std::time::{Duration, Instant};
 
 use crate::api::schema::{
-    FeedAskParams, FeedAskWaitParams, FeedReceiptParams, FeedReceiptStatus, FeedRecoverParams,
-    FeedReplyParams, Method, Request,
+    FeedAskImagesParams, FeedAskParams, FeedAskWaitParams, FeedImageUpload, FeedReceiptParams,
+    FeedReceiptStatus, FeedRecoverParams, FeedReplyParams, Method, Request,
 };
 use serde_json::{json, Value};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
-const USAGE: &str = "usage: herdr feed ask [--source NAME] [--wait [--timeout SECONDS]] < card.json
+const USAGE: &str = "usage: herdr feed ask [--source NAME] [--image PATH]... [--wait [--timeout SECONDS]] < card.json
        herdr feed done SOURCE/ID --answer TOKEN --text RESULT [--failed] [--by NAME] [--local]
        herdr feed recover SOURCE/ID --answer TOKEN [--local]
        herdr feed reply SOURCE/ID [--generation GENERATION] | herdr feed pending";
@@ -124,15 +124,22 @@ fn usage() -> i32 {
 #[derive(Debug, PartialEq, Eq)]
 struct AskArgs {
     source: Option<String>,
+    /// Images shown with the card (`--image`, at most four).
+    images: Vec<String>,
     wait: Option<Duration>,
 }
 
 fn ask_args(mut flags: &[String]) -> Option<AskArgs> {
     let (mut source, mut wait, mut timeout) = (None, false, None);
+    let mut images = Vec::new();
     while let [flag, rest @ ..] = flags {
         match (flag.as_str(), rest) {
             ("--source", [value, next @ ..]) if source.is_none() => {
                 source = Some(value.clone());
+                flags = next;
+            }
+            ("--image", [path, next @ ..]) if images.len() < crate::api::feed::MAX_CARD_IMAGES => {
+                images.push(path.clone());
                 flags = next;
             }
             ("--wait", _) if !wait => {
@@ -152,6 +159,7 @@ fn ask_args(mut flags: &[String]) -> Option<AskArgs> {
     }
     Some(AskArgs {
         source,
+        images,
         wait: wait.then(|| Duration::from_secs(timeout.unwrap_or(3600))),
     })
 }
@@ -231,10 +239,26 @@ fn ask_command(flags: &[String]) -> std::io::Result<i32> {
         .and_then(|raw| OffsetDateTime::parse(raw, &Rfc3339).ok());
     // A distinct method fails closed on an older daemon, even if the daemon
     // changes between status probing and request dispatch.
-    let method = if args.wait.is_some() {
+    let method = if !args.images.is_empty() {
+        let images = match upload_images(&args.images) {
+            Ok(images) => images,
+            Err(refused) => {
+                eprintln!("{}", json!({"error": refused}));
+                return Ok(1);
+            }
+        };
+        Method::FeedAskImages(FeedAskImagesParams {
+            card,
+            source: args.source,
+            wait: args.wait.is_some(),
+            caller_pane_id: args.wait.is_none().then(super::gram::env_pane_id).flatten(),
+            images,
+        })
+    } else if args.wait.is_some() {
         Method::FeedAskWait(FeedAskWaitParams {
             card,
             source: args.source,
+            pending_images: None,
         })
     } else {
         Method::FeedAsk(FeedAskParams {
@@ -242,12 +266,23 @@ fn ask_command(flags: &[String]) -> std::io::Result<i32> {
             source: args.source,
             caller_pane_id: super::gram::env_pane_id(),
             caller_pids: Vec::new(),
+            pending_images: None,
         })
     };
-    let Some(deadline) = deadline else {
-        return super::print_response(&request(method)?);
+    let uploads: Vec<String> = match &method {
+        Method::FeedAskImages(params) => params
+            .images
+            .iter()
+            .map(|image| image.upload_id.clone())
+            .collect(),
+        _ => Vec::new(),
     };
-    let response = match request_until(method, deadline) {
+    let Some(deadline) = deadline else {
+        return super::print_response(&older_server(request(method)?, &uploads));
+    };
+    let response = match request_until(method, deadline)
+        .map(|response| older_server(response, &uploads))
+    {
         Ok(response) => response,
         Err(_) if Instant::now() >= deadline => {
             println!(
@@ -304,6 +339,97 @@ fn ask_command(flags: &[String]) -> std::io::Result<i32> {
             Ok(1)
         }
     }
+}
+
+/// A refused `feed.ask_images` leaves its uploads to nobody: they are discarded (one the
+/// server took already is not there). An older server refuses it as an unknown method,
+/// which is said plainly.
+fn older_server(response: Value, uploads: &[String]) -> Value {
+    if response.get("error").is_none() {
+        return response;
+    }
+    discard_uploads(uploads);
+    let unknown = response["error"]["message"]
+        .as_str()
+        .is_some_and(|message| message.contains("unknown variant `feed.ask_images`"));
+    if !unknown {
+        return response;
+    }
+    json!({"error": {"code": "feed_images_unsupported", "message":
+        "the herdr server here is too old for card images; update it and restart it. Nothing was posted."}})
+}
+
+fn discard_uploads(uploads: &[String]) {
+    for upload_id in uploads {
+        let _ = crate::persist::gram_files::discard_staged(upload_id);
+    }
+}
+
+/// Stages each image the asker named in this machine's Gram upload staging, for
+/// `feed.ask_images`, which checks them. Written here, not over the socket: the Feed server
+/// is this machine's, while `gram.upload_chunk` may be relayed to another, and a file write
+/// does not wait on a server. Read as the asker: only a regular file of at most 5 MiB. One
+/// that fails discards every upload begun.
+fn upload_images(paths: &[String]) -> Result<Vec<FeedImageUpload>, Value> {
+    const MAX_BYTES: u64 = 5 * 1024 * 1024;
+    let mut images: Vec<FeedImageUpload> = Vec::new();
+    let mut begun: Vec<String> = Vec::new();
+    let refuse = |code: &str, message: String, begun: &[String]| {
+        discard_uploads(begun);
+        json!({"code": code, "message": message})
+    };
+    for path in paths {
+        let path = std::path::Path::new(path);
+        let shown = path.display();
+        let read = (|| {
+            // Checked before opening: a FIFO would block the open.
+            if !std::fs::metadata(path)?.is_file() {
+                return Err(std::io::Error::other("not a file"));
+            }
+            let mut bytes = Vec::new();
+            std::fs::File::open(path)?
+                .take(MAX_BYTES + 1)
+                .read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })();
+        let bytes = match read {
+            Ok(bytes) if bytes.len() as u64 <= MAX_BYTES => bytes,
+            Ok(_) => {
+                return Err(refuse(
+                    "feed_image_refused",
+                    format!("{shown}: larger than 5 MiB"),
+                    &begun,
+                ))
+            }
+            Err(err) => {
+                return Err(refuse(
+                    "feed_image_refused",
+                    format!("{shown}: {err}"),
+                    &begun,
+                ))
+            }
+        };
+        let upload_id = format!("feed-{}", crate::persist::gram::new_id());
+        begun.push(upload_id.clone());
+        for (index, piece) in bytes.chunks(512 * 1024).enumerate() {
+            let offset = (index * 512 * 1024) as u64;
+            if let Err(err) = crate::persist::gram_files::append_chunk(&upload_id, offset, piece) {
+                return Err(refuse(
+                    "feed_image_upload_failed",
+                    format!("{shown}: {err}"),
+                    &begun,
+                ));
+            }
+        }
+        images.push(FeedImageUpload {
+            upload_id,
+            name: path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        });
+    }
+    Ok(images)
 }
 
 fn request(method: Method) -> std::io::Result<Value> {
@@ -369,11 +495,20 @@ mod tests {
             ask_args(&flags(&["--wait", "--source", "x", "--timeout", "10"])),
             Some(AskArgs {
                 source: Some("x".into()),
+                images: Vec::new(),
                 wait: Some(Duration::from_secs(10))
             }),
         );
         assert!(ask_args(&flags(&["--timeout", "10"])).is_none());
         assert!(ask_args(&flags(&["--source", "x", "--source", "y"])).is_none());
+        assert_eq!(
+            ask_args(&flags(&["--image", "a.png", "--image", "b.jpg"])).map(|args| args.images),
+            Some(vec!["a.png".to_owned(), "b.jpg".to_owned()])
+        );
+        assert!(ask_args(&flags(&[
+            "--image", "1", "--image", "2", "--image", "3", "--image", "4", "--image", "5"
+        ]))
+        .is_none());
         assert_eq!(
             done_args(&flags(&[
                 "--failed",

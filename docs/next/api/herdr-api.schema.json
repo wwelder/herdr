@@ -3407,6 +3407,39 @@
           ],
           "type": "object"
         },
+        "FeedAskImagesParams": {
+          "description": "Parameters for `feed.ask_images`: `feed.ask` (or `feed.ask_wait` with `wait`) with images\nuploaded through `gram.upload_chunk`. A method of its own, so an older server refuses it\nrather than post a card whose images it cannot show.",
+          "properties": {
+            "caller_pane_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "card": true,
+            "images": {
+              "items": {
+                "$ref": "#/schemas/request/$defs/FeedImageUpload"
+              },
+              "type": "array"
+            },
+            "source": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "wait": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "card",
+            "images"
+          ],
+          "type": "object"
+        },
         "FeedAskParams": {
           "description": "Parameters for `feed.ask` — an agent asks the owner something: `card` is a feed card\n(`title`, `body`, `actions` and/or `input`, ...) that herdr writes as\n`<source>/<id>.json` (`source` defaults to `agents`); like every new card, it is pushed\nto the owner's phone (Time Sensitive with `\"urgent\": true`). The owner's answer is typed back into the asking pane\n(`caller_pane_id`) as a prompt.",
           "properties": {
@@ -3467,6 +3500,48 @@
           "required": [
             "source",
             "id"
+          ],
+          "type": "object"
+        },
+        "FeedImageParams": {
+          "description": "Parameters for `feed.image`: an image of the question `id` of `source`, by the sha256\nits card lists, and where to start.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "offset": {
+              "default": 0,
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "sha256": {
+              "type": "string"
+            },
+            "source": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "source",
+            "id",
+            "sha256"
+          ],
+          "type": "object"
+        },
+        "FeedImageUpload": {
+          "description": "One image for `feed.ask_images`: a `gram.upload_chunk` upload and the file's name.",
+          "properties": {
+            "name": {
+              "default": "",
+              "type": "string"
+            },
+            "upload_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "upload_id"
           ],
           "type": "object"
         },
@@ -9247,6 +9322,23 @@
           "type": "object"
         },
         {
+          "description": "`feed.ask`/`feed.ask_wait` with images uploaded through `gram.upload_chunk`.",
+          "properties": {
+            "method": {
+              "const": "feed.ask_images",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/FeedAskImagesParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "method": {
               "const": "feed.mark",
@@ -9287,6 +9379,23 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/FeedReplyParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A chunk of an image a Feed card lists, by its sha256.",
+          "properties": {
+            "method": {
+              "const": "feed.image",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/FeedImageParams"
             }
           },
           "required": [
@@ -19923,6 +20032,43 @@
               },
               "required": [
                 "type"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "One chunk of a Feed card's image; `size` is the whole image's.",
+              "properties": {
+                "data_base64": {
+                  "type": "string"
+                },
+                "mime": {
+                  "type": "string"
+                },
+                "offset": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "sha256": {
+                  "type": "string"
+                },
+                "size": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "feed_image",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "sha256",
+                "mime",
+                "size",
+                "offset",
+                "data_base64"
               ],
               "type": "object"
             },

@@ -150,6 +150,10 @@ pub struct FeedAskParams {
     /// since an agent harness can run commands with another pane's environment.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub caller_pids: Vec<u32>,
+    /// Set by the server from a `feed.ask_images`, never read from the wire.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub pending_images: Option<crate::api::feed::PendingImages>,
 }
 
 /// Create a question whose asker waits for the answer with `feed.reply` on the selected
@@ -159,6 +163,10 @@ pub struct FeedAskWaitParams {
     pub card: serde_json::Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// Set by the server from a `feed.ask_images`, never read from the wire.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub pending_images: Option<crate::api::feed::PendingImages>,
 }
 
 /// Parameters for `feed.act` — the owner answers card `id` of `source`: one of the
@@ -194,6 +202,40 @@ pub struct FeedReplyParams {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<String>,
+}
+
+/// Parameters for `feed.image`: an image of the question `id` of `source`, by the sha256
+/// its card lists, and where to start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedImageParams {
+    pub source: String,
+    pub id: String,
+    pub sha256: String,
+    #[serde(default)]
+    pub offset: u64,
+}
+
+/// One image for `feed.ask_images`: a `gram.upload_chunk` upload and the file's name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedImageUpload {
+    pub upload_id: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+/// Parameters for `feed.ask_images`: `feed.ask` (or `feed.ask_wait` with `wait`) with images
+/// uploaded through `gram.upload_chunk`. A method of its own, so an older server refuses it
+/// rather than post a card whose images it cannot show.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedAskImagesParams {
+    pub card: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub wait: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_pane_id: Option<String>,
+    pub images: Vec<FeedImageUpload>,
 }
 
 /// Apply a receipt to the exact managed answer, on the Feed server.

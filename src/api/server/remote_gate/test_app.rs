@@ -132,7 +132,7 @@ pub(in crate::api::server) fn start(tag: &str) -> Harness {
                 }
             }
             match api_rx.try_recv() {
-                Ok(message) if matches!(message.request.method, Method::AgentPrompt(_)) => {
+                Ok(message) if message.request.method.as_agent_prompt().is_some() => {
                     app.handle_deferred_agent_api_request(message.request, message.respond_to);
                 }
                 Ok(message) if matches!(message.request.method, Method::AgentTranscript(_)) => {

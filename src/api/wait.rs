@@ -1272,6 +1272,7 @@ mod tests {
         let response = prompt_agent_with_effect_timeout(
             name.into(),
             crate::api::schema::AgentPromptParams {
+                require_empty_composer: false,
                 input_source: None,
                 guest_prompt: None,
                 target: "reviewer".into(),

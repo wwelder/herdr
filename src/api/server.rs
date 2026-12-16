@@ -284,6 +284,11 @@ pub(crate) fn default_capabilities() -> Option<ServerCapabilities> {
         transcript_relay_entries: true,
         transcript_agy: true,
         prompt_log: true,
+        prompt_require_empty_composer: true,
+        prompt_require_empty_composer_agents: crate::terminal::INPUT_BOX_AGENTS
+            .iter()
+            .map(|&agent| crate::detect::agent_label(agent).to_string())
+            .collect(),
     })
 }
 
@@ -2420,6 +2425,32 @@ fn maybe_route_to_peer(
         }
         return Some(result);
     }
+    // A peer that does not advertise `prompt_require_empty_composer` ignores
+    // the option and writes the prompt over whatever is in the input box.
+    if matches!(&request.method, Method::AgentPrompt(params) if params.require_empty_composer)
+        && !peer_target.prompt_require_empty_composer()
+    {
+        let response = ErrorResponse {
+            id: request_id.to_owned(),
+            error: ErrorBody {
+                code: "input_box_unread".into(),
+                message: format!(
+                    "machine {alias} has not advertised prompt_require_empty_composer, so it cannot check the agent's input box; nothing was written; update Herdr there"
+                ),
+            },
+        };
+        let result = write_json_line_allow_disconnect(stream, &response);
+        match &result {
+            Ok(()) => crate::logging::api_request_completed(
+                request_id,
+                method,
+                "input_box_unread",
+                changes_ui,
+            ),
+            Err(err) => crate::logging::api_request_failed(request_id, method, &err.to_string()),
+        }
+        return Some(result);
+    }
     // A peer without topics would refuse `agent.topics.*`, and one without
     // topic suggestions their methods; one that does not honour `topic` on
     // `agent.transcript` would page the agent's own conversation instead, as
@@ -3595,6 +3626,7 @@ fn caller_timeout_dispatch_uses_timeout_error() {
         Request {
             id: "prompt-timeout".into(),
             method: Method::AgentPrompt(crate::api::schema::AgentPromptParams {
+                require_empty_composer: false,
                 input_source: None,
                 guest_prompt: None,
                 target: "reviewer".into(),
@@ -4209,6 +4241,8 @@ mod tests {
                 transcript_relay_entries: false,
                 transcript_agy: false,
                 prompt_log: false,
+                prompt_require_empty_composer: false,
+                prompt_require_empty_composer_agents: Vec::new(),
             }),
             None,
             None,
@@ -5078,6 +5112,29 @@ mod tests {
 
     /// Clients check this before sending `pane.send_text` with `bracketed`,
     /// which older servers ignore (they write the text unwrapped).
+    #[test]
+    fn ping_advertises_prompt_require_empty_composer_and_its_agents() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let response = handle_request(
+            Request {
+                id: "req_1".into(),
+                method: Method::Ping(crate::api::schema::PingParams::default()),
+            },
+            &tx,
+            default_capabilities(),
+            None,
+            None,
+            None,
+        );
+        let value: serde_json::Value = serde_json::from_str(&response).unwrap();
+        let capabilities = &value["result"]["capabilities"];
+        assert_eq!(capabilities["prompt_require_empty_composer"], true);
+        assert_eq!(
+            capabilities["prompt_require_empty_composer_agents"],
+            serde_json::json!(["claude", "codex", "agy"])
+        );
+    }
+
     #[test]
     fn ping_advertises_pane_send_text_bracketed() {
         let (tx, _rx) = mpsc::unbounded_channel();
@@ -5989,6 +6046,7 @@ mod federation_tests {
             &mut prompt,
             "prompt",
             Method::AgentPrompt(AgentPromptParams {
+                require_empty_composer: false,
                 input_source: None,
                 guest_prompt: None,
                 target: "a".into(),
@@ -6084,6 +6142,7 @@ mod federation_tests {
             &mut stream,
             "prompt",
             Method::AgentPrompt(AgentPromptParams {
+                require_empty_composer: false,
                 input_source: None,
                 guest_prompt: None,
                 target: "a".into(),
@@ -8216,6 +8275,7 @@ mod federation_tests {
     fn routable_target_mut_selects_the_proxyable_target_field() {
         // Agent methods carry the target in `target`; a rewrite is reflected.
         let mut prompt = Method::AgentPrompt(AgentPromptParams {
+            require_empty_composer: false,
             input_source: None,
             guest_prompt: None,
             target: "remote/a".into(),
@@ -8836,6 +8896,52 @@ mod federation_tests {
         let response = home_roundtrip(
             &mut plain,
             serde_json::json!({"id": "t1", "method": "pane.send_text", "params": {"pane_id": "remote/w1:p1", "text": "ls"}}),
+        );
+        assert_eq!(response, sent);
+        assert_eq!(peer.seen.lock().expect("seen lock").len(), 2);
+    }
+
+    /// A require-empty `agent.prompt` reaches a peer that advertises
+    /// `prompt_require_empty_composer`. An older peer would ignore the option
+    /// and write over the agent's draft, so there it is refused at home and
+    /// never forwarded; plain prompts still are.
+    #[test]
+    fn proxy_sends_require_empty_prompts_only_to_a_peer_advertising_it() {
+        let sent = serde_json::json!({"id": "p1", "result": {"type": "ok"}}).to_string();
+        let guarded = serde_json::json!({
+            "id": "p1",
+            "method": "agent.prompt",
+            "params": {"target": "remote/w1:p1", "text": "hello", "require_empty_composer": true},
+        });
+
+        let (peer, route) =
+            polled_rename_peer(default_capabilities().expect("capabilities"), sent.clone());
+        let mut home = drive_home_routes(HashMap::from([("remote".to_string(), route)]));
+        assert_eq!(home_roundtrip(&mut home, guarded.clone()), sent);
+        let seen = peer.seen.lock().expect("seen lock");
+        let forwarded: serde_json::Value = serde_json::from_str(&seen[1]).unwrap();
+        assert_eq!(
+            forwarded["params"],
+            serde_json::json!({"target": "w1:p1", "text": "hello", "require_empty_composer": true})
+        );
+
+        let old_peer = ServerCapabilities {
+            prompt_require_empty_composer: false,
+            ..default_capabilities().expect("capabilities")
+        };
+        let (peer, route) = polled_rename_peer(old_peer, sent.clone());
+        let home = || drive_home_routes(HashMap::from([("remote".to_string(), route.clone())]));
+        let mut refused = home();
+        let response: serde_json::Value =
+            serde_json::from_str(&home_roundtrip(&mut refused, guarded)).unwrap();
+        assert_eq!(response["error"]["code"], "input_box_unread", "{response}");
+        assert!(refused.api_rx.try_recv().is_err());
+        assert_eq!(peer.seen.lock().expect("seen lock").len(), 1);
+
+        let mut plain = home();
+        let response = home_roundtrip(
+            &mut plain,
+            serde_json::json!({"id": "p1", "method": "agent.prompt", "params": {"target": "remote/w1:p1", "text": "hello"}}),
         );
         assert_eq!(response, sent);
         assert_eq!(peer.seen.lock().expect("seen lock").len(), 2);

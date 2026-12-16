@@ -2117,6 +2117,10 @@
               ],
               "description": "`app` when a HerdrUp client sends for the owner (owner connection\nonly); absent for scripts, the CLI and other agents."
             },
+            "require_empty_composer": {
+              "description": "Write nothing unless the agent's input box is on screen and empty,\nread in the step that queues the prompt: a prompt submits whatever\nis already in the box with it. Refused with `input_box_has_text`\nwhen the box holds typed text or input reached the pane too\nrecently to show, and with `input_box_unread` when no box can be\nread (a dialog, a mid-redraw frame, or a kind herdr cannot read).\nServers that honour it advertise\n`capabilities.prompt_require_empty_composer` and list the kinds\nthey read in `prompt_require_empty_composer_agents`; older ones\nignore it and write over a draft, so a caller must see the\ncapability before relying on it.",
+              "type": "boolean"
+            },
             "target": {
               "type": "string"
             },
@@ -22646,6 +22650,18 @@
               "default": false,
               "description": "Serves `prompt_log.list`, `prompt_log.mark_read`, and the\n`prompt_log.changed` subscription event.",
               "type": "boolean"
+            },
+            "prompt_require_empty_composer": {
+              "default": false,
+              "description": "`agent.prompt` honours `require_empty_composer`: it writes nothing\nunless the agent's input box is on screen and empty, and refuses with\n`input_box_has_text` or `input_box_unread`. Older servers ignore the\nfield and write over a draft, so clients must not send a prompt that\nrelies on it there.",
+              "type": "boolean"
+            },
+            "prompt_require_empty_composer_agents": {
+              "description": "Agent kinds (as `AgentInfo.agent` names them) whose input box this\nserver reads for `require_empty_composer`. A prompt to any other kind\nwith the option is refused with `input_box_unread`.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "rename_preconditions": {
               "default": false,

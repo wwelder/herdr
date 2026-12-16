@@ -572,6 +572,10 @@ impl PaneTerminal {
         self.ghostty.composer_frame()
     }
 
+    pub(crate) fn input_box_frame(&self) -> crate::terminal::InputBoxFrame {
+        self.ghostty.input_box_frame()
+    }
+
     pub(crate) fn try_compress_incremental_if_activity(
         &self,
         expected_activity: u64,
@@ -2425,6 +2429,25 @@ impl GhosttyPaneTerminal {
         }
     }
 
+    /// The active area's rows with each cell's hint styling, for reading an
+    /// agent's input box. Not for hot paths: every cell costs a style lookup.
+    pub(crate) fn input_box_frame(&self) -> crate::terminal::InputBoxFrame {
+        let Ok(core) = self.core.lock() else {
+            return crate::terminal::InputBoxFrame::default();
+        };
+        let synchronized_output_active = core
+            .terminal
+            .mode_get(crate::ghostty::MODE_SYNCHRONIZED_OUTPUT)
+            .unwrap_or(false);
+        match ghostty_input_box_lines(&core.terminal) {
+            Ok(lines) => crate::terminal::InputBoxFrame {
+                lines,
+                frame_stable: !synchronized_output_active,
+            },
+            Err(_) => crate::terminal::InputBoxFrame::default(),
+        }
+    }
+
     #[cfg(test)]
     pub fn recent_text(&self, lines: usize) -> String {
         self.recent_text_snapshot(lines).text
@@ -3323,6 +3346,35 @@ fn ghostty_extract_selection(
     let ((start_row, start_col), (end_row, end_col)) = selection.ordered_cells();
     core.terminal
         .read_text_screen((start_col, start_row), (end_col, end_row), false)
+}
+
+fn ghostty_input_box_lines(
+    terminal: &crate::ghostty::Terminal,
+) -> Result<Vec<Vec<crate::terminal::InputBoxCell>>, crate::ghostty::Error> {
+    let rows = usize::from(terminal.rows()?);
+    let Some((start, end, _)) = ghostty_recent_read_range(terminal, rows)? else {
+        return Ok(Vec::new());
+    };
+    let mut lines = Vec::with_capacity(end.saturating_sub(start).saturating_add(1));
+    for y in start..=end {
+        let mut line = Vec::new();
+        terminal.for_each_screen_row_styled_cell(y as u32, |wide, graphemes, style| {
+            if wide == crate::ghostty::CellWide::SpacerTail {
+                return;
+            }
+            let ch = graphemes
+                .first()
+                .filter(|&&codepoint| codepoint != crate::ghostty::KITTY_UNICODE_PLACEHOLDER)
+                .and_then(|&codepoint| char::from_u32(codepoint))
+                .unwrap_or(' ');
+            // Agents draw an empty box's hint faint (SGR 2) or bright black
+            // (SGR 90, palette 8); typed text is never drawn that way.
+            let hint = style.faint || style.fg_color == Some(crate::ghostty::CellColor::Palette(8));
+            line.push(crate::terminal::InputBoxCell { ch, hint });
+        })?;
+        lines.push(line);
+    }
+    Ok(lines)
 }
 
 fn ghostty_screen_row(

@@ -420,6 +420,17 @@ fn ping_reports_the_owner_protocol_and_scope_but_not_the_owners_capabilities() {
         assert_eq!(capabilities["agent_topic_suggestions"], true, "{pong}");
         assert_eq!(capabilities["owner_browser_origin"], true, "{pong}");
         assert_eq!(capabilities["agent_read_recent_unwrapped"], true, "{pong}");
+        // A browser prompts in both scopes, so both learn it may ask for an
+        // empty input box, and for which kinds.
+        assert_eq!(
+            capabilities["prompt_require_empty_composer"], true,
+            "{pong}"
+        );
+        assert_eq!(
+            capabilities["prompt_require_empty_composer_agents"],
+            json!(["claude", "codex", "agy"]),
+            "{pong}"
+        );
         assert_eq!(
             capabilities.get("server_update").is_some(),
             input_stream,

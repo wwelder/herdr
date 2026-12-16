@@ -1701,6 +1701,11 @@ pub struct PaneRuntime {
     /// and do not count. Lets a caller tell whether anything reached the agent
     /// since a point in time without knowing which path wrote it.
     user_input_seq: AtomicU64,
+    /// When the latest write queued to the PTY input settles: its queue time,
+    /// or for a prompt submission the time its Enter is due. The agent cannot
+    /// have drawn input it has not been given, so its input box is not read
+    /// before this (`agent.prompt`'s `require_empty_composer`).
+    input_settles_at: Cell<Option<std::time::Instant>>,
     // Task handles for deterministic shutdown
     compression: TerminalCompressionTask,
     detect_handle: Option<tokio::task::AbortHandle>,
@@ -2933,6 +2938,7 @@ impl PaneRuntime {
             compression,
             epoch,
             user_input_seq: AtomicU64::new(0),
+            input_settles_at: Cell::new(None),
             detect_handle: Some(detect_handle),
         })
     }
@@ -3618,6 +3624,7 @@ impl PaneRuntime {
             compression,
             epoch,
             user_input_seq: AtomicU64::new(0),
+            input_settles_at: Cell::new(None),
             detect_handle,
         })
     }
@@ -3898,6 +3905,14 @@ impl PaneRuntime {
         (frame, after)
     }
 
+    pub(crate) fn input_box_frame(&self) -> crate::terminal::InputBoxFrame {
+        let before = self.detection_content_seq.load(Ordering::Acquire);
+        let mut frame = self.terminal.input_box_frame();
+        let after = self.detection_content_seq.load(Ordering::Acquire);
+        frame.frame_stable &= before == after;
+        frame
+    }
+
     pub(crate) fn detection_content_seq(&self) -> u64 {
         self.detection_content_seq.load(Ordering::Acquire)
     }
@@ -4056,7 +4071,22 @@ impl PaneRuntime {
 
     pub fn try_send_bytes(&self, bytes: Bytes) -> Result<(), mpsc::error::TrySendError<Bytes>> {
         self.user_input_seq.fetch_add(1, Ordering::AcqRel);
+        self.note_input_until(std::time::Instant::now());
         self.io.try_send_bytes(bytes)
+    }
+
+    fn note_input_until(&self, settles_at: std::time::Instant) {
+        let latest = self
+            .input_settles_at
+            .get()
+            .map_or(settles_at, |current| current.max(settles_at));
+        self.input_settles_at.set(Some(latest));
+    }
+
+    /// When the latest write queued to the PTY input settles; `None` when
+    /// nothing was ever written through this runtime.
+    pub(crate) fn input_settles_at(&self) -> Option<std::time::Instant> {
+        self.input_settles_at.get()
     }
 
     /// How many user or API writes reached this runtime's PTY input so far.
@@ -4088,6 +4118,7 @@ impl PaneRuntime {
         guard: Option<crate::pty::SubmissionGuard>,
     ) -> std::io::Result<std::sync::mpsc::Receiver<std::io::Result<()>>> {
         self.user_input_seq.fetch_add(1, Ordering::AcqRel);
+        self.note_input_until(std::time::Instant::now() + delay);
         self.io
             .queue_user_input_submission_guarded(text, enter, delay, deadline, guard)
     }
@@ -4480,6 +4511,7 @@ impl PaneRuntime {
                 compression,
                 epoch: next_pane_epoch(),
                 user_input_seq: AtomicU64::new(0),
+                input_settles_at: Cell::new(None),
                 detect_handle: Some(tokio::spawn(async {}).abort_handle()),
             },
             rx,
@@ -5996,6 +6028,7 @@ mod tests {
             compression,
             epoch: next_pane_epoch(),
             user_input_seq: AtomicU64::new(0),
+            input_settles_at: Cell::new(None),
             detect_handle: Some(tokio::spawn(async {}).abort_handle()),
         };
 
@@ -6038,6 +6071,7 @@ mod tests {
             compression,
             epoch: next_pane_epoch(),
             user_input_seq: AtomicU64::new(0),
+            input_settles_at: Cell::new(None),
             detect_handle: Some(tokio::spawn(async {}).abort_handle()),
         };
 

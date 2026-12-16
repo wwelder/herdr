@@ -211,6 +211,7 @@ fn agent_start_and_prompt_requests_round_trip() {
     let prompt = Request {
         id: "prompt".into(),
         method: Method::AgentPrompt(AgentPromptParams {
+            require_empty_composer: false,
             input_source: None,
             guest_prompt: None,
             target: "reviewer".into(),
@@ -228,6 +229,7 @@ fn agent_start_and_prompt_requests_round_trip() {
     let prompt_and_wait = Request {
         id: "prompt-and-wait".into(),
         method: Method::AgentPrompt(AgentPromptParams {
+            require_empty_composer: false,
             input_source: None,
             guest_prompt: None,
             target: "reviewer".into(),
@@ -1321,6 +1323,8 @@ fn success_response_round_trips() {
                 transcript_relay_entries: false,
                 transcript_agy: false,
                 prompt_log: false,
+                prompt_require_empty_composer: false,
+                prompt_require_empty_composer_agents: Vec::new(),
             }),
         },
     };

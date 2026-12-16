@@ -405,6 +405,14 @@ impl TerminalRuntime {
         self.0.composer_frame()
     }
 
+    pub(crate) fn input_box_frame(&self) -> crate::terminal::InputBoxFrame {
+        self.0.input_box_frame()
+    }
+
+    pub(crate) fn input_settles_at(&self) -> Option<std::time::Instant> {
+        self.0.input_settles_at()
+    }
+
     pub(crate) fn detection_content_seq(&self) -> u64 {
         self.0.detection_content_seq()
     }

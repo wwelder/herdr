@@ -163,6 +163,8 @@ const CHAT_CAPABILITIES: &[&str] = &[
     "gram_thumbnails",
     "owner_browser_origin",
     "prompt_log",
+    "prompt_require_empty_composer",
+    "prompt_require_empty_composer_agents",
 ];
 const TERMINAL_CAPABILITIES: &[&str] = &[
     "pane_input_stream",

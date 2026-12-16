@@ -486,6 +486,21 @@ cli_params! {
         /// only); absent for scripts, the CLI and other agents.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub input_source: Option<super::InputSource> => Field::new(None::<super::InputSource>),
+        /// Write nothing unless the agent's input box is on screen and empty,
+        /// read in the step that queues the prompt: a prompt submits whatever
+        /// is already in the box with it. Refused with `input_box_has_text`
+        /// when the box holds typed text or input reached the pane too
+        /// recently to show, and with `input_box_unread` when no box can be
+        /// read (a dialog, a mid-redraw frame, or a kind herdr cannot read).
+        /// Servers that honour it advertise
+        /// `capabilities.prompt_require_empty_composer` and list the kinds
+        /// they read in `prompt_require_empty_composer_agents`; older ones
+        /// ignore it and write over a draft, so a caller must see the
+        /// capability before relying on it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub require_empty_composer: bool => Field::new(false).input(
+            crate::cli::projection::boolean("require-empty-composer", true)
+                .help("Write nothing unless the agent's input box is on screen and empty")),
         /// Server-only guest attribution attached by `guest_gate`; never on the wire.
         #[serde(skip)]
         #[schemars(skip)]

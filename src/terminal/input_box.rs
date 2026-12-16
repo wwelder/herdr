@@ -146,11 +146,11 @@ fn is_rule(line: &[InputBoxCell]) -> bool {
     line.iter().take_while(|cell| cell.ch == '─').count() >= MIN_RULE_CELLS
 }
 
-/// agy's tray of running background tasks and subagents: rows like
-/// `  ● [07:44:58] npm run dev running` or `  ● Agent(<name>) …` directly
-/// below the box's closing rule, then a rule of its own. Returns that rule's
-/// row. Any other row before the rule, or more than [`MAX_TRAY_ROWS`] rows,
-/// is no tray.
+/// agy's tray of running background tasks and subagents: rows of
+/// `  ● [07:44:58] <command>` or `  ● Agent(<name>) …` directly below the
+/// box's closing rule, then a rule of its own. Returns that rule's row. Any
+/// other row before the rule, or more than [`MAX_TRAY_ROWS`] rows, is no
+/// tray.
 fn agy_tray_end(lines: &[Vec<InputBoxCell>], box_bottom: usize) -> Option<usize> {
     let rows = lines[box_bottom + 1..]
         .iter()
@@ -162,11 +162,25 @@ fn agy_tray_end(lines: &[Vec<InputBoxCell>], box_bottom: usize) -> Option<usize>
 }
 
 fn is_tray_row(line: &[InputBoxCell]) -> bool {
-    let mut cells = line
+    let row: String = line
         .iter()
         .skip_while(|cell| cell.ch == ' ')
-        .map(|cell| cell.ch);
-    cells.next() == Some('●') && cells.next() == Some(' ')
+        .map(|cell| cell.ch)
+        .collect();
+    let Some(item) = row.strip_prefix("● ") else {
+        return false;
+    };
+    // A task: its start time, `[hh:mm:ss]`, then its command.
+    let task = item.as_bytes().get(..11).is_some_and(|time| {
+        time.iter().enumerate().all(|(index, &byte)| match index {
+            0 => byte == b'[',
+            3 | 6 => byte == b':',
+            9 => byte == b']',
+            10 => byte == b' ',
+            _ => byte.is_ascii_digit(),
+        })
+    });
+    task || item.starts_with("Agent(")
 }
 
 fn opens_box(line: &[InputBoxCell], agent: Agent, glyph: char) -> bool {
@@ -467,10 +481,18 @@ mod tests {
         let footer = "? for shortcuts";
         assert_eq!(agy(&[task, task, RULE, footer]), InputBoxReading::Empty);
         // A menu, a dialog or any other row between rules is a panel.
+        assert_eq!(
+            agy(&["  ● Agent(self: Background Sleeper)  . · 10s", RULE, footer]),
+            InputBoxReading::Empty
+        );
         for other in [
             "  ↑/↓ Navigate · enter Select · tab Complete",
             "  ○ [07:44:58] npm run dev running",
             "  ●[07:44:58] npm run dev running",
+            "  ● Review changes",
+            "  ● [7:44:58] npm run dev running",
+            "  ● [07:44:58]npm run dev running",
+            "  ● agent(self)",
             "",
         ] {
             assert_eq!(

@@ -196,6 +196,14 @@ pub struct FeedReplyParams {
     pub generation: Option<String>,
 }
 
+/// Parameters for `feed.image`: the image's sha256, as the card lists it, and where to start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedImageParams {
+    pub sha256: String,
+    #[serde(default)]
+    pub offset: u64,
+}
+
 /// Apply a receipt to the exact managed answer, on the Feed server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FeedReceiptParams {

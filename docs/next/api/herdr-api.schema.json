@@ -3470,6 +3470,24 @@
           ],
           "type": "object"
         },
+        "FeedImageParams": {
+          "description": "Parameters for `feed.image`: the image's sha256, as the card lists it, and where to start.",
+          "properties": {
+            "offset": {
+              "default": 0,
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "sha256": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "sha256"
+          ],
+          "type": "object"
+        },
         "FeedMarkParams": {
           "description": "Parameters for `feed.mark` — the owner has read `cards`, or with `read: false` has not.\nMarks are shared by all devices. Send at most 1000 references per request (each name\nat most 256 bytes), in several requests for more. A missing card is not an error. Kept\nanswers (`<id>/<answer>`) are always read and need no mark.",
           "properties": {
@@ -9287,6 +9305,23 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/FeedReplyParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A chunk of an image a Feed card lists, by its sha256.",
+          "properties": {
+            "method": {
+              "const": "feed.image",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/FeedImageParams"
             }
           },
           "required": [
@@ -19923,6 +19958,43 @@
               },
               "required": [
                 "type"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "One chunk of a Feed card's image; `size` is the whole image's.",
+              "properties": {
+                "data_base64": {
+                  "type": "string"
+                },
+                "mime": {
+                  "type": "string"
+                },
+                "offset": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "sha256": {
+                  "type": "string"
+                },
+                "size": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "feed_image",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "sha256",
+                "mime",
+                "size",
+                "offset",
+                "data_base64"
               ],
               "type": "object"
             },

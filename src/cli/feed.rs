@@ -8,7 +8,7 @@ use crate::api::schema::{
 use serde_json::{json, Value};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
-const USAGE: &str = "usage: herdr feed ask [--source NAME] [--wait [--timeout SECONDS]] < card.json
+const USAGE: &str = "usage: herdr feed ask [--source NAME] [--image PATH]... [--wait [--timeout SECONDS]] < card.json
        herdr feed done SOURCE/ID --answer TOKEN --text RESULT [--failed] [--by NAME] [--local]
        herdr feed recover SOURCE/ID --answer TOKEN [--local]
        herdr feed reply SOURCE/ID [--generation GENERATION] | herdr feed pending";
@@ -124,15 +124,22 @@ fn usage() -> i32 {
 #[derive(Debug, PartialEq, Eq)]
 struct AskArgs {
     source: Option<String>,
+    /// Images shown with the card (`--image`, at most four).
+    images: Vec<String>,
     wait: Option<Duration>,
 }
 
 fn ask_args(mut flags: &[String]) -> Option<AskArgs> {
     let (mut source, mut wait, mut timeout) = (None, false, None);
+    let mut images = Vec::new();
     while let [flag, rest @ ..] = flags {
         match (flag.as_str(), rest) {
             ("--source", [value, next @ ..]) if source.is_none() => {
                 source = Some(value.clone());
+                flags = next;
+            }
+            ("--image", [path, next @ ..]) if images.len() < crate::api::feed::MAX_CARD_IMAGES => {
+                images.push(path.clone());
                 flags = next;
             }
             ("--wait", _) if !wait => {
@@ -152,6 +159,7 @@ fn ask_args(mut flags: &[String]) -> Option<AskArgs> {
     }
     Some(AskArgs {
         source,
+        images,
         wait: wait.then(|| Duration::from_secs(timeout.unwrap_or(3600))),
     })
 }
@@ -219,13 +227,38 @@ fn ask_command(flags: &[String]) -> std::io::Result<i32> {
     std::io::stdin()
         .take(256 * 1024 + 1)
         .read_to_string(&mut text)?;
-    let card: Value = match serde_json::from_str(&text) {
+    let mut card: Value = match serde_json::from_str(&text) {
         Ok(card) => card,
         Err(parse) => {
             eprintln!("the card on stdin is not JSON: {parse}");
             return Ok(usage());
         }
     };
+    if !args.images.is_empty() {
+        // Staged here, as the asker: the server only checks that each is staged.
+        let mut images = Vec::new();
+        for path in &args.images {
+            match crate::api::feed::stage_image(std::path::Path::new(path)) {
+                Ok(image) => images.push(image),
+                Err(refused) => {
+                    eprintln!(
+                        "{}",
+                        json!({"error": {"code": "feed_image_refused", "message": refused}})
+                    );
+                    return Ok(1);
+                }
+            }
+        }
+        match card.as_object_mut() {
+            Some(object) => {
+                object.insert("images".into(), Value::Array(images));
+            }
+            None => {
+                eprintln!("the card on stdin is not a JSON object");
+                return Ok(usage());
+            }
+        }
+    }
     let expires = card["expires"]
         .as_str()
         .and_then(|raw| OffsetDateTime::parse(raw, &Rfc3339).ok());
@@ -369,11 +402,20 @@ mod tests {
             ask_args(&flags(&["--wait", "--source", "x", "--timeout", "10"])),
             Some(AskArgs {
                 source: Some("x".into()),
+                images: Vec::new(),
                 wait: Some(Duration::from_secs(10))
             }),
         );
         assert!(ask_args(&flags(&["--timeout", "10"])).is_none());
         assert!(ask_args(&flags(&["--source", "x", "--source", "y"])).is_none());
+        assert_eq!(
+            ask_args(&flags(&["--image", "a.png", "--image", "b.jpg"])).map(|args| args.images),
+            Some(vec!["a.png".to_owned(), "b.jpg".to_owned()])
+        );
+        assert!(ask_args(&flags(&[
+            "--image", "1", "--image", "2", "--image", "3", "--image", "4", "--image", "5"
+        ]))
+        .is_none());
         assert_eq!(
             done_args(&flags(&[
                 "--failed",

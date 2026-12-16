@@ -23,6 +23,7 @@
 //! posted in: one `feed.ask` wrote without `--wait` (`receipt_mode: false`, or an older
 //! herdr's card with an `asker`) is answered the way it was asked, marker or not.
 
+mod images;
 mod receipts;
 
 pub(crate) use receipts::{claim_overdue, overdue_sent, overdue_unsent, record as record_receipt};
@@ -38,9 +39,9 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 use crate::api::schema::{
-    ErrorBody, ErrorResponse, FeedActParams, FeedAskWaitParams, FeedCardInfo, FeedMarkParams,
-    FeedReceiptParams, FeedRecoverParams, FeedReplyParams, FeedWake, ResponseResult,
-    SuccessResponse,
+    ErrorBody, ErrorResponse, FeedActParams, FeedAskWaitParams, FeedCardInfo, FeedImageParams,
+    FeedMarkParams, FeedReceiptParams, FeedRecoverParams, FeedReplyParams, FeedWake,
+    ResponseResult, SuccessResponse,
 };
 
 /// A card is served whole, up to this size; a larger one is listed with an error.
@@ -83,6 +84,7 @@ pub(crate) fn feeds_dir() -> PathBuf {
 pub(crate) fn start_ticker() {
     let spawned = crate::thread_spawn::spawn_named("herdr-feed", || loop {
         receipts::tick(&feeds_dir(), OffsetDateTime::now_utc());
+        images::prune_now_and_then(&feeds_dir());
         std::thread::sleep(TICK);
     });
     if let Err(err) = spawned {
@@ -688,6 +690,38 @@ pub(crate) fn pending_response(request_id: String) -> String {
     .expect("feed.pending response serializes")
 }
 
+/// `feed.image`: a chunk of an image a card lists ([`images`]).
+pub(crate) fn image_response(request_id: String, params: &FeedImageParams) -> String {
+    match images::chunk(&feeds_dir(), &params.sha256, params.offset) {
+        Ok((mime, size, bytes)) => serde_json::to_string(&SuccessResponse {
+            id: request_id,
+            result: ResponseResult::FeedImage {
+                sha256: params.sha256.clone(),
+                mime: mime.to_owned(),
+                size,
+                offset: params.offset,
+                data_base64: base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    bytes,
+                ),
+            },
+        })
+        .expect("feed.image response serializes"),
+        Err(error) => serde_json::to_string(&ErrorResponse {
+            id: request_id,
+            error,
+        })
+        .expect("feed.image error serializes"),
+    }
+}
+
+/// Copies an image for `herdr feed ask --image` into this machine's feeds folder.
+pub(crate) fn stage_image(path: &Path) -> Result<serde_json::Value, String> {
+    images::stage(&feeds_dir(), path)
+}
+
+pub(crate) const MAX_CARD_IMAGES: usize = images::MAX_IMAGES;
+
 pub(crate) fn reply_response(request_id: String, params: &FeedReplyParams) -> String {
     serde_json::to_string(&SuccessResponse {
         id: request_id,
@@ -843,6 +877,7 @@ pub(crate) fn ask_with_mode(
             .map_err(|parse| error("invalid_params", format!("expires: {parse}")))?;
     }
     object.remove("outcome");
+    images::check(dir, object)?;
     object
         .entry("date")
         .or_insert_with(|| serde_json::json!(stamp(now)));

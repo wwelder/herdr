@@ -9,8 +9,9 @@
 //! checked bytes into a new owner-only folder `.pending-<pid>-<nanos>` beside the question
 //! folders, so the last step never crosses a volume. The ask then renames that folder to the
 //! question's `<source>/.herdr/images/<id>/` ([`attach`]) in the same step that writes the
-//! card, whose `images` herdr sets: `[{sha256, mime, size, name}]`. An ask without images is
-//! written exactly as before.
+//! card, under herdr's own key [`CARD_KEY`] (`herdr_images`): `[{sha256, mime, size, name}]`.
+//! A card's own `images` field is never read or changed, and a `herdr_images` a card brings
+//! is removed, so only a list herdr set is ever shown as attachments.
 //!
 //! The app fetches the bytes with `feed.image {source, id, sha256}`, which opens nothing but
 //! that folder's `<64 hex digits>` file and serves it only when it still hashes to that. No path a caller
@@ -45,6 +46,8 @@ const PENDING_KEEP: Duration = Duration::from_secs(60 * 60);
 const PRUNE_EVERY: Duration = Duration::from_secs(10 * 60);
 const PENDING_PREFIX: &str = ".pending-";
 const IMAGES_DIR: &str = "images";
+/// The card key herdr lists an ask's images under; set by herdr only.
+pub(crate) const CARD_KEY: &str = "herdr_images";
 
 /// An ask's images, checked and moved out of staging, waiting for the ask's id. Travels
 /// with `feed.ask`/`feed.ask_wait` from the API thread, never over the wire.
@@ -563,13 +566,16 @@ mod tests {
         let written: Value =
             serde_json::from_slice(&std::fs::read(feeds.join(format!("kg/{id}.json"))).unwrap())
                 .unwrap();
-        assert_eq!(written["images"][0]["sha256"], sha256.as_str());
+        assert_eq!(written["herdr_images"][0]["sha256"], sha256.as_str());
+        assert!(written.get("images").is_none());
         assert_eq!(chunk(&feeds, "kg", &id, &sha256, 0).unwrap().2, PNG);
 
-        // An ask without images is written as it always was, `images` field and all; with
-        // images, herdr's list takes the place of the card's.
+        // A card's own `images` is written as given and never read as attachments; a
+        // `herdr_images` it brings is removed, so only herdr sets that key.
         let mut own = card.clone();
         own["images"] = json!([{"sha256": "0".repeat(64)}, "anything"]);
+        own["herdr_images"] =
+            json!([{"sha256": "1".repeat(64), "mime": "image/png", "size": 1, "name": "x"}]);
         let plain =
             super::super::ask_with_images(&feeds, "kg", own.clone(), None, now, false, None)
                 .unwrap();
@@ -577,6 +583,7 @@ mod tests {
             serde_json::from_slice(&std::fs::read(feeds.join(format!("kg/{plain}.json"))).unwrap())
                 .unwrap();
         assert_eq!(written["images"], own["images"]);
+        assert!(written.get("herdr_images").is_none());
         assert!(!feeds.join("kg/.herdr/images").join(&plain).exists());
         stage(&root, "ask-u3", PNG);
         let pending = claim_with(
@@ -586,15 +593,26 @@ mod tests {
             staging(&root),
         )
         .unwrap();
-        let replaced =
-            super::super::ask_with_images(&feeds, "kg", own, None, now, false, Some(pending))
-                .unwrap();
+        let replaced = super::super::ask_with_images(
+            &feeds,
+            "kg",
+            own.clone(),
+            None,
+            now,
+            false,
+            Some(pending),
+        )
+        .unwrap();
         let written: Value = serde_json::from_slice(
             &std::fs::read(feeds.join(format!("kg/{replaced}.json"))).unwrap(),
         )
         .unwrap();
-        assert_eq!(written["images"].as_array().map(Vec::len), Some(1));
-        assert_eq!(written["images"][0]["sha256"], sha256.as_str());
+        assert_eq!(written["herdr_images"].as_array().map(Vec::len), Some(1));
+        assert_eq!(written["herdr_images"][0]["sha256"], sha256.as_str());
+        assert_eq!(
+            written["images"], own["images"],
+            "the card's own field stays as given"
+        );
 
         // A refused ask takes its images away with it.
         stage(&root, "ask-u2", PNG);

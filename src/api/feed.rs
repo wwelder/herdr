@@ -937,11 +937,14 @@ fn ask_inner(
     }
     let id = crate::persist::gram::new_id().replacen("gram-", "ask-", 1);
     object.insert("receipt_generation".into(), serde_json::json!(id));
-    // An ask with images lists what `feed.ask_images` took, in place of any the card
-    // brought; an ask without is written as it always was.
+    // The images `feed.ask_images` took are listed under herdr's own key, never the card's
+    // `images`: a card's own field (from before images, or a publisher's) is written as
+    // given and is never shown as attachments. The key is herdr's alone, so a card that
+    // brings one loses it.
+    object.remove(images::CARD_KEY);
     if let Some(images) = images {
         object.insert(
-            "images".into(),
+            images::CARD_KEY.into(),
             serde_json::Value::Array(images.entries.clone()),
         );
     }

@@ -26,6 +26,8 @@
 mod images;
 mod receipts;
 
+pub(crate) use images::PendingImages;
+
 pub(crate) use receipts::{claim_overdue, overdue_sent, overdue_unsent, record as record_receipt};
 
 use std::io::{Read, Write};
@@ -84,6 +86,7 @@ pub(crate) fn feeds_dir() -> PathBuf {
 pub(crate) fn start_ticker() {
     let spawned = crate::thread_spawn::spawn_named("herdr-feed", || loop {
         receipts::tick(&feeds_dir(), OffsetDateTime::now_utc());
+        images::prune_now_and_then(&feeds_dir());
         std::thread::sleep(TICK);
     });
     if let Err(err) = spawned {
@@ -691,7 +694,13 @@ pub(crate) fn pending_response(request_id: String) -> String {
 
 /// `feed.image`: a chunk of an image a card lists ([`images`]).
 pub(crate) fn image_response(request_id: String, params: &FeedImageParams) -> String {
-    match images::chunk(&feeds_dir(), &params.sha256, params.offset) {
+    match images::chunk(
+        &feeds_dir(),
+        &params.source,
+        &params.id,
+        &params.sha256,
+        params.offset,
+    ) {
         Ok((mime, size, bytes)) => serde_json::to_string(&SuccessResponse {
             id: request_id,
             result: ResponseResult::FeedImage {
@@ -714,9 +723,11 @@ pub(crate) fn image_response(request_id: String, params: &FeedImageParams) -> St
     }
 }
 
-/// Copies an image for `herdr feed ask --image` into this machine's feeds folder.
-pub(crate) fn stage_image(path: &Path) -> Result<serde_json::Value, String> {
-    images::stage(&feeds_dir(), path)
+/// Takes the staged uploads a `feed.ask_images` names ([`images::claim`]).
+pub(crate) fn claim_images(
+    uploads: &[crate::api::schema::FeedImageUpload],
+) -> Result<PendingImages, ErrorBody> {
+    images::claim(&feeds_dir(), uploads)
 }
 
 pub(crate) const MAX_CARD_IMAGES: usize = images::MAX_IMAGES;
@@ -792,13 +803,14 @@ pub(crate) fn recover_response(request_id: String, params: &FeedRecoverParams) -
 
 pub(crate) fn ask_wait_response(request_id: String, params: FeedAskWaitParams) -> String {
     let source = params.source.unwrap_or_else(|| "agents".to_owned());
-    match ask_with_mode(
+    match ask_with_images(
         &feeds_dir(),
         &source,
         params.card,
         None,
         OffsetDateTime::now_utc(),
         true,
+        params.pending_images,
     ) {
         Ok(id) => serde_json::to_string(&SuccessResponse {
             id: request_id,
@@ -820,6 +832,7 @@ pub(crate) fn ask_wait_response(request_id: String, params: FeedAskWaitParams) -
 /// blocking questions (`wait`), whose asker reads the answer with `feed.reply`. Any other
 /// question is written with `receipt_mode: false`, so a source switched to receipt mode
 /// while it is open still answers it the way it was asked.
+#[cfg(test)]
 pub(crate) fn ask(
     dir: &Path,
     source: &str,
@@ -830,13 +843,46 @@ pub(crate) fn ask(
     ask_with_mode(dir, source, card, asker, now, false)
 }
 
+#[cfg(test)]
 pub(crate) fn ask_with_mode(
+    dir: &Path,
+    source: &str,
+    card: serde_json::Value,
+    asker: Option<serde_json::Value>,
+    now: OffsetDateTime,
+    wait: bool,
+) -> Result<String, ErrorBody> {
+    ask_with_images(dir, source, card, asker, now, wait, None)
+}
+
+/// [`ask_with_mode`] with the images `feed.ask_images` took ([`images::claim`]): they go to
+/// the question's own folder as its card is written, or are removed when it is not.
+pub(crate) fn ask_with_images(
+    dir: &Path,
+    source: &str,
+    card: serde_json::Value,
+    asker: Option<serde_json::Value>,
+    now: OffsetDateTime,
+    wait: bool,
+    images: Option<PendingImages>,
+) -> Result<String, ErrorBody> {
+    let asked = ask_inner(dir, source, card, asker, now, wait, images.as_ref());
+    if asked.is_err() {
+        if let Some(images) = &images {
+            images.discard();
+        }
+    }
+    asked
+}
+
+fn ask_inner(
     dir: &Path,
     source: &str,
     mut card: serde_json::Value,
     asker: Option<serde_json::Value>,
     now: OffsetDateTime,
     wait: bool,
+    images: Option<&PendingImages>,
 ) -> Result<String, ErrorBody> {
     if !is_name(source) {
         return Err(error("invalid_params", "source must be a plain file name"));
@@ -876,7 +922,8 @@ pub(crate) fn ask_with_mode(
             .map_err(|parse| error("invalid_params", format!("expires: {parse}")))?;
     }
     object.remove("outcome");
-    images::check(dir, object)?;
+    // Only herdr lists a card's images, from what `feed.ask_images` took.
+    object.remove("images");
     object
         .entry("date")
         .or_insert_with(|| serde_json::json!(stamp(now)));
@@ -891,6 +938,12 @@ pub(crate) fn ask_with_mode(
     }
     let id = crate::persist::gram::new_id().replacen("gram-", "ask-", 1);
     object.insert("receipt_generation".into(), serde_json::json!(id));
+    if let Some(images) = images {
+        object.insert(
+            "images".into(),
+            serde_json::Value::Array(images.entries.clone()),
+        );
+    }
     let bytes = serde_json::to_vec_pretty(&card).expect("card serializes");
     if bytes.len() as u64 > CARD_MAX_BYTES {
         return Err(error("invalid_params", "card is larger than 256 KiB"));
@@ -902,9 +955,17 @@ pub(crate) fn ask_with_mode(
         receipts::create_waiting_dir(&source_dir)
             .map_err(|create| error("feed_write_failed", create.to_string()))?
     } else {
-        source_dir
+        source_dir.clone()
     };
-    write_once(&questions.join(format!("{id}.json")), &bytes)?;
+    if let Some(images) = images {
+        images::attach(&source_dir, &id, images)
+            .map_err(|attach| error("feed_write_failed", attach.to_string()))?;
+    }
+    let written = write_once(&questions.join(format!("{id}.json")), &bytes);
+    if written.is_err() && images.is_some() {
+        images::detach(&source_dir, &id);
+    }
+    written?;
     Ok(id)
 }
 

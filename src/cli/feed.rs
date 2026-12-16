@@ -2,8 +2,9 @@ use std::io::Read;
 use std::time::{Duration, Instant};
 
 use crate::api::schema::{
-    FeedAskParams, FeedAskWaitParams, FeedImageParams, FeedReceiptParams, FeedReceiptStatus,
-    FeedRecoverParams, FeedReplyParams, Method, Request,
+    FeedAskImagesParams, FeedAskParams, FeedAskWaitParams, FeedImageUpload, FeedReceiptParams,
+    FeedReceiptStatus, FeedRecoverParams, FeedReplyParams, GramUploadChunkParams,
+    GramUploadDiscardParams, Method, Request,
 };
 use serde_json::{json, Value};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
@@ -227,79 +228,38 @@ fn ask_command(flags: &[String]) -> std::io::Result<i32> {
     std::io::stdin()
         .take(256 * 1024 + 1)
         .read_to_string(&mut text)?;
-    let mut card: Value = match serde_json::from_str(&text) {
+    let card: Value = match serde_json::from_str(&text) {
         Ok(card) => card,
         Err(parse) => {
             eprintln!("the card on stdin is not JSON: {parse}");
             return Ok(usage());
         }
     };
-    if !args.images.is_empty() {
-        // Staged here, as the asker: the server only checks that each is staged.
-        let mut images = Vec::new();
-        for path in &args.images {
-            match crate::api::feed::stage_image(std::path::Path::new(path)) {
-                Ok(image) => images.push(image),
-                Err(refused) => {
-                    eprintln!(
-                        "{}",
-                        json!({"error": {"code": "feed_image_refused", "message": refused}})
-                    );
-                    return Ok(1);
-                }
-            }
-        }
-        match card.as_object_mut() {
-            Some(object) => {
-                object.insert("images".into(), Value::Array(images));
-            }
-            None => {
-                eprintln!("the card on stdin is not a JSON object");
-                return Ok(usage());
-            }
-        }
-    }
-    // An older server takes a card's images but cannot serve them: ask it for one first,
-    // whether `--image` or the card on stdin listed them.
-    if let Some(first) = card["images"].as_array().and_then(|images| images.first()) {
-        let probe = Method::FeedImage(FeedImageParams {
-            sha256: first["sha256"].as_str().unwrap_or_default().to_owned(),
-            offset: first["size"].as_u64().unwrap_or_default(),
-        });
-        let answer = match deadline {
-            Some(deadline) => match request_until(probe, deadline) {
-                Ok(answer) => answer,
-                Err(_) if Instant::now() >= deadline => {
-                    println!(
-                        "{}",
-                        json!({"error": {"code": "feed_wait_timeout", "message": "the Feed server did not answer in time; nothing was posted"}})
-                    );
-                    return Ok(1);
-                }
-                Err(err) => return Err(err),
-            },
-            None => request(probe)?,
-        };
-        if let Some(refused) = answer.get("error") {
-            eprintln!(
-                "{}",
-                json!({"error": {"code": "feed_images_unsupported", "message": format!(
-                    "the herdr server here cannot show this card's images; update it and restart it ({})",
-                    refused["code"].as_str().unwrap_or("no answer")
-                )}})
-            );
-            return Ok(1);
-        }
-    }
     let expires = card["expires"]
         .as_str()
         .and_then(|raw| OffsetDateTime::parse(raw, &Rfc3339).ok());
     // A distinct method fails closed on an older daemon, even if the daemon
     // changes between status probing and request dispatch.
-    let method = if args.wait.is_some() {
+    let method = if !args.images.is_empty() {
+        let images = match upload_images(&args.images, deadline) {
+            Ok(images) => images,
+            Err(refused) => {
+                eprintln!("{}", json!({"error": refused}));
+                return Ok(1);
+            }
+        };
+        Method::FeedAskImages(FeedAskImagesParams {
+            card,
+            source: args.source,
+            wait: args.wait.is_some(),
+            caller_pane_id: args.wait.is_none().then(super::gram::env_pane_id).flatten(),
+            images,
+        })
+    } else if args.wait.is_some() {
         Method::FeedAskWait(FeedAskWaitParams {
             card,
             source: args.source,
+            pending_images: None,
         })
     } else {
         Method::FeedAsk(FeedAskParams {
@@ -307,12 +267,23 @@ fn ask_command(flags: &[String]) -> std::io::Result<i32> {
             source: args.source,
             caller_pane_id: super::gram::env_pane_id(),
             caller_pids: Vec::new(),
+            pending_images: None,
         })
     };
-    let Some(deadline) = deadline else {
-        return super::print_response(&request(method)?);
+    let uploads: Vec<String> = match &method {
+        Method::FeedAskImages(params) => params
+            .images
+            .iter()
+            .map(|image| image.upload_id.clone())
+            .collect(),
+        _ => Vec::new(),
     };
-    let response = match request_until(method, deadline) {
+    let Some(deadline) = deadline else {
+        return super::print_response(&older_server(request(method)?, &uploads));
+    };
+    let response = match request_until(method, deadline)
+        .map(|response| older_server(response, &uploads))
+    {
         Ok(response) => response,
         Err(_) if Instant::now() >= deadline => {
             println!(
@@ -369,6 +340,88 @@ fn ask_command(flags: &[String]) -> std::io::Result<i32> {
             Ok(1)
         }
     }
+}
+
+/// A refused `feed.ask_images` leaves its uploads to nobody: they are discarded (one the
+/// server took already is not there). An older server refuses it as an unknown method,
+/// which is said plainly.
+fn older_server(response: Value, uploads: &[String]) -> Value {
+    if response.get("error").is_none() {
+        return response;
+    }
+    for upload_id in uploads {
+        let _ = request(Method::GramUploadDiscard(GramUploadDiscardParams {
+            upload_id: upload_id.clone(),
+        }));
+    }
+    let unknown = response["error"]["message"]
+        .as_str()
+        .is_some_and(|message| message.contains("unknown variant `feed.ask_images`"));
+    if !unknown {
+        return response;
+    }
+    json!({"error": {"code": "feed_images_unsupported", "message":
+        "the herdr server here is too old for card images; update it and restart it. Nothing was posted."}})
+}
+
+/// Uploads each image the asker named through Gram's upload staging, for `feed.ask_images`,
+/// which checks them. Read here, as the asker: only a regular file of at most 5 MiB.
+fn upload_images(
+    paths: &[String],
+    deadline: Option<Instant>,
+) -> Result<Vec<FeedImageUpload>, Value> {
+    const MAX_BYTES: u64 = 5 * 1024 * 1024;
+    let refused = |code: &str, message: String| json!({"code": code, "message": message});
+    let mut images = Vec::new();
+    for path in paths {
+        let path = std::path::Path::new(path);
+        let shown = path.display();
+        let bytes = (|| {
+            // Checked before opening: a FIFO would block the open.
+            if !std::fs::metadata(path)?.is_file() {
+                return Err(std::io::Error::other("not a file"));
+            }
+            let mut bytes = Vec::new();
+            std::fs::File::open(path)?
+                .take(MAX_BYTES + 1)
+                .read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })()
+        .map_err(|err| refused("feed_image_refused", format!("{shown}: {err}")))?;
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err(refused(
+                "feed_image_refused",
+                format!("{shown}: larger than 5 MiB"),
+            ));
+        }
+        let upload_id = format!("feed-{}", crate::persist::gram::new_id());
+        for (index, piece) in bytes.chunks(512 * 1024).enumerate() {
+            let method = Method::GramUploadChunk(GramUploadChunkParams {
+                upload_id: upload_id.clone(),
+                offset: (index * 512 * 1024) as u64,
+                data_base64: base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    piece,
+                ),
+            });
+            let answer = match deadline {
+                Some(deadline) => request_until(method, deadline),
+                None => request(method),
+            }
+            .map_err(|err| refused("feed_image_upload_failed", err.to_string()))?;
+            if let Some(error) = answer.get("error") {
+                return Err(error.clone());
+            }
+        }
+        images.push(FeedImageUpload {
+            upload_id,
+            name: path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        });
+    }
+    Ok(images)
 }
 
 fn request(method: Method) -> std::io::Result<Value> {

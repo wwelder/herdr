@@ -84,6 +84,12 @@ fn staging_path_in(dir: &Path, upload_id: &str) -> Option<PathBuf> {
     Some(staging_dir_in(dir).join(safe))
 }
 
+/// Where a staged upload's bytes are, for a feature that takes them over itself (Feed card
+/// images); nil for an id that is not a plain name.
+pub fn staged_upload_path(upload_id: &str) -> Option<PathBuf> {
+    staging_path_in(&config_base(), upload_id)
+}
+
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.to_string())
 }

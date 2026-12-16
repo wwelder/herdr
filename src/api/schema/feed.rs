@@ -40,12 +40,12 @@ pub struct FeedCardInfo {
     /// when nothing is woken: the asker reads the answer with `feed.reply`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake: Option<FeedWake>,
-    /// The images herdr keeps for this card's question (`feed.ask_images`), for
-    /// `feed.image`: those of the card's `images` whose bytes are in herdr's folder for
-    /// the question. A card's own `images` field is publisher data and is never listed
-    /// here unless herdr holds the image. Absent when there are none, and from a server
-    /// older than this field.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// The images herdr holds for this card's question (`feed.ask_images`), for
+    /// `feed.image`, read from herdr's own folder for the question; a card's own `images`
+    /// field is publisher data and is never listed. Always sent, empty when there are
+    /// none, so a client can tell a server that lists them from an older one, which
+    /// leaves the field out.
+    #[serde(default)]
     pub images: Vec<FeedCardImage>,
 }
 

@@ -296,28 +296,32 @@ pub(crate) fn chunk(
     Ok((mime, size, bytes[start..end].to_vec()))
 }
 
-/// The images of `card`'s question that herdr holds, for [`FeedCardInfo::images`]: each
-/// entry of the card's `images` whose file is in the question's folder (a kept answer's
-/// question is `card.question`). A card's own `images` field (written before images, by a
-/// publisher, or copied to another card) names no file herdr holds for it, so it lists
-/// nothing. The bytes are checked when they are served ([`chunk`]), not here.
+/// The images herdr holds for `card`'s question, for [`FeedCardInfo::images`], read from
+/// herdr's folder for the question alone: the hash is the file's name, the size the file's,
+/// the type its first bytes'. The card's `images` gives only each one's shown name and order.
+/// The folder counts only while the card is still the question herdr wrote: herdr mints an
+/// ask's id as its `receipt_generation`, and a card asked again under the same id has
+/// another. A kept answer's id is `<question>/<answer>`. So a card's own `images` field, a
+/// copied card, or a card asked again lists none. The bytes are checked when they are
+/// served ([`chunk`]).
 pub(crate) fn held(feeds: &Path, card: &FeedCardInfo) -> Vec<FeedCardImage> {
-    let id = card
-        .question
-        .as_ref()
-        .map_or(card.id.as_str(), |question| question.id.as_str());
-    if !is_name(&card.source) || !is_name(id) {
-        return Vec::new();
-    }
-    let Some(listed) = card
+    let id = match &card.question {
+        Some(question) => question.id.as_str(),
+        None => card.id.split('/').next().unwrap_or_default(),
+    };
+    let Some(text) = card
         .card
         .as_deref()
         .and_then(|text| serde_json::from_str::<Value>(text).ok())
-        .and_then(|card| card.get("images").cloned())
-        .and_then(|images| serde_json::from_value::<Vec<Value>>(images).ok())
     else {
         return Vec::new();
     };
+    if !is_name(&card.source)
+        || !is_name(id)
+        || text.get("receipt_generation").and_then(Value::as_str) != Some(id)
+    {
+        return Vec::new();
+    }
     let state = feeds.join(&card.source).join(STATE_DIR);
     let folder = state.join(IMAGES_DIR).join(id);
     if ![&state, &state.join(IMAGES_DIR), &folder]
@@ -326,19 +330,59 @@ pub(crate) fn held(feeds: &Path, card: &FeedCardInfo) -> Vec<FeedCardImage> {
     {
         return Vec::new();
     }
-    let mut held: Vec<FeedCardImage> = Vec::new();
-    for entry in listed {
-        let Ok(image) = serde_json::from_value::<FeedCardImage>(entry) else {
-            continue;
-        };
-        if is_sha256(&image.sha256)
-            && held.iter().all(|seen| seen.sha256 != image.sha256)
-            && std::fs::symlink_metadata(folder.join(&image.sha256))
-                .is_ok_and(|meta| meta.is_file())
-        {
-            held.push(image);
-        }
-    }
+    // Shown names and order, from the card: display only.
+    let listed: Vec<(String, String)> = text
+        .get("images")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            Some((
+                entry.get("sha256")?.as_str()?.to_owned(),
+                plain_name(entry.get("name")?.as_str()?),
+            ))
+        })
+        .collect();
+    let Ok(files) = std::fs::read_dir(&folder) else {
+        return Vec::new();
+    };
+    let mut held: Vec<FeedCardImage> = files
+        .flatten()
+        .filter_map(|file| {
+            let sha256 = file
+                .file_name()
+                .to_str()
+                .filter(|name| is_sha256(name))?
+                .to_owned();
+            let meta = std::fs::symlink_metadata(file.path()).ok()?;
+            if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_IMAGE_BYTES {
+                return None;
+            }
+            let mut head = Vec::new();
+            File::open(file.path())
+                .ok()?
+                .take(8)
+                .read_to_end(&mut head)
+                .ok()?;
+            let mime = sniff(&head)?;
+            let name = listed
+                .iter()
+                .find(|(listed, _)| *listed == sha256)
+                .map_or_else(|| "image".to_owned(), |(_, name)| name.clone());
+            Some(FeedCardImage {
+                sha256,
+                mime: mime.into(),
+                size: meta.len(),
+                name,
+            })
+        })
+        .collect();
+    held.sort_by_key(|image| {
+        let at = listed
+            .iter()
+            .position(|(sha256, _)| *sha256 == image.sha256);
+        (at.unwrap_or(usize::MAX), image.sha256.clone())
+    });
     held.truncate(MAX_IMAGES);
     held
 }
@@ -642,8 +686,29 @@ mod tests {
             images("copied").is_empty(),
             "a copy has no folder of its own"
         );
-        // An image whose file is gone is no longer listed.
-        std::fs::remove_file(feeds.join("kg/.herdr/images").join(&asked).join(&sha256)).unwrap();
+        // What is listed is the file's, not what the card says of it.
+        let path = feeds.join(format!("kg/{asked}.json"));
+        let mut written: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        written["images"][0]["size"] = json!(1);
+        written["images"][0]["mime"] = json!("image/jpeg");
+        std::fs::write(&path, serde_json::to_vec(&written).unwrap()).unwrap();
+        let listed = super::super::list(&feeds, now);
+        let image = &listed.iter().find(|card| card.id == asked).unwrap().images[0];
+        assert_eq!(
+            (image.mime.as_str(), image.size),
+            ("image/png", PNG.len() as u64)
+        );
+        // A kept answer (`<question>/<answer>`) still lists its question's images.
+        let kept = FeedCardInfo {
+            source: "kg".into(),
+            id: format!("{asked}/1111-aa"),
+            card: Some(serde_json::to_string(&written).unwrap()),
+            ..Default::default()
+        };
+        assert_eq!(held(&feeds, &kept).len(), 1);
+        // The card asked again under the same id is another question: none of the old images.
+        written["receipt_generation"] = json!("ask-again");
+        std::fs::write(&path, serde_json::to_vec(&written).unwrap()).unwrap();
         let listed = super::super::list(&feeds, now);
         assert!(listed
             .iter()
@@ -651,6 +716,14 @@ mod tests {
             .unwrap()
             .images
             .is_empty());
+        // An image whose file is gone is no longer listed.
+        std::fs::remove_file(feeds.join("kg/.herdr/images").join(&asked).join(&sha256)).unwrap();
+        assert!(held(&feeds, &kept).is_empty());
+        // Always sent, so a client can tell this server from an older one.
+        assert_eq!(
+            serde_json::to_value(FeedCardInfo::default()).unwrap()["images"],
+            json!([])
+        );
     }
 
     #[test]

@@ -16004,7 +16004,8 @@
               "type": "string"
             },
             "images": {
-              "description": "The images herdr keeps for this card's question (`feed.ask_images`), for\n`feed.image`: those of the card's `images` whose bytes are in herdr's folder for\nthe question. A card's own `images` field is publisher data and is never listed\nhere unless herdr holds the image. Absent when there are none, and from a server\nolder than this field.",
+              "default": [],
+              "description": "The images herdr holds for this card's question (`feed.ask_images`), for\n`feed.image`, read from herdr's own folder for the question; a card's own `images`\nfield is publisher data and is never listed. Always sent, empty when there are\nnone, so a client can tell a server that lists them from an older one, which\nleaves the field out.",
               "items": {
                 "$ref": "#/schemas/success_response/$defs/FeedCardImage"
               },

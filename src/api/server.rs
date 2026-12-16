@@ -5751,6 +5751,7 @@ mod federation_tests {
             ("feed.mark", Denied),
             ("feed.pending", Denied),
             ("feed.reply", Denied),
+            ("feed.image", Denied),
             ("feed.receipt", Denied),
             ("feed.recover", Denied),
             ("agent.prompt", AllowedAt(Interact)),

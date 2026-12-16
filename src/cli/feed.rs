@@ -2,8 +2,8 @@ use std::io::Read;
 use std::time::{Duration, Instant};
 
 use crate::api::schema::{
-    FeedAskParams, FeedAskWaitParams, FeedReceiptParams, FeedReceiptStatus, FeedRecoverParams,
-    FeedReplyParams, Method, Request,
+    FeedAskParams, FeedAskWaitParams, FeedImageParams, FeedReceiptParams, FeedReceiptStatus,
+    FeedRecoverParams, FeedReplyParams, Method, Request,
 };
 use serde_json::{json, Value};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
@@ -247,6 +247,23 @@ fn ask_command(flags: &[String]) -> std::io::Result<i32> {
                     );
                     return Ok(1);
                 }
+            }
+        }
+        // An older server takes the card but cannot serve its images: ask it for one first.
+        if let Some(first) = images.first() {
+            let probe = request(Method::FeedImage(FeedImageParams {
+                sha256: first["sha256"].as_str().unwrap_or_default().to_owned(),
+                offset: first["size"].as_u64().unwrap_or_default(),
+            }))?;
+            if let Some(refused) = probe.get("error") {
+                eprintln!(
+                    "{}",
+                    json!({"error": {"code": "feed_images_unsupported", "message": format!(
+                        "the herdr server here cannot show this card's images; update it and restart it ({})",
+                        refused["code"].as_str().unwrap_or("no answer")
+                    )}})
+                );
+                return Ok(1);
             }
         }
         match card.as_object_mut() {

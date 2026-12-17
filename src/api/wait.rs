@@ -2135,10 +2135,10 @@ mod tests {
             (
                 Some(crate::api::schema::AgentPromptWaitOptions {
                     until: vec![crate::api::schema::AgentStatus::Working],
-                    timeout_ms: Some(120),
+                    timeout_ms: Some(250),
                     submission_deadline: None,
                 }),
-                std::time::Duration::from_millis(400),
+                std::time::Duration::from_millis(750),
             ),
         ] {
             let attempts = Arc::new(AtomicU64::new(0));

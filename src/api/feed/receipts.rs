@@ -57,6 +57,16 @@ pub(super) struct Saved {
     pub(super) modified: SystemTime,
     card: String,
     reply: String,
+    /// The question was herdr's own, asked in its folder (`feed ask --wait`, `feed.reopen`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    question: bool,
+    /// An owner follow-up (`feed.followup`), not an answer to a question.
+    #[serde(default, skip_serializing_if = "is_false")]
+    followup: bool,
+}
+
+fn is_false(flag: &bool) -> bool {
+    !*flag
 }
 
 /// A stored answer this herdr can't read: another format, or damaged.
@@ -317,20 +327,58 @@ pub(super) struct Answered {
     pub(super) sequence: u64,
     /// The round herdr numbered the question (`round` in a card `feed.reopen` wrote).
     pub(super) round: Option<u64>,
+    /// When it was given, to the nanosecond when herdr recorded that.
+    pub(super) at_ns: i128,
+    /// It answered a question herdr asked in its own folder.
+    pub(super) question: bool,
+    /// An owner follow-up rather than an answer.
+    pub(super) followup: bool,
+    /// The title of the card answered.
+    pub(super) title: String,
+}
+
+impl Answered {
+    fn of(saved: Saved) -> Self {
+        let card = serde_json::from_str::<serde_json::Value>(&saved.card).unwrap_or_default();
+        Self {
+            round: card["round"].as_u64(),
+            title: card["title"].as_str().unwrap_or_default().to_owned(),
+            at_ns: super::answered_ns(&saved.reply, &saved.answer),
+            question: saved.question,
+            followup: saved.followup,
+            generation: saved.generation,
+            answer: saved.answer,
+            sequence: saved.sequence,
+        }
+    }
 }
 
 /// The managed answers to `id` this herdr can read.
 pub(super) fn answers(source: &Path, source_name: &str, id: &str) -> Vec<Answered> {
     saved_for(source, source_name, id)
-        .map(|saved| Answered {
-            round: serde_json::from_str::<serde_json::Value>(&saved.card)
-                .ok()
-                .and_then(|card| card["round"].as_u64()),
-            generation: saved.generation,
-            answer: saved.answer,
-            sequence: saved.sequence,
-        })
+        .map(Answered::of)
         .collect()
+}
+
+/// Every managed answer to `id`, or `feed_answer_unreadable` when one can't be read here:
+/// what is decided on them must not skip one.
+pub(super) fn strict_answers(
+    source: &Path,
+    source_name: &str,
+    id: &str,
+) -> Result<Vec<Answered>, ErrorBody> {
+    let mut found = Vec::new();
+    for (answer, saved_id) in saved_keys(source) {
+        if saved_id != id {
+            continue;
+        }
+        match load(source, source_name, id, &answer) {
+            None => {}
+            Some(Ok(saved)) => found.push(Answered::of(saved)),
+            Some(Err(_)) => return Err(error("feed_answer_unreadable", UNREADABLE)),
+        }
+    }
+    Ok(found)
 }
 
 /// Whether any managed record of `id` is stored, readable by this herdr or not; also when
@@ -522,17 +570,92 @@ pub(super) fn answer(
             Ok(())
         });
     }
+    Ok(first_run(source, &saved, now, timeout))
+}
+
+/// Wakes `on-reply` once with a new answer, when it is to be woken: what it printed, or
+/// how the wake went.
+fn first_run(
+    source: &Path,
+    saved: &Saved,
+    now: OffsetDateTime,
+    timeout: Duration,
+) -> Option<String> {
     if !saved.wake {
-        return Ok(None);
+        return None;
     }
-    Ok(match wake(source, &saved, timeout, now, false) {
+    match wake(source, saved, timeout, now, false) {
         Woke::Ran(Ok(output)) => output,
         Woke::Ran(Err(why)) => Some(format!(
             "Answer saved; on-reply failed ({why}). herdr wakes it again."
         )),
         Woke::Busy => Some("Answer saved; on-reply is being woken.".to_owned()),
         Woke::Skipped => None,
+    }
+}
+
+/// One owner follow-up to save: a message on a card's thread at any time, under a
+/// generation of its own, so it never stands for, or is refused as, an answer.
+pub(super) struct NewFollowup<'a> {
+    pub(super) id: &'a str,
+    /// The card it is shown as: what it follows up, herdr's own.
+    pub(super) card: &'a str,
+    pub(super) generation: &'a str,
+    pub(super) answer: &'a str,
+    pub(super) reply: &'a [u8],
+    /// Wake the source's `on-reply` with it.
+    pub(super) wake: bool,
+}
+
+/// Saves an owner follow-up as a managed answer of its own (receipt, wake and overdue as
+/// any answer's), then wakes the source's `on-reply` once if it is to be woken.
+pub(super) fn followup(
+    source: &Path,
+    new: NewFollowup<'_>,
+    now: OffsetDateTime,
+    timeout: Duration,
+) -> Result<Option<String>, ErrorBody> {
+    private_dir(&source.join(STATE_DIR))
+        .and_then(|()| private_dir(&store(source)))
+        .map_err(write_failed)?;
+    let source_name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let saved = with_store_lock(source, || {
+        let mut sequence = 0;
+        for (answer, id) in saved_keys(source).filter(|(_, id)| id == new.id) {
+            match load(source, source_name, &id, &answer) {
+                None => {}
+                Some(Ok(saved)) => sequence = sequence.max(saved.sequence),
+                Some(Err(_)) => return Ok(Err(error("feed_answer_unreadable", UNREADABLE))),
+            }
+        }
+        let record = Saved {
+            v: VERSION,
+            source: source_name.to_owned(),
+            id: new.id.to_owned(),
+            generation: new.generation.to_owned(),
+            answer: new.answer.to_owned(),
+            sequence: sequence.saturating_add(1),
+            wake: new.wake,
+            modified: now.into(),
+            card: new.card.to_owned(),
+            reply: String::from_utf8_lossy(new.reply).into_owned(),
+            question: false,
+            followup: true,
+        };
+        if new.wake {
+            write_wake(source, &record, &first_wake(now))?;
+        }
+        write_private(
+            &path(source, new.id, new.answer, ".json"),
+            &serde_json::to_vec(&record)?,
+        )?;
+        Ok(Ok(record))
     })
+    .map_err(write_failed)??;
+    Ok(first_run(source, &saved, now, timeout))
 }
 
 /// Records the answer as the one to its `(source, id, generation)`, under the store lock.
@@ -580,6 +703,8 @@ fn commit(source: &Path, new: NewAnswer<'_>, now: OffsetDateTime) -> Result<Save
             modified,
             card: new.card.to_owned(),
             reply: String::from_utf8_lossy(new.reply).into_owned(),
+            question: new.question,
+            followup: false,
         };
         // The wake is due before the answer exists, so no answer is ever left unwoken.
         if new.wake {

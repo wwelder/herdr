@@ -1,5 +1,7 @@
 use super::*;
-use crate::api::schema::{FeedActParams, FeedCardRef, FeedReceiptStatus, FeedTraceParams};
+use crate::api::schema::{
+    FeedActParams, FeedCardRef, FeedFollowupParams, FeedReceiptStatus, FeedTraceParams,
+};
 use serde_json::json;
 use std::time::Duration;
 
@@ -208,7 +210,15 @@ fn a_timeline_appends_in_order_dedups_by_key_and_keeps_what_it_cannot_read() {
     }
 
     let refused = |params: FeedTraceParams| trace_step(dir, &params, now()).unwrap_err().code;
-    for kind in ["answered", "asked", "receipt", "Merged", "two words", ""] {
+    for kind in [
+        "answered",
+        "asked",
+        "receipt",
+        "followup",
+        "Merged",
+        "two words",
+        "",
+    ] {
         assert_eq!(
             refused(step("kg/note", kind, "x")),
             "invalid_params",
@@ -463,6 +473,11 @@ fn feed_list_puts_what_needs_the_owner_first_then_blocked_moving_and_settled() {
         work("done", json!({"ended_at": stamp(t - secs(100))})),
     );
     card("broken", json!({"state": "paused"}));
+    // Done with no time in its work: its stated date, not when its file was written.
+    write(
+        &fleet.join("filed.json"),
+        json!({"title": "filed", "date": stamp(t - secs(200)), "work": {"state": "done"}}),
+    );
     write(
         &fleet.join("news.json"),
         json!({"title": "digest", "date": stamp(t - secs(50))}),
@@ -488,7 +503,7 @@ fn feed_list_puts_what_needs_the_owner_first_then_blocked_moving_and_settled() {
             "vendor", "stuck", "later",
             "merge", // blocked: oldest first, scheduled waits after
             "build", "docs", "deploy", // moving: by priority, then newest progress
-            "broken", "news", "shipped", // settled: newest first
+            "broken", "news", "shipped", "filed", // settled: newest first
         ]
     );
     let bucket = |id: &str| summary(find(&cards, "fleet", id)).bucket;
@@ -552,7 +567,7 @@ fn the_owners_order_ranks_cards_until_the_publisher_takes_it() {
     assert_eq!(priority(&cards, "c"), Some(1.0));
     assert_eq!(
         priority(&cards, "b"),
-        Some(4.0),
+        Some(3.0),
         "after the ones the owner placed"
     );
     let served = serde_json::to_value(find(&cards, "fleet", "c")).unwrap();
@@ -579,243 +594,6 @@ fn the_owners_order_ranks_cards_until_the_publisher_takes_it() {
             .unwrap_err()
             .code,
         "feed_card_not_found"
-    );
-}
-
-#[test]
-fn reopen_asks_again_under_one_id_and_every_round_stays_on_its_thread() {
-    let root = TestDir::new();
-    let dir = root.0.as_path();
-    let agents = plain(dir, "agents");
-    let seen = dir.join("pushed");
-    let t = now() - secs(7200);
-    let id = ask(dir, "agents", question("Merge PR 36?", None), None, t).unwrap();
-    assert!(
-        new_cards(dir, &seen, t).is_empty(),
-        "the first look records the backlog"
-    );
-    let reopen = |card: serde_json::Value, at: OffsetDateTime| {
-        reopen_card(
-            dir,
-            "agents",
-            &id,
-            card,
-            None,
-            Some("w1"),
-            Some("CI failed after merge"),
-            false,
-            at,
-        )
-    };
-    assert_eq!(
-        reopen(question("Again?", None), t).unwrap_err().code,
-        "feed_round_open"
-    );
-    let first = answer(dir, "agents", &id, t + secs(60));
-    mark(
-        dir,
-        &FeedMarkParams {
-            cards: vec![FeedCardRef {
-                source: "agents".into(),
-                id: id.clone(),
-            }],
-            read: true,
-        },
-    )
-    .unwrap();
-
-    let second = reopen(question("Merge after the fix?", None), t + secs(120)).unwrap();
-    assert_eq!(second.round, 2);
-    assert!(second.generation.starts_with(&format!("{id}.r2-")));
-    let cards = list(dir, t + secs(120));
-    let head = find(&cards, "agents", &id);
-    assert_eq!(head.state, FeedState::Unanswered);
-    assert!(!head.read, "a new round is unread");
-    assert_eq!(
-        head.question
-            .as_ref()
-            .map(|question| question.generation.as_str()),
-        Some(second.generation.as_str())
-    );
-    assert_eq!(summary(head).bucket, FeedBucket::NeedsYou);
-    assert_eq!(summary(head).rounds, 2);
-    let earlier = find(&cards, "agents", &format!("{id}/{first}"));
-    assert!(!summary(earlier).head);
-    assert_eq!(summary(earlier).round, 1);
-    assert_eq!(pending_count(dir, t + secs(120)), 1);
-    // The new round is pushed once, as a new question.
-    let pushed = new_cards(dir, &seen, t + secs(120));
-    assert_eq!(pushed.len(), 1);
-    assert_eq!(
-        pushed[0].generation.as_deref(),
-        Some(second.generation.as_str())
-    );
-    assert!(new_cards(dir, &seen, t + secs(120)).is_empty());
-    assert_eq!(
-        reopen(question("Again?", None), t + secs(130))
-            .unwrap_err()
-            .code,
-        "feed_round_open"
-    );
-
-    let answered = answer(dir, "agents", &id, t + secs(180));
-    let reply: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(agents.join(format!("{id}{REPLY_SUFFIX}"))).unwrap())
-            .unwrap();
-    assert_eq!(reply["receipt_generation"], second.generation.as_str());
-    let third = reopen(question("Revert?", None), t + secs(240)).unwrap();
-    assert_eq!(third.round, 3);
-    let last = answer(dir, "agents", &id, t + secs(300));
-
-    let thread = thread_of(dir, "agents", &id, now()).unwrap();
-    let generations: Vec<Option<&str>> = thread
-        .rounds
-        .iter()
-        .map(|round| round.generation.as_deref())
-        .collect();
-    assert_eq!(
-        generations,
-        [
-            Some(id.as_str()),
-            Some(second.generation.as_str()),
-            Some(third.generation.as_str())
-        ]
-    );
-    let answers: Vec<Option<&str>> = thread
-        .rounds
-        .iter()
-        .map(|round| round.answer.as_deref())
-        .collect();
-    assert_eq!(
-        answers,
-        [
-            Some(first.as_str()),
-            Some(answered.as_str()),
-            Some(last.as_str())
-        ]
-    );
-    let count = |kind: &str| {
-        thread
-            .events
-            .iter()
-            .filter(|event| event.kind == kind)
-            .count()
-    };
-    assert_eq!(
-        (count("asked"), count("answered"), count("reopened")),
-        (3, 3, 2)
-    );
-    let reopened: Vec<Option<u32>> = thread
-        .events
-        .iter()
-        .filter(|event| event.kind == "reopened")
-        .map(|event| event.round)
-        .collect();
-    assert_eq!(reopened, [Some(2), Some(3)]);
-    assert!(thread.events.iter().any(|event| event.kind == "reopened"
-        && event.text == "CI failed after merge"
-        && event.by == "w1"));
-
-    // Only a card herdr wrote is asked again here; a publisher asks with a new generation.
-    write(&agents.join("script.json"), question("Script?", None));
-    assert_eq!(
-        reopen_card(
-            dir,
-            "agents",
-            "script",
-            question("x", None),
-            None,
-            None,
-            None,
-            false,
-            now()
-        )
-        .unwrap_err()
-        .code,
-        "feed_not_herdr_card"
-    );
-    // The reply file is the only copy of an answer herdr did not keep: it stays, and the
-    // card is not asked again.
-    std::fs::remove_file(
-        agents
-            .join(STATE_DIR)
-            .join(format!("{last}@{id}{REPLY_SUFFIX}")),
-    )
-    .unwrap();
-    assert_eq!(
-        reopen(question("Again?", None), now()).unwrap_err().code,
-        "feed_reply_not_kept"
-    );
-    assert!(agents.join(format!("{id}{REPLY_SUFFIX}")).exists());
-}
-
-#[test]
-fn a_waiting_reopen_is_answered_through_feed_reply_and_keeps_the_earlier_answer() {
-    let root = TestDir::new();
-    let dir = root.0.as_path();
-    let agents = plain(dir, "agents");
-    let t = now() - secs(600);
-    let id = ask_with_mode(
-        dir,
-        "agents",
-        question("Rotate the key?", None),
-        None,
-        t,
-        true,
-    )
-    .unwrap();
-    let first = answer(dir, "agents", &id, t + secs(10));
-    let second = reopen_card(
-        dir,
-        "agents",
-        &id,
-        question("Rotate it now?", None),
-        None,
-        Some("safety-orch"),
-        None,
-        true,
-        t + secs(20),
-    )
-    .unwrap();
-    assert_eq!(second.round, 2);
-    let waiting = receipts::waiting_dir(&agents).join(format!("{id}.json"));
-    let written: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&waiting).unwrap()).unwrap();
-    assert_eq!(written["receipt_generation"], second.generation.as_str());
-    assert!(written.get("asker").is_none());
-    assert!(!agents.join(format!("{id}.json")).exists());
-    assert!(receipts::lookup(dir, "agents", &id, Some(&second.generation)).is_none());
-    assert_eq!(
-        receipts::lookup(dir, "agents", &id, Some(&id)).unwrap()["answer"],
-        first.as_str()
-    );
-    let answered = answer(dir, "agents", &id, t + secs(30));
-    assert_eq!(
-        receipts::lookup(dir, "agents", &id, Some(&second.generation)).unwrap()["answer"],
-        answered.as_str()
-    );
-    let thread = thread_of(dir, "agents", &id, now()).unwrap();
-    assert_eq!(thread.rounds.len(), 2);
-    assert_eq!(thread.rounds[1].answer.as_deref(), Some(answered.as_str()));
-
-    // In receipt mode the answer goes back only to a waiting asker.
-    let fleet = managed(dir, "fleet");
-    write(&fleet.join("q.json"), question("Ship?", Some("g1")));
-    assert_eq!(
-        reopen_card(
-            dir,
-            "fleet",
-            "q",
-            question("x", None),
-            None,
-            None,
-            None,
-            false,
-            now()
-        )
-        .unwrap_err()
-        .code,
-        "feed_wait_required"
     );
 }
 
@@ -868,25 +646,6 @@ fn post_keeps_a_work_card_and_records_each_change_of_its_work() {
     assert!(thread.events.iter().all(|event| event.by == "growth-orch"));
     assert_eq!(thread.bucket, FeedBucket::Settled);
 
-    // A question asked on it outlives an update of its work.
-    reopen_card(
-        dir,
-        "growth",
-        &id,
-        question("Spend more?", None),
-        None,
-        None,
-        None,
-        false,
-        t,
-    )
-    .unwrap();
-    update(json!({"state": "blocked", "blocked_on": "you: answer the card"}));
-    let cards = list(dir, t);
-    let head = find(&cards, "growth", &id);
-    assert_eq!(head.state, FeedState::Unanswered);
-    assert_eq!(summary(head).bucket, FeedBucket::NeedsYou);
-
     let refused = |id: Option<&str>, card: serde_json::Value| post(id, card).unwrap_err().code;
     assert_eq!(refused(None, question("Ask?", None)), "invalid_params");
     assert_eq!(
@@ -909,6 +668,18 @@ fn post_keeps_a_work_card_and_records_each_change_of_its_work() {
         refused(Some("script"), json!({"title": "x"})),
         "feed_not_herdr_card"
     );
+    // A card rewritten by anyone else is no longer herdr's to update, and the tick drops
+    // herdr's record of it.
+    let path = growth.join(format!("{id}.json"));
+    write(&path, json!({"title": "the publisher's now"}));
+    let theirs = std::fs::read(&path).unwrap();
+    assert_eq!(
+        refused(Some(&id), json!({"title": "x"})),
+        "feed_not_herdr_card"
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), theirs);
+    super::super::prune_traces(dir, now());
+    assert!(!growth.join(STATE_DIR).join("own").join(&id).exists());
     managed(dir, "fleet");
     assert_eq!(
         post_card(dir, "fleet", None, json!({"title": "x"}), None, t)
@@ -939,7 +710,7 @@ fn a_going_thread_keeps_its_old_rounds_and_a_finished_one_ages_out() {
     // A step today brings the whole thread back, its answer included.
     trace_step(
         dir,
-        &step(&format!("agents/{id}"), "followup", "rolled back"),
+        &step(&format!("agents/{id}"), "note", "rolled back"),
         now(),
     )
     .unwrap();
@@ -1078,46 +849,213 @@ fn reopen_as(
     source: &str,
     id: &str,
     title: &str,
-    wait: bool,
     at: OffsetDateTime,
 ) -> Result<work::Reopened, ErrorBody> {
-    reopen_card(
-        dir,
-        source,
-        id,
-        question(title, None),
-        None,
-        Some("w1"),
-        None,
-        wait,
-        at,
-    )
+    reopen_card(dir, source, id, question(title, None), Some("w1"), None, at)
+}
+
+/// `at` in RFC 3339 to the nanosecond.
+fn exact(at: OffsetDateTime) -> String {
+    at.format(&Rfc3339).unwrap()
 }
 
 #[test]
-fn only_a_card_herdr_recorded_writing_is_rewritten() {
+fn reopen_asks_again_in_herdrs_folder_and_every_round_stays_on_its_thread() {
     let root = TestDir::new();
     let dir = root.0.as_path();
+    let agents = plain(dir, "agents");
+    let seen = dir.join("pushed");
+    let t = now() - secs(7200);
+    let id = ask_with_mode(dir, "agents", question("Merge PR 36?", None), None, t, true).unwrap();
+    assert!(
+        new_cards(dir, &seen, t).is_empty(),
+        "the first look records the backlog"
+    );
+    let reopen = |title: &str, at: OffsetDateTime| {
+        reopen_card(
+            dir,
+            "agents",
+            &id,
+            question(title, None),
+            Some("w1"),
+            Some("CI failed after merge"),
+            at,
+        )
+    };
+    assert_eq!(reopen("Again?", t).unwrap_err().code, "feed_round_open");
+    let first = answer(dir, "agents", &id, t + secs(60));
+    mark(
+        dir,
+        &FeedMarkParams {
+            cards: vec![FeedCardRef {
+                source: "agents".into(),
+                id: id.clone(),
+            }],
+            read: true,
+        },
+    )
+    .unwrap();
+
+    let second = reopen("Merge after the fix?", t + secs(120)).unwrap();
+    assert_eq!(second.round, 2);
+    assert!(second.generation.starts_with(&format!("{id}.r2-")));
+    let waiting = receipts::waiting_dir(&agents).join(format!("{id}.json"));
+    let written: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&waiting).unwrap()).unwrap();
+    assert_eq!(written["receipt_generation"], second.generation.as_str());
+    assert_eq!(written["round"], 2);
+    assert!(written.get("asker").is_none());
+    assert!(!agents.join(format!("{id}.json")).exists());
+    let cards = list(dir, t + secs(120));
+    let head = find(&cards, "agents", &id);
+    assert_eq!(head.state, FeedState::Unanswered);
+    assert!(!head.read, "a new round is unread");
+    assert_eq!(
+        head.question
+            .as_ref()
+            .map(|question| question.generation.as_str()),
+        Some(second.generation.as_str())
+    );
+    assert_eq!(summary(head).bucket, FeedBucket::NeedsYou);
+    assert_eq!(summary(head).rounds, 2);
+    let earlier = find(&cards, "agents", &format!("{id}/{first}"));
+    assert!(!summary(earlier).head);
+    assert_eq!(summary(earlier).round, 1);
+    assert_eq!(pending_count(dir, t + secs(120)), 1);
+    // The new round is pushed once, as a new question.
+    let pushed = new_cards(dir, &seen, t + secs(120));
+    assert_eq!(pushed.len(), 1);
+    assert_eq!(
+        pushed[0].generation.as_deref(),
+        Some(second.generation.as_str())
+    );
+    assert!(new_cards(dir, &seen, t + secs(120)).is_empty());
+    assert_eq!(
+        reopen("Again?", t + secs(130)).unwrap_err().code,
+        "feed_round_open"
+    );
+    // Each round's answer is read under its own generation.
+    assert!(receipts::lookup(dir, "agents", &id, Some(&second.generation)).is_none());
+    assert_eq!(
+        receipts::lookup(dir, "agents", &id, Some(&id)).unwrap()["answer"],
+        first.as_str()
+    );
+    let answered = answer(dir, "agents", &id, t + secs(180));
+    assert_eq!(
+        receipts::lookup(dir, "agents", &id, Some(&second.generation)).unwrap()["answer"],
+        answered.as_str()
+    );
+    let third = reopen("Revert?", t + secs(240)).unwrap();
+    assert_eq!(third.round, 3);
+    let last = answer(dir, "agents", &id, t + secs(300));
+
+    let thread = thread_of(dir, "agents", &id, now()).unwrap();
+    let generations: Vec<Option<&str>> = thread
+        .rounds
+        .iter()
+        .map(|round| round.generation.as_deref())
+        .collect();
+    assert_eq!(
+        generations,
+        [
+            Some(id.as_str()),
+            Some(second.generation.as_str()),
+            Some(third.generation.as_str())
+        ]
+    );
+    let answers: Vec<Option<&str>> = thread
+        .rounds
+        .iter()
+        .map(|round| round.answer.as_deref())
+        .collect();
+    assert_eq!(
+        answers,
+        [
+            Some(first.as_str()),
+            Some(answered.as_str()),
+            Some(last.as_str())
+        ]
+    );
+    assert_eq!(
+        kinds(&thread),
+        ["asked", "answered", "reopened", "asked", "answered", "reopened", "asked", "answered"]
+    );
+    let reopened: Vec<Option<u32>> = thread
+        .events
+        .iter()
+        .filter(|event| event.kind == "reopened")
+        .map(|event| event.round)
+        .collect();
+    assert_eq!(reopened, [Some(2), Some(3)]);
+    assert!(thread.events.iter().any(|event| event.kind == "reopened"
+        && event.text == "CI failed after merge"
+        && event.by == "w1"));
+}
+
+#[test]
+fn reopen_never_touches_a_card_in_the_source_folder_nor_a_publishers_thread() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let agents = plain(dir, "agents");
+    let t = now() - secs(600);
+    // A `feed ask` card without --wait is answered once, in the source folder.
+    let id = ask(dir, "agents", question("Merge?", None), None, t).unwrap();
+    answer(dir, "agents", &id, t + secs(10));
+    let before = snapshot(&agents);
+    assert_eq!(
+        reopen_as(dir, "agents", &id, "Again?", now())
+            .unwrap_err()
+            .code,
+        "feed_not_herdr_card"
+    );
+    assert_eq!(snapshot(&agents), before, "nothing in the folder changed");
+
+    // A publisher's card, and its thread once the publisher removed it.
     let fleet = managed(dir, "fleet");
-    // A publisher's card that looks like herdr's: its name, its generation, an asker.
     let mut lookalike = question("Deploy?", Some("ask-deploy"));
     lookalike["asker"] = json!({"session": "s", "pane_id": "w1:p1", "agent": "x"});
-    let card = fleet.join("ask-deploy.json");
-    write(&card, lookalike);
-    let before = std::fs::read(&card).unwrap();
-    for wait in [true, false] {
-        let refused = reopen_as(dir, "fleet", "ask-deploy", "Again?", wait, now()).unwrap_err();
-        assert!(
-            ["feed_not_herdr_card", "feed_wait_required"].contains(&refused.code.as_str()),
-            "{}",
-            refused.code
-        );
-    }
-    let plain_source = plain(dir, "kg");
-    write(
-        &plain_source.join("card-x.json"),
-        json!({"title": "the script's"}),
+    write(&fleet.join("ask-deploy.json"), lookalike);
+    answer(dir, "fleet", "ask-deploy", t);
+    assert_eq!(
+        reopen_as(dir, "fleet", "ask-deploy", "Again?", now())
+            .unwrap_err()
+            .code,
+        "feed_not_herdr_card"
     );
+    // Answered beside its card, as one with an asker is: once the card is gone nothing herdr
+    // asked is kept.
+    std::fs::remove_file(fleet.join("ask-deploy.json")).unwrap();
+    assert_eq!(
+        reopen_as(dir, "fleet", "ask-deploy", "Again?", now())
+            .unwrap_err()
+            .code,
+        "feed_card_not_found"
+    );
+    // Answered in herdr's store, by the publisher's generation: still the publisher's.
+    write(&fleet.join("ws.json"), question("Ship?", Some("g1")));
+    answer(dir, "fleet", "ws", t);
+    std::fs::remove_file(fleet.join("ws.json")).unwrap();
+    assert_eq!(
+        reopen_as(dir, "fleet", "ws", "Again?", now())
+            .unwrap_err()
+            .code,
+        "feed_not_herdr_card"
+    );
+    for id in ["ask-deploy", "ws"] {
+        assert!(!receipts::waiting_dir(&fleet)
+            .join(format!("{id}.json"))
+            .exists());
+    }
+    assert_eq!(
+        reopen_as(dir, "fleet", "nothing", "Again?", now())
+            .unwrap_err()
+            .code,
+        "feed_card_not_found"
+    );
+
+    // A card herdr did not post is never updated by `feed.post`, whatever it is named.
+    let kg = plain(dir, "kg");
+    write(&kg.join("card-x.json"), json!({"title": "the script's"}));
     assert_eq!(
         post_card(
             dir,
@@ -1131,11 +1069,6 @@ fn only_a_card_herdr_recorded_writing_is_rewritten() {
         .code,
         "feed_not_herdr_card"
     );
-    assert_eq!(
-        std::fs::read(&card).unwrap(),
-        before,
-        "nothing was rewritten"
-    );
 }
 
 #[test]
@@ -1144,42 +1077,48 @@ fn reopen_never_drops_the_only_record_of_a_round() {
     let dir = root.0.as_path();
     let agents = plain(dir, "agents");
     let t = now() - secs(DAY);
-    // Never answered and expired: its card is all there is of it.
+    // Never answered and expired: its question is all there is of it.
     let mut expiring = question("Before noon?", None);
     expiring["expires"] = json!(stamp(t + secs(60)));
-    let id = ask(dir, "agents", expiring, None, t).unwrap();
-    let card = agents.join(format!("{id}.json"));
-    let before = std::fs::read(&card).unwrap();
-    for wait in [false, true] {
-        let refused = reopen_as(dir, "agents", &id, "Now?", wait, now())
+    let id = ask_with_mode(dir, "agents", expiring, None, t, true).unwrap();
+    let waiting = receipts::waiting_dir(&agents).join(format!("{id}.json"));
+    let before = std::fs::read(&waiting).unwrap();
+    assert_eq!(
+        reopen_as(dir, "agents", &id, "Now?", now())
             .unwrap_err()
-            .code;
-        assert!(
-            ["feed_round_unanswered", "feed_reopen_mode"].contains(&refused.as_str()),
-            "{refused}"
-        );
-    }
-    assert_eq!(std::fs::read(&card).unwrap(), before);
+            .code,
+        "feed_round_unanswered"
+    );
+    assert_eq!(std::fs::read(&waiting).unwrap(), before);
 
-    // Answered, but herdr's copy of the card is gone: the card stays as it is.
-    let id = ask(dir, "agents", question("Merge?", None), None, t).unwrap();
-    let token = answer(dir, "agents", &id, t + secs(10));
-    std::fs::remove_file(agents.join(STATE_DIR).join(format!("{token}@{id}.json"))).unwrap();
+    // An answer under the id this herdr can't read: the new round could not be answered.
+    let id = ask_with_mode(dir, "agents", question("Rotate?", None), None, t, true).unwrap();
+    answer(dir, "agents", &id, t + secs(10));
+    std::fs::write(
+        receipts::store(&agents).join(format!("{}-00000000000000cc@{id}.json", t.unix_timestamp())),
+        b"{\"v\":9}",
+    )
+    .unwrap();
     assert_eq!(
-        reopen_as(dir, "agents", &id, "Again?", false, now())
+        reopen_as(dir, "agents", &id, "Again?", now())
             .unwrap_err()
             .code,
-        "feed_reply_not_kept"
+        "feed_answer_unreadable"
     );
-    // A card in the source folder is asked again there, never moved into herdr's folder.
+    assert!(!receipts::waiting_dir(&agents)
+        .join(format!("{id}.json"))
+        .exists());
+    // A question that is past already is refused before anything is written.
+    let id = ask_with_mode(dir, "agents", question("Ship?", None), None, t, true).unwrap();
+    answer(dir, "agents", &id, t + secs(10));
+    let mut past = question("Ship now?", None);
+    past["expires"] = json!(stamp(now() - secs(60)));
     assert_eq!(
-        reopen_as(dir, "agents", &id, "Again?", true, now())
+        reopen_card(dir, "agents", &id, past, None, None, now())
             .unwrap_err()
             .code,
-        "feed_reopen_mode"
+        "invalid_params"
     );
-    assert!(agents.join(format!("{id}.json")).exists());
-    assert!(agents.join(format!("{id}{REPLY_SUFFIX}")).exists());
 }
 
 #[test]
@@ -1194,8 +1133,7 @@ fn two_reopens_at_once_ask_one_new_round() {
         let handles: Vec<_> = (0..4)
             .map(|n| {
                 let id = id.clone();
-                scope
-                    .spawn(move || reopen_as(dir, "agents", &id, &format!("Now {n}?"), true, now()))
+                scope.spawn(move || reopen_as(dir, "agents", &id, &format!("Now {n}?"), now()))
             })
             .collect();
         handles
@@ -1219,7 +1157,7 @@ fn two_reopens_at_once_ask_one_new_round() {
 }
 
 #[test]
-fn a_leftover_answered_question_gives_way_to_the_card_asked_again() {
+fn a_leftover_answered_question_gives_way_to_the_round_asked_again() {
     let root = TestDir::new();
     let dir = root.0.as_path();
     let agents = plain(dir, "agents");
@@ -1230,16 +1168,7 @@ fn a_leftover_answered_question_gives_way_to_the_card_asked_again() {
     answer(dir, "agents", &id, t);
     // A server that died after the answer left the question behind.
     std::fs::write(&question_path, asked).unwrap();
-    let again = reopen_as(
-        dir,
-        "agents",
-        &id,
-        "Rotate the other key?",
-        false,
-        t + secs(10),
-    )
-    .unwrap();
-    assert!(!question_path.exists());
+    let again = reopen_as(dir, "agents", &id, "Rotate the other key?", t + secs(10)).unwrap();
     let cards = list(dir, t + secs(10));
     let head = find(&cards, "agents", &id);
     assert_eq!(
@@ -1248,80 +1177,58 @@ fn a_leftover_answered_question_gives_way_to_the_card_asked_again() {
             .map(|question| question.generation.as_str()),
         Some(again.generation.as_str())
     );
-    answer(dir, "agents", &id, t + secs(20));
-    assert!(agents.join(format!("{id}{REPLY_SUFFIX}")).exists());
+    let answered = answer(dir, "agents", &id, t + secs(20));
+    assert_eq!(
+        receipts::lookup(dir, "agents", &id, Some(&again.generation)).unwrap()["answer"],
+        answered.as_str()
+    );
 }
 
 #[test]
-fn a_question_takes_only_work_from_a_post_and_answers_need_their_round() {
+fn a_legacy_answer_is_written_as_before_with_its_exact_moment() {
     let root = TestDir::new();
     let dir = root.0.as_path();
-    let growth = plain(dir, "growth");
-    let t = now();
-    let (id, _) = post_card(
-        dir,
-        "growth",
-        None,
-        json!({"title": "Budget", "work": {"state": "moving"}}),
-        None,
-        t,
-    )
-    .unwrap();
-    let mut asking = question("Spend 500 元 more?", None);
-    asking["body"] = json!("CTR doubled this week");
-    reopen_card(dir, "growth", &id, asking, None, None, None, false, t).unwrap();
-    post_card(
-        dir,
-        "growth",
-        Some(&id),
-        json!({"title": "Budget (v2)", "work": {"state": "blocked", "blocked_on": "you: approve"}}),
-        None,
-        t,
-    )
-    .unwrap();
-    let card: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(growth.join(format!("{id}.json"))).unwrap()).unwrap();
-    assert_eq!(card["title"], "Spend 500 元 more?", "asked as it was asked");
-    assert_eq!(card["body"], "CTR doubled this week");
-    assert_eq!(card["work"]["state"], "blocked");
+    let kg = plain(dir, "kg");
+    write(&kg.join("q.json"), question("Add?", Some("g1")));
+    let at = now() - secs(60) + Duration::from_millis(250);
+    let first = answer(dir, "kg", "q", at);
+    let reply_path = kg.join(format!("q{REPLY_SUFFIX}"));
+    let reply: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&reply_path).unwrap()).unwrap();
+    assert_eq!(reply["at"], stamp(at).as_str(), "whole seconds, as before");
+    assert_eq!(
+        reply["at_ns"].as_i64().map(i128::from),
+        Some(at.unix_timestamp_nanos())
+    );
+    assert_eq!(reply["answer"], first.as_str());
+    assert!(reply.get("receipt_generation").is_none());
 
-    // An answer from a client that sends no generation may be to the earlier round.
+    // A publisher asking again beside the old reply: the reply still answers the card, as
+    // before, and nothing of it is removed.
+    write(
+        &kg.join("q.json"),
+        question("Add the other one?", Some("g2")),
+    );
+    assert!(find(&list(dir, now()), "kg", "q").reply.is_some());
+    let replied = std::fs::read(&reply_path).unwrap();
     let refused = act(
         dir,
         &FeedActParams {
-            source: "growth".into(),
-            id: id.clone(),
+            source: "kg".into(),
+            id: "q".into(),
             generation: None,
             action: Some("yes".into()),
             text: None,
         },
         HANDLER_TIMEOUT,
-        t,
+        now(),
     )
     .unwrap_err();
-    assert_eq!(refused.code, "feed_card_changed");
-}
-
-#[test]
-fn a_publisher_asking_again_beside_an_old_reply_is_answerable() {
-    let root = TestDir::new();
-    let dir = root.0.as_path();
-    let kg = plain(dir, "kg");
-    let t = now() - secs(60);
-    write(&kg.join("q.json"), question("Add?", Some("g1")));
-    let first = answer(dir, "kg", "q", t);
-    // The script asks again under a new generation and leaves the reply file.
-    write(
-        &kg.join("q.json"),
-        question("Add the other one?", Some("g2")),
-    );
-    let cards = list(dir, t + secs(5));
-    assert_eq!(find(&cards, "kg", "q").state, FeedState::Unanswered);
-    let second = answer(dir, "kg", "q", t + secs(10));
-    assert_ne!(first, second);
-    let reply: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(kg.join("q.reply.json")).unwrap()).unwrap();
-    assert_eq!(reply["receipt_generation"], "g2");
+    assert_eq!(refused.code, "feed_already_answered");
+    assert_eq!(std::fs::read(&reply_path).unwrap(), replied);
+    // Once the publisher takes the reply, the new question is answered; both rounds stay.
+    std::fs::remove_file(&reply_path).unwrap();
+    let second = answer(dir, "kg", "q", now());
     let thread = thread_of(dir, "kg", "q", now()).unwrap();
     let answers: Vec<Option<&str>> = thread
         .rounds
@@ -1419,45 +1326,109 @@ fn an_order_ranks_only_its_own_sources_cards() {
 }
 
 #[test]
+fn cards_the_owner_did_not_place_go_after_those_they_did() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let fleet = plain(dir, "fleet");
+    let t = now();
+    for (id, priority) in [("a", 5.0), ("b", -1.0), ("c", 0.0)] {
+        write(
+            &fleet.join(format!("{id}.json")),
+            json!({"title": id, "work": {"state": "moving", "priority": priority}}),
+        );
+    }
+    order_cards(dir, "fleet", &["a".into()], t).unwrap();
+    let cards = list(dir, t);
+    assert_eq!(heads(&cards), ["a", "b", "c"]);
+    let priority = |id: &str| {
+        summary(find(&cards, "fleet", id))
+            .priority
+            .as_ref()
+            .and_then(serde_json::Number::as_u64)
+    };
+    assert_eq!(
+        (priority("a"), priority("b"), priority("c")),
+        (Some(1), Some(2), Some(3))
+    );
+}
+
+#[test]
 fn rounds_and_steps_in_one_second_keep_their_order() {
     let root = TestDir::new();
     let dir = root.0.as_path();
     let t = now();
-    // Two managed answers in one second: by their sequence, not their random tokens.
+    // Managed answers in one second: by their sequence, not their random tokens.
     let fleet = managed(dir, "fleet");
     for generation in ["g1", "g2", "g3"] {
         write(&fleet.join("q.json"), question("Ship?", Some(generation)));
         answer(dir, "fleet", "q", t);
     }
+    let generations = |thread: &FeedThread| -> Vec<Option<String>> {
+        thread
+            .rounds
+            .iter()
+            .map(|round| round.generation.clone())
+            .collect()
+    };
     let thread = thread_of(dir, "fleet", "q", t).unwrap();
-    let generations: Vec<Option<&str>> = thread
-        .rounds
-        .iter()
-        .map(|round| round.generation.as_deref())
-        .collect();
-    assert_eq!(generations, [Some("g1"), Some("g2"), Some("g3")]);
-
-    // Asked, answered and asked again in one second: by herdr's numbering, and the step
-    // asking again before the question it asked.
-    plain(dir, "agents");
-    let id = ask(dir, "agents", question("Merge?", None), None, t).unwrap();
-    answer(dir, "agents", &id, t);
-    let second = reopen_as(dir, "agents", &id, "Merge now?", false, t).unwrap();
-    answer(dir, "agents", &id, t);
-    let thread = thread_of(dir, "agents", &id, t).unwrap();
-    let generations: Vec<Option<&str>> = thread
-        .rounds
-        .iter()
-        .map(|round| round.generation.as_deref())
-        .collect();
     assert_eq!(
-        generations,
-        [Some(id.as_str()), Some(second.generation.as_str())]
+        generations(&thread),
+        [Some("g1".into()), Some("g2".into()), Some("g3".into())]
+    );
+
+    // Legacy answers in one second: by the moment each was given.
+    let kg = plain(dir, "kg");
+    for (n, generation) in ["g1", "g2", "g3", "g4"].into_iter().enumerate() {
+        write(&kg.join("q.json"), question("Add?", Some(generation)));
+        answer(
+            dir,
+            "kg",
+            "q",
+            t + Duration::from_millis(100 + 200 * n as u64),
+        );
+        if generation != "g4" {
+            std::fs::remove_file(kg.join(format!("q{REPLY_SUFFIX}"))).unwrap();
+        }
+    }
+    let thread = thread_of(dir, "kg", "q", t + secs(1)).unwrap();
+    assert_eq!(
+        generations(&thread),
+        [
+            Some("g1".into()),
+            Some("g2".into()),
+            Some("g3".into()),
+            Some("g4".into())
+        ]
+    );
+
+    // Answered, a step, asked again and answered, in one second: each when it happened,
+    // the step asking again before the question it asked.
+    plain(dir, "agents");
+    let id = ask_with_mode(dir, "agents", question("Merge?", None), None, t, true).unwrap();
+    answer(dir, "agents", &id, t + Duration::from_millis(100));
+    let mut note = step(&format!("agents/{id}"), "note", "CI is red");
+    note.at = Some(exact(t + Duration::from_millis(200)));
+    trace_step(dir, &note, t + secs(1)).unwrap();
+    let second = reopen_as(
+        dir,
+        "agents",
+        &id,
+        "Merge now?",
+        t + Duration::from_millis(300),
+    )
+    .unwrap();
+    answer(dir, "agents", &id, t + Duration::from_millis(400));
+    let thread = thread_of(dir, "agents", &id, t + secs(1)).unwrap();
+    assert_eq!(
+        generations(&thread),
+        [Some(id.clone()), Some(second.generation.clone())]
     );
     assert_eq!(
         kinds(&thread),
-        ["asked", "answered", "reopened", "asked", "answered"]
+        ["asked", "answered", "note", "reopened", "asked", "answered"]
     );
+    // A step with no round of its own stays where it happened.
+    assert_eq!(thread.events[2].round, Some(1));
 }
 
 #[test]
@@ -1539,4 +1510,186 @@ fn a_timeline_never_grows_past_its_byte_cap() {
         "feed_trace_full"
     );
     assert!(std::fs::metadata(&file).unwrap().len() <= trace::MAX_BYTES);
+}
+fn follow_up(
+    dir: &Path,
+    source: &str,
+    id: &str,
+    text: &str,
+    at: OffsetDateTime,
+) -> Result<FollowedUp, ErrorBody> {
+    followup(
+        dir,
+        &FeedFollowupParams {
+            source: source.into(),
+            id: id.into(),
+            text: text.into(),
+            generation: None,
+        },
+        HANDLER_TIMEOUT,
+        at,
+    )
+}
+
+/// An `on-reply` that appends what it is given to `woke.log` beside it.
+#[cfg(unix)]
+fn logging_hook(source: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let hook = source.join("on-reply");
+    std::fs::write(&hook, "#!/bin/sh\ncat >> woke.log\necho >> woke.log\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn the_owner_follows_up_on_any_card_as_often_as_they_like() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let fleet = managed(dir, "fleet");
+    let t = now() - secs(600);
+    write(&fleet.join("ws.json"), question("Ship?", Some("g1")));
+    let token = answer(dir, "fleet", "ws", t);
+    #[cfg(unix)]
+    logging_hook(&fleet);
+    record_receipt(
+        dir,
+        "fleet/ws",
+        &token,
+        FeedReceiptStatus::Done,
+        "shipped",
+        "w1",
+        t + secs(10),
+    )
+    .unwrap();
+    assert_eq!(
+        summary(find(
+            &list(dir, t + secs(20)),
+            "fleet",
+            &format!("ws/{token}")
+        ))
+        .bucket,
+        FeedBucket::Settled
+    );
+
+    // Settled, and followed up twice in one second: neither is refused or replaces anything.
+    let first = follow_up(dir, "fleet", "ws", "also bump the version", t + secs(60)).unwrap();
+    let second = follow_up(dir, "fleet", "ws/anything", "and tell growth", t + secs(60)).unwrap();
+    assert_eq!(second.id, "ws");
+    assert_ne!(first.answer, second.answer);
+    assert!(first.generation.starts_with("followup-"));
+    let cards = list(dir, t + secs(70));
+    let listed = find(&cards, "fleet", &format!("ws/{}", first.answer));
+    assert_eq!(listed.state, FeedState::AnsweredWaiting);
+    assert_eq!(
+        summary(listed).bucket,
+        FeedBucket::Moving,
+        "the asker is on it"
+    );
+    assert_eq!(
+        find(&cards, "fleet", &format!("ws/{token}")).state,
+        FeedState::Done
+    );
+    let thread = thread_of(dir, "fleet", "ws", t + secs(70)).unwrap();
+    assert_eq!(thread.rounds.len(), 1);
+    let followed: Vec<Option<&str>> = thread
+        .followups
+        .iter()
+        .map(|followup| followup.answer.as_deref())
+        .collect();
+    assert_eq!(
+        followed,
+        [Some(first.answer.as_str()), Some(second.answer.as_str())]
+    );
+    assert_eq!(
+        kinds(&thread),
+        ["asked", "answered", "receipt", "followup", "followup"]
+    );
+    assert_eq!(thread.events[3].text, "also bump the version");
+    assert_eq!(thread.events[3].meta["state"], "answered_waiting");
+
+    // The publisher reads a follow-up as it reads an answer, and receipts it.
+    let reply = receipts::lookup(dir, "fleet", "ws", Some(&first.generation)).unwrap();
+    assert_eq!(reply["followup"], true);
+    assert_eq!(reply["follows"], "g1");
+    assert_eq!(reply["text"], "also bump the version");
+    assert_eq!(reply["answer"], first.answer.as_str());
+    #[cfg(unix)]
+    {
+        let woke = std::fs::read_to_string(fleet.join("woke.log")).unwrap();
+        assert!(woke.contains("also bump the version") && woke.contains("and tell growth"));
+    }
+    for followed in [&first, &second] {
+        record_receipt(
+            dir,
+            "fleet/ws",
+            &followed.answer,
+            FeedReceiptStatus::Done,
+            "done",
+            "w1",
+            t + secs(80),
+        )
+        .unwrap();
+    }
+    let thread = thread_of(dir, "fleet", "ws", t + secs(90)).unwrap();
+    assert_eq!(thread.bucket, FeedBucket::Settled);
+    assert_eq!(thread.followups[1].state, FeedState::Done);
+
+    // An open question takes a follow-up too, and stays open.
+    write(
+        &fleet.join("ws.json"),
+        question("Ship the fix?", Some("g2")),
+    );
+    follow_up(dir, "fleet", "ws", "the fix is in PR 37", t + secs(100)).unwrap();
+    let cards = list(dir, t + secs(100));
+    assert_eq!(find(&cards, "fleet", "ws").state, FeedState::Unanswered);
+    assert_eq!(
+        summary(find(&cards, "fleet", "ws")).bucket,
+        FeedBucket::NeedsYou
+    );
+
+    let refused = |id: &str, text: &str| follow_up(dir, "fleet", id, text, now()).unwrap_err().code;
+    assert_eq!(refused("ws", "  "), "invalid_params");
+    assert_eq!(refused("ws", &"x".repeat(9 * 1024)), "invalid_params");
+    assert_eq!(refused("nothing", "hello"), "feed_card_not_found");
+    assert_eq!(refused("../x", "hello"), "invalid_params");
+}
+
+#[test]
+fn a_follow_up_goes_to_the_asking_pane_and_never_wakes_a_plain_sources_hook() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let agents = plain(dir, "agents");
+    #[cfg(unix)]
+    logging_hook(&agents);
+    let t = now() - secs(600);
+    // A plain source's hook was written for its cards' choices: a follow-up is no choice.
+    write(
+        &agents.join("digest.json"),
+        json!({"title": "Weekly digest"}),
+    );
+    let kept = follow_up(dir, "agents", "digest", "drop the Meta section", t).unwrap();
+    assert!(kept.output.is_none());
+    assert!(!agents.join("woke.log").exists());
+    let listed = find(&list(dir, t), "agents", &format!("digest/{}", kept.answer)).clone();
+    assert_eq!(listed.state, FeedState::AnsweredWaiting);
+
+    // A card a pane asked the old way: the follow-up is delivered to that pane, and how that
+    // went is its receipt (here the pane can't be reached).
+    std::fs::remove_file(agents.join("on-reply")).ok();
+    let asker = json!({"session": "nowhere", "pane_id": "w9:p9", "agent": "w9"});
+    let id = ask(dir, "agents", question("Merge?", None), Some(asker), t).unwrap();
+    let sent = follow_up(dir, "agents", &id, "wait for CI", t + secs(10)).unwrap();
+    assert!(sent
+        .output
+        .as_deref()
+        .unwrap()
+        .starts_with("Not delivered: w9"));
+    let cards = list(dir, t + secs(10));
+    let listed = find(&cards, "agents", &format!("{id}/{}", sent.answer));
+    assert_eq!(listed.state, FeedState::Failed);
+    assert_eq!(listed.receipt.as_ref().unwrap().by, "herdr");
+    assert_eq!(
+        summary(listed).bucket,
+        FeedBucket::NeedsYou,
+        "its question is still open"
+    );
 }

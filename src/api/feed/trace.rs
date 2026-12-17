@@ -32,7 +32,7 @@ const KIND_MAX: usize = 32;
 /// How far ahead of the clock a step's `at` may be.
 const FUTURE_SLACK_SECS: i64 = 5 * 60;
 /// The kinds herdr derives itself (or, for `asked`, writes itself).
-pub(super) const RESERVED: [&str; 3] = ["asked", "answered", "receipt"];
+pub(super) const RESERVED: [&str; 4] = ["asked", "answered", "receipt", "followup"];
 
 #[derive(Serialize, Deserialize)]
 struct Line {
@@ -193,8 +193,8 @@ pub(super) fn append(
         let line = Line {
             v: VERSION,
             seq: count as u64 + 1,
-            at: stamp(step.at.unwrap_or(now)),
-            recorded_at: stamp(now),
+            at: precise(step.at.unwrap_or(now)),
+            recorded_at: precise(now),
             kind: step.kind,
             by: step.by,
             text: step.text,
@@ -221,6 +221,13 @@ pub(super) fn append(
         Ok(Ok((line.event(), false)))
     })
     .map_err(failed)?
+}
+
+/// `at` in RFC 3339 as given, to the nanosecond: steps within one second keep their order.
+fn precise(at: OffsetDateTime) -> String {
+    at.to_offset(time::UtcOffset::UTC)
+        .format(&Rfc3339)
+        .unwrap_or_else(|_| stamp(at))
 }
 
 /// Removes the trace of `id`, under the trace lock, when `gone` still says the thread is
@@ -329,6 +336,7 @@ pub(super) fn record_asked(
     generation: &str,
     by: &str,
     title: &str,
+    at: OffsetDateTime,
     now: OffsetDateTime,
 ) {
     let mut text: String = title.trim().chars().take(512).collect();
@@ -336,7 +344,7 @@ pub(super) fn record_asked(
         text = "asked".to_owned();
     }
     let step = NewStep {
-        at: None,
+        at: Some(at.min(now)),
         kind: "asked".to_owned(),
         by: by.chars().take(BY_MAX).collect(),
         text,

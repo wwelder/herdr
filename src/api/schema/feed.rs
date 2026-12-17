@@ -211,7 +211,11 @@ pub struct FeedThread {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work: Option<FeedWork>,
     pub rounds: Vec<FeedRound>,
-    /// Every step, recorded and derived, oldest first.
+    /// The owner's follow-ups (`feed.followup`), oldest first, each with its receipt;
+    /// `round` numbers them from 1.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub followups: Vec<FeedRound>,
+    /// Every step, recorded and derived (`followup` among them), oldest first.
     pub events: Vec<FeedTraceEvent>,
     /// Trace lines this herdr could not read (another format, or damaged); kept as they are.
     #[serde(default)]
@@ -468,10 +472,11 @@ pub struct FeedThreadParams {
     pub id: String,
 }
 
-/// Parameters for `feed.reopen`: ask the owner again under the id of a card herdr wrote
-/// (`feed.ask`, `feed.post`), keeping its earlier rounds and steps. Like `feed.ask`, the
-/// answer goes back to the asking pane, or with `wait` is read with `feed.reply` under the
-/// returned generation.
+/// Parameters for `feed.reopen`: ask the owner again under the id of a question herdr asked
+/// in its own folder (`feed.ask_wait`, an earlier `feed.reopen`), keeping its earlier
+/// rounds and steps. The new round is answered as `feed.ask_wait`'s is: read it with
+/// `feed.reply` under the returned generation. Refused while a card stands under the id in
+/// the source folder (its publisher's, or a `feed.ask` card, answered once).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FeedReopenParams {
     pub source: String,
@@ -482,13 +487,22 @@ pub struct FeedReopenParams {
     /// Why it is asked again, recorded as the `reopened` step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
-    #[serde(default)]
-    pub wait: bool,
+}
+
+/// Parameters for `feed.followup`: the owner's message on a card's thread, at any time
+/// (open, answered, moving, blocked or settled), as often as they like. Saved as an answer
+/// of its own under a new generation, with a receipt as any answer has.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedFollowupParams {
+    pub source: String,
+    /// The thread: a card's id (`<id>/<answer>` names the same thread).
+    pub id: String,
+    /// The owner's words, at most 8 KiB.
+    pub text: String,
+    /// The generation of the question the owner was looking at, if any: recorded as what
+    /// the follow-up follows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub caller_pane_id: Option<String>,
-    /// Set by the server, never the client (see [`FeedAskParams::caller_pids`]).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub caller_pids: Vec<u32>,
+    pub generation: Option<String>,
 }
 
 /// Parameters for `feed.post`: write a card that asks nothing (no push), such as the card

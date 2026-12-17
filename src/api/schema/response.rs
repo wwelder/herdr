@@ -233,6 +233,17 @@ pub enum ResponseResult {
         generation: String,
         round: u32,
     },
+    /// An owner follow-up saved: its answer token and generation, as `feed.receipt` and
+    /// `feed.reply` take them.
+    FeedFollowedUp {
+        source: String,
+        id: String,
+        answer: String,
+        generation: String,
+        /// What `on-reply` printed, or how delivering to the asking pane went.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+    },
     FeedPosted {
         source: String,
         id: String,

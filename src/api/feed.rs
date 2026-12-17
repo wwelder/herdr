@@ -57,9 +57,9 @@ use time::OffsetDateTime;
 
 use crate::api::schema::{
     ErrorBody, ErrorResponse, FeedActParams, FeedAskWaitParams, FeedBucket, FeedCardInfo,
-    FeedImageParams, FeedMarkParams, FeedOrderParams, FeedPostParams, FeedReceiptParams,
-    FeedRecoverParams, FeedReopenParams, FeedReplyParams, FeedThread, FeedThreadParams,
-    FeedTraceParams, FeedWake, ResponseResult, SuccessResponse,
+    FeedFollowupParams, FeedImageParams, FeedMarkParams, FeedOrderParams, FeedPostParams,
+    FeedReceiptParams, FeedRecoverParams, FeedReopenParams, FeedReplyParams, FeedThread,
+    FeedThreadParams, FeedTraceParams, FeedWake, ResponseResult, SuccessResponse,
 };
 
 /// A card is served whole, up to this size; a larger one is listed with an error.
@@ -118,6 +118,7 @@ fn prune_traces(dir: &Path, now: OffsetDateTime) {
     let oldest = now.unix_timestamp() - ANSWERED_KEEP.as_secs() as i64;
     for source in names(dir) {
         thread::prune_traces(&dir.join(&source), oldest);
+        work::prune_own(&dir.join(&source));
     }
 }
 
@@ -284,6 +285,10 @@ fn scan_kept(source_dir: &Path, source: &str) -> Vec<(SystemTime, FeedCardInfo, 
         ) else {
             continue;
         };
+        // What herdr kept names its answer, and its reply carries that answer's id.
+        if !kept_name(answer, id) || answer_of(&reply).as_deref() != Some(answer) {
+            continue;
+        }
         let modified = std::fs::metadata(&path)
             .and_then(|meta| meta.modified())
             .unwrap_or(SystemTime::UNIX_EPOCH);
@@ -301,6 +306,19 @@ fn scan_kept(source_dir: &Path, source: &str) -> Vec<(SystemTime, FeedCardInfo, 
         ));
     }
     found
+}
+
+/// Whether `<answer>@<id>` names what herdr keeps of an answer: an answer id as herdr makes
+/// them (the second, then 16 hex digits) and a plain card id.
+fn kept_name(answer: &str, id: &str) -> bool {
+    is_name(id)
+        && !id.ends_with(".reply")
+        && answer.split_once('-').is_some_and(|(second, random)| {
+            !second.is_empty()
+                && second.bytes().all(|byte| byte.is_ascii_digit())
+                && random.len() == 16
+                && random.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
 }
 
 /// A new answer's id: the Unix second it was given, then 64 random bits. It is written into
@@ -328,16 +346,31 @@ fn answer_time(answer: &str) -> Option<i64> {
     answer.rsplit_once('-')?.0.parse().ok()
 }
 
-/// Whether the reply file `reply` answers the question asked as `generation`: it names that
-/// generation, or none (a reply from before replies named one).
-fn reply_answers(reply: &str, generation: Option<&str>) -> bool {
-    match serde_json::from_str::<serde_json::Value>(reply)
-        .ok()
-        .and_then(|reply| reply["receipt_generation"].as_str().map(str::to_owned))
-    {
-        None => true,
-        Some(answered) => generation == Some(answered.as_str()),
+/// When the answer `answer` with reply `reply` was given, in Unix nanoseconds: the reply's
+/// `at_ns` (herdr records it since threads, to order answers and steps within a second),
+/// else the reply's `at`, else the second its id names.
+fn answered_ns(reply: &str, answer: &str) -> i128 {
+    let reply: serde_json::Value = serde_json::from_str(reply).unwrap_or_default();
+    let second = reply["at"]
+        .as_str()
+        .and_then(|at| OffsetDateTime::parse(at, &Rfc3339).ok())
+        .map(OffsetDateTime::unix_timestamp)
+        .or_else(|| answer_time(answer));
+    let precise = reply["at_ns"].as_i64().map(i128::from);
+    match (precise, second) {
+        // Only while it is the same moment the reply says.
+        (Some(precise), Some(second)) if precise.div_euclid(NANOS) == i128::from(second) => precise,
+        (_, Some(second)) => i128::from(second) * NANOS,
+        (Some(precise), None) => precise,
+        (None, None) => 0,
     }
+}
+
+const NANOS: i128 = 1_000_000_000;
+
+/// `now` in Unix nanoseconds, as a reply's `at_ns`.
+fn at_ns(now: OffsetDateTime) -> Option<i64> {
+    i64::try_from(now.unix_timestamp_nanos()).ok()
 }
 
 /// The answer id a reply file carries; none in one from a herdr before answers had ids, or
@@ -739,12 +772,25 @@ pub(crate) fn new_cards(dir: &Path, seen: &Path, now: OffsetDateTime) -> Vec<New
         // A round is told apart by its generation; one without (a publisher's card from
         // before generations) is asked when its card says, and nothing is recorded.
         if let Some(generation) = card.generation.as_deref() {
+            // Asked when its card was written, which may be before this push.
+            let written = [
+                receipts::waiting_dir(&source_dir).join(format!("{}.json", card.id)),
+                source_dir.join(format!("{}.json", card.id)),
+            ]
+            .iter()
+            .find_map(|path| {
+                std::fs::metadata(path)
+                    .and_then(|meta| meta.modified())
+                    .ok()
+            })
+            .map_or(now, OffsetDateTime::from);
             trace::record_asked(
                 &source_dir,
                 &card.id,
                 generation,
                 &thread::asked_by(raw.as_ref(), &card.source),
                 &card.title,
+                written,
                 now,
             );
         }
@@ -1024,13 +1070,8 @@ pub(crate) fn order_response(request_id: String, params: &FeedOrderParams) -> St
     )
 }
 
-/// `feed.reopen` ([`work::reopen`]): `asker` is the verified asking pane, for a question
-/// answered the `feed.ask` way.
-pub(crate) fn reopen_response(
-    request_id: String,
-    params: FeedReopenParams,
-    asker: Option<serde_json::Value>,
-) -> String {
+/// `feed.reopen` ([`work::reopen`]), on the Feed server.
+pub(crate) fn reopen_response(request_id: String, params: FeedReopenParams) -> String {
     let (source, id) = (params.source.clone(), params.id.clone());
     respond(
         request_id,
@@ -1039,10 +1080,8 @@ pub(crate) fn reopen_response(
             &params.source,
             &params.id,
             params.card,
-            asker,
             params.by.as_deref(),
             params.why.as_deref(),
-            params.wait,
             OffsetDateTime::now_utc(),
         )
         .map(|reopened| ResponseResult::FeedReopened {
@@ -1052,6 +1091,177 @@ pub(crate) fn reopen_response(
             round: reopened.round,
         }),
     )
+}
+
+/// `feed.followup` ([`followup`]), on the Feed server.
+pub(crate) fn followup_response(request_id: String, params: &FeedFollowupParams) -> String {
+    respond(
+        request_id,
+        followup(
+            &feeds_dir(),
+            params,
+            HANDLER_TIMEOUT,
+            OffsetDateTime::now_utc(),
+        )
+        .map(|followed| ResponseResult::FeedFollowedUp {
+            source: params.source.clone(),
+            id: followed.id,
+            answer: followed.answer,
+            generation: followed.generation,
+            output: followed.output,
+        }),
+    )
+}
+
+/// Bytes of an owner follow-up's text.
+const FOLLOWUP_MAX: usize = 8 * 1024;
+
+/// An owner follow-up as saved.
+#[derive(Debug)]
+struct FollowedUp {
+    id: String,
+    answer: String,
+    generation: String,
+    output: Option<String>,
+}
+
+/// `feed.followup`: the owner's message on the thread `params.id` of `params.source`, at any
+/// time: open, answered, moving, blocked or settled, as often as they like. It is saved as a
+/// managed answer of its own ([`receipts::followup`]) under a generation of its own
+/// (`followup-<answer>`), so it never takes the place of an answer, is never refused as
+/// already answered, and has a receipt, a wake and an overdue alert as any answer has. In a
+/// receipt-mode source the source's `on-reply` is woken with it at once (the reply says
+/// `"followup": true`); a plain source's `on-reply` was written for its cards' choices and
+/// is not. A thread asked by a pane the old way (`feed ask` without `--wait`) has the
+/// follow-up delivered to that pane, which herdr records as its receipt.
+fn followup(
+    dir: &Path,
+    params: &FeedFollowupParams,
+    timeout: Duration,
+    now: OffsetDateTime,
+) -> Result<FollowedUp, ErrorBody> {
+    let id = params
+        .id
+        .split_once('/')
+        .map_or(params.id.as_str(), |(id, _)| id);
+    if !is_name(&params.source) || !is_name(id) || id.ends_with(".reply") {
+        return Err(error(
+            "invalid_params",
+            "source and id must be plain file names",
+        ));
+    }
+    let text = params.text.trim();
+    if text.is_empty() || text.len() > FOLLOWUP_MAX {
+        return Err(error(
+            "invalid_params",
+            "a follow-up is nonempty text of at most 8 KiB",
+        ));
+    }
+    if params
+        .generation
+        .as_deref()
+        .is_some_and(|shown| !is_name(shown))
+    {
+        return Err(error("invalid_params", "generation must be a plain name"));
+    }
+    let source_dir = dir.join(&params.source);
+    if !source_dir.is_dir() || !thread::exists(&source_dir, id) {
+        return Err(error(
+            "feed_card_not_found",
+            format!(
+                "{}/{id}: no card, answer or step is kept under this id",
+                params.source
+            ),
+        ));
+    }
+    let answer = answer_id(now);
+    let generation = format!("followup-{answer}");
+    let followed = thread::followed(&source_dir, &params.source, id);
+    let follows = params.generation.clone().or(followed.generation);
+    let card = serde_json::to_string(&serde_json::json!({
+        "title": followed.title,
+        "followup": true,
+        "follows": follows,
+        "receipt_generation": generation,
+        "date": stamp(now),
+        "by": "owner",
+    }))
+    .expect("card serializes");
+    let reply = serde_json::to_vec(&serde_json::json!({
+        "source": params.source,
+        "id": id,
+        "action": null,
+        "text": text,
+        "at": stamp(now),
+        "at_ns": at_ns(now),
+        "answer": answer,
+        "receipt_required": true,
+        "receipt_generation": generation,
+        "followup": true,
+        "follows": follows,
+    }))
+    .expect("reply serializes");
+    let wake = receipts::mode_enabled(&source_dir) && is_executable(&source_dir.join("on-reply"));
+    let mut output = receipts::followup(
+        &source_dir,
+        receipts::NewFollowup {
+            id,
+            card: &card,
+            generation: &generation,
+            answer: &answer,
+            reply: &reply,
+            wake,
+        },
+        now,
+        timeout,
+    )?;
+    if let Some(asker) = asking_pane(&source_dir, id) {
+        let prompt = format!(
+            "[HerdrUp] The owner followed up on your question {}/{id} \"{}\": \"{text}\"",
+            params.source, followed.title
+        );
+        let (status, note) = match deliver(&asker, &prompt, timeout) {
+            Ok(()) => (
+                crate::api::schema::FeedReceiptStatus::Done,
+                format!("Sent to {}", asker.name()),
+            ),
+            Err(why) => (
+                crate::api::schema::FeedReceiptStatus::Failed,
+                format!("Not delivered: {} {why}", asker.name()),
+            ),
+        };
+        let reference = format!("{}/{id}", params.source);
+        if let Err(err) = record_receipt(dir, &reference, &answer, status, &note, "herdr", now) {
+            tracing::warn!(error = %err.message, "feed: couldn't record a follow-up's delivery");
+        }
+        output = Some(note);
+    }
+    Ok(FollowedUp {
+        id: id.to_owned(),
+        answer,
+        generation,
+        output,
+    })
+}
+
+/// The pane that asked the thread `id` the old way (`feed ask` without `--wait`): named by
+/// its card in the source folder, or with none there, by herdr's newest kept copy of it.
+fn asking_pane(source_dir: &Path, id: &str) -> Option<Asker> {
+    let live = source_dir.join(format!("{id}.json"));
+    let raw = if live.exists() {
+        read_capped(&live).ok()?
+    } else {
+        let newest = thread::kept_answers(source_dir, id)
+            .into_iter()
+            .max_by_key(|kept| (kept.at_ns, kept.answer.clone()))?;
+        read_capped(
+            &source_dir
+                .join(STATE_DIR)
+                .join(format!("{}@{id}.json", newest.answer)),
+        )
+        .ok()?
+    };
+    serde_json::from_str::<Card>(&raw).ok()?.asker
 }
 
 pub(crate) fn ask_wait_response(request_id: String, params: FeedAskWaitParams) -> String {
@@ -1186,9 +1396,6 @@ fn ask_inner(
     } else {
         source_dir.clone()
     };
-    // herdr's record that it wrote the card, so it may ask on it again (`feed.reopen`).
-    work::mark_own(&source_dir, &id)
-        .map_err(|mark| error("feed_write_failed", mark.to_string()))?;
     if let Some(images) = images {
         images::attach(&source_dir, &id, images)
             .map_err(|attach| error("feed_write_failed", attach.to_string()))?;
@@ -1282,9 +1489,6 @@ struct Card {
     /// `true` makes the new card's push Time Sensitive.
     #[serde(default)]
     urgent: Option<serde_json::Value>,
-    /// Set by `feed.reopen`: the card asks again under an id answered before.
-    #[serde(default)]
-    reopens: Option<serde_json::Value>,
 }
 
 impl Card {
@@ -1375,13 +1579,6 @@ fn act(
                 "the card was asked again since it was shown; answer the question it asks now",
             ));
         }
-    } else if card.reopens.is_some() {
-        // An answer sent without the generation it was shown with may be to an earlier
-        // round under the same id.
-        return Err(error(
-            "feed_card_changed",
-            "this card was asked again under its id: answer with the generation it was shown with",
-        ));
     }
     let card_text = text;
     let text = params
@@ -1442,6 +1639,7 @@ fn act(
             "action": params.action,
             "text": text,
             "at": stamp(now),
+            "at_ns": at_ns(now),
             "answer": answer,
             "receipt_required": true,
             "receipt_generation": generation,
@@ -1468,64 +1666,24 @@ fn act(
         );
     }
 
-    let mut reply = serde_json::json!({
+    let reply = serde_json::to_vec(&serde_json::json!({
         "action": params.action,
         "text": text,
         "at": stamp(now),
+        "at_ns": at_ns(now),
         "answer": answer,
-    });
-    // The question it answers, so an answer to an earlier round under the same id is never
-    // taken for this one's.
-    if let Some(generation) = card.generation() {
-        reply["receipt_generation"] = serde_json::json!(generation);
-    }
-    let reply = serde_json::to_vec(&reply).expect("reply serializes");
+    }))
+    .expect("reply serializes");
     if let Some(refused) = receipts::refusal(&source_dir, &params.id, card.generation()) {
         return Err(refused);
     }
     // The answer is recorded either way; without what herdr keeps, the card only leaves the
     // Feed when its script removes it, as it did before.
-    let reply_path = source_dir.join(format!("{}{REPLY_SUFFIX}", params.id));
-    // A reply file that answers another generation than the card asks now is an earlier
-    // round's: it goes when herdr kept a copy of it, so the new question can be answered.
-    if let Ok(earlier) = std::fs::read_to_string(&reply_path) {
-        if !reply_answers(&earlier, card.generation()) {
-            let state = source_dir.join(STATE_DIR);
-            let copied = answer_of(&earlier).is_some_and(|answer| {
-                state
-                    .join(format!("{answer}@{}{REPLY_SUFFIX}", params.id))
-                    .is_file()
-                    && state.join(format!("{answer}@{}.json", params.id)).is_file()
-            });
-            if !copied {
-                return Err(error(
-                    "feed_reply_not_kept",
-                    "an earlier answer's reply file is still beside the card, and herdr kept no copy of it",
-                ));
-            }
-            let _ = std::fs::remove_file(&reply_path);
-        }
-    }
     let mut kept = Kept::stage(dir, params, &answer, card_text.as_bytes(), &reply, now)
         .inspect_err(|err| tracing::warn!(error = %err, "feed: couldn't keep the answered card"))
         .ok();
-    // The question it answers must still be the one asked: the card may have been asked
-    // again under its id (a new generation). A script may rewrite or remove its own card.
-    let asked = card.generation().map(str::to_owned);
-    let still_asked = || match read_capped(&card_path) {
-        Ok(now) => serde_json::from_str::<Card>(&now)
-            .is_ok_and(|now| now.generation().map(str::to_owned) == asked),
-        Err(_) => true,
-    };
-    let written = if still_asked() {
-        write_once(&reply_path, &reply)
-    } else {
-        Err(error(
-            "feed_card_changed",
-            "the card was asked again since it was shown; answer the question it asks now",
-        ))
-    };
-    if let Err(refused) = written {
+    let reply_path = source_dir.join(format!("{}{REPLY_SUFFIX}", params.id));
+    if let Err(refused) = write_once(&reply_path, &reply) {
         if let Some(kept) = &kept {
             kept.discard();
         }
@@ -1538,22 +1696,11 @@ fn act(
 
     if is_executable(&handler) {
         return run_handler(&handler, &card_path, &reply, timeout).map_err(|why| {
-            // The answer does not stand, unless the card was asked again meanwhile, which
-            // took it as given. What was kept goes first, so it is never listed beside a
-            // card open again.
-            if still_asked() {
-                if let Some(kept) = &kept {
-                    kept.discard();
-                }
-                if std::fs::read_to_string(&reply_path)
-                    .ok()
-                    .as_deref()
-                    .and_then(answer_of)
-                    .is_some_and(|written| written == answer)
-                {
-                    let _ = std::fs::remove_file(&reply_path);
-                }
+            // What was kept goes first, so it is never listed beside a card open again.
+            if let Some(kept) = &kept {
+                kept.discard();
             }
+            let _ = std::fs::remove_file(&reply_path);
             error("feed_handler_failed", why)
         });
     }
@@ -1572,10 +1719,7 @@ fn act(
         // The answer stays: the card is closed with why, rather than left asking.
         Err(why) => {
             let outcome = format!("Not delivered: {} {why}", asker.name());
-            // Never onto a question asked again under the id meanwhile.
-            if still_asked() {
-                let _ = set_outcome(&card_path, &outcome);
-            }
+            let _ = set_outcome(&card_path, &outcome);
             Ok(Some(outcome))
         }
     }

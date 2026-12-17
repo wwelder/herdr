@@ -217,6 +217,8 @@ operations::define_operations! {
     FeedPost(FeedPostParams) => "feed.post", false, false;
     /// The owner's order of a source's cards.
     FeedOrder(FeedOrderParams) => "feed.order", false, false;
+    /// The owner's message on a card's thread, at any time.
+    FeedFollowup(FeedFollowupParams) => "feed.followup", false, false;
     PaneSplit(PaneSplitParams) => "pane.split", true, true;
     PaneSwap(PaneSwapParams) => "pane.swap", true, true;
     PaneMove(PaneMoveParams) => "pane.move", true, false;

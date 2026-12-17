@@ -3503,6 +3503,35 @@
           ],
           "type": "object"
         },
+        "FeedFollowupParams": {
+          "description": "Parameters for `feed.followup`: the owner's message on a card's thread, at any time\n(open, answered, moving, blocked or settled), as often as they like. Saved as an answer\nof its own under a new generation, with a receipt as any answer has.",
+          "properties": {
+            "generation": {
+              "description": "The generation of the question the owner was looking at, if any: recorded as what\nthe follow-up follows.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "description": "The thread: a card's id (`<id>/<answer>` names the same thread).",
+              "type": "string"
+            },
+            "source": {
+              "type": "string"
+            },
+            "text": {
+              "description": "The owner's words, at most 8 KiB.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "source",
+            "id",
+            "text"
+          ],
+          "type": "object"
+        },
         "FeedImageParams": {
           "description": "Parameters for `feed.image`: an image of the question `id` of `source`, by the sha256\nits card lists, and where to start.",
           "properties": {
@@ -3663,7 +3692,7 @@
           "type": "object"
         },
         "FeedReopenParams": {
-          "description": "Parameters for `feed.reopen`: ask the owner again under the id of a card herdr wrote\n(`feed.ask`, `feed.post`), keeping its earlier rounds and steps. Like `feed.ask`, the\nanswer goes back to the asking pane, or with `wait` is read with `feed.reply` under the\nreturned generation.",
+          "description": "Parameters for `feed.reopen`: ask the owner again under the id of a question herdr asked\nin its own folder (`feed.ask_wait`, an earlier `feed.reopen`), keeping its earlier\nrounds and steps. The new round is answered as `feed.ask_wait`'s is: read it with\n`feed.reply` under the returned generation. Refused while a card stands under the id in\nthe source folder (its publisher's, or a `feed.ask` card, answered once).",
           "properties": {
             "by": {
               "type": [
@@ -3671,31 +3700,12 @@
                 "null"
               ]
             },
-            "caller_pane_id": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "caller_pids": {
-              "description": "Set by the server, never the client (see [`FeedAskParams::caller_pids`]).",
-              "items": {
-                "format": "uint32",
-                "minimum": 0,
-                "type": "integer"
-              },
-              "type": "array"
-            },
             "card": true,
             "id": {
               "type": "string"
             },
             "source": {
               "type": "string"
-            },
-            "wait": {
-              "default": false,
-              "type": "boolean"
             },
             "why": {
               "description": "Why it is asked again, recorded as the `reopened` step.",
@@ -9695,6 +9705,23 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/FeedOrderParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The owner's message on a card's thread, at any time.",
+          "properties": {
+            "method": {
+              "const": "feed.followup",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/FeedFollowupParams"
             }
           },
           "required": [
@@ -16497,9 +16524,16 @@
               "$ref": "#/schemas/success_response/$defs/FeedBucket"
             },
             "events": {
-              "description": "Every step, recorded and derived, oldest first.",
+              "description": "Every step, recorded and derived (`followup` among them), oldest first.",
               "items": {
                 "$ref": "#/schemas/success_response/$defs/FeedTraceEvent"
+              },
+              "type": "array"
+            },
+            "followups": {
+              "description": "The owner's follow-ups (`feed.followup`), oldest first, each with its receipt;\n`round` numbers them from 1.",
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/FeedRound"
               },
               "type": "array"
             },
@@ -20920,6 +20954,42 @@
                 "id",
                 "generation",
                 "round"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "An owner follow-up saved: its answer token and generation, as `feed.receipt` and\n`feed.reply` take them.",
+              "properties": {
+                "answer": {
+                  "type": "string"
+                },
+                "generation": {
+                  "type": "string"
+                },
+                "id": {
+                  "type": "string"
+                },
+                "output": {
+                  "description": "What `on-reply` printed, or how delivering to the asking pane went.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "source": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "feed_followed_up",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "source",
+                "id",
+                "answer",
+                "generation"
               ],
               "type": "object"
             },

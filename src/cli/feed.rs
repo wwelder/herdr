@@ -2,9 +2,9 @@ use std::io::Read;
 use std::time::{Duration, Instant};
 
 use crate::api::schema::{
-    FeedAskImagesParams, FeedAskParams, FeedAskWaitParams, FeedImageUpload, FeedOrderParams,
-    FeedPostParams, FeedReceiptParams, FeedReceiptStatus, FeedRecoverParams, FeedReopenParams,
-    FeedReplyParams, FeedThreadParams, FeedTraceParams, Method, Request,
+    FeedAskImagesParams, FeedAskParams, FeedAskWaitParams, FeedFollowupParams, FeedImageUpload,
+    FeedOrderParams, FeedPostParams, FeedReceiptParams, FeedReceiptStatus, FeedRecoverParams,
+    FeedReopenParams, FeedReplyParams, FeedThreadParams, FeedTraceParams, Method, Request,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -17,9 +17,10 @@ const USAGE: &str = "usage: herdr feed ask [--source NAME] [--image PATH]... [--
        herdr feed trace SOURCE/ID --kind KIND --text TEXT|- [--by NAME] [--at RFC3339]
              [--answer TOKEN | --generation GENERATION] [--meta KEY=VALUE]... [--key KEY] [--local]
        herdr feed thread SOURCE/ID [--local]
-       herdr feed reopen SOURCE/ID [--by NAME] [--why TEXT] [--wait [--timeout SECONDS]] < card.json
+       herdr feed reopen SOURCE/ID [--by NAME] [--why TEXT] [--wait] [--timeout SECONDS] < card.json
        herdr feed post SOURCE [--id ID] [--by NAME] < card.json
-       herdr feed order SOURCE ID...";
+       herdr feed order SOURCE ID...
+       herdr feed followup SOURCE/ID --text TEXT|- [--generation GENERATION]";
 
 pub(super) fn run_feed_command(args: &[String]) -> std::io::Result<i32> {
     match args {
@@ -141,6 +142,26 @@ pub(super) fn run_feed_command(args: &[String]) -> std::io::Result<i32> {
             )
         }
         [reopen, reference, flags @ ..] if reopen == "reopen" => reopen_command(reference, flags),
+        [followup, reference, flags @ ..] if followup == "followup" => {
+            let (Some((text, generation)), Some((source, id))) =
+                (followup_args(flags), reference.split_once('/'))
+            else {
+                return Ok(usage());
+            };
+            let text = match text.as_str() {
+                "-" => match read_stdin(8 * 1024)? {
+                    Some(text) => text,
+                    None => return Ok(2),
+                },
+                _ => text,
+            };
+            super::print_response(&request(Method::FeedFollowup(FeedFollowupParams {
+                source: source.to_owned(),
+                id: id.to_owned(),
+                text,
+                generation,
+            }))?)
+        }
         [post, source, flags @ ..] if post == "post" => {
             let Some((id, by)) = post_args(flags) else {
                 return Ok(usage());
@@ -186,6 +207,37 @@ fn local_result(result: Result<Value, crate::api::schema::ErrorBody>) -> std::io
             Ok(1)
         }
     }
+}
+
+/// Up to `limit` bytes of stdin; None (after saying why) when there is more, so nothing is
+/// sent cut short.
+fn read_stdin(limit: u64) -> std::io::Result<Option<String>> {
+    let mut text = String::new();
+    std::io::stdin().take(limit + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > limit {
+        eprintln!("stdin holds more than {limit} bytes");
+        return Ok(None);
+    }
+    Ok(Some(text))
+}
+
+/// `--text TEXT|-` and `--generation GENERATION` of `herdr feed followup`.
+fn followup_args(mut flags: &[String]) -> Option<(String, Option<String>)> {
+    let (mut text, mut generation) = (None, None);
+    while let [flag, rest @ ..] = flags {
+        match (flag.as_str(), rest) {
+            ("--text", [value, next @ ..]) if text.is_none() => {
+                text = Some(value.clone());
+                flags = next;
+            }
+            ("--generation", [value, next @ ..]) if generation.is_none() => {
+                generation = Some(value.clone());
+                flags = next;
+            }
+            _ => return None,
+        }
+    }
+    Some((text?, generation))
 }
 
 /// The card on stdin, as JSON; None (after saying why) when it is not.
@@ -273,13 +325,10 @@ fn trace_command(reference: &str, flags: &[String]) -> std::io::Result<i32> {
         return Ok(usage());
     };
     let text = match args.text.as_deref() {
-        Some("-") => {
-            let mut text = String::new();
-            std::io::stdin()
-                .take(8 * 1024 + 1)
-                .read_to_string(&mut text)?;
-            text
-        }
+        Some("-") => match read_stdin(8 * 1024)? {
+            Some(text) => text,
+            None => return Ok(2),
+        },
         Some(text) => text.to_owned(),
         None => return Ok(usage()),
     };
@@ -331,7 +380,8 @@ fn post_args(mut flags: &[String]) -> Option<(Option<String>, Option<String>)> {
 struct ReopenArgs {
     by: Option<String>,
     why: Option<String>,
-    wait: Option<Duration>,
+    /// How long to wait for the answer.
+    wait: Duration,
 }
 
 fn reopen_args(mut flags: &[String]) -> Option<ReopenArgs> {
@@ -357,24 +407,22 @@ fn reopen_args(mut flags: &[String]) -> Option<ReopenArgs> {
             _ => return None,
         }
     }
-    if !wait && timeout.is_some() {
-        return None;
-    }
+    // `--wait` is what a reopen always does; it is taken as `feed ask` takes it.
+    let _ = wait;
     Some(ReopenArgs {
         by,
         why,
-        wait: wait.then(|| Duration::from_secs(timeout.unwrap_or(3600))),
+        wait: Duration::from_secs(timeout.unwrap_or(3600)),
     })
 }
 
-/// `herdr feed reopen`: a new round under the id of a card herdr wrote. Without `--wait`
-/// the answer comes back to this pane as a prompt, as with `feed ask`; with it, this
-/// command waits for the answer to the new round and prints it.
+/// `herdr feed reopen`: a new round of a question herdr asked with `feed ask --wait`; this
+/// command waits for its answer and prints it, as `feed ask --wait` does.
 fn reopen_command(reference: &str, flags: &[String]) -> std::io::Result<i32> {
     let (Some(args), Some((source, id))) = (reopen_args(flags), reference.split_once('/')) else {
         return Ok(usage());
     };
-    let deadline = args.wait.map(|timeout| Instant::now() + timeout);
+    let deadline = Instant::now() + args.wait;
     let Some(card) = read_card()? else {
         return Ok(usage());
     };
@@ -387,13 +435,7 @@ fn reopen_command(reference: &str, flags: &[String]) -> std::io::Result<i32> {
         card,
         by: args.by,
         why: args.why,
-        wait: deadline.is_some(),
-        caller_pane_id: deadline.is_none().then(super::gram::env_pane_id).flatten(),
-        caller_pids: Vec::new(),
     });
-    let Some(deadline) = deadline else {
-        return super::print_response(&request(method)?);
-    };
     let response = request_until(method, deadline)?;
     let Some(generation) = response["result"]["generation"].as_str() else {
         eprintln!("{response}");
@@ -929,10 +971,19 @@ mod tests {
             Some(ReopenArgs {
                 by: Some("safety-orch".into()),
                 why: None,
-                wait: Some(Duration::from_secs(30)),
+                wait: Duration::from_secs(30),
             })
         );
-        assert!(reopen_args(&flags(&["--timeout", "30"])).is_none());
+        assert_eq!(
+            reopen_args(&flags(&["--why", "next step"])).map(|args| args.wait),
+            Some(Duration::from_secs(3600))
+        );
+        assert!(reopen_args(&flags(&["--timeout", "0"])).is_none());
+        assert_eq!(
+            followup_args(&flags(&["--text", "-", "--generation", "g2"])),
+            Some(("-".to_owned(), Some("g2".to_owned())))
+        );
+        assert!(followup_args(&flags(&["--generation", "g2"])).is_none());
         assert_eq!(
             post_args(&flags(&["--id", "card-1", "--by", "growth"])),
             Some((Some("card-1".into()), Some("growth".into())))

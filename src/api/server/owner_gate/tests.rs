@@ -223,6 +223,7 @@ const TABLE: &[(&str, &str)] = &[
     ("feed.reopen", "-"),
     ("feed.post", "-"),
     ("feed.order", "-"),
+    ("feed.followup", "-"),
 ];
 
 #[test]

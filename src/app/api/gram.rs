@@ -1276,36 +1276,6 @@ impl App {
         )
     }
 
-    /// `feed.reopen` the `feed.ask` way: the answer to the new round goes back to the
-    /// reopening pane, verified as `feed.ask` verifies it. A waiting reopen is answered on
-    /// the API connection (`feed.reply`) and has no asker.
-    pub(super) fn handle_feed_reopen(
-        &mut self,
-        id: String,
-        params: crate::api::schema::FeedReopenParams,
-    ) -> String {
-        let claimed = params.caller_pane_id.as_deref().filter(|_| !params.wait);
-        let caller = claimed.filter(|pane| {
-            self.pane_process(pane)
-                .is_some_and(|pid| params.caller_pids.contains(&pid))
-        });
-        if let (Some(pane), None) = (claimed, caller) {
-            return encode_error(
-                id,
-                "feed_caller_unverified",
-                format!(
-                    "this command doesn't run inside pane {pane}, so the answer couldn't come \
-                     back to you; reopen with --wait instead"
-                ),
-            );
-        }
-        let agent = self.resolve_sender(None, caller);
-        let asker = caller.and_then(|pane| self.gram_pane_place(pane)).map(|place| {
-            serde_json::json!({"session": place.session, "pane_id": place.pane_id, "agent": agent})
-        });
-        crate::api::feed::reopen_response(id, params, asker)
-    }
-
     /// Display label of each federated machine by routing alias, resolved from
     /// peer presentation independently of cached roster contents (with fallback
     /// to cached agents/workspaces when a peer was seeded without a

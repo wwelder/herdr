@@ -1808,7 +1808,6 @@ impl App {
             Method::NotificationsStatus(_) => return self.handle_notifications_status(request.id),
             Method::GramSend(params) => return self.handle_gram_send(request.id, params),
             Method::FeedAsk(params) => return self.handle_feed_ask(request.id, params),
-            Method::FeedReopen(params) => return self.handle_feed_reopen(request.id, params),
             Method::GramPost(params) => return self.handle_gram_post(request.id, params),
             Method::GramList(params) => return self.handle_gram_list(request.id, params),
             Method::GramGrab(params) => return self.handle_gram_grab(request.id, params),
@@ -1980,6 +1979,8 @@ impl App {
             | Method::FeedReceipt(_)
             | Method::FeedRecover(_)
             | Method::FeedTrace(_)
+            | Method::FeedReopen(_)
+            | Method::FeedFollowup(_)
             | Method::FeedThread(_)
             | Method::FeedPost(_)
             | Method::FeedOrder(_) => {

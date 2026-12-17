@@ -59,9 +59,12 @@ pub(crate) fn trace(
     )?;
     step.generation = round.generation;
     step.answer = round.answer;
-    // The question it follows from goes first, if the push scan hasn't recorded it yet.
-    thread::record_live_round(&source_dir, id, now);
-    trace::append(&source_dir, id, step, now)
+    // The question it follows from goes first, if nothing has recorded it yet.
+    trace::locked(&source_dir, |log| {
+        thread::record_live_question(log, &source_dir, id, now);
+        Ok(log.publisher_step(id, step, now))
+    })
+    .map_err(failed)?
 }
 
 /// `feed.order`: the order the owner wants `source`'s cards in, top first, kept in its

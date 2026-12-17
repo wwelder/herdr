@@ -245,7 +245,12 @@ fn collect(
         }
     }
     for unreadable in &managed.unreadable {
-        if let Some(card) = unreadable.info(dir, now, oldest) {
+        let card = unreadable.info(dir, now, oldest).or_else(|| {
+            keeps(&unreadable.source, unreadable.id())
+                .then(|| unreadable.info(dir, now, i64::MIN))
+                .flatten()
+        });
+        if let Some(card) = card {
             found.push((unreadable.modified, card));
         }
     }
@@ -611,14 +616,13 @@ pub(crate) fn mark(dir: &Path, params: &FeedMarkParams) -> Result<(), ErrorBody>
             .collect();
         edit_marks(&source_dir, |marks| {
             for round in &rounds {
-                // Only this round's mark changes, and a mark naming no round (an older
-                // herdr's) gives way to it; the marks of other rounds of the id stay. A card
-                // with no generation is unread again for every round of it.
+                // Only this round's mark changes; marking a round read also drops a mark
+                // naming no round (an older herdr's), which it stands in for. The marks of
+                // other rounds of the id stay.
                 marks.retain(|mark| {
                     mark.id != round.id
-                        || (round.generation.is_some()
-                            && mark.generation.is_some()
-                            && mark.generation != round.generation)
+                        || !(mark.generation == round.generation
+                            || (params.read && mark.generation.is_none()))
                 });
                 if params.read {
                     marks.push(round.clone());
@@ -894,21 +898,25 @@ pub(crate) fn new_cards(dir: &Path, seen: &Path, now: OffsetDateTime) -> Vec<New
                     .ok()
             })
             .map_or(now, OffsetDateTime::from);
-            trace::record_asked(
-                &source_dir,
-                &card.id,
-                generation,
-                &thread::asked_by(raw.as_ref(), &card.source),
-                &card.title,
-                written,
-                now,
-            );
+            if let Some(raw) = raw
+                .as_ref()
+                .filter(|raw| raw["receipt_generation"].as_str() == Some(generation))
+            {
+                let recorded = trace::locked(&source_dir, |log| {
+                    thread::record_question(log, &source_dir, &card.id, raw, written, now);
+                    Ok(())
+                });
+                if let Err(err) = recorded {
+                    tracing::warn!(error = %err, "feed: couldn't record a question asked");
+                }
+            }
         }
         // Asked again: a mark naming no round (an older herdr's) was for an earlier one.
         // Marks that name one are for their own round and stay, and the first round of a
         // card keeps what the owner read of it before this push.
         let bare = |mark: &Mark| mark.id == card.id && mark.generation.is_none();
-        if asked_again.contains(&(card.source.clone(), card.id.clone()))
+        if card.generation.is_some()
+            && asked_again.contains(&(card.source.clone(), card.id.clone()))
             && read_marks(&source_dir).iter().any(bare)
         {
             if let Err(err) = edit_marks(&source_dir, |marks| marks.retain(|mark| !bare(mark))) {
@@ -1564,28 +1572,42 @@ fn act(
         .inspect_err(|err| tracing::warn!(error = %err, "feed: couldn't keep the answered card"))
         .ok();
     let reply_path = source_dir.join(format!("{}{REPLY_SUFFIX}", params.id));
-    if let Err(refused) = write_once(&reply_path, &reply) {
-        if let Some(kept) = &kept {
-            kept.discard();
+    // Recorded ahead, under the timeline lock: the question as the owner saw it, then the
+    // answer, before the reply is there for anyone to act on.
+    let value = serde_json::from_str::<serde_json::Value>(&card_text).ok();
+    let card_written = std::fs::metadata(&card_path)
+        .and_then(|meta| meta.modified())
+        .map_or(now, OffsetDateTime::from);
+    let logged = trace::locked(&source_dir, |log| {
+        if let Some(value) = &value {
+            thread::record_question(log, &source_dir, &params.id, value, card_written, now);
         }
-        return Err(refused);
-    }
+        let text = thread::answer_text(value.as_ref(), &String::from_utf8_lossy(&reply));
+        let seq = match log.answered(&params.id, card.generation(), &answer, &text, now) {
+            Ok(seq) => seq,
+            Err(refused) => return Ok(Err(refused)),
+        };
+        if let Err(refused) = write_once(&reply_path, &reply) {
+            log.withdraw(&params.id, seq, "the reply could not be written", now);
+            return Ok(Err(refused));
+        }
+        Ok(Ok(seq))
+    })
+    .map_err(|err| error("feed_write_failed", err.to_string()))
+    .and_then(|logged| logged);
+    let answered_step = match logged {
+        Ok(seq) => seq,
+        Err(refused) => {
+            if let Some(kept) = &kept {
+                kept.discard();
+            }
+            return Err(refused);
+        }
+    };
     if let Some(unpublished) = kept.take_if(|kept| kept.publish().is_err()) {
         tracing::warn!("feed: couldn't keep the answered card");
         unpublished.discard();
     }
-    // On the timeline before anything acts on it (the handler, the asking pane), the
-    // question first; withdrawn below if the handler refuses it.
-    thread::record_live_round(&source_dir, &params.id, now);
-    let value = serde_json::from_str::<serde_json::Value>(&card_text).ok();
-    trace::record_answered(
-        &source_dir,
-        &params.id,
-        card.generation(),
-        &answer,
-        &thread::answer_text(value.as_ref(), &String::from_utf8_lossy(&reply)),
-        now,
-    );
 
     if is_executable(&handler) {
         return run_handler(&handler, &card_path, &reply, timeout).map_err(|why| {
@@ -1594,14 +1616,15 @@ fn act(
                 kept.discard();
             }
             let _ = std::fs::remove_file(&reply_path);
-            trace::record_withdrawn(
-                &source_dir,
-                &params.id,
-                card.generation(),
-                &answer,
-                "the card's handler refused the answer",
-                OffsetDateTime::now_utc(),
-            );
+            let _ = trace::locked(&source_dir, |log| {
+                log.withdraw(
+                    &params.id,
+                    answered_step,
+                    "the card's handler refused the answer",
+                    OffsetDateTime::now_utc(),
+                );
+                Ok(())
+            });
             error("feed_handler_failed", why)
         });
     }
@@ -2369,14 +2392,7 @@ mod tests {
         assert_eq!(failed.unwrap_err().code, "feed_handler_failed");
         // Only the timeline, where the answer reads as taken back.
         assert_eq!(names(&kg.join(".herdr")), ["trace"]);
-        let steps = trace::read(&kg, "q").events;
-        assert_eq!(
-            steps
-                .iter()
-                .map(|step| step.kind.as_str())
-                .collect::<Vec<_>>(),
-            ["answered", "withdrawn"]
-        );
+        assert!(trace::read(&kg, "q").events.is_empty());
         assert!(!kg.join("q.reply.json").exists());
         assert_eq!(pending_count(&dir, at(NOW)), 1);
         assert_eq!(list(&dir, at(NOW)).len(), 1);

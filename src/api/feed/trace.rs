@@ -140,11 +140,7 @@ pub(super) fn newest(source: &Path, id: &str) -> Option<i64> {
         return written;
     };
     let parsed = parse(&bytes);
-    // A line this herdr can't read (or date) may be the newest: then the file's time counts.
-    if parsed.events.len() < line_count(&bytes) {
-        return written;
-    }
-    parsed
+    let dated: Vec<i64> = parsed
         .events
         .iter()
         .filter_map(|event| {
@@ -152,8 +148,12 @@ pub(super) fn newest(source: &Path, id: &str) -> Option<i64> {
             OffsetDateTime::parse(at, &Rfc3339).ok()
         })
         .map(OffsetDateTime::unix_timestamp)
-        .max()
-        .or(written)
+        .collect();
+    // A line this herdr can't read or date may be the newest: then the file's time counts.
+    if dated.len() < line_count(&bytes) {
+        return written.max(dated.iter().copied().max());
+    }
+    dated.into_iter().max().or(written)
 }
 
 /// The thread's steps in the order they were recorded. A missing trace is an empty one.
@@ -161,7 +161,9 @@ pub(super) fn read(source: &Path, id: &str) -> Trace {
     let Ok(bytes) = std::fs::read(path(source, id)) else {
         return Trace::default();
     };
-    parse(&bytes)
+    let mut trace = parse(&bytes);
+    trace.events = standing(trace.events);
+    trace
 }
 
 fn parse(bytes: &[u8]) -> Trace {
@@ -189,28 +191,56 @@ fn line_count(bytes: &[u8]) -> usize {
 }
 
 /// Records `step` on the thread `id` of `source` under the trace lock: the step back, and
-/// whether it was there already (a step with its `key`), in which case nothing is written.
-pub(super) fn append(
+/// The timeline lock of a source, held: every write to the timelines of its threads goes
+/// under it, and so does the write that makes a step herdr records visible (an answer, a
+/// receipt), right after its step. Whoever reacts to what they see can only record after
+/// it. Taken after the answers' store lock, never before.
+pub(super) struct Log<'a> {
+    source: &'a Path,
+}
+
+/// Runs `f` holding the timeline lock of `source`.
+pub(super) fn locked<T>(
     source: &Path,
-    id: &str,
-    step: NewStep,
-    now: OffsetDateTime,
-) -> Result<(FeedTraceEvent, bool), ErrorBody> {
-    if id.len() > ID_MAX || !is_name(id) {
-        return Err(error(
-            "invalid_params",
-            format!("the card id must be a plain name of at most {ID_MAX} bytes"),
-        ));
-    }
-    let failed = |err: std::io::Error| error("feed_write_failed", err.to_string());
-    private_dir(&source.join(STATE_DIR)).map_err(failed)?;
-    private_dir(&dir(source)).map_err(failed)?;
-    let file = path(source, id);
-    with_lock(&dir(source).join(LOCK), || {
+    f: impl FnOnce(&Log<'_>) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    private_dir(&source.join(STATE_DIR))?;
+    private_dir(&dir(source))?;
+    with_lock(&dir(source).join(LOCK), || f(&Log { source }))
+}
+
+/// How much room a step may take: a publisher's is refused once the timeline is full;
+/// herdr's own go on to [`OWN_ROOM`] times that, and a step taking one back always goes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Room {
+    Publisher,
+    Own,
+    Always,
+}
+
+/// How much more than a publisher's steps herdr's own may take.
+const OWN_ROOM: usize = 4;
+
+impl Log<'_> {
+    fn append(
+        &self,
+        id: &str,
+        step: NewStep,
+        now: OffsetDateTime,
+        room: Room,
+    ) -> Result<(FeedTraceEvent, bool), ErrorBody> {
+        if id.len() > ID_MAX || !is_name(id) {
+            return Err(error(
+                "invalid_params",
+                format!("the card id must be a plain name of at most {ID_MAX} bytes"),
+            ));
+        }
+        let failed = |err: std::io::Error| error("feed_write_failed", err.to_string());
+        let file = path(self.source, id);
         let existing = match std::fs::read(&file) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(err) => return Err(err),
+            Err(err) => return Err(failed(err)),
         };
         if let Some(key) = &step.key {
             if let Some(found) = parse(&existing)
@@ -218,18 +248,23 @@ pub(super) fn append(
                 .into_iter()
                 .find(|event| event.key.as_deref() == Some(key))
             {
-                return Ok(Ok((found, true)));
+                return Ok((found, true));
             }
         }
         let count = line_count(&existing);
+        let (lines, bytes_max) = match room {
+            Room::Publisher => (MAX_LINES, MAX_BYTES),
+            Room::Own => (MAX_LINES * OWN_ROOM, MAX_BYTES * OWN_ROOM as u64),
+            Room::Always => (usize::MAX, u64::MAX),
+        };
         let full = || {
-            Ok(Err(error(
+            error(
                 "feed_trace_full",
                 format!("this card's timeline is full ({MAX_LINES} steps or 1 MiB)"),
-            )))
+            )
         };
-        if count >= MAX_LINES {
-            return full();
+        if count >= lines {
+            return Err(full());
         }
         let line = Line {
             v: VERSION,
@@ -249,19 +284,143 @@ pub(super) fn append(
         if existing.last().is_some_and(|last| *last != b'\n') {
             bytes.push(b'\n');
         }
-        serde_json::to_writer(&mut bytes, &line)?;
+        serde_json::to_writer(&mut bytes, &line).map_err(|err| failed(err.into()))?;
         bytes.push(b'\n');
-        if (existing.len() + bytes.len()) as u64 > MAX_BYTES {
-            return full();
+        if (existing.len() + bytes.len()) as u64 > bytes_max {
+            return Err(full());
         }
         if !file.exists() {
-            create_private(&file, b"")?;
+            create_private(&file, b"").map_err(failed)?;
         }
-        let mut out = std::fs::OpenOptions::new().append(true).open(&file)?;
-        out.write_all(&bytes)?;
-        Ok(Ok((line.event(), false)))
-    })
-    .map_err(failed)?
+        let mut out = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .map_err(failed)?;
+        out.write_all(&bytes).map_err(failed)?;
+        Ok((line.event(), false))
+    }
+
+    /// Records a publisher's step.
+    pub(super) fn publisher_step(
+        &self,
+        id: &str,
+        step: NewStep,
+        now: OffsetDateTime,
+    ) -> Result<(FeedTraceEvent, bool), ErrorBody> {
+        self.append(id, step, now, Room::Publisher)
+    }
+
+    /// Records that the question `generation` of `id` was asked (`at`: when its card was
+    /// written), once.
+    #[allow(clippy::too_many_arguments)] // ponytail: one step's fields, set once here.
+    pub(super) fn asked(
+        &self,
+        id: &str,
+        generation: &str,
+        by: &str,
+        title: &str,
+        at: OffsetDateTime,
+        now: OffsetDateTime,
+    ) -> Result<(), ErrorBody> {
+        let mut text: String = title.trim().chars().take(512).collect();
+        if text.is_empty() {
+            text = "asked".to_owned();
+        }
+        let step = NewStep {
+            at: Some(at.min(now)),
+            kind: "asked".to_owned(),
+            by: by.chars().take(BY_MAX).collect(),
+            text,
+            generation: Some(generation.to_owned()),
+            answer: None,
+            meta: BTreeMap::new(),
+            key: Some(format!("{OWN_KEY}asked:{generation}")),
+        };
+        self.append(id, step, now, Room::Own).map(|_| ())
+    }
+
+    /// Records the owner's answer `answer` to `id`: its step's `seq`, to take it back by.
+    pub(super) fn answered(
+        &self,
+        id: &str,
+        generation: Option<&str>,
+        answer: &str,
+        text: &str,
+        now: OffsetDateTime,
+    ) -> Result<u64, ErrorBody> {
+        let step = NewStep {
+            at: Some(now),
+            kind: "answered".to_owned(),
+            by: "owner".to_owned(),
+            text: text.chars().take(TEXT_MAX).collect(),
+            generation: generation.map(str::to_owned),
+            answer: Some(answer.to_owned()),
+            meta: BTreeMap::new(),
+            key: Some(format!("{OWN_KEY}answered:{answer}")),
+        };
+        self.append(id, step, now, Room::Own)
+            .map(|(event, _)| event.seq.unwrap_or_default())
+    }
+
+    /// Records a receipt herdr took for `answer`: every one it takes is a step of its own.
+    #[allow(clippy::too_many_arguments)] // ponytail: one step's fields, set once here.
+    pub(super) fn receipt(
+        &self,
+        id: &str,
+        generation: Option<&str>,
+        answer: &str,
+        status: &str,
+        text: &str,
+        by: &str,
+        now: OffsetDateTime,
+    ) -> Result<u64, ErrorBody> {
+        let step = NewStep {
+            at: Some(now),
+            kind: "receipt".to_owned(),
+            by: by.chars().take(BY_MAX).collect(),
+            text: format!("{status}: {text}").chars().take(TEXT_MAX).collect(),
+            generation: generation.map(str::to_owned),
+            answer: Some(answer.to_owned()),
+            meta: BTreeMap::from([("status".to_owned(), status.to_owned())]),
+            key: None,
+        };
+        self.append(id, step, now, Room::Own)
+            .map(|(event, _)| event.seq.unwrap_or_default())
+    }
+
+    /// Takes back the step `seq` of `id` (what it recorded did not happen after all: an
+    /// answer its handler refused, a write that failed). It always goes on the timeline.
+    pub(super) fn withdraw(&self, id: &str, seq: u64, why: &str, now: OffsetDateTime) {
+        let step = NewStep {
+            at: Some(now),
+            kind: "withdrawn".to_owned(),
+            by: "herdr".to_owned(),
+            text: why.chars().take(TEXT_MAX).collect(),
+            generation: None,
+            answer: None,
+            meta: BTreeMap::from([("step".to_owned(), seq.to_string())]),
+            key: Some(format!("{OWN_KEY}withdrawn:{seq}")),
+        };
+        if let Err(err) = self.append(id, step, now, Room::Always) {
+            tracing::warn!(id = %id, error = %err.message, "feed: couldn't take a step back");
+        }
+    }
+}
+
+/// The steps of a timeline as they stand: without the ones taken back, nor the steps taking
+/// them back.
+pub(super) fn standing(events: Vec<FeedTraceEvent>) -> Vec<FeedTraceEvent> {
+    let withdrawn: std::collections::HashSet<u64> = events
+        .iter()
+        .filter(|event| event.kind == "withdrawn")
+        .filter_map(|event| event.meta.get("step")?.parse().ok())
+        .collect();
+    events
+        .into_iter()
+        .filter(|event| {
+            event.kind != "withdrawn" && event.seq.is_none_or(|seq| !withdrawn.contains(&seq))
+        })
+        .collect()
 }
 
 /// `at` in RFC 3339 as given, to the nanosecond: steps within one second keep their order.
@@ -372,127 +531,4 @@ fn valid_kind(kind: &str) -> bool {
         && bytes.all(|byte| {
             byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'_'
         })
-}
-
-/// The `asked` step herdr records when the round `generation` of `id` is first pushed.
-pub(super) fn record_asked(
-    source: &Path,
-    id: &str,
-    generation: &str,
-    by: &str,
-    title: &str,
-    at: OffsetDateTime,
-    now: OffsetDateTime,
-) {
-    let mut text: String = title.trim().chars().take(512).collect();
-    if text.is_empty() {
-        text = "asked".to_owned();
-    }
-    let step = NewStep {
-        at: Some(at.min(now)),
-        kind: "asked".to_owned(),
-        by: by.chars().take(BY_MAX).collect(),
-        text,
-        generation: Some(generation.to_owned()),
-        answer: None,
-        meta: BTreeMap::new(),
-        key: Some(format!("{OWN_KEY}asked:{generation}")),
-    };
-    record(source, id, step, now);
-}
-
-/// Records a step herdr took itself, keyed so a retry records it once; a timeline that is
-/// full or can't be written only loses the step (the thread derives it instead).
-fn hex_digest(parts: &[&[u8]]) -> String {
-    use sha2::Digest;
-    let mut hasher = sha2::Sha256::new();
-    for part in parts {
-        hasher.update((part.len() as u64).to_be_bytes());
-        hasher.update(part);
-    }
-    hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
-fn record(source: &Path, id: &str, step: NewStep, now: OffsetDateTime) {
-    if let Err(err) = append(source, id, step, now) {
-        tracing::warn!(id = %id, kind = %err.code, error = %err.message, "feed: couldn't record a step");
-    }
-}
-
-/// The `answered` step herdr records when it saves the owner's answer `answer` to `id`.
-pub(super) fn record_answered(
-    source: &Path,
-    id: &str,
-    generation: Option<&str>,
-    answer: &str,
-    text: &str,
-    now: OffsetDateTime,
-) {
-    let step = NewStep {
-        at: Some(now),
-        kind: "answered".to_owned(),
-        by: "owner".to_owned(),
-        text: text.chars().take(TEXT_MAX).collect(),
-        generation: generation.map(str::to_owned),
-        answer: Some(answer.to_owned()),
-        meta: BTreeMap::new(),
-        key: Some(format!("{OWN_KEY}answered:{answer}")),
-    };
-    record(source, id, step, now);
-}
-
-/// The `withdrawn` step herdr records when the answer `answer` it recorded was taken back
-/// (its handler refused it): the timeline then reads as if it had never been given.
-pub(super) fn record_withdrawn(
-    source: &Path,
-    id: &str,
-    generation: Option<&str>,
-    answer: &str,
-    why: &str,
-    now: OffsetDateTime,
-) {
-    let step = NewStep {
-        at: Some(now),
-        kind: "withdrawn".to_owned(),
-        by: "herdr".to_owned(),
-        text: why.chars().take(TEXT_MAX).collect(),
-        generation: generation.map(str::to_owned),
-        answer: Some(answer.to_owned()),
-        meta: BTreeMap::new(),
-        key: Some(format!("{OWN_KEY}withdrawn:{answer}")),
-    };
-    record(source, id, step, now);
-}
-
-/// The `receipt` step herdr records when it records a receipt for `answer`.
-#[allow(clippy::too_many_arguments)] // ponytail: one step's fields, set once here.
-pub(super) fn record_receipt(
-    source: &Path,
-    id: &str,
-    generation: Option<&str>,
-    answer: &str,
-    status: &str,
-    text: &str,
-    by: &str,
-    now: OffsetDateTime,
-) {
-    let step = NewStep {
-        at: Some(now),
-        kind: "receipt".to_owned(),
-        by: by.chars().take(BY_MAX).collect(),
-        text: format!("{status}: {text}").chars().take(TEXT_MAX).collect(),
-        generation: generation.map(str::to_owned),
-        answer: Some(answer.to_owned()),
-        meta: BTreeMap::from([("status".to_owned(), status.to_owned())]),
-        // Every receipt accepted is a step; the same one sent again is recorded once.
-        key: Some(format!(
-            "{OWN_KEY}receipt:{answer}:{status}:{}",
-            &hex_digest(&[text.as_bytes(), by.as_bytes()])[..16]
-        )),
-    };
-    record(source, id, step, now);
 }

@@ -61,7 +61,7 @@ pub(super) struct Saved {
 
 /// A stored answer this herdr can't read: another format, or damaged.
 pub(super) struct Unreadable {
-    source: String,
+    pub(super) source: String,
     id: String,
     answer: String,
     why: String,
@@ -72,6 +72,13 @@ pub(super) struct Unreadable {
 pub(super) struct Store {
     pub(super) saved: Vec<Saved>,
     pub(super) unreadable: Vec<Unreadable>,
+}
+
+impl Unreadable {
+    /// The id of the question it answers.
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
 }
 
 impl Saved {
@@ -600,27 +607,46 @@ fn commit(source: &Path, new: NewAnswer<'_>, now: OffsetDateTime) -> Result<Save
             card: new.card.to_owned(),
             reply: String::from_utf8_lossy(new.reply).into_owned(),
         };
-        // The wake is due before the answer exists, so no answer is ever left unwoken.
-        if new.wake {
-            write_wake(source, &record, &first_wake(now))?;
-        }
-        write_private(
-            &path(source, new.id, new.answer, ".json"),
-            &serde_json::to_vec(&record)?,
-        )?;
-        // On the timeline under the store lock, the question first: a receipt for it,
-        // recorded under the same lock, and the wake's steps go after it.
-        super::thread::record_live_round(source, &record.id, now);
+        // Recorded ahead, under the timeline lock (inside the store lock): the question as
+        // the owner saw it, then the answer, before the answer is there for anyone to act
+        // on; a receipt, recorded under both locks, and the wake's steps go after it.
         let card = serde_json::from_str::<serde_json::Value>(&record.card).ok();
-        super::trace::record_answered(
-            source,
-            &record.id,
-            Some(&record.generation),
-            &record.answer,
-            &super::thread::answer_text(card.as_ref(), &record.reply),
-            now,
-        );
-        Ok(Ok(record))
+        let written = std::fs::metadata(new.card_path)
+            .and_then(|meta| meta.modified())
+            .map_or(now, OffsetDateTime::from);
+        super::trace::locked(source, |log| {
+            if let Some(card) = &card {
+                super::thread::record_question(log, source, &record.id, card, written, now);
+            }
+            let text = super::thread::answer_text(card.as_ref(), &record.reply);
+            let step = match log.answered(
+                &record.id,
+                Some(&record.generation),
+                &record.answer,
+                &text,
+                now,
+            ) {
+                Ok(step) => step,
+                Err(refused) => return Ok(Err(refused)),
+            };
+            // The wake is due before the answer exists, so no answer is ever left unwoken.
+            let written = (if new.wake {
+                write_wake(source, &record, &first_wake(now))
+            } else {
+                Ok(())
+            })
+            .and_then(|()| {
+                write_private(
+                    &path(source, new.id, new.answer, ".json"),
+                    &serde_json::to_vec(&record)?,
+                )
+            });
+            if let Err(err) = written {
+                log.withdraw(&record.id, step, "the answer could not be saved", now);
+                return Err(err);
+            }
+            Ok(Ok(record))
+        })
     })
     .map_err(write_failed)?
 }
@@ -912,13 +938,22 @@ fn prune(source: &Path, source_name: &str, now: OffsetDateTime) {
         let live = live_paths(source, &id)
             .iter()
             .any(|live| generation_at(live).as_deref() == Some(saved.generation.as_str()));
-        // A thread still going keeps its earlier rounds.
-        if expired && !live && !super::thread::keeps(source, &id, oldest, now) {
-            for suffix in [".json", ".receipt", ".wake", ".overdue", ".lock"] {
-                let _ = std::fs::remove_file(path(source, &id, &answer, suffix));
-            }
-            let _ = std::fs::remove_dir_all(snapshot_dir(source, &id, &answer));
-        } else {
+        // A thread still going keeps its earlier rounds. Decided and removed under the
+        // timeline lock, so no step is recorded on the round in between.
+        let removed = expired
+            && !live
+            && super::trace::locked(source, |_| {
+                if super::thread::keeps(source, &id, oldest, now) {
+                    return Ok(false);
+                }
+                for suffix in [".json", ".receipt", ".wake", ".overdue", ".lock"] {
+                    let _ = std::fs::remove_file(path(source, &id, &answer, suffix));
+                }
+                let _ = std::fs::remove_dir_all(snapshot_dir(source, &id, &answer));
+                Ok(true)
+            })
+            .unwrap_or(false);
+        if !removed {
             answered.insert((saved.id, saved.generation));
         }
     }
@@ -1014,27 +1049,35 @@ pub(crate) fn record(
                 )));
             }
         }
-        write_private(
-            &path(&source_dir, id, answer, ".receipt"),
-            &serde_json::to_vec(&receipt)?,
-        )?;
-        // Under the store lock, so receipts for one answer are recorded in the order taken.
+        // Recorded ahead, under the timeline lock (inside the store lock): every receipt
+        // taken is a step, in the order taken, before anyone can see it.
         let generation = saved.as_ref().ok().map(|saved| saved.generation.as_str());
         let status = match status {
             FeedReceiptStatus::Done => "done",
             FeedReceiptStatus::Failed => "failed",
         };
-        super::trace::record_receipt(
-            &source_dir,
-            id,
-            generation,
-            answer,
-            status,
-            &receipt.text,
-            &receipt.by,
-            now,
-        );
-        Ok(Ok(receipt))
+        super::trace::locked(&source_dir, |log| {
+            let step = match log.receipt(
+                id,
+                generation,
+                answer,
+                status,
+                &receipt.text,
+                &receipt.by,
+                now,
+            ) {
+                Ok(step) => step,
+                Err(refused) => return Ok(Err(refused)),
+            };
+            if let Err(err) = write_private(
+                &path(&source_dir, id, answer, ".receipt"),
+                &serde_json::to_vec(&receipt)?,
+            ) {
+                log.withdraw(id, step, "the receipt could not be saved", now);
+                return Err(err);
+            }
+            Ok(Ok(receipt))
+        })
     })
     .map_err(write_failed)?
 }

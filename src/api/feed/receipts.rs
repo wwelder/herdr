@@ -75,6 +75,11 @@ pub(super) struct Store {
 }
 
 impl Saved {
+    /// The id of the question this answers.
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+
     pub(super) fn info(
         &self,
         dir: &Path,
@@ -294,6 +299,21 @@ pub(super) fn all(dir: &Path) -> Store {
         }
     }
     all
+}
+
+/// The managed answers to `id` this herdr can read: each one's generation, token and
+/// sequence.
+pub(super) fn answers(source: &Path, source_name: &str, id: &str) -> Vec<(String, String, u64)> {
+    saved_for(source, source_name, id)
+        .map(|saved| (saved.generation, saved.answer, saved.sequence))
+        .collect()
+}
+
+/// The generation of the question live under `id`: a `feed ask --wait` question, else the
+/// publisher's card.
+pub(super) fn live_generation(source: &Path, id: &str) -> Option<String> {
+    let [card, question] = live_paths(source, id);
+    generation_at(&question).or_else(|| generation_at(&card))
 }
 
 fn saved_for<'a>(
@@ -811,7 +831,8 @@ fn prune(source: &Path, source_name: &str, now: OffsetDateTime) {
         let live = live_paths(source, &id)
             .iter()
             .any(|live| generation_at(live).as_deref() == Some(saved.generation.as_str()));
-        if expired && !live {
+        // A thread still going keeps its earlier rounds.
+        if expired && !live && !super::thread::keeps(source, &id, oldest) {
             for suffix in [".json", ".receipt", ".wake", ".overdue", ".lock"] {
                 let _ = std::fs::remove_file(path(source, &id, &answer, suffix));
             }

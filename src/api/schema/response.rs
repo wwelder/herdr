@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use super::agents::{AgentAnswerStatus, AgentInfo, AgentPromptDelivery};
 use super::common::{ClientWindowTitleReason, NotificationShowReason, NotificationsStatusState};
 use super::events::EventEnvelope;
-use super::feed::{FeedCardInfo, FeedReceipt, FeedWake};
+use super::feed::{FeedCardInfo, FeedReceipt, FeedThread, FeedTraceEvent, FeedWake};
 use super::gram::GramMessageInfo;
 use super::integrations::{
     IntegrationInstallResult, IntegrationTarget, IntegrationUninstallResult,
@@ -218,6 +218,29 @@ pub enum ResponseResult {
         /// What `on-reply` printed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output: Option<String>,
+    },
+    FeedTraced {
+        event: FeedTraceEvent,
+        /// A step with the same `key` was there already: it is the one returned.
+        duplicate: bool,
+    },
+    FeedThread {
+        thread: Box<FeedThread>,
+    },
+    FeedReopened {
+        source: String,
+        id: String,
+        generation: String,
+        round: u32,
+    },
+    FeedPosted {
+        source: String,
+        id: String,
+        created: bool,
+    },
+    FeedOrdered {
+        source: String,
+        order_at: String,
     },
     AgentView {
         active: bool,

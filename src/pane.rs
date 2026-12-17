@@ -1669,6 +1669,55 @@ async fn run_terminal_compression_task(
     }
 }
 
+/// Monotonic observation recorded after an actual PTY resize or handoff redraw
+/// nudge. Lets `agent.prompt_into_empty_box` wait briefly for a child redraw
+/// and avoid trusting a Ghostty-truncated pre-redraw screen as empty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ResizeObservation {
+    pub(crate) at: std::time::Instant,
+    /// `pty_screen_output_seq` right after Ghostty resized and `io.resize`
+    /// queued the PTY resize under `content_write_lock`.
+    pub(crate) pty_screen_output_seq: u64,
+    /// True when the terminal width shrank and no screen-modifying child PTY
+    /// output has arrived yet since the shrink (so Ghostty may have truncated
+    /// draft text off the right edge of a line).
+    pub(crate) unredrawn_shrink: bool,
+}
+
+/// Returns `false` when `bytes` consists solely of non-visual OSC control
+/// sequences (such as window-title `\x1b]0;...\x07`, CWD `\x1b]7;...`, or
+/// progress reports) and bells, which cannot redraw a resized screen.
+fn pty_bytes_may_modify_screen(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            0x07 => i += 1,
+            0x1b if bytes.get(i + 1) == Some(&b']') => {
+                i += 2;
+                let mut terminated = false;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        terminated = true;
+                        break;
+                    }
+                    if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'\\') {
+                        i += 2;
+                        terminated = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !terminated {
+                    return false;
+                }
+            }
+            _ => return true,
+        }
+    }
+    false
+}
+
 /// PTY runtime for a pane. Owns the terminal, I/O channels, and background tasks.
 /// Dropping this aborts async tasks and closes the PTY. An already-running bounded
 /// compression step may finish before releasing its terminal reference.
@@ -1677,6 +1726,7 @@ pub struct PaneRuntime {
     terminal: Arc<PaneTerminal>,
     io: PaneRuntimeIo,
     current_size: Cell<(u16, u16, u32, u32)>,
+    last_resize: Cell<Option<ResizeObservation>>,
     child_pid: Arc<AtomicU32>,
     reported_cwd: Arc<Mutex<Option<std::path::PathBuf>>>,
     persistence_cwd: Mutex<Option<std::path::PathBuf>>,
@@ -1684,6 +1734,10 @@ pub struct PaneRuntime {
     child_wait_completed: Option<Arc<AtomicBool>>,
     kitty_keyboard_flags: Arc<AtomicU16>,
     content_seq: Arc<AtomicU64>,
+    /// Incremented under `content_write_lock` only when child PTY output that
+    /// may modify screen cells is processed (excludes pure OSC title/CWD/bell
+    /// updates and local `clear_screen` / `resize` mutations).
+    pty_screen_output_seq: Arc<AtomicU64>,
     content_write_lock: Arc<Mutex<()>>,
     detection_content_seq: Arc<AtomicU64>,
     full_lifecycle_authority_active: Arc<AtomicBool>,
@@ -2869,6 +2923,7 @@ impl PaneRuntime {
         let cwd_process_exited = Arc::new(AtomicBool::new(false));
         let kitty_keyboard_flags = Arc::new(AtomicU16::new(keyboard_protocol_flags));
         let content_seq = Arc::new(AtomicU64::new(0));
+        let pty_screen_output_seq = Arc::new(AtomicU64::new(0));
         let content_write_lock = Arc::new(Mutex::new(()));
         let detection_content_seq = Arc::new(AtomicU64::new(0));
         let epoch = next_pane_epoch();
@@ -2879,6 +2934,7 @@ impl PaneRuntime {
             let render_notify = render_notify.clone();
             let render_dirty = render_dirty.clone();
             let content_seq = content_seq.clone();
+            let pty_screen_output_seq = pty_screen_output_seq.clone();
             let content_write_lock = content_write_lock.clone();
             let detection_content_seq = detection_content_seq.clone();
             let child_pid = child_pid.clone();
@@ -2896,6 +2952,9 @@ impl PaneRuntime {
                 let shell_pid = child_pid.load(Ordering::Acquire);
                 let result =
                     terminal.process_pty_bytes(pane_id, shell_pid, bytes, &response_writer);
+                if pty_bytes_may_modify_screen(bytes) {
+                    pty_screen_output_seq.fetch_add(1, Ordering::Release);
+                }
                 content_seq.fetch_add(1, Ordering::Release);
                 drop(_content_write_guard);
                 compression_wake.wake();
@@ -2974,6 +3033,7 @@ impl PaneRuntime {
             terminal,
             io,
             current_size: Cell::new((rows, cols, cell_width_px, cell_height_px)),
+            last_resize: Cell::new(None),
             child_pid,
             reported_cwd,
             persistence_cwd: Mutex::new(None),
@@ -2981,6 +3041,7 @@ impl PaneRuntime {
             child_wait_completed: None,
             kitty_keyboard_flags,
             content_seq,
+            pty_screen_output_seq,
             content_write_lock,
             detection_content_seq,
             full_lifecycle_authority_active,
@@ -3055,6 +3116,7 @@ impl PaneRuntime {
         let reported_cwd = Arc::new(Mutex::new(None));
         let child_wait_completed = Arc::new(AtomicBool::new(false));
         let content_seq = Arc::new(AtomicU64::new(0));
+        let pty_screen_output_seq = Arc::new(AtomicU64::new(0));
         let detection_content_seq = Arc::new(AtomicU64::new(0));
         let full_lifecycle_authority_active = Arc::new(AtomicBool::new(false));
         let epoch = next_pane_epoch();
@@ -3100,6 +3162,7 @@ impl PaneRuntime {
             let render_notify = render_notify.clone();
             let render_dirty = render_dirty.clone();
             let content_seq = content_seq.clone();
+            let pty_screen_output_seq = pty_screen_output_seq.clone();
             let content_write_lock = content_write_lock.clone();
             let detection_content_seq = detection_content_seq.clone();
             let child_pid = child_pid.clone();
@@ -3116,6 +3179,9 @@ impl PaneRuntime {
                 let shell_pid = child_pid.load(Ordering::Acquire);
                 let result =
                     terminal.process_pty_bytes(pane_id, shell_pid, bytes, &response_writer);
+                if pty_bytes_may_modify_screen(bytes) {
+                    pty_screen_output_seq.fetch_add(1, Ordering::Release);
+                }
                 content_seq.fetch_add(1, Ordering::Release);
                 drop(_content_write_guard);
                 compression_wake.wake();
@@ -3659,6 +3725,7 @@ impl PaneRuntime {
             terminal,
             io,
             current_size: Cell::new((rows, cols, 0, 0)),
+            last_resize: Cell::new(None),
             child_pid,
             reported_cwd,
             persistence_cwd: Mutex::new(None),
@@ -3666,6 +3733,7 @@ impl PaneRuntime {
             child_wait_completed: Some(child_wait_completed),
             kitty_keyboard_flags,
             content_seq,
+            pty_screen_output_seq,
             content_write_lock,
             detection_content_seq,
             full_lifecycle_authority_active,
@@ -3752,7 +3820,8 @@ impl PaneRuntime {
         let rows = rows.max(MIN_PANE_ROWS);
         let cols = cols.max(MIN_PANE_COLS);
         let size = (rows, cols, cell_width_px, cell_height_px);
-        if self.current_size.get() == size {
+        let prev_size = self.current_size.get();
+        if prev_size == size {
             return;
         }
         self.current_size.set(size);
@@ -3760,14 +3829,19 @@ impl PaneRuntime {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
+        let post_resize_seq = self.pty_screen_output_seq.load(Ordering::Acquire);
+        let prev_unredrawn_shrink = self.last_resize.get().is_some_and(|prev| {
+            prev.unredrawn_shrink && post_resize_seq == prev.pty_screen_output_seq
+        });
+        let unredrawn_shrink = cols < prev_size.1 || prev_unredrawn_shrink;
         self.content_seq.fetch_add(1, Ordering::AcqRel);
         let terminal_responses = self
             .terminal
             .resize(rows, cols, cell_width_px, cell_height_px);
         self.content_seq.fetch_add(1, Ordering::Release);
-        drop(_content_write_guard);
-        self.compression.wake();
-        mark_detection_content_changed(&self.detection_content_seq);
+        // Queue the PTY resize while still holding `content_write_lock` so no
+        // pre-resize child output can advance `pty_screen_output_seq` in the
+        // gap between resizing Ghostty and requesting the PTY resize.
         self.io.resize(
             rows,
             cols,
@@ -3775,13 +3849,43 @@ impl PaneRuntime {
             cell_height_px,
             terminal_responses,
         );
+        self.last_resize.set(Some(ResizeObservation {
+            at: std::time::Instant::now(),
+            pty_screen_output_seq: post_resize_seq,
+            unredrawn_shrink,
+        }));
+        drop(_content_write_guard);
+        self.compression.wake();
+        mark_detection_content_changed(&self.detection_content_seq);
     }
 
     #[cfg(unix)]
     pub fn nudge_child_redraw_after_handoff(&self) {
         let (rows, cols, cell_width_px, cell_height_px) = self.current_size.get();
+        let _content_write_guard = match self.content_write_lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let seq = self.pty_screen_output_seq.load(Ordering::Acquire);
+        let unredrawn_shrink = self
+            .last_resize
+            .get()
+            .is_some_and(|prev| prev.unredrawn_shrink && seq == prev.pty_screen_output_seq);
         self.io
             .nudge_child_redraw_after_handoff(rows, cols, cell_width_px, cell_height_px);
+        self.last_resize.set(Some(ResizeObservation {
+            at: std::time::Instant::now(),
+            pty_screen_output_seq: seq,
+            unredrawn_shrink,
+        }));
+    }
+
+    pub(crate) fn last_resize(&self) -> Option<ResizeObservation> {
+        self.last_resize.get()
+    }
+
+    pub(crate) fn pty_screen_output_seq(&self) -> u64 {
+        self.pty_screen_output_seq.load(Ordering::Acquire)
     }
 
     /// Scroll up by N lines (into scrollback history).
@@ -4500,6 +4604,9 @@ impl PaneRuntime {
         self.content_seq.fetch_add(1, Ordering::AcqRel);
         let (tx, _rx) = mpsc::channel(1);
         let result = self.terminal.process_pty_bytes(self.pane_id, 0, bytes, &tx);
+        if pty_bytes_may_modify_screen(bytes) {
+            self.pty_screen_output_seq.fetch_add(1, Ordering::Release);
+        }
         self.content_seq.fetch_add(1, Ordering::Release);
         self.compression.wake();
         result.terminal_responses
@@ -4544,6 +4651,7 @@ impl PaneRuntime {
                     input_ledger: crate::pty::actor::InputLedger::new(),
                 },
                 current_size: Cell::new((rows, cols, 0, 0)),
+                last_resize: Cell::new(None),
                 child_pid: Arc::new(AtomicU32::new(0)),
                 reported_cwd: Arc::new(Mutex::new(None)),
                 persistence_cwd: Mutex::new(None),
@@ -4551,6 +4659,7 @@ impl PaneRuntime {
                 child_wait_completed: None,
                 kitty_keyboard_flags: Arc::new(AtomicU16::new(0)),
                 content_seq: Arc::new(AtomicU64::new(0)),
+                pty_screen_output_seq: Arc::new(AtomicU64::new(0)),
                 content_write_lock: Arc::new(Mutex::new(())),
                 detection_content_seq: Arc::new(AtomicU64::new(0)),
                 full_lifecycle_authority_active: Arc::new(AtomicBool::new(false)),
@@ -6064,11 +6173,13 @@ mod tests {
                 input_ledger: crate::pty::actor::InputLedger::new(),
             },
             current_size: Cell::new((80, 24, 0, 0)),
+            last_resize: Cell::new(None),
             child_pid: Arc::new(AtomicU32::new(0)),
             reported_cwd: Arc::new(Mutex::new(None)),
             child_wait_completed: None,
             kitty_keyboard_flags: Arc::new(AtomicU16::new(0)),
             content_seq: Arc::new(AtomicU64::new(0)),
+            pty_screen_output_seq: Arc::new(AtomicU64::new(0)),
             content_write_lock: Arc::new(Mutex::new(())),
             detection_content_seq: Arc::new(AtomicU64::new(0)),
             full_lifecycle_authority_active: Arc::new(AtomicBool::new(false)),
@@ -6107,11 +6218,13 @@ mod tests {
                 input_ledger: crate::pty::actor::InputLedger::new(),
             },
             current_size: Cell::new((80, 24, 0, 0)),
+            last_resize: Cell::new(None),
             child_pid: Arc::new(AtomicU32::new(0)),
             reported_cwd: Arc::new(Mutex::new(None)),
             child_wait_completed: None,
             kitty_keyboard_flags: Arc::new(AtomicU16::new(0)),
             content_seq: Arc::new(AtomicU64::new(0)),
+            pty_screen_output_seq: Arc::new(AtomicU64::new(0)),
             content_write_lock: Arc::new(Mutex::new(())),
             detection_content_seq: Arc::new(AtomicU64::new(0)),
             full_lifecycle_authority_active: Arc::new(AtomicBool::new(false)),

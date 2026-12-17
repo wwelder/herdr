@@ -1252,6 +1252,23 @@ impl App {
                 "agent prompt must not be empty",
             ));
         }
+        if into_empty_box {
+            if let Some(retry) = params.resize_settling.as_ref() {
+                if retry
+                    .admission_deadline
+                    .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+                {
+                    return Err(encode_error(
+                        id,
+                        "input_box_unread",
+                        format!(
+                            "agent {}'s input box did not settle after resize before the retry deadline; nothing was written",
+                            params.target
+                        ),
+                    ));
+                }
+            }
+        }
         let resolved = match self.resolve_agent_target(&params.target) {
             Ok(resolved) => resolved,
             Err(err) => return Err(encode_error_body(id, self.agent_target_error_body(err))),
@@ -1265,6 +1282,24 @@ impl App {
         else {
             return Err(agent_not_found(id, &params.target));
         };
+        if into_empty_box {
+            if let Some(retry) = params.resize_settling.as_ref() {
+                if retry
+                    .pinned_terminal_id
+                    .as_deref()
+                    .is_some_and(|pinned| pinned != terminal_id.as_str())
+                {
+                    return Err(encode_error(
+                        id,
+                        "agent_not_found",
+                        format!(
+                            "agent target {} changed while waiting for its input box to settle; nothing was written",
+                            params.target
+                        ),
+                    ));
+                }
+            }
+        }
         let Some(terminal) = self.state.terminals.get(&terminal_id) else {
             return Err(agent_not_found(id, &params.target));
         };
@@ -1296,6 +1331,23 @@ impl App {
         let Some(expected_agent) = terminal.effective_known_agent() else {
             return Err(agent_not_ready(id, &params.target));
         };
+        if into_empty_box {
+            if let Some(retry) = params.resize_settling.as_ref() {
+                if retry
+                    .pinned_agent
+                    .is_some_and(|pinned| pinned != expected_agent)
+                {
+                    return Err(encode_error(
+                        id,
+                        "agent_not_found",
+                        format!(
+                            "agent target {} changed while waiting for its input box to settle; nothing was written",
+                            params.target
+                        ),
+                    ));
+                }
+            }
+        }
         if terminal.managed_agent_launch_pending() {
             return Err(agent_not_ready(id, &params.target));
         }
@@ -1325,18 +1377,47 @@ impl App {
         if into_empty_box {
             // Every PTY write is queued from this thread, so nothing can be
             // queued between this read and the prompt's own write.
-            if let Some((code, message)) = input_box_refusal(
+            if let Some(refusal) = input_box_refusal(
                 runtime,
                 expected_agent,
                 &params.target,
                 std::time::Instant::now(),
             ) {
+                let (code, message) = match refusal {
+                    InputBoxRefusal::Immediate(code, message) => (code, message),
+                    InputBoxRefusal::ResizeSettling(code, message) => {
+                        if let Some(signal) = params.resize_settling.as_ref() {
+                            signal.mark_settling(
+                                terminal_id.as_str().to_owned(),
+                                Some(expected_agent),
+                            );
+                        }
+                        (code, message)
+                    }
+                };
                 return Err(encode_error(id, code, message));
             }
         }
         let Some(agent) = self.agent_info(resolved.ws_idx, resolved.pane_id) else {
             return Err(agent_not_found(id, &params.target));
         };
+        if into_empty_box {
+            if let Some(retry) = params.resize_settling.as_ref() {
+                if retry
+                    .admission_deadline
+                    .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+                {
+                    return Err(encode_error(
+                        id,
+                        "input_box_unread",
+                        format!(
+                            "agent {}'s input box did not settle after resize before the retry deadline; nothing was written",
+                            params.target
+                        ),
+                    ));
+                }
+            }
+        }
         Ok(ValidatedAgentPrompt {
             id,
             ws_idx: resolved.ws_idx,
@@ -1730,6 +1811,15 @@ struct ValidatedAgentPrompt {
     agent: crate::api::schema::AgentInfo,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum InputBoxRefusal {
+    /// Refusal is final for this request.
+    Immediate(&'static str, String),
+    /// The box was missing or mid-redraw shortly after an actual PTY resize;
+    /// the API thread may briefly retry while the agent finishes redrawing.
+    ResizeSettling(&'static str, String),
+}
+
 /// Why `agent.prompt_into_empty_box` refuses a prompt to `target` now, as an
 /// error code and message; `None` when its input box is on screen and empty.
 fn input_box_refusal(
@@ -1737,10 +1827,30 @@ fn input_box_refusal(
     agent: crate::detect::Agent,
     target: &str,
     now: std::time::Instant,
-) -> Option<(&'static str, String)> {
-    use crate::terminal::InputBoxReading;
+) -> Option<InputBoxRefusal> {
+    use crate::terminal::{InputBoxReading, INPUT_BOX_RESIZE_SETTLE};
 
-    let unread = |why: String| Some(("input_box_unread", format!("{why}; nothing was written")));
+    let unread = |why: String| {
+        Some(InputBoxRefusal::Immediate(
+            "input_box_unread",
+            format!("{why}; nothing was written"),
+        ))
+    };
+    let last_resize = runtime.last_resize();
+    let recently_resized =
+        last_resize.is_some_and(|resize| now < resize.at + INPUT_BOX_RESIZE_SETTLE);
+    let awaiting_post_resize_output = last_resize
+        .is_some_and(|resize| runtime.pty_screen_output_seq() == resize.pty_screen_output_seq);
+    let unredrawn_shrink =
+        awaiting_post_resize_output && last_resize.is_some_and(|resize| resize.unredrawn_shrink);
+    let unread_or_settling = |why: String| {
+        let message = format!("{why}; nothing was written");
+        Some(if recently_resized {
+            InputBoxRefusal::ResizeSettling("input_box_unread", message)
+        } else {
+            InputBoxRefusal::Immediate("input_box_unread", message)
+        })
+    };
     if !crate::terminal::INPUT_BOX_AGENTS.contains(&agent) {
         return unread(format!(
             "herdr cannot read the input box of a {} agent",
@@ -1749,7 +1859,12 @@ fn input_box_refusal(
     }
     // Input the agent has not been given, has not read, or may not have drawn
     // yet may be a draft its box does not show.
-    let unshown = |why: String| Some(("input_box_has_text", format!("{why}; nothing was written")));
+    let unshown = |why: String| {
+        Some(InputBoxRefusal::Immediate(
+            "input_box_has_text",
+            format!("{why}; nothing was written"),
+        ))
+    };
     let input = runtime.input_ledger_state();
     if input.pending {
         return unshown(format!(
@@ -1781,15 +1896,23 @@ fn input_box_refusal(
         frame = runtime.input_box_frame();
     }
     if !frame.frame_stable {
-        return unread(format!("agent {target} was redrawing its screen"));
+        return unread_or_settling(format!("agent {target} was redrawing its screen"));
     }
     match crate::terminal::read_input_box(agent, &frame.lines, frame.cursor) {
-        InputBoxReading::Empty => None,
-        InputBoxReading::HasText => Some((
+        InputBoxReading::Empty => {
+            if awaiting_post_resize_output && (recently_resized || unredrawn_shrink) {
+                unread_or_settling(format!(
+                    "agent {target} has not redrawn its screen after a resize"
+                ))
+            } else {
+                None
+            }
+        }
+        InputBoxReading::HasText => Some(InputBoxRefusal::Immediate(
             "input_box_has_text",
             format!("agent {target}'s input box holds typed text; nothing was written"),
         )),
-        InputBoxReading::NotFound => unread(format!(
+        InputBoxReading::NotFound => unread_or_settling(format!(
             "agent {target}'s input box is not on its screen with the cursor in it (a dialog, a panel or viewer, or a box taller than the pane)"
         )),
         InputBoxReading::Unsupported => unread(format!(
@@ -2673,6 +2796,7 @@ mod tests {
                 wait: None,
                 input_source: None,
                 guest_prompt: None,
+                resize_settling: None,
             },
         );
         let success: SuccessResponse = serde_json::from_str(&response).unwrap();
@@ -2775,6 +2899,7 @@ mod tests {
             AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
+                resize_settling: None,
                 target: public_pane_id,
                 text: "A != B".into(),
                 wait: None,
@@ -2820,6 +2945,7 @@ mod tests {
             AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
+                resize_settling: None,
                 target: "reviewer".into(),
                 text: "A != B".into(),
                 wait: None,
@@ -2845,6 +2971,7 @@ mod tests {
             AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
+                resize_settling: None,
                 target: "opencode".into(),
                 text: "wrong target".into(),
                 wait: None,
@@ -3033,6 +3160,7 @@ mod tests {
             AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
+                resize_settling: None,
                 target,
                 text: "api prompt".into(),
                 wait: None,
@@ -3114,6 +3242,7 @@ mod tests {
             AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
+                resize_settling: None,
                 target: target.clone(),
                 text: "prompt a".into(),
                 wait: None,
@@ -3137,6 +3266,7 @@ mod tests {
             AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
+                resize_settling: None,
                 target,
                 text: "prompt b".into(),
                 wait: None,
@@ -3190,6 +3320,7 @@ mod tests {
             AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
+                resize_settling: None,
                 target,
                 text: "stranded text".into(),
                 wait: None,
@@ -3255,6 +3386,7 @@ mod tests {
             AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
+                resize_settling: None,
                 target: "reviewer".into(),
                 text: "hello".into(),
                 wait: None,
@@ -3291,6 +3423,7 @@ mod tests {
                 AgentPromptParams {
                     input_source: None,
                     guest_prompt: None,
+                    resize_settling: None,
                     target: target.into(),
                     text: text.into(),
                     wait: None,
@@ -3326,6 +3459,7 @@ mod tests {
             AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
+                resize_settling: None,
                 target: "reviewer".into(),
                 text: "unrelated prompt".into(),
                 wait: None,
@@ -3374,6 +3508,7 @@ mod tests {
                 method: crate::api::schema::Method::AgentPromptIntoEmptyBox(AgentPromptParams {
                     input_source: None,
                     guest_prompt: None,
+                    resize_settling: None,
                     target: "reviewer".into(),
                     text: text.into(),
                     wait: None,
@@ -3512,6 +3647,262 @@ mod tests {
         }
     }
 
+    /// Real agy 1.5.32 frames carry past user turns (`────\n> ...`), optional
+    /// compaction banners (`─── Conversation compacted ───`), and optional
+    /// subagent/task trays around the live input box.
+    #[tokio::test]
+    async fn into_empty_box_prompt_reads_agy_with_past_turns_compaction_and_tray() {
+        let turn_rule = "\x1b[0m\x1b[38;5;8m────────────────────────────────────────────────────────────\x1b[0m";
+        let box_rule = format!("\x1b[0m\x1b[38;5;8m{BOX_RULE}\x1b[0m");
+        for (glyph_line, cursor, expected_code) in [
+            ("\x1b[0m\x1b[38;5;12m>\x1b[0m", "\x1b[7;3H", None),
+            (
+                "\x1b[0m\x1b[38;5;12m>\x1b[0m \x1b[90mAuto mode: edits\x1b[0m",
+                "\x1b[7;3H",
+                None,
+            ),
+            (
+                "\x1b[0m\x1b[38;5;12m>\x1b[0m unsent draft",
+                "\x1b[7;15H",
+                Some("input_box_has_text"),
+            ),
+            (
+                "\x1b[0m\x1b[38;5;12m>\x1b[0m",
+                "\x1b[?25l\x1b[7;3H",
+                Some("input_box_unread"),
+            ),
+        ] {
+            let footer = format!("? for shortcuts  auto · Gemini 4 Neon · xhigh{cursor}");
+            let (mut app, mut rx) = app_with_agent_screen(
+                Agent::Antigravity,
+                &[
+                    turn_rule,
+                    "\x1b[0m\x1b[1m\x1b[38;5;4m> Orchestrator: Dispatched reader on PR #1565\x1b[0m",
+                    "  waiting for verdict.",
+                    "\x1b[0m\x1b[38;5;7m──────────────── Conversation compacted ────────────────\x1b[0m",
+                    "○ Thought for 12.1s",
+                    &box_rule,
+                    glyph_line,
+                    &box_rule,
+                    "  ● Agent(self: Reviewer) · 10s",
+                    "  ● [19:05:39] 12h 24m timer running",
+                    &box_rule,
+                    &footer,
+                ],
+            );
+            let response = into_empty_box_prompt(&mut app, "hello");
+            if let Some(code) = expected_code {
+                let error: crate::api::schema::ErrorResponse =
+                    serde_json::from_str(&response).unwrap();
+                assert_eq!(error.error.code, code, "{glyph_line:?}: {response}");
+                assert_nothing_written(&mut rx).await;
+            } else {
+                let success: SuccessResponse = serde_json::from_str(&response)
+                    .unwrap_or_else(|err| panic!("{glyph_line:?}: {err}: {response}"));
+                assert!(matches!(
+                    success.result,
+                    ResponseResult::AgentPrompted { .. }
+                ));
+                assert!(rx.try_recv().unwrap().starts_with(b"hello"));
+            }
+        }
+    }
+
+    /// agy clears its input box and hides the cursor for ~150-200ms after a
+    /// PTY resize, and shrinking width can truncate a draft off the right edge
+    /// before the child redraws. Only a genuine size change arms settle retries;
+    /// pre-redraw empty frames are not trusted, drafts still refuse immediately,
+    /// and the window expires cleanly.
+    #[tokio::test]
+    async fn into_empty_box_check_marks_resize_settling_only_after_actual_resize() {
+        use crate::terminal::INPUT_BOX_RESIZE_SETTLE;
+
+        let (runtime, _rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        assert_eq!(runtime.last_resize(), None);
+
+        // Same-size resize is a no-op and must not arm settle retries.
+        runtime.resize(24, 80, 0, 0);
+        assert_eq!(runtime.last_resize(), None);
+
+        // Draw an 80-col draft shifted past col 20 with cursor at (2, 3), then
+        // shrink to 20 cols without child redraw: Ghostty truncates the draft
+        // off the right edge (wraparound off / alt screen), making the box look
+        // empty. Herdr must NOT trust that pre-redraw screen as Empty.
+        runtime.test_process_pty_bytes(
+            format!(
+                "\x1b[?7l\x1b[2J\x1b[Hearlier\r\n{BOX_RULE}\r\n\x1b[94m>\x1b[39m                   draft\r\n{BOX_RULE}\r\n? for shortcuts\x1b[3;3H"
+            )
+            .as_bytes(),
+        );
+        let before_shrink = std::time::Instant::now();
+        runtime.resize(24, 20, 0, 0);
+        let shrink = runtime
+            .last_resize()
+            .expect("shrink resize records observation");
+        assert!(shrink.at >= before_shrink);
+        assert!(shrink.unredrawn_shrink);
+        let check = |now| input_box_refusal(&runtime, Agent::Antigravity, "reviewer", now);
+        assert!(matches!(
+            check(shrink.at),
+            Some(InputBoxRefusal::ResizeSettling("input_box_unread", _))
+        ));
+        // Even past INPUT_BOX_RESIZE_SETTLE, an unredrawn shrink refuses closed.
+        assert!(matches!(
+            check(shrink.at + INPUT_BOX_RESIZE_SETTLE),
+            Some(InputBoxRefusal::Immediate("input_box_unread", _))
+        ));
+        // Widening back without child output preserves unredrawn_shrink.
+        runtime.resize(25, 80, 0, 0);
+        let resized = runtime
+            .last_resize()
+            .expect("actual resize records observation");
+        assert!(resized.unredrawn_shrink);
+        assert!(matches!(
+            check(resized.at + INPUT_BOX_RESIZE_SETTLE),
+            Some(InputBoxRefusal::Immediate("input_box_unread", _))
+        ));
+
+        // Non-visual OSC title updates and local clear_screen must NOT satisfy
+        // post-resize redraw evidence on an unredrawn shrink.
+        runtime.test_process_pty_bytes(b"\x1b]0;working\x07");
+        assert!(matches!(
+            check(resized.at + INPUT_BOX_RESIZE_SETTLE),
+            Some(InputBoxRefusal::Immediate("input_box_unread", _))
+        ));
+        runtime.clear_screen().unwrap();
+        assert!(matches!(
+            check(resized.at + INPUT_BOX_RESIZE_SETTLE),
+            Some(InputBoxRefusal::Immediate("input_box_unread", _))
+        ));
+
+        // agy's SIGWINCH blackout: cursor hidden, box cleared, sync-output closed.
+        runtime.test_process_pty_bytes(
+            b"\x1b[?7h\x1b[?2026h\x1b[?25l\x1b[2J\x1b[H\x1b[90m? for shortcuts\x1b[m\x1b[?2026l",
+        );
+        assert!(matches!(
+            check(resized.at),
+            Some(InputBoxRefusal::ResizeSettling("input_box_unread", _))
+        ));
+        assert!(matches!(
+            check(resized.at + INPUT_BOX_RESIZE_SETTLE - Duration::from_millis(1)),
+            Some(InputBoxRefusal::ResizeSettling("input_box_unread", _))
+        ));
+        assert!(matches!(
+            check(resized.at + INPUT_BOX_RESIZE_SETTLE),
+            Some(InputBoxRefusal::Immediate("input_box_unread", _))
+        ));
+
+        // Mid-redraw (DEC 2026 still open) is also settling only within the window.
+        runtime.test_process_pty_bytes(b"\x1b[?2026h");
+        assert!(matches!(
+            check(resized.at + Duration::from_millis(50)),
+            Some(InputBoxRefusal::ResizeSettling("input_box_unread", _))
+        ));
+        assert!(matches!(
+            check(resized.at + INPUT_BOX_RESIZE_SETTLE),
+            Some(InputBoxRefusal::Immediate("input_box_unread", _))
+        ));
+
+        // A visible draft refuses immediately even right after a resize.
+        runtime.test_process_pty_bytes(
+            format!(
+                "\x1b[?2026l\x1b[?25h\x1b[2J\x1b[Hearlier\r\n{BOX_RULE}\r\n\x1b[94m>\x1b[39m draft\r\n{BOX_RULE}\r\n? for shortcuts\x1b[3;9H"
+            )
+            .as_bytes(),
+        );
+        assert!(matches!(
+            check(resized.at + Duration::from_millis(10)),
+            Some(InputBoxRefusal::Immediate("input_box_has_text", _))
+        ));
+
+        // Once redrawn empty with the cursor in place (post-resize output arrived),
+        // it succeeds immediately.
+        runtime.test_process_pty_bytes(
+            format!(
+                "\x1b[2J\x1b[Hearlier\r\n{BOX_RULE}\r\n\x1b[94m>\x1b[39m \r\n{BOX_RULE}\r\n? for shortcuts\x1b[3;3H"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(check(resized.at + Duration::from_millis(10)), None);
+    }
+
+    #[tokio::test]
+    async fn into_empty_box_retry_enforces_pinned_occupant_and_admission_deadline() {
+        let (mut app, mut rx) = app_with_agent_screen(
+            Agent::Antigravity,
+            &[
+                "earlier output",
+                BOX_RULE,
+                "\x1b[94m>\x1b[39m ",
+                BOX_RULE,
+                "? for shortcuts\x1b[3;3H",
+            ],
+        );
+        let send_with_retry = |app: &mut App, retry: crate::api::schema::EmptyBoxRetryState| {
+            let (respond_to, response_rx) = std::sync::mpsc::channel();
+            assert!(app.handle_deferred_agent_api_request(
+                crate::api::schema::Request {
+                    id: "req".into(),
+                    method: crate::api::schema::Method::AgentPromptIntoEmptyBox(
+                        AgentPromptParams {
+                            input_source: None,
+                            guest_prompt: None,
+                            resize_settling: Some(retry),
+                            target: "reviewer".into(),
+                            text: "hello".into(),
+                            wait: None,
+                        }
+                    ),
+                },
+                respond_to,
+            ));
+            response_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("agent.prompt_into_empty_box answers")
+        };
+
+        // An expired retry admission deadline refuses on the app thread before writing.
+        let expired = send_with_retry(
+            &mut app,
+            crate::api::schema::EmptyBoxRetryState::new(
+                None,
+                None,
+                Some(std::time::Instant::now() - Duration::from_millis(1)),
+            ),
+        );
+        let error: crate::api::schema::ErrorResponse = serde_json::from_str(&expired).unwrap();
+        assert_eq!(error.error.code, "input_box_unread");
+        assert_nothing_written(&mut rx).await;
+
+        // A mismatched pinned terminal_id (target name moved to another terminal)
+        // refuses before writing.
+        let swapped_term = send_with_retry(
+            &mut app,
+            crate::api::schema::EmptyBoxRetryState::new(
+                Some("term_other".into()),
+                None,
+                Some(std::time::Instant::now() + Duration::from_secs(5)),
+            ),
+        );
+        let error: crate::api::schema::ErrorResponse = serde_json::from_str(&swapped_term).unwrap();
+        assert_eq!(error.error.code, "agent_not_found");
+        assert_nothing_written(&mut rx).await;
+
+        // A mismatched pinned agent kind refuses before writing.
+        let swapped_agent = send_with_retry(
+            &mut app,
+            crate::api::schema::EmptyBoxRetryState::new(
+                None,
+                Some(Agent::Claude),
+                Some(std::time::Instant::now() + Duration::from_secs(5)),
+            ),
+        );
+        let error: crate::api::schema::ErrorResponse =
+            serde_json::from_str(&swapped_agent).unwrap();
+        assert_eq!(error.error.code, "agent_not_found");
+        assert_nothing_written(&mut rx).await;
+    }
+
     #[tokio::test]
     async fn into_empty_box_prompt_refuses_an_empty_box_without_the_cursor() {
         // A viewer or panel that takes keys hides the cursor or moves it.
@@ -3596,7 +3987,9 @@ mod tests {
             written_at + Duration::from_millis(300),
             written_at + INPUT_BOX_QUIET - Duration::from_millis(1),
         ] {
-            let (code, message) = check(at).expect("refused within the quiet period");
+            let Some(InputBoxRefusal::Immediate(code, message)) = check(at) else {
+                panic!("expected immediate refusal within the quiet period");
+            };
             assert_eq!(code, "input_box_has_text");
             assert!(message.contains("less than 2 s ago"), "{message}");
         }
@@ -3624,7 +4017,11 @@ mod tests {
                 None,
             )
             .unwrap();
-        let (code, message) = check(before + Duration::from_secs(60)).expect("refused");
+        let Some(InputBoxRefusal::Immediate(code, message)) =
+            check(before + Duration::from_secs(60))
+        else {
+            panic!("expected immediate refusal while input pending");
+        };
         assert_eq!(code, "input_box_has_text");
         assert!(message.contains("still being written"), "{message}");
         done.recv().unwrap().unwrap();
@@ -3656,6 +4053,7 @@ mod tests {
             AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
+                resize_settling: None,
                 target: "reviewer".into(),
                 text: "A != B".into(),
                 wait: None,
@@ -3739,6 +4137,7 @@ mod tests {
             AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
+                resize_settling: None,
                 target: "reviewer".into(),
                 text: "A != B".into(),
                 wait: None,
@@ -6405,6 +6804,7 @@ mod tests {
                 wait: None,
                 input_source: None,
                 guest_prompt: None,
+                resize_settling: None,
             },
         )
         .recv_timeout(Duration::from_secs(2))
@@ -6531,6 +6931,7 @@ mod tests {
                 wait: None,
                 input_source: None,
                 guest_prompt: None,
+                resize_settling: None,
             },
         );
         assert!(response.contains("\"result\""), "{response}");
@@ -9174,6 +9575,7 @@ mod tests {
                         wait: None,
                         input_source,
                         guest_prompt: None,
+                        resize_settling: None,
                     },
                 );
                 assert!(response.contains("\"result\""), "{response}");
@@ -9340,6 +9742,7 @@ mod tests {
                     wait: None,
                     input_source: None,
                     guest_prompt: None,
+                    resize_settling: None,
                 },
             );
             assert!(response.contains("\"error\""), "{response}");
@@ -9402,6 +9805,7 @@ mod tests {
                     wait: None,
                     input_source: None,
                     guest_prompt: None,
+                    resize_settling: None,
                 },
             )
             .recv_timeout(Duration::from_secs(1))

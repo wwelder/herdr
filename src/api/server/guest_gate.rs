@@ -23,8 +23,9 @@ use std::time::{Duration, Instant};
 
 use super::{
     answer_agent, answer_agent_form, dismiss_agent_ask, dispatch_to_app_with_timeout,
-    error_response_json, finish_wait_response, handle_request, pane_output_stream, prompt_agent,
-    write_text_line_allow_disconnect, ApiRequestSender, ConnectionPrincipal, EventHub,
+    error_response_json, finish_wait_response, handle_request, pane_output_stream,
+    prompt_agent_with_retry_guard, write_text_line_allow_disconnect, ApiRequestSender,
+    ConnectionPrincipal, EventHub,
 };
 use crate::api::schema::{
     AgentInfo, AgentTranscriptParams, ErrorResponse, GramGetFileChunkParams, GramGetFileParams,
@@ -1018,7 +1019,8 @@ fn serve_request(
                 name: guest.name.clone(),
                 raw_text,
             });
-            let response = prompt_agent(
+            let id_for_retry = id.clone();
+            let response = prompt_agent_with_retry_guard(
                 id.clone(),
                 params,
                 into_empty_box,
@@ -1026,6 +1028,38 @@ fn serve_request(
                 api_tx,
                 event_hub,
                 running,
+                Some(guest.grant.terminal_id.clone()),
+                |deadline| {
+                    if is_revoked(guest, live) {
+                        ends.set(true);
+                        return Err(guest_error(&id_for_retry, "guest_revoked"));
+                    }
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Ok(());
+                    }
+                    match super::remote_gate::probe_target_with_timeout(
+                        api_tx,
+                        Some(&guest.grant.terminal_id),
+                        None,
+                        remaining,
+                    ) {
+                        Ok(probe) if probe.running && probe.agent.is_some() => Ok(()),
+                        Err(err)
+                            if serde_json::from_str::<ErrorResponse>(&err)
+                                .is_ok_and(|e| e.error.code == "server_unavailable") =>
+                        {
+                            // Bounded probe hit the settle deadline; let the retry
+                            // loop see the expired deadline and answer `input_box_unread`.
+                            Ok(())
+                        }
+                        _ => {
+                            ends.set(true);
+                            guest.audit(GuestAuditEvent::Paused, Some(method), None, None);
+                            Err(guest_error(&id_for_retry, "guest_paused"))
+                        }
+                    }
+                },
             )?
             .map(|response| guest_reply(&id, &response, project_prompted));
             finish_wait_response(stream, response, &id, method, false)

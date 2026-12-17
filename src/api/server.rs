@@ -33,6 +33,8 @@ use crate::api::schema::{
     ResponseResult, ServerCapabilities, SuccessResponse,
 };
 use crate::api::subscriptions::{history_error, ActiveSubscription};
+#[cfg(unix)]
+use crate::api::wait::prompt_agent_with_retry_guard;
 use crate::api::wait::{prompt_agent, wait_for_agent, wait_for_event, wait_for_output};
 use crate::api::{
     request_changes_ui, socket_path, ApiRequestMessage, ApiRequestSender, ApiStream, ApiStreamRead,
@@ -3640,6 +3642,7 @@ fn caller_timeout_dispatch_uses_timeout_error() {
             method: Method::AgentPrompt(crate::api::schema::AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
+                resize_settling: None,
                 target: "reviewer".into(),
                 text: "review this".into(),
                 wait: None,
@@ -6060,6 +6063,7 @@ mod federation_tests {
             Method::AgentPrompt(AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
+                resize_settling: None,
                 target: "a".into(),
                 text: "hi".into(),
                 wait: None,
@@ -6155,6 +6159,7 @@ mod federation_tests {
             Method::AgentPrompt(AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
+                resize_settling: None,
                 target: "a".into(),
                 text: "hi".into(),
                 wait: None,
@@ -8287,6 +8292,7 @@ mod federation_tests {
         let mut prompt = Method::AgentPrompt(AgentPromptParams {
             input_source: None,
             guest_prompt: None,
+            resize_settling: None,
             target: "remote/a".into(),
             text: "hi".into(),
             wait: None,

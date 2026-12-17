@@ -278,6 +278,14 @@ impl TerminalRuntime {
         self.0.resize(rows, cols, cell_width_px, cell_height_px);
     }
 
+    pub(crate) fn last_resize(&self) -> Option<crate::pane::ResizeObservation> {
+        self.0.last_resize()
+    }
+
+    pub(crate) fn pty_screen_output_seq(&self) -> u64 {
+        self.0.pty_screen_output_seq()
+    }
+
     #[cfg(unix)]
     pub fn nudge_child_redraw_after_handoff(&self) {
         self.0.nudge_child_redraw_after_handoff();

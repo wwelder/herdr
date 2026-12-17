@@ -2114,6 +2114,32 @@ fn handle_principal_connection(
             let response = crate::api::feed::recover_response(request_id.clone(), &params);
             finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
         }
+        Method::FeedTrace(params) => {
+            let response = crate::api::feed::trace_response(request_id.clone(), &params);
+            finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
+        }
+        Method::FeedThread(params) => {
+            let response = crate::api::feed::thread_response(request_id.clone(), &params);
+            finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
+        }
+        Method::FeedPost(params) => {
+            let response = crate::api::feed::post_response(request_id.clone(), params);
+            finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
+        }
+        Method::FeedOrder(params) => {
+            let response = crate::api::feed::order_response(request_id.clone(), &params);
+            finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
+        }
+        // A reopen is a question in herdr's folder: answered here, like `feed.ask_wait`.
+        Method::FeedReopen(params) => {
+            let response = crate::api::feed::reopen_response(request_id.clone(), params);
+            finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
+        }
+        // Like `feed.act`: it may wake `on-reply` or deliver to a pane.
+        Method::FeedFollowup(params) => {
+            let response = crate::api::feed::followup_response(request_id.clone(), &params);
+            finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
+        }
         Method::AgentAnswerForm(params) => {
             let response = answer_agent_form(request_id.clone(), params, api_tx);
             finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
@@ -5869,6 +5895,12 @@ mod federation_tests {
             ("feed.ask_images", Denied),
             ("feed.receipt", Denied),
             ("feed.recover", Denied),
+            ("feed.trace", Denied),
+            ("feed.thread", Denied),
+            ("feed.reopen", Denied),
+            ("feed.post", Denied),
+            ("feed.order", Denied),
+            ("feed.followup", Denied),
             ("agent.prompt", AllowedAt(Interact)),
             ("agent.prompt_into_empty_box", AllowedAt(Interact)),
             ("agent.wait", AllowedAt(Observe)),

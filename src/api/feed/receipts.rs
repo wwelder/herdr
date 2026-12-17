@@ -338,6 +338,17 @@ pub(super) fn answers(source: &Path, source_name: &str, id: &str) -> Vec<Answere
         .collect()
 }
 
+/// Whether any managed answer to `id` is still unresolved: no receipt yet, a failed one, or
+/// a record this herdr can't read (taken as unresolved, so nothing is dropped on a guess).
+pub(super) fn has_unresolved(source: &Path, id: &str) -> bool {
+    saved_keys(source)
+        .filter(|(_, saved_id)| saved_id == id)
+        .any(|(answer, _)| {
+            read_receipt(source, id, &answer)
+                .is_none_or(|receipt| receipt.status != FeedReceiptStatus::Done)
+        })
+}
+
 /// Whether any managed record of `id` is stored, readable by this herdr or not; also when
 /// the store can't be listed, so nothing is dropped on a guess.
 pub(super) fn has_records(source: &Path, id: &str) -> bool {
@@ -515,16 +526,6 @@ pub(super) fn answer(
         .map_err(write_failed)?;
     let (question, card_path) = (new.question, new.card_path);
     let saved = commit(source, new, now)?;
-    // Recorded before `on-reply` is woken, so a receipt it records goes after it.
-    let card = serde_json::from_str::<serde_json::Value>(&saved.card).ok();
-    super::trace::record_answered(
-        source,
-        &saved.id,
-        Some(&saved.generation),
-        &saved.answer,
-        &super::thread::answer_text(card.as_ref(), &saved.reply),
-        now,
-    );
     if question {
         // The record stands for it now; one left behind is removed on the next tick.
         let _ = std::fs::remove_file(card_path);
@@ -607,6 +608,18 @@ fn commit(source: &Path, new: NewAnswer<'_>, now: OffsetDateTime) -> Result<Save
             &path(source, new.id, new.answer, ".json"),
             &serde_json::to_vec(&record)?,
         )?;
+        // On the timeline under the store lock, the question first: a receipt for it,
+        // recorded under the same lock, and the wake's steps go after it.
+        super::thread::record_live_round(source, &record.id, now);
+        let card = serde_json::from_str::<serde_json::Value>(&record.card).ok();
+        super::trace::record_answered(
+            source,
+            &record.id,
+            Some(&record.generation),
+            &record.answer,
+            &super::thread::answer_text(card.as_ref(), &record.reply),
+            now,
+        );
         Ok(Ok(record))
     })
     .map_err(write_failed)?

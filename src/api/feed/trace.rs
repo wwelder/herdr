@@ -33,16 +33,22 @@ const META_VALUE_MAX: usize = 512;
 const KIND_MAX: usize = 32;
 /// How far ahead of the clock a step's `at` may be.
 const FUTURE_SLACK_SECS: i64 = 5 * 60;
-/// The kinds only herdr records: what it saw asked, answered and receipted, and (kept
-/// for what herdr writes on a thread itself) asking again, follow-ups and deliveries.
-pub(super) const RESERVED: [&str; 6] = [
+/// The kinds only herdr records: what it saw asked, answered (and an answer withdrawn when
+/// its handler refused it) and receipted, and (kept for what herdr writes on a thread
+/// itself) asking again, follow-ups and deliveries.
+pub(super) const RESERVED: [&str; 7] = [
     "asked",
     "answered",
+    "withdrawn",
     "receipt",
     "reopened",
     "followup",
     "delivered",
 ];
+
+/// What the keys herdr gives its own steps start with; a publisher's key may not, so no
+/// publisher step stands in for one of herdr's.
+pub(super) const OWN_KEY: &str = "herdr:";
 
 #[derive(Serialize, Deserialize)]
 struct Line {
@@ -126,9 +132,18 @@ pub(super) fn newest(source: &Path, id: &str) -> Option<i64> {
     let modified = std::fs::metadata(&file)
         .and_then(|meta| meta.modified())
         .ok()?;
-    let parsed = std::fs::read(&file)
-        .map(|bytes| parse(&bytes))
-        .unwrap_or_default();
+    let written = modified
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()
+        .map(|since| since.as_secs() as i64);
+    let Ok(bytes) = std::fs::read(&file) else {
+        return written;
+    };
+    let parsed = parse(&bytes);
+    // A line this herdr can't read (or date) may be the newest: then the file's time counts.
+    if parsed.events.len() < line_count(&bytes) {
+        return written;
+    }
     parsed
         .events
         .iter()
@@ -138,12 +153,7 @@ pub(super) fn newest(source: &Path, id: &str) -> Option<i64> {
         })
         .map(OffsetDateTime::unix_timestamp)
         .max()
-        .or_else(|| {
-            modified
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .ok()
-                .map(|since| since.as_secs() as i64)
-        })
+        .or(written)
 }
 
 /// The thread's steps in the order they were recorded. A missing trace is an empty one.
@@ -330,9 +340,13 @@ pub(super) fn checked(
         )));
     }
     if let Some(key) = key {
-        if key.is_empty() || key.len() > KEY_MAX || key.contains(['\n', '\r']) {
+        if key.is_empty()
+            || key.len() > KEY_MAX
+            || key.contains(['\n', '\r'])
+            || key.starts_with(OWN_KEY)
+        {
             return Err(invalid(format!(
-                "key must be one line of at most {KEY_MAX} bytes"
+                "key must be one line of at most {KEY_MAX} bytes, not starting with {OWN_KEY}"
             )));
         }
     }
@@ -382,13 +396,27 @@ pub(super) fn record_asked(
         generation: Some(generation.to_owned()),
         answer: None,
         meta: BTreeMap::new(),
-        key: Some(format!("asked:{generation}")),
+        key: Some(format!("{OWN_KEY}asked:{generation}")),
     };
     record(source, id, step, now);
 }
 
 /// Records a step herdr took itself, keyed so a retry records it once; a timeline that is
 /// full or can't be written only loses the step (the thread derives it instead).
+fn hex_digest(parts: &[&[u8]]) -> String {
+    use sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    for part in parts {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part);
+    }
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 fn record(source: &Path, id: &str, step: NewStep, now: OffsetDateTime) {
     if let Err(err) = append(source, id, step, now) {
         tracing::warn!(id = %id, kind = %err.code, error = %err.message, "feed: couldn't record a step");
@@ -412,7 +440,30 @@ pub(super) fn record_answered(
         generation: generation.map(str::to_owned),
         answer: Some(answer.to_owned()),
         meta: BTreeMap::new(),
-        key: Some(format!("answered:{answer}")),
+        key: Some(format!("{OWN_KEY}answered:{answer}")),
+    };
+    record(source, id, step, now);
+}
+
+/// The `withdrawn` step herdr records when the answer `answer` it recorded was taken back
+/// (its handler refused it): the timeline then reads as if it had never been given.
+pub(super) fn record_withdrawn(
+    source: &Path,
+    id: &str,
+    generation: Option<&str>,
+    answer: &str,
+    why: &str,
+    now: OffsetDateTime,
+) {
+    let step = NewStep {
+        at: Some(now),
+        kind: "withdrawn".to_owned(),
+        by: "herdr".to_owned(),
+        text: why.chars().take(TEXT_MAX).collect(),
+        generation: generation.map(str::to_owned),
+        answer: Some(answer.to_owned()),
+        meta: BTreeMap::new(),
+        key: Some(format!("{OWN_KEY}withdrawn:{answer}")),
     };
     record(source, id, step, now);
 }
@@ -437,7 +488,11 @@ pub(super) fn record_receipt(
         generation: generation.map(str::to_owned),
         answer: Some(answer.to_owned()),
         meta: BTreeMap::from([("status".to_owned(), status.to_owned())]),
-        key: Some(format!("receipt:{answer}:{status}")),
+        // Every receipt accepted is a step; the same one sent again is recorded once.
+        key: Some(format!(
+            "{OWN_KEY}receipt:{answer}:{status}:{}",
+            &hex_digest(&[text.as_bytes(), by.as_bytes()])[..16]
+        )),
     };
     record(source, id, step, now);
 }

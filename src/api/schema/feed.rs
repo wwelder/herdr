@@ -448,10 +448,11 @@ pub struct FeedReceiptParams {
 /// Parameters for `feed.trace`: record a step on card `card` (`SOURCE/ID`), asked, answered,
 /// done or with its card file gone. `kind` is a short lowercase word (`progress`, `merged`,
 /// `deployed`, `validated`, `failed`, `blocked`, `note`, `closed`, ...); `asked`, `answered`,
-/// `receipt`, `reopened`, `followup` and `delivered` are herdr's own and refused. The step
-/// belongs to the round of `answer`, else of `generation`, else the round its card is on
-/// now. The timeline keeps the order herdr recorded steps in; `at` is shown, not sorted
-/// on. A `key` makes the call idempotent.
+/// `withdrawn`, `receipt`, `reopened`, `followup` and `delivered` are herdr's own and
+/// refused. The step belongs to the round of `answer`, else of `generation`, else the round
+/// its card is on now, else the round answered last. The timeline keeps the order herdr
+/// recorded steps in; `at` is shown, not sorted on. A `key` makes the call idempotent;
+/// keys starting with `herdr:` are herdr's own and refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FeedTraceParams {
     pub card: String,

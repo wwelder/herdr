@@ -3682,7 +3682,7 @@
           "type": "object"
         },
         "FeedTraceParams": {
-          "description": "Parameters for `feed.trace`: record a step on card `card` (`SOURCE/ID`), asked, answered,\ndone or with its card file gone. `kind` is a short lowercase word (`progress`, `merged`,\n`deployed`, `validated`, `failed`, `blocked`, `note`, `closed`, ...); `asked`, `answered`,\n`receipt`, `reopened`, `followup` and `delivered` are herdr's own and refused. The step\nbelongs to the round of `answer`, else of `generation`, else the round its card is on\nnow. The timeline keeps the order herdr recorded steps in; `at` is shown, not sorted\non. A `key` makes the call idempotent.",
+          "description": "Parameters for `feed.trace`: record a step on card `card` (`SOURCE/ID`), asked, answered,\ndone or with its card file gone. `kind` is a short lowercase word (`progress`, `merged`,\n`deployed`, `validated`, `failed`, `blocked`, `note`, `closed`, ...); `asked`, `answered`,\n`withdrawn`, `receipt`, `reopened`, `followup` and `delivered` are herdr's own and\nrefused. The step belongs to the round of `answer`, else of `generation`, else the round\nits card is on now, else the round answered last. The timeline keeps the order herdr\nrecorded steps in; `at` is shown, not sorted on. A `key` makes the call idempotent;\nkeys starting with `herdr:` are herdr's own and refused.",
           "properties": {
             "answer": {
               "type": [

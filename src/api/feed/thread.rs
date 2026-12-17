@@ -490,22 +490,36 @@ fn timeline(
                 (member.live, member.answered_ns)
             })
     };
+    // An answer taken back (its handler refused it) reads as never given.
+    let withdrawn: std::collections::HashSet<&str> = trace
+        .events
+        .iter()
+        .filter(|event| event.kind == "withdrawn")
+        .filter_map(|event| event.answer.as_deref())
+        .collect();
     let recorded: Vec<Step> = trace
         .events
         .iter()
+        .filter(|event| {
+            event.kind != "withdrawn"
+                && !(event.kind == "answered"
+                    && event
+                        .answer
+                        .as_deref()
+                        .is_some_and(|answer| withdrawn.contains(answer)))
+        })
         .map(|event| Step {
             member: member_of(event),
             event: event.clone(),
         })
         .collect();
-    // A question known only from its card goes just before the first step recorded of its
-    // round (its card's date or file time can't place it among recorded steps); the rest
-    // goes by time.
+    // A question known only from its card goes just before the first step of its round
+    // (its card's date or file time can't place it among recorded steps); the rest goes
+    // among recorded steps by time.
     let (anchored, derived): (Vec<_>, Vec<_>) =
         derived.into_iter().partition(|(_, _, member, event)| {
             event.kind == "asked" && recorded.iter().any(|step| step.member == Some(*member))
         });
-    let mut anchored = anchored;
     let mut steps = Vec::with_capacity(recorded.len() + derived.len() + anchored.len());
     let mut derived = derived.into_iter().peekable();
     for step in recorded {
@@ -516,21 +530,25 @@ fn timeline(
                 member: Some(member),
             });
         }
-        if let Some(member) = step.member {
-            if let Some(place) = anchored.iter().position(|(_, _, of, _)| *of == member) {
-                let (_, _, member, event) = anchored.remove(place);
-                steps.push(Step {
-                    event,
-                    member: Some(member),
-                });
-            }
-        }
         steps.push(step);
     }
     steps.extend(derived.map(|(_, _, member, event)| Step {
         event,
         member: Some(member),
     }));
+    for (_, _, member, event) in anchored {
+        let place = steps
+            .iter()
+            .position(|step| step.member == Some(member))
+            .unwrap_or(steps.len());
+        steps.insert(
+            place,
+            Step {
+                event,
+                member: Some(member),
+            },
+        );
+    }
     steps
 }
 
@@ -1114,6 +1132,53 @@ pub(super) fn thread(
     })
 }
 
+/// Records the question live under `id` of `source` as asked, when its thread hasn't yet
+/// (the push scan records it too, but may come after): before anything is recorded that
+/// follows from it, so the timeline has the question first. A question tells its round by
+/// its generation; one without has nothing recorded.
+pub(super) fn record_live_round(source: &Path, id: &str, now: OffsetDateTime) {
+    if !is_name(id) {
+        return;
+    }
+    let live = [
+        receipts::waiting_dir(source).join(format!("{id}.json")),
+        source.join(format!("{id}.json")),
+    ]
+    .into_iter()
+    .find_map(|path| {
+        let card: serde_json::Value = serde_json::from_str(&read_capped(&path).ok()?).ok()?;
+        let written = std::fs::metadata(&path)
+            .and_then(|meta| meta.modified())
+            .map_or(now, OffsetDateTime::from);
+        Some((card, written))
+    });
+    let Some((card, written)) = live else {
+        return;
+    };
+    let Some(generation) = card["receipt_generation"]
+        .as_str()
+        .filter(|generation| is_name(generation))
+    else {
+        return;
+    };
+    if !asks(&card) {
+        return;
+    }
+    let source_name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    trace::record_asked(
+        source,
+        id,
+        generation,
+        &asked_by(Some(&card), source_name),
+        card["title"].as_str().unwrap_or_default(),
+        written,
+        now,
+    );
+}
+
 /// Who asked: the asking agent, else the card's `by`, else its source.
 pub(super) fn asked_by(card: Option<&serde_json::Value>, source: &str) -> String {
     let named = |value: &serde_json::Value| {
@@ -1164,7 +1229,10 @@ pub(super) fn keeps(source: &Path, id: &str, oldest: i64, now: OffsetDateTime) -
     if !is_name(id) {
         return false;
     }
-    if trace::newest(source, id).is_some_and(|at| at > oldest) {
+    // A step lately, or an answer still owing its receipt however old: the thread goes on.
+    if trace::newest(source, id).is_some_and(|at| at > oldest)
+        || receipts::has_unresolved(source, id)
+    {
         return true;
     }
     // The card in the source folder, beside which a reply answers it, and the question in
@@ -1254,6 +1322,9 @@ pub(super) struct RoundRef {
 struct Answer {
     token: String,
     generation: Option<String>,
+    /// Where its `answered` step is in the timeline, when herdr recorded one: the order of
+    /// record goes before any clock.
+    logged: Option<u64>,
     at: i128,
     numbered: u64,
     sequence: u64,
@@ -1272,9 +1343,19 @@ pub(super) fn resolve_round(
     answer: Option<&str>,
     generation: Option<&str>,
 ) -> Result<RoundRef, ErrorBody> {
+    let recorded = trace::read(source, id);
+    let logged = |token: &str| {
+        recorded
+            .events
+            .iter()
+            .filter(|event| event.kind == "answered" && event.answer.as_deref() == Some(token))
+            .filter_map(|event| event.seq)
+            .max()
+    };
     let answers: Vec<Answer> = receipts::answers(source, source_name, id)
         .into_iter()
         .map(|answer| Answer {
+            logged: logged(&answer.answer),
             at: answer.at_ns,
             numbered: answer.round.unwrap_or(1),
             sequence: answer.sequence,
@@ -1282,6 +1363,7 @@ pub(super) fn resolve_round(
             token: answer.answer,
         })
         .chain(kept_answers(source, id).into_iter().map(|kept| Answer {
+            logged: logged(&kept.answer),
             at: kept.at_ns,
             numbered: 1,
             sequence: 0,
@@ -1291,7 +1373,15 @@ pub(super) fn resolve_round(
         .collect();
     let newest = |answers: &mut dyn Iterator<Item = &Answer>| {
         answers
-            .max_by_key(|answer| (answer.at, answer.numbered, answer.sequence))
+            .max_by_key(|answer| {
+                (
+                    answer.logged.is_some(),
+                    answer.logged,
+                    answer.at,
+                    answer.numbered,
+                    answer.sequence,
+                )
+            })
             .map(|answer| RoundRef {
                 generation: answer.generation.clone(),
                 answer: Some(answer.token.clone()),
@@ -1333,7 +1423,7 @@ pub(super) fn resolve_round(
     let public_path = source.join(format!("{id}.json"));
     // The reply beside a card answers it, kept by herdr or not.
     let replied = || {
-        read_capped(&source.join(format!("{id}{REPLY_SUFFIX}")))
+        std::fs::read_to_string(source.join(format!("{id}{REPLY_SUFFIX}")))
             .ok()
             .and_then(|reply| answer_of(&reply))
     };

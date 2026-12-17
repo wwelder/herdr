@@ -59,6 +59,8 @@ pub(crate) fn trace(
     )?;
     step.generation = round.generation;
     step.answer = round.answer;
+    // The question it follows from goes first, if the push scan hasn't recorded it yet.
+    thread::record_live_round(&source_dir, id, now);
     trace::append(&source_dir, id, step, now)
 }
 

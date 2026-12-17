@@ -313,8 +313,8 @@ fn steps_after_done_join_the_answered_round_and_outlive_the_card() {
     assert!(summary(head).head);
     assert_eq!(
         summary(head).events,
-        3,
-        "answered, receipt and deployed, as recorded"
+        4,
+        "asked, answered, receipt and deployed, as recorded"
     );
     assert_eq!(
         summary(head).last.as_ref().map(|last| last.kind.as_str()),
@@ -629,8 +629,8 @@ fn a_going_thread_keeps_its_old_rounds_and_a_finished_one_ages_out() {
     assert!(find(&cards, "agents", &id).reply.is_some());
     assert_eq!(
         summary(find(&cards, "agents", &id)).events,
-        2,
-        "its answer, recorded when given, and the step"
+        3,
+        "its question and answer, recorded when answered, and the step"
     );
     // Thirty days after that step it goes again, and the tick drops the timeline once
     // nothing else is kept of the thread.
@@ -748,7 +748,7 @@ fn a_new_round_is_recorded_as_asked_and_reads_as_unread() {
     let steps: Vec<FeedTraceEvent> = trace::read(&fleet, "q")
         .events
         .into_iter()
-        .filter(|step| step.kind == "asked")
+        .filter(|step| step.kind == "asked" && step.generation.as_deref() == Some("g2"))
         .collect();
     assert_eq!(steps.len(), 1);
     assert_eq!(steps[0].kind, "asked");
@@ -763,7 +763,8 @@ fn a_new_round_is_recorded_as_asked_and_reads_as_unread() {
         .filter(|event| event.kind == "asked")
         .map(|event| (event.derived, event.round))
         .collect();
-    assert_eq!(asked, [(true, Some(1)), (false, Some(2))]);
+    // The first round was recorded when it was answered, before any push saw it.
+    assert_eq!(asked, [(false, Some(1)), (false, Some(2))]);
 }
 
 /// `at` in RFC 3339 to the nanosecond.
@@ -797,12 +798,13 @@ fn a_legacy_answer_is_written_as_before_and_recorded_on_its_timeline() {
     assert_eq!(reply["at"], stamp(at).as_str());
     // The timeline has it to the nanosecond, once.
     let recorded = trace::read(&kg, "q").events;
-    assert_eq!(recorded.len(), 1);
-    assert_eq!(recorded[0].kind, "answered");
-    assert_eq!(recorded[0].at, exact(at));
-    assert_eq!(recorded[0].answer.as_deref(), Some(first.as_str()));
-    assert_eq!(recorded[0].generation.as_deref(), Some("g1"));
-    assert_eq!(recorded[0].text, "Yes: go ahead");
+    assert_eq!(recorded.len(), 2, "the question, then its answer");
+    assert_eq!(recorded[0].kind, "asked");
+    assert_eq!(recorded[1].kind, "answered");
+    assert_eq!(recorded[1].at, exact(at));
+    assert_eq!(recorded[1].answer.as_deref(), Some(first.as_str()));
+    assert_eq!(recorded[1].generation.as_deref(), Some("g1"));
+    assert_eq!(recorded[1].text, "Yes: go ahead");
 
     // A publisher asking again beside the old reply: the reply still answers the card, as
     // on master, and nothing of it is removed.
@@ -938,7 +940,7 @@ fn the_timeline_is_the_order_of_record_and_older_history_goes_by_time() {
         ["asked", "answered", "asked", "answered", "note"]
     );
     let derived: Vec<bool> = thread.events.iter().map(|event| event.derived).collect();
-    assert_eq!(derived, [true, true, true, false, false]);
+    assert_eq!(derived, [true, true, false, false, false]);
     assert_eq!(thread.events[3].answer.as_deref(), Some(fresh.as_str()));
     assert_eq!(thread.events[4].round, Some(2), "bound to the newest round");
 }
@@ -1284,4 +1286,238 @@ fn what_this_herdr_cannot_read_and_what_ended_long_ago_are_judged_apart() {
     // One staged and never published is no answer.
     write(&state.join(format!("{token}@c.json")), question("x", None));
     assert!(kept_answers(&kg, "c").is_empty());
+}
+
+#[test]
+fn what_follows_from_a_question_or_answer_is_recorded_after_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let kg = plain(dir, "kg");
+    // The handler sees the answer on the timeline before it runs, the question before it.
+    let handler = kg.join("on-reply");
+    let seen = dir.join("seen-by-handler");
+    std::fs::write(
+        &handler,
+        format!(
+            "#!/bin/sh\ncat '{}' > '{}'\n",
+            trace::path(&kg, "q").display(),
+            seen.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&handler, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write(&kg.join("q.json"), question("Add?", Some("g1")));
+    act(
+        dir,
+        &FeedActParams {
+            source: "kg".into(),
+            id: "q".into(),
+            generation: Some("g1".into()),
+            action: Some("yes".into()),
+            text: None,
+        },
+        HANDLER_TIMEOUT,
+        now(),
+    )
+    .unwrap();
+    let seen = std::fs::read_to_string(&seen).unwrap();
+    let kinds_seen: Vec<String> = seen
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line).unwrap()["kind"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(kinds_seen, ["asked", "answered"]);
+
+    // A handler that refuses the answer takes it back: the timeline reads as unanswered.
+    std::fs::write(&handler, "#!/bin/sh\nexit 3\n").unwrap();
+    std::fs::remove_file(kg.join(format!("q{REPLY_SUFFIX}"))).unwrap();
+    write(&kg.join("q.json"), question("Add again?", Some("g2")));
+    let refused = act(
+        dir,
+        &FeedActParams {
+            source: "kg".into(),
+            id: "q".into(),
+            generation: Some("g2".into()),
+            action: Some("yes".into()),
+            text: None,
+        },
+        HANDLER_TIMEOUT,
+        now(),
+    )
+    .unwrap_err();
+    assert_eq!(refused.code, "feed_handler_failed");
+    let thread = thread_of(dir, "kg", "q", now()).unwrap();
+    assert_eq!(kinds(&thread), ["asked", "answered", "asked"]);
+
+    // A publisher's step before the push scan saw the question: the question goes first.
+    let fleet = managed(dir, "fleet");
+    write(&fleet.join("ws.json"), question("Ship?", Some("w1")));
+    trace_step(dir, &step("fleet/ws", "progress", "building"), now()).unwrap();
+    new_cards(dir, &dir.join("pushed"), now());
+    let thread = thread_of(dir, "fleet", "ws", now()).unwrap();
+    assert_eq!(kinds(&thread), ["asked", "progress"]);
+    assert!(thread.events.iter().all(|event| !event.derived));
+}
+
+#[test]
+fn older_history_keeps_its_question_before_its_answer() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let kg = plain(dir, "kg");
+    // Answered before herdr recorded steps: nothing of it is on the timeline.
+    let old = now() - secs(3 * DAY);
+    let state = kg.join(STATE_DIR);
+    std::fs::create_dir_all(&state).unwrap();
+    let kept = format!("{}-00000000000000c1", old.unix_timestamp());
+    let mut card = question("Old?", Some("p1"));
+    card["date"] = json!(stamp(old - secs(60)));
+    write(&state.join(format!("{kept}@p.json")), card);
+    write(
+        &state.join(format!("{kept}@p{REPLY_SUFFIX}")),
+        json!({"action": "yes", "at": stamp(old), "answer": kept}),
+    );
+    trace_step(dir, &step("kg/p", "progress", "rolled out"), now()).unwrap();
+    let thread = thread_of(dir, "kg", "p", now()).unwrap();
+    assert_eq!(kinds(&thread), ["asked", "answered", "progress"]);
+}
+
+#[test]
+fn a_step_with_no_round_named_goes_to_the_round_answered_last() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let kg = plain(dir, "kg");
+    let t = now();
+    let mut tokens = Vec::new();
+    for generation in ["g1", "g2", "g3"] {
+        write(&kg.join("q.json"), question("Add?", Some(generation)));
+        tokens.push(answer(dir, "kg", "q", t));
+        std::fs::remove_file(kg.join(format!("q{REPLY_SUFFIX}"))).unwrap();
+    }
+    std::fs::remove_file(kg.join("q.json")).unwrap();
+    let (bound, _) = trace_step(dir, &step("kg/q", "note", "x"), t).unwrap();
+    assert_eq!(bound.answer.as_deref(), Some(tokens[2].as_str()));
+    assert_eq!(bound.generation.as_deref(), Some("g3"));
+}
+
+#[test]
+fn a_late_mark_changes_only_its_own_round() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let fleet = managed(dir, "fleet");
+    let read = || find(&list(dir, now()), "fleet", "q").read;
+    let mark_as = |generation: Option<&str>, read: bool| {
+        mark(
+            dir,
+            &FeedMarkParams {
+                cards: vec![FeedCardRef {
+                    source: "fleet".into(),
+                    id: "q".into(),
+                    generation: generation.map(str::to_owned),
+                }],
+                read,
+            },
+        )
+        .unwrap();
+    };
+    write(&fleet.join("q.json"), question("Ship?", Some("g2")));
+    mark_as(Some("g2"), true);
+    // A device that saw only g1 marks it, late, unread and read again: g2 stays read.
+    mark_as(Some("g1"), false);
+    assert!(read());
+    mark_as(Some("g1"), true);
+    assert!(read());
+    mark_as(Some("g2"), false);
+    assert!(!read());
+
+    // A card with no generation the owner read before the push scan saw it stays read.
+    let kg = plain(dir, "kg");
+    write(&kg.join("n.json"), question("Plain?", None));
+    let seen = dir.join("pushed");
+    new_cards(dir, &seen, now());
+    write(&kg.join("m.json"), question("Another?", None));
+    mark(
+        dir,
+        &FeedMarkParams {
+            cards: vec![FeedCardRef {
+                source: "kg".into(),
+                id: "m".into(),
+                generation: None,
+            }],
+            read: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(new_cards(dir, &seen, now()).len(), 1);
+    assert!(find(&list(dir, now()), "kg", "m").read);
+}
+
+#[test]
+fn an_answer_owing_its_receipt_keeps_its_whole_thread() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let fleet = managed(dir, "fleet");
+    let t = now();
+    write(&fleet.join("q.json"), question("Ship?", Some("g1")));
+    let first = answer(dir, "fleet", "q", t - secs(45 * DAY));
+    record_receipt(
+        dir,
+        "fleet/q",
+        &first,
+        FeedReceiptStatus::Done,
+        "ok",
+        "w1",
+        t - secs(45 * DAY),
+    )
+    .unwrap();
+    write(&fleet.join("q.json"), question("Ship again?", Some("g2")));
+    let second = answer(dir, "fleet", "q", t - secs(35 * DAY));
+    std::fs::remove_file(fleet.join("q.json")).unwrap();
+    age(&trace::path(&fleet, "q"), secs(35 * DAY));
+    receipts::tick(dir, t);
+    let listed: Vec<String> = list(dir, t)
+        .into_iter()
+        .filter(|card| card.source == "fleet")
+        .map(|card| card.id)
+        .collect();
+    assert!(listed.contains(&format!("q/{first}")), "{listed:?}");
+    assert!(listed.contains(&format!("q/{second}")), "{listed:?}");
+}
+
+#[test]
+fn every_receipt_taken_is_a_step_and_herdrs_keys_are_its_own() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let fleet = managed(dir, "fleet");
+    write(&fleet.join("q.json"), question("Ship?", Some("g1")));
+    let token = answer(dir, "fleet", "q", now());
+    for text in ["tests red", "tests red", "deploy blocked"] {
+        record_receipt(
+            dir,
+            "fleet/q",
+            &token,
+            FeedReceiptStatus::Failed,
+            text,
+            "w1",
+            now(),
+        )
+        .unwrap();
+    }
+    let receipts: Vec<String> = trace::read(&fleet, "q")
+        .events
+        .into_iter()
+        .filter(|event| event.kind == "receipt")
+        .map(|event| event.text)
+        .collect();
+    assert_eq!(receipts, ["failed: tests red", "failed: deploy blocked"]);
+    let mut own = step("fleet/q", "note", "x");
+    own.key = Some("herdr:asked:g1".into());
+    assert_eq!(
+        trace_step(dir, &own, now()).unwrap_err().code,
+        "invalid_params"
+    );
 }

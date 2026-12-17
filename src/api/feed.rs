@@ -315,7 +315,8 @@ pub(super) fn load_kept(state: &Path, answer: &str, id: &str) -> Option<KeptArch
     let card = serde_json::from_str::<serde_json::Value>(&raw)
         .ok()
         .filter(serde_json::Value::is_object)?;
-    let reply = read_capped(&state.join(format!("{answer}@{id}{REPLY_SUFFIX}"))).ok()?;
+    // Read whole, as before: an answer's text was never capped as a card is.
+    let reply = std::fs::read_to_string(state.join(format!("{answer}@{id}{REPLY_SUFFIX}"))).ok()?;
     (answer_of(&reply).as_deref() == Some(answer)).then_some(KeptArchive { raw, card, reply })
 }
 
@@ -579,8 +580,8 @@ pub(crate) fn mark(dir: &Path, params: &FeedMarkParams) -> Result<(), ErrorBody>
             format!("a generation must be a name of at most {MARK_NAME_MAX} bytes"),
         ));
     }
-    // Sorted, and each card once however often it was named (the last generation named).
-    type Named<'a> = std::collections::BTreeMap<&'a str, Option<&'a str>>;
+    // Sorted, and each round once however often it was named.
+    type Named<'a> = std::collections::BTreeSet<(&'a str, Option<&'a str>)>;
     let mut by_source: std::collections::BTreeMap<String, Named<'_>> =
         std::collections::BTreeMap::new();
     for source in names(dir) {
@@ -596,8 +597,8 @@ pub(crate) fn mark(dir: &Path, params: &FeedMarkParams) -> Result<(), ErrorBody>
     }
     for (source, ids) in by_source {
         let source_dir = dir.join(&source);
-        // Read under the generation named, else the question live now.
-        let marked: Vec<Mark> = ids
+        // Each round named: the generation named, else the question live now, else none.
+        let rounds: Vec<Mark> = ids
             .iter()
             .map(|(id, generation)| Mark {
                 id: (*id).to_owned(),
@@ -609,9 +610,19 @@ pub(crate) fn mark(dir: &Path, params: &FeedMarkParams) -> Result<(), ErrorBody>
             })
             .collect();
         edit_marks(&source_dir, |marks| {
-            marks.retain(|mark| !ids.contains_key(mark.id.as_str()));
-            if params.read {
-                marks.extend(marked);
+            for round in &rounds {
+                // Only this round's mark changes, and a mark naming no round (an older
+                // herdr's) gives way to it; the marks of other rounds of the id stay. A card
+                // with no generation is unread again for every round of it.
+                marks.retain(|mark| {
+                    mark.id != round.id
+                        || (round.generation.is_some()
+                            && mark.generation.is_some()
+                            && mark.generation != round.generation)
+                });
+                if params.read {
+                    marks.push(round.clone());
+                }
             }
         })
         .map_err(|write| error("feed_write_failed", write.to_string()))?;
@@ -789,11 +800,22 @@ pub(crate) fn new_cards(dir: &Path, seen: &Path, now: OffsetDateTime) -> Vec<New
             .collect();
         // One id per line: a name with a line break would never match itself again, so it
         // is skipped (never pushed) rather than pushed on every look.
-        let fresh: Vec<FeedCardInfo> = cards
+        // Whether an earlier round of the card was pushed: a key of its id other than this.
+        let earlier = |ids: &std::collections::BTreeSet<String>, info: &FeedCardInfo| {
+            let card = format!("{}/{}", info.source, info.id);
+            let rounds = format!("{card}/");
+            ids.range(card.clone()..)
+                .take_while(|key| key.starts_with(&card))
+                .any(|key| *key == card || key.starts_with(&rounds))
+        };
+        let fresh: Vec<(FeedCardInfo, bool)> = cards
             .into_iter()
             .map(|info| (push_key(&info), info))
             .filter(|(key, _)| !key.contains(['\n', '\r']))
-            .filter_map(|(key, info)| ids.insert(key).then_some(info))
+            .filter_map(|(key, info)| {
+                let again = earlier(&ids, &info);
+                ids.insert(key).then_some((info, again))
+            })
             .collect();
         if fresh.is_empty() && known.is_some() {
             return Ok(Vec::new());
@@ -805,8 +827,18 @@ pub(crate) fn new_cards(dir: &Path, seen: &Path, now: OffsetDateTime) -> Vec<New
         std::fs::rename(&temp, seen)?;
         Ok(if known.is_some() { fresh } else { Vec::new() })
     });
-    let fresh = match claimed {
-        Ok(fresh) => fresh,
+    let (fresh, asked_again): (
+        Vec<FeedCardInfo>,
+        std::collections::HashSet<(String, String)>,
+    ) = match claimed {
+        Ok(fresh) => {
+            let again = fresh
+                .iter()
+                .filter(|(_, again)| *again)
+                .map(|(info, _)| (info.source.clone(), info.id.clone()))
+                .collect();
+            (fresh.into_iter().map(|(info, _)| info).collect(), again)
+        }
         Err(err) => {
             tracing::warn!(error = %err, "feed: couldn't record the cards seen; no card push");
             return Vec::new();
@@ -872,10 +904,13 @@ pub(crate) fn new_cards(dir: &Path, seen: &Path, now: OffsetDateTime) -> Vec<New
                 now,
             );
         }
-        // A mark an older herdr wrote names no generation: it was for an earlier round.
-        // Marks that name one are for their own round and stay.
+        // Asked again: a mark naming no round (an older herdr's) was for an earlier one.
+        // Marks that name one are for their own round and stay, and the first round of a
+        // card keeps what the owner read of it before this push.
         let bare = |mark: &Mark| mark.id == card.id && mark.generation.is_none();
-        if read_marks(&source_dir).iter().any(bare) {
+        if asked_again.contains(&(card.source.clone(), card.id.clone()))
+            && read_marks(&source_dir).iter().any(bare)
+        {
             if let Err(err) = edit_marks(&source_dir, |marks| marks.retain(|mark| !bare(mark))) {
                 tracing::warn!(error = %err, "feed: couldn't mark a new question unread");
             }
@@ -1539,33 +1574,37 @@ fn act(
         tracing::warn!("feed: couldn't keep the answered card");
         unpublished.discard();
     }
-    let answered = || {
-        let value = serde_json::from_str::<serde_json::Value>(&card_text).ok();
-        trace::record_answered(
-            &source_dir,
-            &params.id,
-            card.generation(),
-            &answer,
-            &thread::answer_text(value.as_ref(), &String::from_utf8_lossy(&reply)),
-            now,
-        );
-    };
+    // On the timeline before anything acts on it (the handler, the asking pane), the
+    // question first; withdrawn below if the handler refuses it.
+    thread::record_live_round(&source_dir, &params.id, now);
+    let value = serde_json::from_str::<serde_json::Value>(&card_text).ok();
+    trace::record_answered(
+        &source_dir,
+        &params.id,
+        card.generation(),
+        &answer,
+        &thread::answer_text(value.as_ref(), &String::from_utf8_lossy(&reply)),
+        now,
+    );
 
     if is_executable(&handler) {
-        let handled = run_handler(&handler, &card_path, &reply, timeout).map_err(|why| {
+        return run_handler(&handler, &card_path, &reply, timeout).map_err(|why| {
             // What was kept goes first, so it is never listed beside a card open again.
             if let Some(kept) = &kept {
                 kept.discard();
             }
             let _ = std::fs::remove_file(&reply_path);
+            trace::record_withdrawn(
+                &source_dir,
+                &params.id,
+                card.generation(),
+                &answer,
+                "the card's handler refused the answer",
+                OffsetDateTime::now_utc(),
+            );
             error("feed_handler_failed", why)
         });
-        if handled.is_ok() {
-            answered();
-        }
-        return handled;
     }
-    answered();
     let Some(asker) = &card.asker else {
         return Ok(None);
     };
@@ -2328,7 +2367,16 @@ mod tests {
             at(NOW),
         );
         assert_eq!(failed.unwrap_err().code, "feed_handler_failed");
-        assert_eq!(std::fs::read_dir(kg.join(".herdr")).unwrap().count(), 0);
+        // Only the timeline, where the answer reads as taken back.
+        assert_eq!(names(&kg.join(".herdr")), ["trace"]);
+        let steps = trace::read(&kg, "q").events;
+        assert_eq!(
+            steps
+                .iter()
+                .map(|step| step.kind.as_str())
+                .collect::<Vec<_>>(),
+            ["answered", "withdrawn"]
+        );
         assert!(!kg.join("q.reply.json").exists());
         assert_eq!(pending_count(&dir, at(NOW)), 1);
         assert_eq!(list(&dir, at(NOW)).len(), 1);

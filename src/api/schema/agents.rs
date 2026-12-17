@@ -475,6 +475,71 @@ pub struct AgentSessionTransferInfo {
     pub error: Option<String>,
 }
 
+/// Resolved occupant recorded when `agent.prompt_into_empty_box` refuses
+/// because the pane is still redrawing after a recent PTY resize.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SettlingOccupant {
+    pub(crate) terminal_id: String,
+    pub(crate) agent: Option<crate::detect::Agent>,
+}
+
+/// Server-only state carried across `agent.prompt_into_empty_box` post-resize
+/// settle retries. Never serialized on the wire.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct EmptyBoxRetryState {
+    /// Marked by `validate_agent_prompt` when refusing because the pane is
+    /// still settling after a recent resize, carrying the resolved occupant so
+    /// retries stay pinned to that exact terminal and agent.
+    settling_occupant: std::sync::Arc<std::sync::Mutex<Option<SettlingOccupant>>>,
+    /// When `Some`, `validate_agent_prompt` refuses unless `target` still
+    /// resolves to this exact `terminal_id`.
+    pub(crate) pinned_terminal_id: Option<String>,
+    /// When `Some`, `validate_agent_prompt` refuses unless the terminal still
+    /// runs this exact agent kind.
+    pub(crate) pinned_agent: Option<crate::detect::Agent>,
+    /// When `Some`, `validate_agent_prompt` refuses any retry that reaches the
+    /// app thread at or after this deadline, before queueing any PTY write.
+    pub(crate) admission_deadline: Option<std::time::Instant>,
+}
+
+impl EmptyBoxRetryState {
+    pub(crate) fn new(
+        pinned_terminal_id: Option<String>,
+        pinned_agent: Option<crate::detect::Agent>,
+        admission_deadline: Option<std::time::Instant>,
+    ) -> Self {
+        Self {
+            settling_occupant: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            pinned_terminal_id,
+            pinned_agent,
+            admission_deadline,
+        }
+    }
+
+    pub(crate) fn mark_settling(&self, terminal_id: String, agent: Option<crate::detect::Agent>) {
+        let mut guard = self
+            .settling_occupant
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(SettlingOccupant { terminal_id, agent });
+    }
+
+    pub(crate) fn settling_occupant(&self) -> Option<SettlingOccupant> {
+        self.settling_occupant
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+impl PartialEq for EmptyBoxRetryState {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for EmptyBoxRetryState {}
+
 cli_params! {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
     pub struct AgentPromptParams => AgentPromptProjection {
@@ -490,6 +555,12 @@ cli_params! {
         #[serde(skip)]
         #[schemars(skip)]
         pub(crate) guest_prompt: Option<super::GuestPromptContext> => Field::new(None::<super::GuestPromptContext>),
+        /// Server-only retry pin and deadline carried while
+        /// `agent.prompt_into_empty_box` waits for a post-resize redraw; never
+        /// on the wire.
+        #[serde(skip)]
+        #[schemars(skip)]
+        pub(crate) resize_settling: Option<EmptyBoxRetryState> => Field::new(None::<EmptyBoxRetryState>),
     }
 }
 

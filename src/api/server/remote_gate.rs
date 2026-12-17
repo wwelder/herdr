@@ -123,6 +123,16 @@ pub(super) fn probe_target(
     terminal_id: Option<&str>,
     target: Option<&str>,
 ) -> Result<Probe, String> {
+    probe_target_with_timeout(api_tx, terminal_id, target, PROBE_TIMEOUT)
+}
+
+/// Like [`probe_target`], bounded by `timeout` (clamped to [`PROBE_TIMEOUT`]).
+pub(super) fn probe_target_with_timeout(
+    api_tx: &ApiRequestSender,
+    terminal_id: Option<&str>,
+    target: Option<&str>,
+    timeout: std::time::Duration,
+) -> Result<Probe, String> {
     let response = dispatch_to_app_with_timeout(
         Request {
             id: "guest:probe".into(),
@@ -132,7 +142,7 @@ pub(super) fn probe_target(
             }),
         },
         api_tx,
-        Some(PROBE_TIMEOUT),
+        Some(timeout.min(PROBE_TIMEOUT)),
     );
     match serde_json::from_str::<SuccessResponse>(&response) {
         Ok(SuccessResponse {

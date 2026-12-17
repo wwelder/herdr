@@ -3,25 +3,39 @@
 //! box together with its own text.
 //!
 //! Claude Code, Codex and Antigravity (agy) draw the box the same way (checked
-//! live with Claude Code 2.1.349, Codex 0.177.1 and agy 1.5.32): a rule of `─`
-//! from the first column, a line that starts in the first column with the
+//! live with Claude Code 2.1.349, Codex 0.177.1 and agy 1.5.32): a pure rule of
+//! `─` from the first column, a line that starts in the first column with the
 //! agent's prompt glyph, the draft's further lines indented, and a closing rule
 //! from the first column. An empty box shows a hint drawn faint or in palette
 //! grey 8; typed text is never drawn that way. While the box has the agent's
 //! focus, all three show the cursor in it: in an empty box, right after the
 //! glyph and its space. Viewers and panels that take keys hide the cursor or
 //! move it, so an empty box counts only with the cursor there. Codex may
-//! animate that space with a sparkle, which is not typed text. agy lists the
-//! background tasks and subagents still running in a tray between rules
-//! directly below the box, one `●` row each; the tray takes no keys.
+//! animate that space with a sparkle, which is not typed text. agy prints each
+//! past user prompt in the transcript under a 60-column `─` rule as `> <text>`,
+//! so for agy the live box is the bottom-most rule+glyph pair on screen; agy
+//! also lists the background tasks and subagents still running in a tray
+//! between rules directly below the box, one `●` row each (the tray takes no
+//! keys).
+
+use std::time::Duration;
 
 use crate::detect::Agent;
 
 /// Kinds whose input box herdr reads. Any other kind is refused unread.
 pub(crate) const INPUT_BOX_AGENTS: [Agent; 3] = [Agent::Claude, Agent::Codex, Agent::Antigravity];
+/// How long `agent.prompt_into_empty_box` may wait for a pane to redraw its
+/// input box after an actual PTY resize or handoff redraw nudge. agy 1.5.32
+/// clears its input box and hides the cursor for ~150-200ms on `SIGWINCH`
+/// before redrawing the full frame.
+pub(crate) const INPUT_BOX_RESIZE_SETTLE: Duration = Duration::from_millis(500);
 
-/// A rule shorter than this is not taken for the box's edge.
+/// A pure rule shorter than this is not taken for the box's edge.
 const MIN_RULE_CELLS: usize = 4;
+/// Any leading `─` run of at least this many cells counts as a horizontal
+/// divider (such as `─── Commands ───`) when scanning for the box's end or
+/// rejecting dividers below it.
+const MIN_DIVIDER_CELLS: usize = 3;
 /// Non-blank lines allowed below the box: its footer and status lines. More
 /// is a panel or menu drawn under the box, which may take keys meant for it.
 const MAX_LINES_BELOW: usize = 6;
@@ -83,10 +97,13 @@ pub(crate) fn input_box_glyph(agent: Agent) -> Option<char> {
     }
 }
 
-/// Reads the input box on screen. Only one box may be drawn, with no more
-/// than a footer below it: anything else could be an old box left on screen
-/// while the live one is hidden or drawn differently, so it is not read. An
-/// empty box must also hold the cursor, the agent's own sign that keys go to
+/// Reads the input box on screen. For Claude Code and Codex only one box may be
+/// drawn; for agy, past user prompts in scrollback also open with a `─` rule
+/// followed by `> <text>`, so the live box is the bottom-most match. Either
+/// way, there may be no more than a footer (or agy's task tray plus footer)
+/// below it and no further rules: anything else could be an old box left on
+/// screen while the live one is hidden or drawn differently, so it is not read.
+/// An empty box must also hold the cursor, the agent's own sign that keys go to
 /// it; typed text in the box is a draft wherever the cursor is.
 pub(crate) fn read_input_box(
     agent: Agent,
@@ -97,16 +114,41 @@ pub(crate) fn read_input_box(
         return InputBoxReading::Unsupported;
     };
     let mut tops = (0..lines.len().saturating_sub(1))
-        .filter(|&row| is_rule(&lines[row]) && opens_box(&lines[row + 1], agent, glyph));
-    let (Some(top), None) = (tops.next(), tops.next()) else {
+        .filter(|&row| is_box_rule(&lines[row]) && opens_box(&lines[row + 1], agent, glyph));
+    let Some(top) = (match agent {
+        Agent::Antigravity => tops.next_back(),
+        _ => match (tops.next(), tops.next()) {
+            (Some(top), None) => Some(top),
+            _ => None,
+        },
+    }) else {
         return InputBoxReading::NotFound;
     };
-    // Draft lines are indented, so the first rule from the first column after
-    // the glyph line closes the box. A box whose bottom is off screen cannot
-    // be read.
+    let Some(top_len) = box_rule_len(&lines[top]) else {
+        return InputBoxReading::NotFound;
+    };
+    // Draft lines are indented, so the first horizontal divider from the first
+    // column after the glyph line ends the box; it must itself be a pure box
+    // rule (so a faint labeled divider inside a menu cannot be skipped to match
+    // a later rule). A box whose bottom is off screen cannot be read.
     let Some(bottom) = (top + 2..lines.len()).find(|&row| is_rule(&lines[row])) else {
         return InputBoxReading::NotFound;
     };
+    let Some(bottom_len) = box_rule_len(&lines[bottom]) else {
+        return InputBoxReading::NotFound;
+    };
+    // agy draws a live box with equal-width top and bottom rules and indents
+    // every wrapped/continuation line inside the box. Rejecting mismatched rule
+    // widths or column-0 continuation text prevents a past user turn plus
+    // assistant output above a stray rule from masquerading as a typed draft.
+    if agent == Agent::Antigravity
+        && (top_len != bottom_len
+            || lines[top + 2..bottom]
+                .iter()
+                .any(|line| line.first().is_some_and(|cell| !cell.ch.is_whitespace())))
+    {
+        return InputBoxReading::NotFound;
+    }
     // A footer has no rule: one below the box edges another box or a dialog,
     // and the box above it may be an old one. agy's task tray is the one
     // panel allowed, closed by its own rule.
@@ -142,8 +184,26 @@ pub(crate) fn read_input_box(
     }
 }
 
+/// Any horizontal divider starting in column 0, including labeled dividers
+/// such as `─── Conversation compacted ───` or `─── Commands ───`. Used when
+/// finding the first divider after the glyph line and checking that no divider
+/// or panel appears below the box.
 fn is_rule(line: &[InputBoxCell]) -> bool {
-    line.iter().take_while(|cell| cell.ch == '─').count() >= MIN_RULE_CELLS
+    line.iter().take_while(|cell| cell.ch == '─').count() >= MIN_DIVIDER_CELLS
+}
+
+/// Length of a pure horizontal rule of `─` from column 0 with only trailing
+/// whitespace. Box borders and agy's task-tray border are always pure rules,
+/// whereas transcript section banners like `─── Conversation compacted ───`
+/// carry text.
+fn box_rule_len(line: &[InputBoxCell]) -> Option<usize> {
+    let count = line.iter().take_while(|cell| cell.ch == '─').count();
+    (count >= MIN_RULE_CELLS && line[count..].iter().all(|cell| cell.ch.is_whitespace()))
+        .then_some(count)
+}
+
+fn is_box_rule(line: &[InputBoxCell]) -> bool {
+    box_rule_len(line).is_some()
 }
 
 /// agy's tray of running background tasks and subagents: rows of
@@ -157,7 +217,7 @@ fn agy_tray_end(lines: &[Vec<InputBoxCell>], box_bottom: usize) -> Option<usize>
         .take_while(|line| is_tray_row(line))
         .count();
     let end = box_bottom + 1 + rows;
-    ((1..=MAX_TRAY_ROWS).contains(&rows) && lines.get(end).is_some_and(|line| is_rule(line)))
+    ((1..=MAX_TRAY_ROWS).contains(&rows) && lines.get(end).is_some_and(|line| is_box_rule(line)))
         .then_some(end)
 }
 
@@ -220,7 +280,7 @@ mod tests {
         let glyph = input_box_glyph(agent)?;
         let row = (1..lines.len())
             .rev()
-            .find(|&row| is_rule(&lines[row - 1]) && opens_box(&lines[row], agent, glyph))?;
+            .find(|&row| is_box_rule(&lines[row - 1]) && opens_box(&lines[row], agent, glyph))?;
         Some(InputBoxCursor {
             x: EMPTY_BOX_CURSOR_COLUMN,
             y: u16::try_from(row).unwrap(),
@@ -523,6 +583,248 @@ mod tests {
         // Only agy draws a tray.
         let claude = screen(&["output above", RULE, "❯ ", RULE, task, RULE, footer].join("\n"));
         assert_eq!(read(Agent::Claude, &claude), InputBoxReading::NotFound);
+    }
+
+    #[test]
+    fn agys_past_user_turns_above_the_live_box_do_not_hide_it() {
+        let turn_rule = "────────────────────────────────────────────────────────────";
+        let box_rule =
+            "────────────────────────────────────────────────────────────────────────────────";
+        let single_turn = |box_body: &str| {
+            screen(&format!(
+                "earlier output\n{turn_rule}\n> Orchestrator: Dispatched reader on PR #1565\n  waiting for verdict.\n\n○ Thought for 12.1s\n● Ran (python3 ...)\n\n  Done.\n\n{box_rule}\n{box_body}\n{box_rule}\n? for shortcuts                       auto · Gemini 4 Neon · xhigh"
+            ))
+        };
+        assert_eq!(
+            read(Agent::Antigravity, &single_turn(">")),
+            InputBoxReading::Empty
+        );
+        assert_eq!(
+            read(
+                Agent::Antigravity,
+                &single_turn("> {Auto mode: edits & safe commands}")
+            ),
+            InputBoxReading::Empty
+        );
+        assert_eq!(
+            read(Agent::Antigravity, &single_turn("> my unsent draft")),
+            InputBoxReading::HasText
+        );
+
+        let two_turns = |box_body: &str| {
+            screen(&format!(
+                "{turn_rule}\n> Scheduled 2-hour wake from timer.\n● Edited 1 file (status.json)\n{turn_rule}\n> 不要用Z,记得用Pst。\n○ Thought for 12.1s\n  收到，已记入规则。\n\n{box_rule}\n{box_body}\n{box_rule}\n? for shortcuts                       auto · Gemini 4 Neon · xhigh"
+            ))
+        };
+        assert_eq!(
+            read(Agent::Antigravity, &two_turns(">")),
+            InputBoxReading::Empty
+        );
+        assert_eq!(
+            read(Agent::Antigravity, &two_turns("> draft follow-up")),
+            InputBoxReading::HasText
+        );
+    }
+
+    #[test]
+    fn agys_compaction_divider_and_working_screen_read_cleanly() {
+        let turn_rule = "────────────────────────────────────────────────────────────";
+        let compacted = "──────────────────── Conversation compacted ────────────────────";
+        let box_rule =
+            "────────────────────────────────────────────────────────────────────────────────";
+        let working = |box_body: &str| {
+            screen(&format!(
+                "{turn_rule}\n> Orchestrator update:\n  1. Fix parser\n\n{compacted}\n\n○ Thought for 3m 58s\n● Ran 2 commands\n⢿  0/5 steps · Auditing code 8s\n  ⎿  ● Audit findings\n{box_rule}\n{box_body}\n{box_rule}\nesc to cancel                         auto · Gemini 4 Neon · xhigh"
+            ))
+        };
+        assert_eq!(
+            read(Agent::Antigravity, &working(">")),
+            InputBoxReading::Empty
+        );
+        assert_eq!(
+            read(Agent::Antigravity, &working("> wait before merging")),
+            InputBoxReading::HasText
+        );
+
+        // A labeled divider cannot open or close a box, and cannot close a tray.
+        assert_eq!(
+            read(
+                Agent::Antigravity,
+                &screen(&format!("{compacted}\n> \n{box_rule}\n? for shortcuts"))
+            ),
+            InputBoxReading::NotFound
+        );
+        assert_eq!(
+            read(
+                Agent::Antigravity,
+                &screen(&format!("{box_rule}\n> \n{compacted}\n? for shortcuts"))
+            ),
+            InputBoxReading::NotFound
+        );
+        assert_eq!(
+            read(
+                Agent::Antigravity,
+                &screen(&format!(
+                    "{box_rule}\n> \n{box_rule}\n  ● [19:05:39] 12h 24m timer running\n{compacted}\n? for shortcuts"
+                ))
+            ),
+            InputBoxReading::NotFound
+        );
+        // A labeled divider below the box still counts as a rule and refuses.
+        assert_eq!(
+            read(
+                Agent::Antigravity,
+                &screen(&format!(
+                    "{box_rule}\n> \n{box_rule}\n{compacted}\n? for shortcuts"
+                ))
+            ),
+            InputBoxReading::NotFound
+        );
+    }
+
+    #[test]
+    fn agys_past_turns_with_multi_row_subagent_and_task_tray_read_cleanly() {
+        let turn_rule = "────────────────────────────────────────────────────────────";
+        let box_rule =
+            "────────────────────────────────────────────────────────────────────────────────";
+        let screen_with = |box_body: &str| {
+            screen(&format!(
+                "{turn_rule}\n> Check PR status\n  Updated status.json.\n\n{box_rule}\n{box_body}\n{box_rule}\n  ● Agent(self: Web PR #1521 Fixes Implement...) · Gemini 4 Neon  Running command · 28m37s\n  ● [19:05:39] 12h 24m timer running\n{box_rule}\n? for shortcuts  auto · Gemini 4 Neon · xhigh · 1 subagent(s) · 1 task(s) · /tasks"
+            ))
+        };
+        assert_eq!(
+            read(Agent::Antigravity, &screen_with(">")),
+            InputBoxReading::Empty
+        );
+        assert_eq!(
+            read(Agent::Antigravity, &screen_with("> abort subagent")),
+            InputBoxReading::HasText
+        );
+    }
+
+    #[test]
+    fn agy_still_fails_closed_when_live_box_is_replaced_or_unfocused() {
+        let turn_rule = "────────────────────────────────────────────────────────────";
+        let box_rule =
+            "────────────────────────────────────────────────────────────────────────────────";
+
+        // Past user turn above agy's `!` bash-mode box (no live `>` box).
+        let bash_mode = screen(&format!(
+            "{turn_rule}\n> Previous user prompt\n  Assistant reply\n{box_rule}\n! ls -la\n{box_rule}\n? for shortcuts"
+        ));
+        assert_eq!(
+            read(Agent::Antigravity, &bash_mode),
+            InputBoxReading::NotFound
+        );
+
+        // Past user turn above a trust/selection dialog (no live box).
+        let dialog = screen(&format!(
+            "{turn_rule}\n> Previous user prompt\n  Assistant reply\nDo you trust this folder?\n> Yes, I trust this folder\n  No, exit"
+        ));
+        assert_eq!(read(Agent::Antigravity, &dialog), InputBoxReading::NotFound);
+
+        // Past user turn above a bordered permission prompt.
+        let bordered_dialog = screen(&format!(
+            "{turn_rule}\n> Previous user prompt\n  Assistant reply\n{box_rule}\nAllow command `rm -rf`?\n1. Yes\n2. No\n{box_rule}"
+        ));
+        assert_eq!(
+            read(Agent::Antigravity, &bordered_dialog),
+            InputBoxReading::NotFound
+        );
+
+        // Past user turn above a live box with a `/help` or `?` shortcuts panel below it.
+        let panel_below = screen(&format!(
+            "{turn_rule}\n> Previous user prompt\n{box_rule}\n>\n{box_rule}\n  line 1\n  line 2\n  line 3\n  line 4\n  line 5\n  line 6\n  line 7"
+        ));
+        assert_eq!(
+            read(Agent::Antigravity, &panel_below),
+            InputBoxReading::NotFound
+        );
+
+        // Past user turn above a live box whose bottom scrolled off screen.
+        let truncated = screen(&format!(
+            "{turn_rule}\n> Previous user prompt\n{box_rule}\n> \n  wrapping draft"
+        ));
+        assert_eq!(
+            read(Agent::Antigravity, &truncated),
+            InputBoxReading::NotFound
+        );
+
+        // Past user turn above an empty live box when the cursor is hidden or elsewhere.
+        let live = screen(&format!(
+            "{turn_rule}\n> Previous user prompt\n{box_rule}\n>\n{box_rule}\n? for shortcuts"
+        ));
+        let at = focused(Agent::Antigravity, &live).unwrap();
+        assert_eq!(
+            read_input_box(
+                Agent::Antigravity,
+                &live,
+                Some(InputBoxCursor {
+                    visible: false,
+                    ..at
+                })
+            ),
+            InputBoxReading::NotFound
+        );
+        assert_eq!(
+            read_input_box(
+                Agent::Antigravity,
+                &live,
+                Some(InputBoxCursor { y: 1, ..at })
+            ),
+            InputBoxReading::NotFound
+        );
+
+        // Codex and Claude still require a single box on screen.
+        let mut codex_two = boxed(&["› {hint}"]);
+        codex_two.extend(boxed(&["› {hint}"]));
+        assert_eq!(read(Agent::Codex, &codex_two), InputBoxReading::NotFound);
+
+        // A short panel opened under a 3-dash labeled divider below an agy box
+        // must still be rejected as a divider/panel.
+        let short_panel = screen(&format!(
+            "{turn_rule}\n> old\nreply\n{turn_rule}\n> \n{turn_rule}\n─── Commands ───\n  /help\n  ↑/↓ Navigate · enter Select · tab Complete"
+        ));
+        assert_eq!(
+            read(Agent::Antigravity, &short_panel),
+            InputBoxReading::NotFound
+        );
+
+        // A faint labeled divider inside a menu cannot be skipped to match a
+        // later pure rule as the closing border of an empty box.
+        for (agent, glyph) in [
+            (Agent::Claude, "❯ "),
+            (Agent::Codex, "› "),
+            (Agent::Antigravity, "> "),
+        ] {
+            let faint_divider_menu = screen(&format!(
+                "{RULE}\n{glyph}\n{{──── Menu ────}}\n{RULE}\n  ↑/↓ Navigate · enter Select"
+            ));
+            assert_eq!(
+                read(agent, &faint_divider_menu),
+                InputBoxReading::NotFound,
+                "{agent:?}"
+            );
+        }
+
+        // Past agy turns with unindented assistant text above a stray rule must
+        // read as NotFound (not HasText), so a resize redraw retry is not
+        // suppressed by transcript history.
+        let past_turn_above_stray_rule = screen(&format!(
+            "{RULE}\n> old\nreply\n{RULE}\n> latest\nreply\n{RULE}\n? for shortcuts"
+        ));
+        assert_eq!(
+            read_input_box(Agent::Antigravity, &past_turn_above_stray_rule, None),
+            InputBoxReading::NotFound
+        );
+        // Same when a 60-column past-turn rule sits above a wider stray rule.
+        let mismatched_rules = screen(&format!(
+            "{turn_rule}\n> latest\n  indented reply\n{box_rule}\n? for shortcuts"
+        ));
+        assert_eq!(
+            read_input_box(Agent::Antigravity, &mismatched_rules, None),
+            InputBoxReading::NotFound
+        );
     }
 
     #[test]

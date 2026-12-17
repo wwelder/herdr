@@ -22,7 +22,7 @@ use super::remote_gate::{
 };
 use super::{
     answer_agent, answer_agent_form, dismiss_agent_ask, error_response_json, finish_wait_response,
-    handle_request, pane_input_stream, pane_output_stream, prompt_agent,
+    handle_request, pane_input_stream, pane_output_stream, prompt_agent_with_retry_guard,
     write_text_line_allow_disconnect, ApiRequestSender, ConnectionPrincipal, EventHub,
 };
 use crate::api::schema::{
@@ -454,7 +454,13 @@ fn serve_request(
                 )?;
                 return Ok(false);
             }
-            let response = prompt_agent(
+            let pinned_terminal = chat_probe
+                .as_ref()
+                .and_then(|probe| probe.agent.as_ref())
+                .map(|agent| agent.terminal_id.clone());
+            let grant_ended = std::cell::Cell::new(false);
+            let id_for_retry = id.clone();
+            let response = prompt_agent_with_retry_guard(
                 id.clone(),
                 params,
                 into_empty_box,
@@ -462,9 +468,23 @@ fn serve_request(
                 api_tx,
                 event_hub,
                 running,
+                pinned_terminal,
+                |_deadline| {
+                    let current_scope = match owner.current(now_ms()) {
+                        Ok(scope) => scope,
+                        Err(code) => {
+                            grant_ended.set(true);
+                            return Err(owner_error(&id_for_retry, code));
+                        }
+                    };
+                    if !allowed(method, current_scope) {
+                        return Err(owner_error(&id_for_retry, "owner_forbidden"));
+                    }
+                    Ok(())
+                },
             )?;
             finish_wait_response(stream, response, &id, method, false)?;
-            Ok(false)
+            Ok(grant_ended.get())
         }
         Method::AgentAnswer(params) => {
             let response = answer_agent(id.clone(), params, api_tx);

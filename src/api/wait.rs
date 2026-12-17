@@ -17,6 +17,9 @@ use crate::api::subscriptions::{match_output, output_match_read_source};
 use crate::api::{ApiRequestSender, ApiStream, EventHub};
 
 const AGENT_PROMPT_EFFECT_TIMEOUT_MS: u64 = 5_000;
+/// Polling cadence while `agent.prompt_into_empty_box` waits for a recently
+/// resized pane to finish redrawing its input box.
+const INPUT_BOX_RESIZE_POLL: std::time::Duration = std::time::Duration::from_millis(40);
 
 pub(super) fn wait_for_output(
     request_id: String,
@@ -183,6 +186,35 @@ pub(super) fn prompt_agent(
     event_hub: &EventHub,
     running: &Arc<AtomicBool>,
 ) -> std::io::Result<Option<String>> {
+    prompt_agent_with_retry_guard(
+        request_id,
+        params,
+        into_empty_box,
+        stream,
+        api_tx,
+        event_hub,
+        running,
+        None,
+        |_| Ok(()),
+    )
+}
+
+/// Like [`prompt_agent`], but pins retries to `initial_pinned_terminal_id` (if
+/// provided) and calls `check_before_retry(settle_deadline)` before every
+/// post-resize settle retry so revoked/paused guest or owner grants stop
+/// immediately without exceeding the settle budget.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prompt_agent_with_retry_guard(
+    request_id: String,
+    params: crate::api::schema::AgentPromptParams,
+    into_empty_box: bool,
+    stream: &mut ApiStream,
+    api_tx: &ApiRequestSender,
+    event_hub: &EventHub,
+    running: &Arc<AtomicBool>,
+    initial_pinned_terminal_id: Option<String>,
+    check_before_retry: impl FnMut(std::time::Instant) -> Result<(), String>,
+) -> std::io::Result<Option<String>> {
     prompt_agent_with_effect_timeout(
         request_id,
         params,
@@ -192,67 +224,219 @@ pub(super) fn prompt_agent(
         event_hub,
         running,
         AGENT_PROMPT_EFFECT_TIMEOUT_MS,
+        initial_pinned_terminal_id,
+        check_before_retry,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn prompt_agent_with_effect_timeout(
     request_id: String,
-    mut params: crate::api::schema::AgentPromptParams,
+    params: crate::api::schema::AgentPromptParams,
     into_empty_box: bool,
     stream: &mut ApiStream,
     api_tx: &ApiRequestSender,
     event_hub: &EventHub,
     running: &Arc<AtomicBool>,
     effect_timeout_cap_ms: u64,
+    initial_pinned_terminal_id: Option<String>,
+    mut check_before_retry: impl FnMut(std::time::Instant) -> Result<(), String>,
 ) -> std::io::Result<Option<String>> {
+    let mut pinned_terminal_id = initial_pinned_terminal_id;
+    let mut pinned_agent: Option<crate::detect::Agent> = None;
+
     let Some(wait) = params.wait.clone() else {
-        return Ok(Some(dispatch_to_app_with_timeout(
-            Request {
-                id: request_id,
-                method: Method::agent_prompt(params, into_empty_box),
-            },
-            api_tx,
-            None,
-        )));
+        let settle_deadline = std::time::Instant::now() + crate::terminal::INPUT_BOX_RESIZE_SETTLE;
+        let mut last_settling_response: Option<String> = None;
+        let mut attempt_idx = 0usize;
+        loop {
+            if attempt_idx > 0 {
+                if std::time::Instant::now() >= settle_deadline {
+                    return Ok(last_settling_response);
+                }
+                if let Err(denied) = check_before_retry(settle_deadline) {
+                    return Ok(Some(denied));
+                }
+                if std::time::Instant::now() >= settle_deadline {
+                    return Ok(last_settling_response);
+                }
+            }
+            let mut attempt = params.clone();
+            let retry_state = into_empty_box.then(|| {
+                crate::api::schema::EmptyBoxRetryState::new(
+                    pinned_terminal_id.clone(),
+                    pinned_agent,
+                    (attempt_idx > 0).then_some(settle_deadline),
+                )
+            });
+            attempt.resize_settling = retry_state.clone();
+            let response = dispatch_to_app_with_timeout(
+                Request {
+                    id: request_id.clone(),
+                    method: Method::agent_prompt(attempt, into_empty_box),
+                },
+                api_tx,
+                None,
+            );
+            let Some(occupant) = retry_state.and_then(|state| state.settling_occupant()) else {
+                return Ok(Some(response));
+            };
+            if pinned_terminal_id.is_none() {
+                pinned_terminal_id = Some(occupant.terminal_id);
+            }
+            if pinned_agent.is_none() {
+                pinned_agent = occupant.agent;
+            }
+            if should_stop_connection(stream, running)? {
+                return Ok(None);
+            }
+            if std::time::Instant::now() + INPUT_BOX_RESIZE_POLL >= settle_deadline {
+                return Ok(Some(response));
+            }
+            last_settling_response = Some(response);
+            std::thread::sleep(INPUT_BOX_RESIZE_POLL);
+            attempt_idx += 1;
+        }
     };
 
     let wait_started = std::time::Instant::now();
-    let before_prompt = match agent_get_for_prompt(
-        &request_id,
-        &params.target,
-        api_tx,
-        wait.timeout_ms,
-        wait_started,
-    ) {
-        Ok(agent) => agent,
-        Err(response) => {
-            return serde_json::to_string(&response)
-                .map(Some)
-                .map_err(std::io::Error::other);
-        }
+    let caller_deadline = wait
+        .timeout_ms
+        .map(|timeout_ms| wait_started + std::time::Duration::from_millis(timeout_ms));
+    let settle_deadline = {
+        let bound = wait_started + crate::terminal::INPUT_BOX_RESIZE_SETTLE;
+        caller_deadline.map_or(bound, |deadline| bound.min(deadline))
     };
-    let prompt_started_working =
-        before_prompt.agent_status == crate::api::schema::AgentStatus::Working;
     let target = params.target.clone();
-    if let Some(prompt_wait) = params.wait.as_mut() {
-        prompt_wait.submission_deadline = wait
-            .timeout_ms
-            .map(|timeout_ms| wait_started + std::time::Duration::from_millis(timeout_ms));
-    }
-    let last_event_sequence = event_hub.current_sequence();
-    let prompt_request = Request {
-        id: request_id.clone(),
-        method: Method::agent_prompt(params, into_empty_box),
+    let mut last_settling_response: Option<String> = None;
+    let mut attempt_idx = 0usize;
+    let (before_prompt, prompt_started_working, last_event_sequence, prompt_response) = loop {
+        if attempt_idx > 0 && std::time::Instant::now() >= settle_deadline {
+            return Ok(last_settling_response);
+        }
+        let before_prompt = if attempt_idx == 0 {
+            match agent_get_for_prompt(
+                &request_id,
+                &params.target,
+                api_tx,
+                wait.timeout_ms,
+                wait_started,
+            ) {
+                Ok(agent) => agent,
+                Err(response) => {
+                    return serde_json::to_string(&response)
+                        .map(Some)
+                        .map_err(std::io::Error::other);
+                }
+            }
+        } else {
+            match agent_get_before_deadline(&request_id, &params.target, api_tx, settle_deadline) {
+                Ok(agent) => agent,
+                Err(response) => {
+                    if response.error.code == "timeout" {
+                        return Ok(last_settling_response);
+                    }
+                    return serde_json::to_string(&response)
+                        .map(Some)
+                        .map_err(std::io::Error::other);
+                }
+            }
+        };
+        if attempt_idx > 0 {
+            if std::time::Instant::now() >= settle_deadline {
+                return Ok(last_settling_response);
+            }
+            if let Err(denied) = check_before_retry(settle_deadline) {
+                return Ok(Some(denied));
+            }
+            if std::time::Instant::now() >= settle_deadline {
+                return Ok(last_settling_response);
+            }
+        }
+        let observed_agent = before_prompt
+            .agent
+            .as_deref()
+            .and_then(crate::detect::parse_agent_label);
+        if pinned_terminal_id
+            .as_deref()
+            .is_some_and(|pinned| pinned != before_prompt.terminal_id)
+            || pinned_agent.is_some_and(|pinned| observed_agent != Some(pinned))
+        {
+            return serde_json::to_string(&ErrorResponse {
+                id: request_id,
+                error: ErrorBody {
+                    code: "agent_not_found".into(),
+                    message: format!(
+                        "agent target {target} changed while waiting for its input box to settle; nothing was written"
+                    ),
+                },
+            })
+            .map(Some)
+            .map_err(std::io::Error::other);
+        }
+        if pinned_terminal_id.is_none() {
+            pinned_terminal_id = Some(before_prompt.terminal_id.clone());
+        }
+        if pinned_agent.is_none() {
+            pinned_agent = observed_agent;
+        }
+        let prompt_started_working =
+            before_prompt.agent_status == crate::api::schema::AgentStatus::Working;
+        let mut attempt = params.clone();
+        if let Some(prompt_wait) = attempt.wait.as_mut() {
+            prompt_wait.submission_deadline = caller_deadline;
+        }
+        let retry_state = into_empty_box.then(|| {
+            crate::api::schema::EmptyBoxRetryState::new(
+                pinned_terminal_id.clone(),
+                pinned_agent,
+                (attempt_idx > 0).then_some(settle_deadline),
+            )
+        });
+        attempt.resize_settling = retry_state.clone();
+        let last_event_sequence = event_hub.current_sequence();
+        let prompt_request = Request {
+            id: request_id.clone(),
+            method: Method::agent_prompt(attempt, into_empty_box),
+        };
+        #[cfg(windows)]
+        let prompt_response = dispatch_to_app_with_caller_timeout(
+            prompt_request,
+            api_tx,
+            remaining_timeout_ms(wait.timeout_ms, wait_started)
+                .map(std::time::Duration::from_millis),
+        );
+        #[cfg(not(windows))]
+        let prompt_response = dispatch_to_app_with_timeout(prompt_request, api_tx, None);
+        let Some(occupant) = retry_state.and_then(|state| state.settling_occupant()) else {
+            break (
+                before_prompt,
+                prompt_started_working,
+                last_event_sequence,
+                prompt_response,
+            );
+        };
+        if pinned_terminal_id.is_none() {
+            pinned_terminal_id = Some(occupant.terminal_id);
+        }
+        if pinned_agent.is_none() {
+            pinned_agent = occupant.agent;
+        }
+        if should_stop_connection(stream, running)? {
+            return Ok(None);
+        }
+        if std::time::Instant::now() + INPUT_BOX_RESIZE_POLL >= settle_deadline {
+            break (
+                before_prompt,
+                prompt_started_working,
+                last_event_sequence,
+                prompt_response,
+            );
+        }
+        last_settling_response = Some(prompt_response);
+        std::thread::sleep(INPUT_BOX_RESIZE_POLL);
+        attempt_idx += 1;
     };
-    #[cfg(windows)]
-    let prompt_response = dispatch_to_app_with_caller_timeout(
-        prompt_request,
-        api_tx,
-        remaining_timeout_ms(wait.timeout_ms, wait_started).map(std::time::Duration::from_millis),
-    );
-    #[cfg(not(windows))]
-    let prompt_response = dispatch_to_app_with_timeout(prompt_request, api_tx, None);
     // Only the app's explicit PTY-write receipt authorizes a later
     // WrittenToPty result. A generic agent-shaped success is not evidence.
     let prompted = match serde_json::from_str::<SuccessResponse>(&prompt_response) {
@@ -822,6 +1006,27 @@ pub(super) fn agent_get(
     agent_from_response(request_id, &response)
 }
 
+fn agent_get_before_deadline(
+    request_id: &str,
+    target: &str,
+    api_tx: &ApiRequestSender,
+    deadline: std::time::Instant,
+) -> Result<crate::api::schema::AgentInfo, ErrorResponse> {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    let request = Request {
+        id: format!("{request_id}:agent"),
+        method: Method::AgentGet(crate::api::schema::AgentTarget {
+            target: target.to_string(),
+        }),
+    };
+    let response = dispatch_to_app_with_caller_timeout(
+        request,
+        api_tx,
+        Some(remaining.min(APP_RESPONSE_TIMEOUT)),
+    );
+    agent_from_response(request_id, &response)
+}
+
 fn agent_get_for_prompt(
     request_id: &str,
     target: &str,
@@ -1279,6 +1484,7 @@ mod tests {
             crate::api::schema::AgentPromptParams {
                 input_source: None,
                 guest_prompt: None,
+                resize_settling: None,
                 target: "reviewer".into(),
                 text: text.into(),
                 wait: Some(crate::api::schema::AgentPromptWaitOptions {
@@ -1293,6 +1499,8 @@ mod tests {
             &EventHub::default(),
             &Arc::new(AtomicBool::new(true)),
             effect_timeout_cap_ms,
+            None,
+            |_| Ok(()),
         )
         .expect("prompt wait succeeds")
         .expect("connection remains active");
@@ -1722,5 +1930,456 @@ mod tests {
         let unavailable: ErrorResponse = serde_json::from_str(&unavailable).unwrap();
         assert_eq!(unavailable.id, "wait");
         assert_eq!(unavailable.error.code, "server_unavailable");
+    }
+
+    #[test]
+    fn prompt_into_empty_box_retries_while_resize_settling_and_succeeds() {
+        for wait in [
+            None,
+            Some(crate::api::schema::AgentPromptWaitOptions {
+                until: vec![crate::api::schema::AgentStatus::Working],
+                timeout_ms: Some(10_000),
+                submission_deadline: None,
+            }),
+        ] {
+            let attempts = Arc::new(AtomicU64::new(0));
+            let attempts_in_thread = Arc::clone(&attempts);
+            let (api_tx, mut api_rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+            let responder = std::thread::spawn(move || {
+                let mut post_prompt_gets = 0u64;
+                while let Some(message) = api_rx.blocking_recv() {
+                    let id = message.request.id;
+                    let response = match message.request.method {
+                        Method::AgentGet(_) => {
+                            let status = if attempts_in_thread.load(Ordering::SeqCst) >= 3 {
+                                post_prompt_gets += 1;
+                                if post_prompt_gets >= 1 {
+                                    crate::api::schema::AgentStatus::Working
+                                } else {
+                                    crate::api::schema::AgentStatus::Idle
+                                }
+                            } else {
+                                crate::api::schema::AgentStatus::Idle
+                            };
+                            let seq = if status == crate::api::schema::AgentStatus::Working {
+                                11
+                            } else {
+                                10
+                            };
+                            success_agent_response(id, test_agent(status, seq), false)
+                        }
+                        Method::AgentPromptIntoEmptyBox(params) => {
+                            let n = attempts_in_thread.fetch_add(1, Ordering::SeqCst) + 1;
+                            let retry = params
+                                .resize_settling
+                                .as_ref()
+                                .expect("settle state attached");
+                            if n >= 2 {
+                                assert_eq!(
+                                    retry.pinned_terminal_id.as_deref(),
+                                    Some("term_1"),
+                                    "retry must pin terminal_id"
+                                );
+                                assert!(
+                                    retry.admission_deadline.is_some(),
+                                    "retry must carry admission deadline"
+                                );
+                            }
+                            if n < 3 {
+                                retry.mark_settling(
+                                    "term_1".into(),
+                                    Some(crate::detect::Agent::Claude),
+                                );
+                                serde_json::to_string(&ErrorResponse {
+                                    id,
+                                    error: ErrorBody {
+                                        code: "input_box_unread".into(),
+                                        message: "redrawing after resize; nothing was written"
+                                            .into(),
+                                    },
+                                })
+                                .unwrap()
+                            } else {
+                                success_agent_response(
+                                    id,
+                                    test_agent(crate::api::schema::AgentStatus::Idle, 10),
+                                    true,
+                                )
+                            }
+                        }
+                        other => panic!("unexpected request: {other:?}"),
+                    };
+                    message.respond_to.send(response).unwrap();
+                }
+            });
+            let (client, _server, path) = local_stream_pair();
+            let mut client = ApiStream::Local(client);
+            let response = prompt_agent_with_effect_timeout(
+                "resize-retry".into(),
+                crate::api::schema::AgentPromptParams {
+                    target: "reviewer".into(),
+                    text: "continue".into(),
+                    wait: wait.clone(),
+                    input_source: None,
+                    guest_prompt: None,
+                    resize_settling: None,
+                },
+                true,
+                &mut client,
+                &api_tx,
+                &EventHub::default(),
+                &Arc::new(AtomicBool::new(true)),
+                2_000,
+                None,
+                |_| Ok(()),
+            )
+            .expect("prompt succeeds")
+            .expect("connection active");
+            drop(api_tx);
+            responder.join().unwrap();
+            drop(client);
+            let _ = std::fs::remove_file(path);
+
+            let decoded: serde_json::Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(
+                decoded["result"]["type"], "agent_prompted",
+                "wait={wait:?}: {decoded}"
+            );
+            assert_eq!(attempts.load(Ordering::SeqCst), 3, "wait={wait:?}");
+        }
+    }
+
+    #[test]
+    fn prompt_into_empty_box_does_not_retry_immediate_refusals() {
+        for (code, wait) in [
+            ("input_box_has_text", None),
+            ("input_box_unread", None),
+            (
+                "input_box_has_text",
+                Some(crate::api::schema::AgentPromptWaitOptions {
+                    until: vec![crate::api::schema::AgentStatus::Working],
+                    timeout_ms: Some(10_000),
+                    submission_deadline: None,
+                }),
+            ),
+        ] {
+            let attempts = Arc::new(AtomicU64::new(0));
+            let attempts_in_thread = Arc::clone(&attempts);
+            let (api_tx, mut api_rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+            let responder = std::thread::spawn(move || {
+                while let Some(message) = api_rx.blocking_recv() {
+                    let id = message.request.id;
+                    let response = match message.request.method {
+                        Method::AgentGet(_) => success_agent_response(
+                            id,
+                            test_agent(crate::api::schema::AgentStatus::Idle, 10),
+                            false,
+                        ),
+                        Method::AgentPromptIntoEmptyBox(_) => {
+                            attempts_in_thread.fetch_add(1, Ordering::SeqCst);
+                            serde_json::to_string(&ErrorResponse {
+                                id,
+                                error: ErrorBody {
+                                    code: code.into(),
+                                    message: "immediate refusal; nothing was written".into(),
+                                },
+                            })
+                            .unwrap()
+                        }
+                        other => panic!("unexpected request: {other:?}"),
+                    };
+                    message.respond_to.send(response).unwrap();
+                }
+            });
+            let (client, _server, path) = local_stream_pair();
+            let mut client = ApiStream::Local(client);
+            let response = prompt_agent_with_effect_timeout(
+                "immediate".into(),
+                crate::api::schema::AgentPromptParams {
+                    target: "reviewer".into(),
+                    text: "continue".into(),
+                    wait,
+                    input_source: None,
+                    guest_prompt: None,
+                    resize_settling: None,
+                },
+                true,
+                &mut client,
+                &api_tx,
+                &EventHub::default(),
+                &Arc::new(AtomicBool::new(true)),
+                2_000,
+                None,
+                |_| Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+            drop(api_tx);
+            responder.join().unwrap();
+            drop(client);
+            let _ = std::fs::remove_file(path);
+
+            let decoded: serde_json::Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(decoded["error"]["code"], code);
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn prompt_into_empty_box_fails_closed_after_resize_settle_deadline() {
+        for (wait, max_elapsed) in [
+            (
+                None,
+                crate::terminal::INPUT_BOX_RESIZE_SETTLE + std::time::Duration::from_millis(500),
+            ),
+            (
+                Some(crate::api::schema::AgentPromptWaitOptions {
+                    until: vec![crate::api::schema::AgentStatus::Working],
+                    timeout_ms: Some(250),
+                    submission_deadline: None,
+                }),
+                std::time::Duration::from_millis(750),
+            ),
+        ] {
+            let attempts = Arc::new(AtomicU64::new(0));
+            let attempts_in_thread = Arc::clone(&attempts);
+            let (api_tx, mut api_rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+            let responder = std::thread::spawn(move || {
+                while let Some(message) = api_rx.blocking_recv() {
+                    let id = message.request.id;
+                    let response = match message.request.method {
+                        Method::AgentGet(_) => success_agent_response(
+                            id,
+                            test_agent(crate::api::schema::AgentStatus::Idle, 10),
+                            false,
+                        ),
+                        Method::AgentPromptIntoEmptyBox(params) => {
+                            attempts_in_thread.fetch_add(1, Ordering::SeqCst);
+                            params
+                                .resize_settling
+                                .as_ref()
+                                .expect("settle state attached")
+                                .mark_settling("term_1".into(), Some(crate::detect::Agent::Claude));
+                            serde_json::to_string(&ErrorResponse {
+                                id,
+                                error: ErrorBody {
+                                    code: "input_box_unread".into(),
+                                    message: "box still absent; nothing was written".into(),
+                                },
+                            })
+                            .unwrap()
+                        }
+                        other => panic!("unexpected request: {other:?}"),
+                    };
+                    message.respond_to.send(response).unwrap();
+                }
+            });
+            let (client, _server, path) = local_stream_pair();
+            let mut client = ApiStream::Local(client);
+            let started = std::time::Instant::now();
+            let response = prompt_agent_with_effect_timeout(
+                "settle-expired".into(),
+                crate::api::schema::AgentPromptParams {
+                    target: "reviewer".into(),
+                    text: "continue".into(),
+                    wait: wait.clone(),
+                    input_source: None,
+                    guest_prompt: None,
+                    resize_settling: None,
+                },
+                true,
+                &mut client,
+                &api_tx,
+                &EventHub::default(),
+                &Arc::new(AtomicBool::new(true)),
+                2_000,
+                None,
+                |_| Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+            let elapsed = started.elapsed();
+            drop(api_tx);
+            responder.join().unwrap();
+            drop(client);
+            let _ = std::fs::remove_file(path);
+
+            let decoded: serde_json::Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(
+                decoded["error"]["code"], "input_box_unread",
+                "wait={wait:?}: {decoded}"
+            );
+            assert!(
+                attempts.load(Ordering::SeqCst) >= 2,
+                "expected retries before deadline, got {} (wait={wait:?})",
+                attempts.load(Ordering::SeqCst)
+            );
+            assert!(
+                elapsed <= max_elapsed,
+                "settle retry ran too long: {elapsed:?} > {max_elapsed:?} (wait={wait:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn prompt_into_empty_box_stops_retry_when_guard_denies_or_target_changes() {
+        // 1. Access guard revocation stops before the second attempt.
+        for wait in [
+            None,
+            Some(crate::api::schema::AgentPromptWaitOptions {
+                until: vec![crate::api::schema::AgentStatus::Working],
+                timeout_ms: Some(10_000),
+                submission_deadline: None,
+            }),
+        ] {
+            let attempts = Arc::new(AtomicU64::new(0));
+            let attempts_in_thread = Arc::clone(&attempts);
+            let (api_tx, mut api_rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+            let responder = std::thread::spawn(move || {
+                while let Some(message) = api_rx.blocking_recv() {
+                    let id = message.request.id;
+                    let response = match message.request.method {
+                        Method::AgentGet(_) => success_agent_response(
+                            id,
+                            test_agent(crate::api::schema::AgentStatus::Idle, 10),
+                            false,
+                        ),
+                        Method::AgentPromptIntoEmptyBox(params) => {
+                            attempts_in_thread.fetch_add(1, Ordering::SeqCst);
+                            params
+                                .resize_settling
+                                .as_ref()
+                                .unwrap()
+                                .mark_settling("term_1".into(), Some(crate::detect::Agent::Claude));
+                            serde_json::to_string(&ErrorResponse {
+                                id,
+                                error: ErrorBody {
+                                    code: "input_box_unread".into(),
+                                    message: "settling; nothing was written".into(),
+                                },
+                            })
+                            .unwrap()
+                        }
+                        other => panic!("unexpected request: {other:?}"),
+                    };
+                    message.respond_to.send(response).unwrap();
+                }
+            });
+            let (client, _server, path) = local_stream_pair();
+            let mut client = ApiStream::Local(client);
+            let response = prompt_agent_with_effect_timeout(
+                "guard-revoked".into(),
+                crate::api::schema::AgentPromptParams {
+                    target: "reviewer".into(),
+                    text: "continue".into(),
+                    wait: wait.clone(),
+                    input_source: None,
+                    guest_prompt: None,
+                    resize_settling: None,
+                },
+                true,
+                &mut client,
+                &api_tx,
+                &EventHub::default(),
+                &Arc::new(AtomicBool::new(true)),
+                2_000,
+                None,
+                |_| {
+                    Err(serde_json::to_string(&ErrorResponse {
+                        id: "guard-revoked".into(),
+                        error: ErrorBody {
+                            code: "guest_revoked".into(),
+                            message: "revoked".into(),
+                        },
+                    })
+                    .unwrap())
+                },
+            )
+            .unwrap()
+            .unwrap();
+            drop(api_tx);
+            responder.join().unwrap();
+            drop(client);
+            let _ = std::fs::remove_file(path);
+
+            let decoded: serde_json::Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(decoded["error"]["code"], "guest_revoked", "wait={wait:?}");
+            assert_eq!(attempts.load(Ordering::SeqCst), 1, "wait={wait:?}");
+        }
+
+        // 2. Waited path refuses before retry dispatch if target switches terminal.
+        let attempts = Arc::new(AtomicU64::new(0));
+        let attempts_in_thread = Arc::clone(&attempts);
+        let gets = Arc::new(AtomicU64::new(0));
+        let gets_in_thread = Arc::clone(&gets);
+        let (api_tx, mut api_rx) = mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+        let responder = std::thread::spawn(move || {
+            while let Some(message) = api_rx.blocking_recv() {
+                let id = message.request.id;
+                let response = match message.request.method {
+                    Method::AgentGet(_) => {
+                        let g = gets_in_thread.fetch_add(1, Ordering::SeqCst) + 1;
+                        let mut agent = test_agent(crate::api::schema::AgentStatus::Idle, 10);
+                        if g >= 2 {
+                            agent.terminal_id = "term_swapped".into();
+                        }
+                        success_agent_response(id, agent, false)
+                    }
+                    Method::AgentPromptIntoEmptyBox(params) => {
+                        attempts_in_thread.fetch_add(1, Ordering::SeqCst);
+                        params
+                            .resize_settling
+                            .as_ref()
+                            .unwrap()
+                            .mark_settling("term_1".into(), Some(crate::detect::Agent::Claude));
+                        serde_json::to_string(&ErrorResponse {
+                            id,
+                            error: ErrorBody {
+                                code: "input_box_unread".into(),
+                                message: "settling; nothing was written".into(),
+                            },
+                        })
+                        .unwrap()
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                };
+                message.respond_to.send(response).unwrap();
+            }
+        });
+        let (client, _server, path) = local_stream_pair();
+        let mut client = ApiStream::Local(client);
+        let response = prompt_agent_with_effect_timeout(
+            "target-swapped".into(),
+            crate::api::schema::AgentPromptParams {
+                target: "reviewer".into(),
+                text: "continue".into(),
+                wait: Some(crate::api::schema::AgentPromptWaitOptions {
+                    until: vec![crate::api::schema::AgentStatus::Working],
+                    timeout_ms: Some(10_000),
+                    submission_deadline: None,
+                }),
+                input_source: None,
+                guest_prompt: None,
+                resize_settling: None,
+            },
+            true,
+            &mut client,
+            &api_tx,
+            &EventHub::default(),
+            &Arc::new(AtomicBool::new(true)),
+            2_000,
+            None,
+            |_| Ok(()),
+        )
+        .unwrap()
+        .unwrap();
+        drop(api_tx);
+        responder.join().unwrap();
+        drop(client);
+        let _ = std::fs::remove_file(path);
+
+        let decoded: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(decoded["error"]["code"], "agent_not_found");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
 }

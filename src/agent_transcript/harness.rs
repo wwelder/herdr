@@ -88,6 +88,8 @@ enum Piece {
 /// One parsed record: Claude's tree link (Codex has none) and its pieces.
 #[derive(Debug)]
 struct Record {
+    /// Its place among the session's records, from 1: the file is append-only.
+    seq: u64,
     uuid: Option<String>,
     parent: Option<String>,
     pieces: Vec<Piece>,
@@ -149,7 +151,8 @@ impl Session {
                 Harness::Claude => claude_record(&value),
                 Harness::Codex => codex_record(&value),
             };
-            if let Some(record) = record {
+            if let Some(mut record) = record {
+                record.seq = self.records.len() as u64 + 1;
                 self.records.push(record);
             }
         }
@@ -232,7 +235,11 @@ impl Session {
                 *status = to;
             }
         };
-        for piece in self.visible().into_iter().flat_map(|record| &record.pieces) {
+        for (seq, piece) in self
+            .visible()
+            .into_iter()
+            .flat_map(|record| record.pieces.iter().map(move |piece| (record.seq, piece)))
+        {
             match piece.clone() {
                 Piece::Prompt { id, ts, text } => {
                     let (author, author_name, text) = user_author(&text);
@@ -306,6 +313,7 @@ impl Session {
                         id,
                         ts_ms: ts,
                         status,
+                        seq,
                         error: None,
                     });
                 }
@@ -700,6 +708,7 @@ fn claude_record(record: &Value) -> Option<Record> {
         }
     }
     Some(Record {
+        seq: 0,
         uuid: Some(uuid),
         parent,
         pieces,
@@ -756,6 +765,7 @@ fn codex_record(record: &Value) -> Option<Record> {
         _ => return None,
     };
     Some(Record {
+        seq: 0,
         uuid: None,
         parent: None,
         pieces: vec![piece],
@@ -1156,6 +1166,54 @@ mod tests {
             ),
             Err(TranscriptError::CursorExpired)
         ));
+    }
+
+    #[test]
+    fn claude_turn_ends_are_numbered_by_record_and_a_rewound_turn_after_everything() {
+        let end = |uuid: &str, parent: &str| json!({"type": "system", "subtype": "turn_duration", "uuid": uuid, "parentUuid": parent});
+        let path = file(
+            "turn-seq",
+            &[
+                claude("u1", None, "user", json!("one"), None),
+                claude(
+                    "a1",
+                    Some("u1"),
+                    "assistant",
+                    json!([{"type": "text", "text": "1"}]),
+                    Some("end_turn"),
+                ),
+                end("e1", "a1"),
+                claude("u2", Some("e1"), "user", json!("two"), None),
+                claude(
+                    "a2",
+                    Some("u2"),
+                    "assistant",
+                    json!([{"type": "text", "text": "2"}]),
+                    Some("end_turn"),
+                ),
+                end("e2", "a2"),
+                // Rewound to after the first turn.
+                claude("u3", Some("e1"), "user", json!("two again"), None),
+                claude(
+                    "a3",
+                    Some("u3"),
+                    "assistant",
+                    json!([{"type": "text", "text": "2b"}]),
+                    Some("end_turn"),
+                ),
+                end("e3", "a3"),
+            ],
+        );
+        let page = read_page(&path, Harness::Claude, &PageRequest::default()).unwrap();
+        let seqs: Vec<(String, u64)> = page
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                TranscriptEntry::TurnEnd { id, seq, .. } => Some((id.clone(), *seq)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(seqs, [("e1".to_owned(), 3), ("e3".to_owned(), 9)]);
     }
 
     #[test]

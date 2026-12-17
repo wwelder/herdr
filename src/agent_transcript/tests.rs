@@ -292,6 +292,32 @@ fn steps(
         .collect()
 }
 
+fn turn_end_seqs(page: &Page) -> Vec<u64> {
+    page.entries
+        .iter()
+        .filter_map(|entry| match entry {
+            TranscriptEntry::TurnEnd { seq, .. } => Some(*seq),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn turn_ends_are_numbered_in_file_order_and_a_rewound_turn_after_everything() {
+    let mut session = Fixture::new("turn-seq");
+    session.user("one");
+    let first = session.assistant(vec![text("1")], "stop");
+    session.user("two");
+    session.assistant(vec![text("2")], "stop");
+    assert_eq!(turn_end_seqs(&session.newest()), vec![2, 4]);
+    // Rewound to after the first turn: the new turn end is numbered after
+    // the abandoned one, so a client that saw 4 knows 6 is new.
+    session.last = Some(first);
+    session.user("two again");
+    session.assistant(vec![text("2b")], "stop");
+    assert_eq!(turn_end_seqs(&session.newest()), vec![2, 6]);
+}
+
 #[test]
 fn a_turn_maps_to_user_thinking_reply_and_turn_end() {
     let mut session = Fixture::new("basic");
@@ -332,6 +358,7 @@ fn a_turn_maps_to_user_thinking_reply_and_turn_end() {
                 id: format!("{answer}:end"),
                 ts_ms: session.ms(2) + 500,
                 status: TranscriptTurnStatus::Done,
+                seq: 2,
                 error: None,
             },
         ]

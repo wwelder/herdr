@@ -23266,6 +23266,13 @@
                   "const": "turn_end",
                   "type": "string"
                 },
+                "seq": {
+                  "default": 0,
+                  "description": "Where this turn's ending record (agy: its answer step) sits in its\nconversation's store, counted from 1: a later turn has a higher\n`seq`, also across reloads, and a turn that ends after a rewind is\nnumbered after everything the store held before it. An agy turn\nthat settles only after a later turn ended (a background command\nfinishing) keeps its lower number: its answer came before that\nturn. A store rewritten in place (not appended) numbers from 1\nagain. `seq` is per `session_id`; 0 from an older herdr.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
                 "status": {
                   "$ref": "#/schemas/success_response/$defs/TranscriptTurnStatus"
                 },

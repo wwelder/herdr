@@ -490,6 +490,7 @@ fn project_transcript(result: ResponseResult) -> Option<serde_json::Value> {
         subagents,
         resent,
         relay_entries,
+        now_unix_ms,
     } = result
     else {
         return None;
@@ -566,6 +567,7 @@ fn project_transcript(result: ResponseResult) -> Option<serde_json::Value> {
         "plan": serde_json::to_value(plan).ok()?,
         // A recap can summarize owner-only notes or step details; do not expose it to guests.
         "recap": serde_json::Value::Null,
+        "now_unix_ms": now_unix_ms,
     });
     if let Some(subagents) = subagents {
         projected["subagents"] = serde_json::to_value(subagents).ok()?;
@@ -3412,6 +3414,7 @@ pub(super) mod tests {
             subagents: None,
             resent: Some(vec!["sg_1".into()]),
             relay_entries: true,
+            now_unix_ms: 7,
         })
         .unwrap();
         assert_eq!(projected["entries"], json!([suggestion]));
@@ -3449,6 +3452,7 @@ pub(super) mod tests {
             subagents: None,
             resent: None,
             relay_entries: true,
+            now_unix_ms: 7,
         })
         .unwrap();
         assert_eq!(projected["entries"], json!([to_topic]));
@@ -4074,6 +4078,7 @@ pub(super) mod tests {
             subagents: None,
             resent,
             relay_entries: false,
+            now_unix_ms: 7,
         };
         let projected = project_transcript(page(Some(vec!["old".into(), "note".into()]))).unwrap();
         assert_eq!(projected["resent"], json!(["old"]));

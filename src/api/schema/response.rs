@@ -323,6 +323,12 @@ pub enum ResponseResult {
         /// unreadable topic list, a server or peer without relays).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         relay_entries: bool,
+        /// The machine's wall clock when the page was read (unix ms), the
+        /// clock its entries' `ts_ms` are on: a client tells which turns ended
+        /// after a moment of its own without trusting its own clock. 0 from an
+        /// older herdr.
+        #[serde(default)]
+        now_unix_ms: u64,
     },
     /// `agent.topics.list`: the agent's topics, as Herdr last heard them from
     /// the agent (or, before the agent first answers, as the session file

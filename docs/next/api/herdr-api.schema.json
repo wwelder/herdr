@@ -20563,6 +20563,13 @@
                     }
                   ]
                 },
+                "now_unix_ms": {
+                  "default": 0,
+                  "description": "The machine's wall clock when the page was read (unix ms), the\nclock its entries' `ts_ms` are on: a client tells which turns ended\nafter a moment of its own without trusting its own clock. 0 from an\nolder herdr.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
                 "pane_id": {
                   "type": "string"
                 },

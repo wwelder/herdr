@@ -292,6 +292,7 @@ fn transcript_response(
                 subagents: page.subagents,
                 resent: page.resent,
                 relay_entries: page.relay_entries,
+                now_unix_ms: crate::app::actions::current_unix_ms(),
             },
         ),
         Err(TranscriptReadError::NoConversation) => encode_error(
@@ -340,8 +341,12 @@ mod tests {
             other_prompts: Vec::new(),
         };
 
+        let before_read = crate::app::actions::current_unix_ms();
         let fresh = respond(&source, None);
         assert_eq!(fresh["result"]["type"], "agent_transcript", "{fresh}");
+        // The machine's clock at the read, the one `ts_ms` is on.
+        let now = fresh["result"]["now_unix_ms"].as_u64().unwrap();
+        assert!(now >= before_read && now <= crate::app::actions::current_unix_ms());
         assert_eq!(fresh["result"]["entries"], json!([]));
         assert_eq!(fresh["result"]["pending_ask"], Value::Null);
         let after = fresh["result"]["after"].as_str().unwrap();

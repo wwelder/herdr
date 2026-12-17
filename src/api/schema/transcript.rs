@@ -414,6 +414,13 @@ pub enum TranscriptEntry {
         id: String,
         ts_ms: u64,
         status: TranscriptTurnStatus,
+        /// Where this turn end sits in its conversation's store, counted from
+        /// 1: a later turn end has a higher `seq`, also across reloads, and a
+        /// turn that ends after a rewind is numbered after everything the
+        /// store held before it. `seq` is per `session_id`; 0 from an older
+        /// herdr.
+        #[serde(default)]
+        seq: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },

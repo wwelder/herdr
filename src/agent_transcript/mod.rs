@@ -1592,6 +1592,8 @@ impl View<'_> {
                     id: format!("{id}:end"),
                     ts_ms: message.completed_at.unwrap_or(ts_ms),
                     status,
+                    // Records are indexed in file order, and omp only appends.
+                    seq: u64::from(self.branch[position]) + 1,
                     error,
                 });
             }

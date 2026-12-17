@@ -1433,6 +1433,7 @@ fn page_steps_with_db(
         if turn_close_pos_for_reply(steps, reply_pos).is_some_and(|close_pos| close_pos < start) {
             entries.push(TranscriptEntry::TurnEnd {
                 id: format!("{}:end", steps[reply_pos].step_id),
+                seq: turn_seq(steps, reply_pos),
                 ts_ms: turn_completed_ms(steps, reply_pos),
                 status: turn_end_status(steps, reply_pos),
                 error: None,
@@ -1804,6 +1805,11 @@ fn last_nonblank_planner_reply(
 
 /// If `pos` is the closing step of a settled turn, return the `reply_pos` that
 /// owns that turn's `{step_id}:end` entry.
+/// A turn end's `seq`: its reply step's index, which `agy` only ever appends after.
+fn turn_seq(steps: &[DecodedStep], reply_pos: usize) -> u64 {
+    u64::from(steps[reply_pos].idx) + 1
+}
+
 fn settled_turn_reply_for_close_pos(steps: &[DecodedStep], pos: usize) -> Option<usize> {
     let (turn_start, turn_end) = turn_bounds(steps, pos);
     let reply_pos = last_nonblank_planner_reply(steps, turn_start..turn_end)?;
@@ -1920,6 +1926,7 @@ fn render_step(
                         if let Some(reply_pos) = settled_turn_reply_for_close_pos(steps, pos) {
                             out.push(TranscriptEntry::TurnEnd {
                                 id: format!("{}:end", steps[reply_pos].step_id),
+                                seq: turn_seq(steps, reply_pos),
                                 ts_ms: turn_completed_ms(steps, reply_pos),
                                 status: turn_end_status(steps, reply_pos),
                                 error: None,
@@ -1973,6 +1980,7 @@ fn render_step(
         if let Some(reply_pos) = settled_turn_reply_for_close_pos(steps, pos) {
             out.push(TranscriptEntry::TurnEnd {
                 id: format!("{}:end", steps[reply_pos].step_id),
+                seq: turn_seq(steps, reply_pos),
                 ts_ms: turn_completed_ms(steps, reply_pos),
                 status: turn_end_status(steps, reply_pos),
                 error: None,
@@ -3085,6 +3093,24 @@ mod tests {
         let path = dir.join("conv-fixture-0001.db");
         std::fs::write(&path, include_bytes!("agy_fixture.db")).unwrap();
         path
+    }
+
+    #[test]
+    fn a_turn_end_is_numbered_by_its_reply_step() {
+        let path = fixture_copy("turn-seq");
+        let page = read_page(&path, &PageRequest::default()).unwrap();
+        let mut ends = 0;
+        for (at, entry) in page.entries.iter().enumerate() {
+            let TranscriptEntry::TurnEnd { id, seq, .. } = entry else {
+                continue;
+            };
+            ends += 1;
+            let step = id.trim_end_matches(":end");
+            let (_, steps, _) = load_conversation(&path).unwrap();
+            let reply = steps.iter().find(|s| s.step_id == step).unwrap();
+            assert_eq!(*seq, u64::from(reply.idx) + 1, "turn end {at}");
+        }
+        assert!(ends > 0, "the fixture has a finished turn");
     }
 
     #[test]

@@ -181,11 +181,14 @@ pub(super) fn append(
             }
         }
         let count = line_count(&existing);
-        if count >= MAX_LINES || existing.len() as u64 >= MAX_BYTES {
-            return Ok(Err(error(
+        let full = || {
+            Ok(Err(error(
                 "feed_trace_full",
                 format!("this card's timeline is full ({MAX_LINES} steps or 1 MiB)"),
-            )));
+            )))
+        };
+        if count >= MAX_LINES {
+            return full();
         }
         let line = Line {
             v: VERSION,
@@ -207,6 +210,9 @@ pub(super) fn append(
         }
         serde_json::to_writer(&mut bytes, &line)?;
         bytes.push(b'\n');
+        if (existing.len() + bytes.len()) as u64 > MAX_BYTES {
+            return full();
+        }
         if !file.exists() {
             create_private(&file, b"")?;
         }

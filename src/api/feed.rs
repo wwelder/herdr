@@ -112,14 +112,12 @@ pub(crate) fn start_ticker() {
 }
 
 /// Drops the timelines of threads nothing else is kept of any more, a while after their
-/// last step ([`thread::prune_traces`]).
+/// last step, and herdr's record of the cards it wrote once nothing of them is kept
+/// ([`thread::prune_traces`]).
 fn prune_traces(dir: &Path, now: OffsetDateTime) {
     let oldest = now.unix_timestamp() - ANSWERED_KEEP.as_secs() as i64;
     for source in names(dir) {
-        let source_dir = dir.join(&source);
-        if trace::dir(&source_dir).is_dir() {
-            thread::prune_traces(&source_dir, &source, oldest);
-        }
+        thread::prune_traces(&dir.join(&source), oldest);
     }
 }
 
@@ -138,8 +136,8 @@ fn prune_traces(dir: &Path, now: OffsetDateTime) {
 /// [`ANSWERED_KEEP`], or while their thread goes on. The cap ([`MAX_CARDS`]) is on settled
 /// cards only: it never hides an unresolved answer or a thread that is not settled.
 pub(crate) fn list(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
-    let mut found = collect(dir, now);
-    thread::annotate(dir, &mut found);
+    let (mut found, sequences) = collect(dir, now);
+    thread::annotate(dir, &mut found, &sequences);
     thread::sort(&mut found);
     let mut ordinary = 0;
     found
@@ -177,8 +175,8 @@ pub(crate) fn thread_of(
             "source and id must be plain file names",
         ));
     }
-    let mut found = collect(dir, now);
-    thread::thread(dir, &mut found, source, id).ok_or_else(|| {
+    let (mut found, sequences) = collect(dir, now);
+    thread::thread(dir, &mut found, &sequences, source, id).ok_or_else(|| {
         error(
             "feed_card_not_found",
             format!("{source}/{id}: no card, answer or step is kept under this id"),
@@ -187,17 +185,22 @@ pub(crate) fn thread_of(
 }
 
 /// Every card `feed.list` lists, uncapped and in no order, with its state, read mark and
-/// images. Answers past [`ANSWERED_KEEP`] are left out unless their thread is still
-/// going ([`thread::keeps`]).
-fn collect(dir: &Path, now: OffsetDateTime) -> Vec<(SystemTime, FeedCardInfo)> {
+/// images, and the sequence of each managed answer listed (by source and listed id).
+/// Answers past [`ANSWERED_KEEP`] are left out unless their thread is still going
+/// ([`thread::keeps`]).
+fn collect(
+    dir: &Path,
+    now: OffsetDateTime,
+) -> (Vec<(SystemTime, FeedCardInfo)>, thread::Sequences) {
     let oldest = now.unix_timestamp() - ANSWERED_KEEP.as_secs() as i64;
     let mut keeping: std::collections::HashMap<(String, String), bool> =
         std::collections::HashMap::new();
     let mut keeps = |source: &str, id: &str| {
         *keeping
             .entry((source.to_owned(), id.to_owned()))
-            .or_insert_with(|| thread::keeps(&dir.join(source), id, oldest))
+            .or_insert_with(|| thread::keeps(&dir.join(source), id, oldest, now))
     };
+    let mut sequences = thread::Sequences::new();
     let mut found = scan_dated(dir);
     let managed = receipts::all(dir);
     receipts::reconcile(dir, &managed, &mut found, now);
@@ -243,6 +246,7 @@ fn collect(dir: &Path, now: OffsetDateTime) -> Vec<(SystemTime, FeedCardInfo)> {
                 .flatten()
         });
         if let Some(card) = card {
+            sequences.insert((card.source.clone(), card.id.clone()), saved.sequence());
             found.push((saved.modified, card));
         }
     }
@@ -255,7 +259,7 @@ fn collect(dir: &Path, now: OffsetDateTime) -> Vec<(SystemTime, FeedCardInfo)> {
         card.read = card.reply.is_some() || marks.contains(&(card.source.clone(), card.id.clone()));
         card.images = images::held(dir, card);
     }
-    found
+    (found, sequences)
 }
 
 /// The answered cards herdr kept for the source in `source_dir`, each with when its card was
@@ -322,6 +326,18 @@ fn answer_id(now: OffsetDateTime) -> String {
 /// When the answer with this id was given, in Unix seconds.
 fn answer_time(answer: &str) -> Option<i64> {
     answer.rsplit_once('-')?.0.parse().ok()
+}
+
+/// Whether the reply file `reply` answers the question asked as `generation`: it names that
+/// generation, or none (a reply from before replies named one).
+fn reply_answers(reply: &str, generation: Option<&str>) -> bool {
+    match serde_json::from_str::<serde_json::Value>(reply)
+        .ok()
+        .and_then(|reply| reply["receipt_generation"].as_str().map(str::to_owned))
+    {
+        None => true,
+        Some(answered) => generation == Some(answered.as_str()),
+    }
 }
 
 /// The answer id a reply file carries; none in one from a herdr before answers had ids, or
@@ -530,7 +546,7 @@ impl Kept {
                     .find_map(|suffix| rest.strip_suffix(suffix))
                     .unwrap_or(rest);
                 if answered.is_some_and(|at| at <= oldest)
-                    && !thread::keeps(&source_dir, id, oldest)
+                    && !thread::keeps(&source_dir, id, oldest, now)
                 {
                     let _ = std::fs::remove_file(state.join(&file));
                 }
@@ -1170,6 +1186,9 @@ fn ask_inner(
     } else {
         source_dir.clone()
     };
+    // herdr's record that it wrote the card, so it may ask on it again (`feed.reopen`).
+    work::mark_own(&source_dir, &id)
+        .map_err(|mark| error("feed_write_failed", mark.to_string()))?;
     if let Some(images) = images {
         images::attach(&source_dir, &id, images)
             .map_err(|attach| error("feed_write_failed", attach.to_string()))?;
@@ -1263,6 +1282,9 @@ struct Card {
     /// `true` makes the new card's push Time Sensitive.
     #[serde(default)]
     urgent: Option<serde_json::Value>,
+    /// Set by `feed.reopen`: the card asks again under an id answered before.
+    #[serde(default)]
+    reopens: Option<serde_json::Value>,
 }
 
 impl Card {
@@ -1353,6 +1375,13 @@ fn act(
                 "the card was asked again since it was shown; answer the question it asks now",
             ));
         }
+    } else if card.reopens.is_some() {
+        // An answer sent without the generation it was shown with may be to an earlier
+        // round under the same id.
+        return Err(error(
+            "feed_card_changed",
+            "this card was asked again under its id: answer with the generation it was shown with",
+        ));
     }
     let card_text = text;
     let text = params
@@ -1456,11 +1485,47 @@ fn act(
     }
     // The answer is recorded either way; without what herdr keeps, the card only leaves the
     // Feed when its script removes it, as it did before.
+    let reply_path = source_dir.join(format!("{}{REPLY_SUFFIX}", params.id));
+    // A reply file that answers another generation than the card asks now is an earlier
+    // round's: it goes when herdr kept a copy of it, so the new question can be answered.
+    if let Ok(earlier) = std::fs::read_to_string(&reply_path) {
+        if !reply_answers(&earlier, card.generation()) {
+            let state = source_dir.join(STATE_DIR);
+            let copied = answer_of(&earlier).is_some_and(|answer| {
+                state
+                    .join(format!("{answer}@{}{REPLY_SUFFIX}", params.id))
+                    .is_file()
+                    && state.join(format!("{answer}@{}.json", params.id)).is_file()
+            });
+            if !copied {
+                return Err(error(
+                    "feed_reply_not_kept",
+                    "an earlier answer's reply file is still beside the card, and herdr kept no copy of it",
+                ));
+            }
+            let _ = std::fs::remove_file(&reply_path);
+        }
+    }
     let mut kept = Kept::stage(dir, params, &answer, card_text.as_bytes(), &reply, now)
         .inspect_err(|err| tracing::warn!(error = %err, "feed: couldn't keep the answered card"))
         .ok();
-    let reply_path = source_dir.join(format!("{}{REPLY_SUFFIX}", params.id));
-    if let Err(refused) = write_once(&reply_path, &reply) {
+    // The question it answers must still be the one asked: the card may have been asked
+    // again under its id (a new generation). A script may rewrite or remove its own card.
+    let asked = card.generation().map(str::to_owned);
+    let still_asked = || match read_capped(&card_path) {
+        Ok(now) => serde_json::from_str::<Card>(&now)
+            .is_ok_and(|now| now.generation().map(str::to_owned) == asked),
+        Err(_) => true,
+    };
+    let written = if still_asked() {
+        write_once(&reply_path, &reply)
+    } else {
+        Err(error(
+            "feed_card_changed",
+            "the card was asked again since it was shown; answer the question it asks now",
+        ))
+    };
+    if let Err(refused) = written {
         if let Some(kept) = &kept {
             kept.discard();
         }
@@ -1473,11 +1538,22 @@ fn act(
 
     if is_executable(&handler) {
         return run_handler(&handler, &card_path, &reply, timeout).map_err(|why| {
-            // What was kept goes first, so it is never listed beside a card open again.
-            if let Some(kept) = &kept {
-                kept.discard();
+            // The answer does not stand, unless the card was asked again meanwhile, which
+            // took it as given. What was kept goes first, so it is never listed beside a
+            // card open again.
+            if still_asked() {
+                if let Some(kept) = &kept {
+                    kept.discard();
+                }
+                if std::fs::read_to_string(&reply_path)
+                    .ok()
+                    .as_deref()
+                    .and_then(answer_of)
+                    .is_some_and(|written| written == answer)
+                {
+                    let _ = std::fs::remove_file(&reply_path);
+                }
             }
-            let _ = std::fs::remove_file(&reply_path);
             error("feed_handler_failed", why)
         });
     }
@@ -1496,7 +1572,10 @@ fn act(
         // The answer stays: the card is closed with why, rather than left asking.
         Err(why) => {
             let outcome = format!("Not delivered: {} {why}", asker.name());
-            let _ = set_outcome(&card_path, &outcome);
+            // Never onto a question asked again under the id meanwhile.
+            if still_asked() {
+                let _ = set_outcome(&card_path, &outcome);
+            }
             Ok(Some(outcome))
         }
     }

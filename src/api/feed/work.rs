@@ -2,16 +2,20 @@
 //! a piece of work and asks nothing (`feed.post`), the owner's order of a source's cards
 //! (`feed.order`) and a new round under the id of a card herdr wrote (`feed.reopen`).
 //!
-//! herdr writes only cards it wrote itself (`feed.ask`, `feed.post`, `feed.reopen`); a
-//! publisher's card is the publisher's, and so is a receipt-mode source's folder, which
-//! its publisher keeps in step with its own state. A publisher asks again by writing its
-//! card with a new `receipt_generation`, and records steps with `feed.trace`.
+//! herdr rewrites only cards it wrote itself, and knows them by its own record of them in
+//! `.herdr/own/<id>` (made with the card by `feed.ask` and `feed.post`), never by what a card
+//! says. A publisher's card is the publisher's, and so is a receipt-mode source's folder: a
+//! publisher asks again by writing its card with a new `receipt_generation`, and records
+//! steps with `feed.trace`. Every change herdr makes to a card it wrote is made under one
+//! lock per source, so two never interleave.
 use super::*;
 use crate::api::schema::{FeedCardRef, FeedTraceEvent, FeedTraceParams};
 
-/// The marker herdr sets in the cards it writes, so it knows them again.
-const HERDR_CARD: &str = "herdr_card";
-/// The fields of a card that make up its question: an update by `feed.post` keeps them.
+/// herdr's record of the cards it wrote, one empty file per id.
+const OWN_DIR: &str = "own";
+/// Taken around every change herdr makes to a card it wrote.
+const CARDS_LOCK: &str = ".cards.lock";
+/// The fields of a card that make up its question: `feed.post` never writes them.
 const QUESTION_FIELDS: [&str; 10] = [
     "actions",
     "input",
@@ -24,7 +28,38 @@ const QUESTION_FIELDS: [&str; 10] = [
     "round",
     "reopens",
 ];
-const POST_LOCK: &str = ".post.lock";
+
+fn own_dir(source: &Path) -> PathBuf {
+    source.join(STATE_DIR).join(OWN_DIR)
+}
+
+/// Records that herdr wrote the card `id` of `source`, before it writes it.
+pub(super) fn mark_own(source: &Path, id: &str) -> std::io::Result<()> {
+    private_dir(&source.join(STATE_DIR))?;
+    private_dir(&own_dir(source))?;
+    match create_private(&own_dir(source).join(id), b"") {
+        Err(exists) if exists.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        created => created,
+    }
+}
+
+/// Whether herdr wrote the card `id` of `source`.
+pub(super) fn owns(source: &Path, id: &str) -> bool {
+    is_name(id) && own_dir(source).join(id).is_file()
+}
+
+/// The ids herdr recorded writing in `source`.
+pub(super) fn owned(source: &Path) -> Vec<String> {
+    names(&own_dir(source))
+}
+
+pub(super) fn disown(source: &Path, id: &str) {
+    let _ = std::fs::remove_file(own_dir(source).join(id));
+}
+
+fn failed(err: impl std::fmt::Display) -> ErrorBody {
+    error("feed_write_failed", err.to_string())
+}
 
 /// `feed.trace`: records a step on card `params.card` (`SOURCE/ID`).
 pub(crate) fn trace(
@@ -47,7 +82,7 @@ pub(crate) fn trace(
         now,
     )?;
     let source_dir = dir.join(source);
-    if !source_dir.is_dir() || !thread::exists(&source_dir, source, id) {
+    if !source_dir.is_dir() || !thread::exists(&source_dir, id) {
         return Err(error(
             "feed_card_not_found",
             format!("{source}/{id}: no card, answer or step is kept under this id"),
@@ -64,18 +99,11 @@ pub(crate) fn trace(
         id,
         params.answer.as_deref(),
         params.generation.as_deref(),
+        now,
     )?;
     step.generation = round.generation;
     step.answer = round.answer;
     trace::append(&source_dir, id, step, now)
-}
-
-/// Whether the card `raw` is one herdr wrote: it carries herdr's marker, or it is a
-/// `feed.ask` card from before the marker (an asking pane, or herdr's `ask-` id).
-fn herdr_wrote(id: &str, raw: &serde_json::Value) -> bool {
-    raw[HERDR_CARD] == serde_json::Value::Bool(true)
-        || (id.starts_with("ask-")
-            && (raw.get("asker").is_some() || raw["receipt_generation"] == id))
 }
 
 fn checked_work(card: &serde_json::Value) -> Result<(), ErrorBody> {
@@ -93,7 +121,7 @@ fn checked_work(card: &serde_json::Value) -> Result<(), ErrorBody> {
 
 /// Replaces `path` with `bytes` through a temp file beside it, so a reader never sees half
 /// of a card. A card is the source's, readable as its folder is, so it is not made private.
-fn replace_card(path: &Path, bytes: &[u8]) -> Result<(), ErrorBody> {
+fn replace_card(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -101,16 +129,33 @@ fn replace_card(path: &Path, bytes: &[u8]) -> Result<(), ErrorBody> {
     let temp = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
     std::fs::write(&temp, bytes)
         .and_then(|()| std::fs::rename(&temp, path))
-        .map_err(|write| {
+        .inspect_err(|_| {
             let _ = std::fs::remove_file(&temp);
-            error("feed_write_failed", write.to_string())
         })
+}
+
+fn read_card(path: &Path) -> Result<Option<(String, serde_json::Value)>, ErrorBody> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let raw = read_capped(path).map_err(|why| error("feed_card_invalid", why))?;
+    let card = serde_json::from_str(&raw)
+        .map_err(|parse| error("feed_card_invalid", parse.to_string()))?;
+    Ok(Some((raw, card)))
+}
+
+fn generation_of(card: &serde_json::Value) -> Option<String> {
+    card["receipt_generation"]
+        .as_str()
+        .filter(|generation| is_name(generation))
+        .map(str::to_owned)
 }
 
 /// `feed.post`: writes a card that asks nothing (no push) for herdr to keep in `source`,
 /// such as the card of a piece of work with its `work` block, and returns its id and
-/// whether it is new. With `id`, updates a card herdr wrote, keeping the question it asks;
-/// a change of its work is recorded as a step.
+/// whether it is new. With `id`, updates a card herdr wrote. A card that asks something
+/// (one `feed.reopen` asked on) takes only its work from an update, so the owner answers
+/// the question as it was asked. A change of the work is recorded as a step.
 pub(crate) fn post(
     dir: &Path,
     source: &str,
@@ -139,18 +184,18 @@ pub(crate) fn post(
     {
         return Err(error("invalid_params", "card needs a title"));
     }
-    if object
-        .get("actions")
-        .and_then(|actions| actions.as_array())
-        .is_some_and(|actions| !actions.is_empty())
-        || object.get("input").is_some_and(|input| !input.is_null())
-    {
+    if thread::asks(&serde_json::Value::Object(object.clone())) {
         return Err(error(
             "invalid_params",
             "a posted card asks nothing: ask with feed ask, or again with feed reopen",
         ));
     }
     checked_work(&serde_json::Value::Object(object.clone()))?;
+    if let Some(id) = id {
+        if !is_name(id) || id.len() > trace::ID_MAX {
+            return Err(error("invalid_params", "id must be a plain file name"));
+        }
+    }
     let by = by
         .map(str::trim)
         .filter(|by| !by.is_empty())
@@ -161,10 +206,24 @@ pub(crate) fn post(
     for field in QUESTION_FIELDS {
         object.remove(field);
     }
-    object.insert(HERDR_CARD.into(), serde_json::json!(true));
     object.insert("by".into(), serde_json::json!(by));
-    std::fs::create_dir_all(&source_dir)
-        .map_err(|create| error("feed_write_failed", create.to_string()))?;
+    std::fs::create_dir_all(&source_dir).map_err(failed)?;
+    let state = source_dir.join(STATE_DIR);
+    private_dir(&state).map_err(failed)?;
+    with_lock(&state.join(CARDS_LOCK), || {
+        Ok(post_locked(&source_dir, source, id, object, &by, now))
+    })
+    .map_err(failed)?
+}
+
+fn post_locked(
+    source_dir: &Path,
+    source: &str,
+    id: Option<&str>,
+    mut object: serde_json::Map<String, serde_json::Value>,
+    by: &str,
+    now: OffsetDateTime,
+) -> Result<(String, bool), ErrorBody> {
     let Some(id) = id else {
         object
             .entry("date")
@@ -174,53 +233,55 @@ pub(crate) fn post(
         if bytes.len() as u64 > CARD_MAX_BYTES {
             return Err(error("invalid_params", "card is larger than 256 KiB"));
         }
+        mark_own(source_dir, &id).map_err(failed)?;
         write_once(&source_dir.join(format!("{id}.json")), &bytes)?;
         if let Some(work) = object.get("work") {
-            record_work(&source_dir, &id, None, work, &by, now);
+            record_work(source_dir, &id, None, work, by, now);
         }
         return Ok((id, true));
     };
-    if !is_name(id) || id.len() > trace::ID_MAX {
-        return Err(error("invalid_params", "id must be a plain file name"));
-    }
     let path = source_dir.join(format!("{id}.json"));
-    let state = source_dir.join(STATE_DIR);
-    private_dir(&state).map_err(|create| error("feed_write_failed", create.to_string()))?;
-    let previous_work = with_lock(&state.join(POST_LOCK), || {
-        let current: serde_json::Value = match read_capped(&path) {
-            Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
-            Err(why) => {
-                return Ok(Err(error(
-                    "feed_card_not_found",
-                    format!("{source}/{id}: {why}"),
-                )))
-            }
-        };
-        if !herdr_wrote(id, &current) {
-            return Ok(Err(error(
+    let current = read_card(&path)?;
+    if !owns(source_dir, id) {
+        return Err(match current {
+            Some(_) => error(
                 "feed_not_herdr_card",
                 "this card's publisher writes it, not herdr",
-            )));
+            ),
+            None => error(
+                "feed_card_not_found",
+                format!("{source}/{id}: no such card"),
+            ),
+        });
+    }
+    let Some((_, current)) = current else {
+        return Err(error(
+            "feed_card_not_found",
+            format!("{source}/{id}: no card herdr wrote is live under this id"),
+        ));
+    };
+    let next = if thread::asks(&current) {
+        // A question stays as it was asked: only its work changes.
+        let mut next = current.as_object().cloned().unwrap_or_default();
+        if let Some(work) = object.get("work") {
+            next.insert("work".into(), work.clone());
         }
-        for field in QUESTION_FIELDS {
-            if let Some(kept) = current.get(field) {
-                object.insert(field.into(), kept.clone());
-            }
-        }
+        next
+    } else {
         if !object.contains_key("date") {
             if let Some(date) = current.get("date") {
                 object.insert("date".into(), date.clone());
             }
         }
-        let bytes = serde_json::to_vec_pretty(&object).expect("card serializes");
-        if bytes.len() as u64 > CARD_MAX_BYTES {
-            return Ok(Err(error("invalid_params", "card is larger than 256 KiB")));
-        }
-        Ok(replace_card(&path, &bytes).map(|()| current.get("work").cloned()))
-    })
-    .map_err(|write| error("feed_write_failed", write.to_string()))??;
-    if let Some(work) = object.get("work") {
-        record_work(&source_dir, id, previous_work.as_ref(), work, &by, now);
+        object
+    };
+    let bytes = serde_json::to_vec_pretty(&next).expect("card serializes");
+    if bytes.len() as u64 > CARD_MAX_BYTES {
+        return Err(error("invalid_params", "card is larger than 256 KiB"));
+    }
+    replace_card(&path, &bytes).map_err(failed)?;
+    if let Some(work) = next.get("work") {
+        record_work(source_dir, id, current.get("work"), work, by, now);
     }
     Ok((id.to_owned(), false))
 }
@@ -279,7 +340,8 @@ fn record_work(
 }
 
 /// `feed.order`: the order the owner wants `source`'s cards in, top first, kept in its
-/// `.herdr/` until the publisher takes it (a card's `work.order_at`). Returns when.
+/// `.herdr/` until the publisher takes it (a card's `work.order_at`, the `order_at` returned
+/// here, to the nanosecond, so a newer drag in the same second still counts).
 pub(crate) fn order(
     dir: &Path,
     source: &str,
@@ -308,24 +370,34 @@ pub(crate) fn order(
         .filter(|id| seen.insert(id.as_str()))
         .cloned()
         .collect();
-    let at = stamp(now);
     let state = source_dir.join(STATE_DIR);
-    let order = thread::Order {
-        order: ids,
-        order_at: Some(at.clone()),
-        by: Some("owner".to_owned()),
-    };
     private_dir(&state)
         .and_then(|()| {
             with_lock(&state.join(".lock"), || {
+                // Never older than the order it replaces, whatever the clock did.
+                let previous = thread::read_order(&source_dir)
+                    .order_at
+                    .and_then(|at| OffsetDateTime::parse(&at, &Rfc3339).ok());
+                let at = match previous {
+                    Some(previous) if previous >= now => {
+                        previous + std::time::Duration::from_nanos(1)
+                    }
+                    _ => now,
+                };
+                let at = at.format(&Rfc3339).unwrap_or_else(|_| stamp(now));
+                let order = thread::Order {
+                    order: ids,
+                    order_at: Some(at.clone()),
+                    by: Some("owner".to_owned()),
+                };
                 write_private(
                     &state.join(thread::ORDER_FILE),
                     &serde_json::to_vec_pretty(&order)?,
-                )
+                )?;
+                Ok(at)
             })
         })
-        .map_err(|write| error("feed_write_failed", write.to_string()))?;
-    Ok(at)
+        .map_err(failed)
 }
 
 /// A new round, as `feed.reopen` asked for it.
@@ -336,10 +408,16 @@ pub(crate) struct Reopened {
 }
 
 /// `feed.reopen`: asks the owner again under the id of a card herdr wrote, keeping its
-/// earlier rounds and steps (and its work, unless the new card brings its own). Refused
-/// while the card's current question is still open. Without `wait` the answer goes back to
-/// `asker` like `feed.ask`'s; the earlier answer's reply file goes (herdr kept a copy of
-/// it), so the card reads as open. With `wait` the question is one `feed.reply` reads.
+/// earlier rounds and steps (and its work, unless the new card brings its own).
+///
+/// The round asked now must be over and kept: answered, with its card and answer kept by
+/// herdr (else `feed_reply_not_kept`); a question still open is refused (`feed_round_open`),
+/// and so is one never answered (`feed_round_unanswered`), whose card is its only record.
+/// The new question lives where the card does: without `wait` it is the card in the source
+/// folder, answered like `feed.ask`'s (back to `asker`), its earlier reply file removed once
+/// the new card is in place; with `wait` it is a question in herdr's folder that
+/// `feed.reply` reads, refused while a card in the source folder stands for the thread
+/// (`feed_reopen_mode`).
 #[allow(clippy::too_many_arguments)] // ponytail: feed.ask's arguments, plus the thread's.
 pub(crate) fn reopen(
     dir: &Path,
@@ -365,204 +443,262 @@ pub(crate) fn reopen(
             "this source is in receipt mode: reopen with --wait, which returns the answer and its token",
         ));
     }
-    if !source_dir.is_dir() || !thread::exists(&source_dir, source, id) {
+    if !source_dir.is_dir() || !thread::exists(&source_dir, id) {
         return Err(error(
             "feed_card_not_found",
             format!("{source}/{id}: nothing is kept under this id to reopen"),
         ));
     }
-    let mut object = checked_question(card)?;
-    let live_path = source_dir.join(format!("{id}.json"));
-    let question_path = receipts::waiting_dir(&source_dir).join(format!("{id}.json"));
-    let current_path = [&question_path, &live_path]
-        .into_iter()
-        .find(|path| path.is_file());
-    let current: Option<serde_json::Value> = match current_path {
-        Some(path) => Some(
-            read_capped(path)
-                .ok()
-                .and_then(|raw| serde_json::from_str(&raw).ok())
-                .ok_or_else(|| {
-                    error("feed_card_invalid", "the card under this id can't be read")
-                })?,
-        ),
-        None => None,
-    };
-    match &current {
-        Some(current) if !herdr_wrote(id, current) => {
-            return Err(error(
-                "feed_not_herdr_card",
-                "this card's publisher writes it: ask again by writing it with a new receipt_generation",
-            ))
-        }
-        None if !(id.starts_with("ask-") || id.starts_with("card-")) => {
-            return Err(error(
-                "feed_not_herdr_card",
-                "no card herdr wrote is kept under this id",
-            ))
-        }
-        _ => {}
-    }
-    let answers = receipts::answers(&source_dir, source, id);
-    let kept = thread::kept_answers(&source_dir, id);
-    let reply_path = source_dir.join(format!("{id}{REPLY_SUFFIX}"));
-    let previous = current.as_ref().and_then(|current| {
-        current["receipt_generation"]
-            .as_str()
-            .filter(|generation| is_name(generation))
-            .map(str::to_owned)
-    });
-    // The question the card asks now must have been answered (or settled some other way).
-    if let (Some(current), Some(path)) = (&current, current_path) {
-        let asks = current["actions"]
-            .as_array()
-            .is_some_and(|actions| !actions.is_empty())
-            || current.get("input").is_some_and(|input| !input.is_null());
-        let settled = current
-            .get("outcome")
-            .is_some_and(|outcome| !outcome.is_null())
-            || current["expires"]
-                .as_str()
-                .and_then(|expires| OffsetDateTime::parse(expires, &Rfc3339).ok())
-                .is_some_and(|expires| now >= expires);
-        let answered = previous
-            .as_ref()
-            .is_some_and(|generation| answers.iter().any(|(asked, _, _)| asked == generation))
-            || (path == &live_path && reply_path.is_file());
-        if asks && !settled && !answered {
-            return Err(error(
-                "feed_round_open",
-                "the card's question is still open: the owner answers it first",
-            ));
-        }
-    }
-    // The answer the reply file holds is kept in herdr's own folder; without that copy the
-    // reply file is the only record of it, and it stays.
-    if !wait && reply_path.is_file() {
-        let kept_copy = std::fs::read_to_string(&reply_path)
-            .ok()
-            .as_deref()
-            .and_then(answer_of)
-            .is_some_and(|answer| {
-                source_dir
-                    .join(STATE_DIR)
-                    .join(format!("{answer}@{id}{REPLY_SUFFIX}"))
-                    .is_file()
-            });
-        if !kept_copy {
-            return Err(error(
-                "feed_reply_not_kept",
-                "the earlier answer's reply file is the only copy of it, so the card can't be asked again here",
-            ));
-        }
-    }
-    let mut generations: Vec<String> = answers
-        .iter()
-        .map(|(generation, _, _)| generation.clone())
-        .chain(
-            kept.iter()
-                .filter_map(|(_, generation, _)| generation.clone()),
-        )
-        .collect();
-    generations.extend(previous.clone());
-    generations.sort();
-    generations.dedup();
-    let rounds = generations.len().max(answers.len().max(kept.len())) as u32;
-    let round = rounds + 1;
-    let suffix = format!(".r{round}-{}", &answer_id(now)[11..17]);
-    let generation = format!("{id}{suffix}");
-    if !is_name(&generation) {
+    if !owns(&source_dir, id) {
         return Err(error(
-            "invalid_params",
-            "the card id is too long to ask again under",
+            "feed_not_herdr_card",
+            "herdr did not write this card: its publisher asks again by writing it with a new receipt_generation",
         ));
     }
-    object.remove("outcome");
-    object
-        .entry("date")
-        .or_insert_with(|| serde_json::json!(stamp(now)));
-    if !object.contains_key("work") {
-        if let Some(work) = current.as_ref().and_then(|current| current.get("work")) {
-            object.insert("work".into(), work.clone());
-        }
-    }
-    match asker.filter(|_| !wait) {
-        Some(asker) => object.insert("asker".into(), asker),
-        None => object.remove("asker"),
-    };
-    if wait {
-        object.remove("receipt_mode");
-    } else {
-        object.insert("receipt_mode".into(), serde_json::json!(false));
-    }
-    object.insert("receipt_generation".into(), serde_json::json!(generation));
-    object.insert("round".into(), serde_json::json!(round));
-    if let Some(previous) = &previous {
-        object.insert("reopens".into(), serde_json::json!(previous));
-    }
-    object.insert(HERDR_CARD.into(), serde_json::json!(true));
-    let by = by
-        .map(str::trim)
-        .filter(|by| !by.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            object
-                .get("asker")
-                .and_then(|asker| asker["agent"].as_str())
-                .filter(|agent| !agent.is_empty())
-                .map(str::to_owned)
-        })
-        .unwrap_or_else(|| source.to_owned());
-    object.insert("by".into(), serde_json::json!(by));
-    // A card that carried images listed them for its own question; the new one asks
-    // without them.
-    object.remove("images");
-    let bytes = serde_json::to_vec_pretty(&object).expect("card serializes");
-    if bytes.len() as u64 > CARD_MAX_BYTES {
-        return Err(error("invalid_params", "card is larger than 256 KiB"));
-    }
-    let target = if wait {
-        receipts::create_waiting_dir(&source_dir)
-            .map_err(|create| error("feed_write_failed", create.to_string()))?
-            .join(format!("{id}.json"))
-    } else {
-        live_path.clone()
-    };
-    if !wait {
-        let _ = std::fs::remove_file(&reply_path);
-    }
-    replace_card(&target, &bytes)?;
-    if wait && current_path == Some(&live_path) {
-        // The question lives in herdr's folder now; the old card would list beside it.
-        let _ = std::fs::remove_file(&live_path);
-    }
-    let _ = mark(
+    let object = checked_question(card)?;
+    let state = source_dir.join(STATE_DIR);
+    private_dir(&state).map_err(failed)?;
+    let request = Reopen {
         dir,
-        &FeedMarkParams {
-            cards: vec![FeedCardRef {
-                source: source.to_owned(),
-                id: id.to_owned(),
-            }],
-            read: false,
-        },
-    );
-    let text = why
-        .map(str::trim)
-        .filter(|why| !why.is_empty())
-        .map(|why| why.chars().take(8 * 1024).collect())
-        .unwrap_or_else(|| format!("asked again (round {round})"));
-    let step = trace::NewStep {
-        at: None,
-        kind: "reopened".to_owned(),
-        by: by.chars().take(256).collect(),
-        text,
-        generation: Some(generation.clone()),
-        answer: None,
-        meta: Default::default(),
-        key: Some(format!("reopened:{generation}")),
+        source_dir: &source_dir,
+        source,
+        id,
+        asker,
+        by,
+        why,
+        wait,
+        now,
     };
-    if let Err(err) = trace::append(&source_dir, id, step, now) {
-        tracing::warn!(id = %id, error = %err.message, "feed: couldn't record the reopened step");
+    with_lock(&state.join(CARDS_LOCK), || Ok(request.run(object))).map_err(failed)?
+}
+
+struct Reopen<'a> {
+    dir: &'a Path,
+    source_dir: &'a Path,
+    source: &'a str,
+    id: &'a str,
+    asker: Option<serde_json::Value>,
+    by: Option<&'a str>,
+    why: Option<&'a str>,
+    wait: bool,
+    now: OffsetDateTime,
+}
+
+impl Reopen<'_> {
+    /// That the round `card` asks is over and kept: answered (a managed answer, or a reply
+    /// file answering the generation it asks, with herdr's copies of the card and reply).
+    fn check_over(
+        &self,
+        card: &serde_json::Value,
+        managed: &[receipts::Answered],
+        reply: Option<&str>,
+    ) -> Result<(), ErrorBody> {
+        if !thread::asks(card) {
+            return Ok(());
+        }
+        let generation = generation_of(card);
+        let answered_managed = generation
+            .as_deref()
+            .is_some_and(|generation| managed.iter().any(|answer| answer.generation == generation));
+        let reply = reply.filter(|reply| reply_answers(reply, generation.as_deref()));
+        if !answered_managed && reply.is_none() {
+            return Err(if thread::answerable(card, self.now.unix_timestamp()) {
+                error(
+                    "feed_round_open",
+                    "the card's question is still open: the owner answers it first",
+                )
+            } else {
+                error(
+                    "feed_round_unanswered",
+                    "the card's question was never answered, and its card is all that is kept of it: ask a new card",
+                )
+            });
+        }
+        if let Some(reply) = reply {
+            let kept = answer_of(reply).is_some_and(|answer| {
+                let kept = self.source_dir.join(STATE_DIR);
+                kept.join(format!("{answer}@{}.json", self.id)).is_file()
+                    && kept
+                        .join(format!("{answer}@{}{REPLY_SUFFIX}", self.id))
+                        .is_file()
+            });
+            if !kept {
+                return Err(error(
+                    "feed_reply_not_kept",
+                    "herdr kept no copy of the earlier question and its answer, so it isn't replaced",
+                ));
+            }
+        }
+        Ok(())
     }
-    Ok(Reopened { generation, round })
+
+    fn run(
+        &self,
+        mut object: serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Reopened, ErrorBody> {
+        let (source_dir, id) = (self.source_dir, self.id);
+        let live_path = source_dir.join(format!("{id}.json"));
+        let question_path = receipts::waiting_dir(source_dir).join(format!("{id}.json"));
+        let reply_path = source_dir.join(format!("{id}{REPLY_SUFFIX}"));
+        let public = read_card(&live_path)?;
+        let waiting = read_card(&question_path)?;
+        if self.wait && public.is_some() {
+            return Err(error(
+                "feed_reopen_mode",
+                "this card stands in the source folder: reopen it without --wait",
+            ));
+        }
+        let managed = receipts::answers(source_dir, self.source, id);
+        let kept = thread::kept_answers(source_dir, id);
+        let reply = std::fs::read_to_string(&reply_path).ok();
+        if let Some((_, question)) = &waiting {
+            self.check_over(question, &managed, None)?;
+        }
+        if let Some((_, card)) = &public {
+            self.check_over(card, &managed, reply.as_deref())?;
+        }
+        let previous = public
+            .as_ref()
+            .or(waiting.as_ref())
+            .and_then(|(_, card)| generation_of(card))
+            .or_else(|| {
+                managed
+                    .iter()
+                    .max_by_key(|answer| answer.sequence)
+                    .map(|answer| answer.generation.clone())
+            });
+        let mut generations: Vec<String> = managed
+            .iter()
+            .map(|answer| answer.generation.clone())
+            .chain(kept.iter().filter_map(|kept| kept.generation.clone()))
+            .chain(
+                public
+                    .as_ref()
+                    .filter(|(_, card)| thread::asks(card))
+                    .and_then(|(_, card)| generation_of(card)),
+            )
+            .collect();
+        generations.sort();
+        generations.dedup();
+        let round = generations.len().max(managed.len().max(kept.len())) as u32 + 1;
+        let suffix = format!(".r{round}-{}", &answer_id(self.now)[11..17]);
+        let generation = format!("{id}{suffix}");
+        if !is_name(&generation) {
+            return Err(error(
+                "invalid_params",
+                "the card id is too long to ask again under",
+            ));
+        }
+        object.remove("outcome");
+        object
+            .entry("date")
+            .or_insert_with(|| serde_json::json!(stamp(self.now)));
+        if !object.contains_key("work") {
+            if let Some(work) = public.as_ref().and_then(|(_, card)| card.get("work")) {
+                object.insert("work".into(), work.clone());
+            }
+        }
+        match self.asker.clone().filter(|_| !self.wait) {
+            Some(asker) => object.insert("asker".into(), asker),
+            None => object.remove("asker"),
+        };
+        if self.wait {
+            object.remove("receipt_mode");
+        } else {
+            object.insert("receipt_mode".into(), serde_json::json!(false));
+        }
+        object.insert("receipt_generation".into(), serde_json::json!(generation));
+        object.insert("round".into(), serde_json::json!(round));
+        object.insert(
+            "reopens".into(),
+            serde_json::json!(previous.as_deref().unwrap_or(id)),
+        );
+        let by = self
+            .by
+            .map(str::trim)
+            .filter(|by| !by.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                object
+                    .get("asker")
+                    .and_then(|asker| asker["agent"].as_str())
+                    .filter(|agent| !agent.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| self.source.to_owned());
+        object.insert("by".into(), serde_json::json!(by));
+        // A card that carried images listed them for its own question.
+        object.remove("images");
+        let bytes = serde_json::to_vec_pretty(&object).expect("card serializes");
+        if bytes.len() as u64 > CARD_MAX_BYTES {
+            return Err(error("invalid_params", "card is larger than 256 KiB"));
+        }
+        if self.wait {
+            // Under the store lock, as an answer retires the question it answered.
+            receipts::with_store_lock(source_dir, || {
+                receipts::create_waiting_dir(source_dir)?;
+                replace_card(&question_path, &bytes)
+            })
+            .map_err(failed)?;
+        } else {
+            if let Some((_, question)) = &waiting {
+                // An answered question the tick had yet to retire: it goes first, as
+                // `feed.act` would take it for the card.
+                let answered = generation_of(question);
+                receipts::with_store_lock(source_dir, || {
+                    if read_card(&question_path)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|(_, there)| generation_of(&there) == answered)
+                    {
+                        std::fs::remove_file(&question_path)?;
+                    }
+                    Ok(())
+                })
+                .map_err(failed)?;
+            }
+            replace_card(&live_path, &bytes).map_err(failed)?;
+            if reply.is_some() {
+                if let Err(remove) = std::fs::remove_file(&reply_path) {
+                    // The new question could take no answer beside it: the earlier card
+                    // goes back.
+                    let _ = match &public {
+                        Some((raw, _)) => replace_card(&live_path, raw.as_bytes()),
+                        None => std::fs::remove_file(&live_path),
+                    };
+                    return Err(failed(remove));
+                }
+            }
+        }
+        let _ = mark(
+            self.dir,
+            &FeedMarkParams {
+                cards: vec![FeedCardRef {
+                    source: self.source.to_owned(),
+                    id: id.to_owned(),
+                }],
+                read: false,
+            },
+        );
+        let text = self
+            .why
+            .map(str::trim)
+            .filter(|why| !why.is_empty())
+            .map(|why| why.chars().take(8 * 1024).collect())
+            .unwrap_or_else(|| format!("asked again (round {round})"));
+        let step = trace::NewStep {
+            at: None,
+            kind: "reopened".to_owned(),
+            by: by.chars().take(256).collect(),
+            text,
+            generation: Some(generation.clone()),
+            answer: None,
+            meta: Default::default(),
+            key: Some(format!("reopened:{generation}")),
+        };
+        if let Err(err) = trace::append(source_dir, id, step, self.now) {
+            tracing::warn!(id = %id, error = %err.message, "feed: couldn't record the reopened step");
+        }
+        Ok(Reopened { generation, round })
+    }
 }

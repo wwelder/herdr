@@ -80,6 +80,11 @@ impl Saved {
         &self.id
     }
 
+    /// Orders the answers to one id.
+    pub(super) fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
     pub(super) fn info(
         &self,
         dir: &Path,
@@ -216,7 +221,10 @@ fn path(source: &Path, id: &str, answer: &str, suffix: &str) -> PathBuf {
     store(source).join(format!("{answer}@{id}{suffix}"))
 }
 
-fn with_store_lock<T>(source: &Path, f: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+pub(super) fn with_store_lock<T>(
+    source: &Path,
+    f: impl FnOnce() -> std::io::Result<T>,
+) -> std::io::Result<T> {
     with_lock(&store(source).join(".lock"), f)
 }
 
@@ -301,12 +309,46 @@ pub(super) fn all(dir: &Path) -> Store {
     all
 }
 
-/// The managed answers to `id` this herdr can read: each one's generation, token and
-/// sequence.
-pub(super) fn answers(source: &Path, source_name: &str, id: &str) -> Vec<(String, String, u64)> {
+/// A managed answer to a card, as a thread reads it.
+pub(super) struct Answered {
+    pub(super) generation: String,
+    pub(super) answer: String,
+    /// Orders the answers to one id, also two given in the same second.
+    pub(super) sequence: u64,
+    /// The round herdr numbered the question (`round` in a card `feed.reopen` wrote).
+    pub(super) round: Option<u64>,
+}
+
+/// The managed answers to `id` this herdr can read.
+pub(super) fn answers(source: &Path, source_name: &str, id: &str) -> Vec<Answered> {
     saved_for(source, source_name, id)
-        .map(|saved| (saved.generation, saved.answer, saved.sequence))
+        .map(|saved| Answered {
+            round: serde_json::from_str::<serde_json::Value>(&saved.card)
+                .ok()
+                .and_then(|card| card["round"].as_u64()),
+            generation: saved.generation,
+            answer: saved.answer,
+            sequence: saved.sequence,
+        })
         .collect()
+}
+
+/// Whether any managed record of `id` is stored, readable by this herdr or not; also when
+/// the store can't be listed, so nothing is dropped on a guess.
+pub(super) fn has_records(source: &Path, id: &str) -> bool {
+    let entries = match std::fs::read_dir(store(source)) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    entries.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_str()
+            .and_then(|file| file.split_once('@'))
+            .and_then(|(_, rest)| rest.strip_prefix(id))
+            .is_some_and(|suffix| [".json", ".receipt", ".wake", ".overdue"].contains(&suffix))
+    })
 }
 
 /// The generation of the question live under `id`: a `feed ask --wait` question, else the
@@ -467,10 +509,18 @@ pub(super) fn answer(
         .and_then(|()| private_dir(&store(source)))
         .map_err(write_failed)?;
     let (question, card_path) = (new.question, new.card_path);
+    let generation = new.generation.to_owned();
     let saved = commit(source, new, now)?;
     if question {
-        // The record stands for it now; one left behind is removed on the next tick.
-        let _ = std::fs::remove_file(card_path);
+        // The record stands for it now; one left behind is removed on the next tick. Under
+        // the store lock, and only while it is still the question answered: a question
+        // asked again under the id (`feed.reopen --wait`) is written under the same lock.
+        let _ = with_store_lock(source, || {
+            if generation_at(card_path).as_deref() == Some(generation.as_str()) {
+                let _ = std::fs::remove_file(card_path);
+            }
+            Ok(())
+        });
     }
     if !saved.wake {
         return Ok(None);
@@ -832,7 +882,7 @@ fn prune(source: &Path, source_name: &str, now: OffsetDateTime) {
             .iter()
             .any(|live| generation_at(live).as_deref() == Some(saved.generation.as_str()));
         // A thread still going keeps its earlier rounds.
-        if expired && !live && !super::thread::keeps(source, &id, oldest) {
+        if expired && !live && !super::thread::keeps(source, &id, oldest, now) {
             for suffix in [".json", ".receipt", ".wake", ".overdue", ".lock"] {
                 let _ = std::fs::remove_file(path(source, &id, &answer, suffix));
             }

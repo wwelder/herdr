@@ -4312,6 +4312,13 @@ mod tests {
             .position(|e| matches!(e, TranscriptEntry::User { text, .. } if text == "Turn B"))
             .expect("Turn B present");
         assert!(p1_end_idx < u3_idx, "p1:end must precede Turn B");
+        // The late turn end keeps its turn's number, below Turn B's: a client that took
+        // Turn B's end treats Turn A's as superseded (its answer came before Turn B).
+        let seq = |id: &str| match fresh.entries.iter().find(|e| e.id() == id) {
+            Some(TranscriptEntry::TurnEnd { seq, .. }) => *seq,
+            _ => panic!("{id} present"),
+        };
+        assert!(seq("p1:end") < seq("p4:end"));
     }
 
     #[test]

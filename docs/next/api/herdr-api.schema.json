@@ -23268,7 +23268,7 @@
                 },
                 "seq": {
                   "default": 0,
-                  "description": "Where this turn end sits in its conversation's store, counted from\n1: a later turn end has a higher `seq`, also across reloads, and a\nturn that ends after a rewind is numbered after everything the\nstore held before it. `seq` is per `session_id`; 0 from an older\nherdr.",
+                  "description": "Where this turn's ending record (agy: its answer step) sits in its\nconversation's store, counted from 1: a later turn has a higher\n`seq`, also across reloads, and a turn that ends after a rewind is\nnumbered after everything the store held before it. An agy turn\nthat settles only after a later turn ended (a background command\nfinishing) keeps its lower number: its answer came before that\nturn. A store rewritten in place (not appended) numbers from 1\nagain. `seq` is per `session_id`; 0 from an older herdr.",
                   "format": "uint64",
                   "minimum": 0,
                   "type": "integer"

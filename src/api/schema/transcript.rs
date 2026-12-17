@@ -414,11 +414,14 @@ pub enum TranscriptEntry {
         id: String,
         ts_ms: u64,
         status: TranscriptTurnStatus,
-        /// Where this turn end sits in its conversation's store, counted from
-        /// 1: a later turn end has a higher `seq`, also across reloads, and a
-        /// turn that ends after a rewind is numbered after everything the
-        /// store held before it. `seq` is per `session_id`; 0 from an older
-        /// herdr.
+        /// Where this turn's ending record (agy: its answer step) sits in its
+        /// conversation's store, counted from 1: a later turn has a higher
+        /// `seq`, also across reloads, and a turn that ends after a rewind is
+        /// numbered after everything the store held before it. An agy turn
+        /// that settles only after a later turn ended (a background command
+        /// finishing) keeps its lower number: its answer came before that
+        /// turn. A store rewritten in place (not appended) numbers from 1
+        /// again. `seq` is per `session_id`; 0 from an older herdr.
         #[serde(default)]
         seq: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]

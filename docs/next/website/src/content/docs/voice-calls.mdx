@@ -3,6 +3,7 @@ title: Voice calls
 description: Talk to an agy agent from HerdrUp, resume an existing conversation, and troubleshoot audio connections.
 ---
 
+The agent must run on a Linux or macOS host and stay in the foreground.
 In HerdrUp, open an Antigravity CLI (`agy`) agent in Gram and tap **Call**.
 Leave the agent's input box empty so Herdr can start live voice without
 submitting a draft. You can still type during the call. Use **Mute** to
@@ -21,6 +22,8 @@ Only the owner sees these notes.
 connection, so the mute indicator in `agy` stays unchanged. **End** closes
 both audio connections. When `agy` reports “the microphone stopped,” the
 call has ended normally.
+
+The call follows the terminal when you move a pane. Replacing the agent or moving it into the background ends the call. Once the call shows `ended`, you can dial again.
 
 Only one call can run per host. If your network changes, Herdr keeps the
 call open for 30 seconds while HerdrUp reconnects. The agent hears silence

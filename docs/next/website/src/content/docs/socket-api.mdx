@@ -484,6 +484,7 @@ Worktree commands also emit lifecycle events. `worktree.create` emits `workspace
 
 ## Voice calls
 
+Voice calls require Linux or macOS. Other hosts return `unsupported`.
 Check `ping` for `capabilities.voice_call: true`. Only the owner can control
 calls on this host. Guests, fenced clients and federation peers cannot.
 See [Voice calls](/docs/voice-calls/) for setup and troubleshooting.
@@ -501,26 +502,33 @@ Owner browser grants need `terminal` scope to control calls.
 `voice.call.start` identifies the single foreground Antigravity executable
 (`agy`, `antigravity` or `antigravity-cli`) in the target pane. It checks
 the environment and whether the host is busy, then starts a detached call
-host and waits up to 2 seconds for `starting`. The server rechecks the
-process and submits `/voice live` once through `agent.prompt_into_empty_box`.
-A refusal cancels the host and returns the original error. Attach as soon
-as the request succeeds.
+host and waits up to 2 seconds for `starting`. The server uses the same readable,
+empty box and recent input checks as `agent.prompt_into_empty_box`. The PTY
+writer submits `/voice live` and Enter together in one write. It rechecks
+the foreground process and the live call ID before each write attempt.
+A refusal cancels the host and returns the original error. The server
+checks the call again after writing. Attach as soon as the request succeeds.
 
-The host allows 10 seconds for both audio connections. Each TCP peer must
-match the original PID and process start time. The call follows the terminal
-across pane moves and ends with `agent_changed` if the process exits or changes.
+The host allows 10 seconds for both audio connections. Each TCP socket
+must belong to the pinned PID. Admission, heartbeat and caption reads
+verify that the same process, start time and executable still identify
+the only foreground Antigravity process on that terminal. The call follows
+pane moves. A missing terminal, pending replacement or lost foreground
+identity ends it with `agent_changed`.
 
 | Start error | Meaning |
 | --- | --- |
 | `agent_not_found` | The target did not resolve to a pane. |
 | `voice_not_agy` | Herdr cannot verify a unique foreground `agy` process. |
 | `agent_changed` | The pinned agent changed before the prompt. |
+| `voice_call_ended` | The call ended during startup. Check the pane before retrying. |
 | `input_box_has_text` or `input_box_unread` | Clear the draft or make the empty input box visible, then retry. |
 | `voice_needs_restart` | The running agent's `ANTIGRAVITY_MIC` is missing or differs from `127.0.0.1:<port>`. If Herdr cannot read the environment, it allows the attempt. |
 | `voice_busy` | Another call holds the host. The error data includes `active_call_id` and `active_pane_id`. A startup race with reason `busy` also returns this code. |
 | `voice_port_in_use` | The host could not bind the loopback port (`port_in_use`). |
 
 `voice.call.stop` requests hangup and waits up to 4 seconds for `ended`.
+Once `ended` is reported, the audio sockets and call lock are free for redial.
 If termination is unconfirmed, it returns `timeout`. Stopping an ended call is safe to repeat. `voice.call.status` lists the active
 call and calls that ended in the past 24 hours, newest first. A live record
 whose host process disappeared is reported as `ended` with `reason: "host_died"`.
@@ -602,6 +610,13 @@ original offset.
 For agy transcripts, guests, fenced readers and federation peers receive
 only user, assistant and tool turns. System notes (type 101) and their IDs
 in `resent` are owner-only. This also applies to proxied pages.
+
+Restricted pages still reflect subagent completions and aborts after a server restart.
+The optional `source_kind` on `agent.transcript` identifies the reader
+(`agy`, `omp`, `claude` or `codex`), independently of the selected model.
+For older peers without this field, the relay omits ambiguous notes and
+their `resent` IDs. It preserves relay entries, summaries, topic suggestions
+and the peer's paging cursors.
 
 ## Agent view queries
 

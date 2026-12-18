@@ -323,6 +323,7 @@ Worktree 命令也发出生命周期事件。`worktree.create` 发出 `workspace
 
 ## 语音通话
 
+只有 Linux 和 macOS 支持语音通话。其他主机会返回 `unsupported`。
 先检查 `ping` 是否返回 `capabilities.voice_call: true`。只有所有者能控制本机的通话。
 访客、受隔离策略限制的客户端和联邦对等端均无权调用。设置和故障排查请参阅
 [语音通话](/zh-cn/docs/voice-calls/)。
@@ -340,24 +341,29 @@ Worktree 命令也发出生命周期事件。`worktree.create` 发出 `workspace
 `voice.call.start` 确认目标窗格前台只有一个 Antigravity 进程（可执行文件名为
 `agy`、`antigravity` 或 `antigravity-cli`），检查环境和主机是否已有通话，
 然后启动独立的通话进程，最多等待 2 秒，直到进程进入 `starting` 状态。
-服务器再次核对目标进程，通过 `agent.prompt_into_empty_box` 提交一次 `/voice live`。
-如果提交被拒绝，服务器会结束通话进程并返回原始错误。成功返回后请立即连接。
+服务器沿用 `agent.prompt_into_empty_box` 的检查，确认输入框可读、为空且近期没有输入。
+PTY 写入器将 `/voice live` 和回车一次写入，每次尝试写入前都会重新核对前台进程
+和当前通话 ID。如果提交被拒绝，服务器会结束通话进程并返回原始错误。
+写入后服务器会再次确认通话仍在进行。成功返回后请立即连接。
 
-通话进程最多等待 10 秒，让 agy 建立两条音频连接。每条 TCP 连接的对端 PID 和进程启动时间
-都必须与原进程一致。移动窗格后通话仍跟随原终端。原进程退出或被替换时，
-通话以 `agent_changed` 结束。
+通话进程最多等待 10 秒，让 agy 建立两条音频连接。每条 TCP 连接的客户端套接字都必须
+属于锁定的 PID。接入、心跳和读取字幕时，主机都会确认该终端前台只有一个 Antigravity
+进程，且 PID、启动时间和可执行文件都与原进程一致。移动窗格后通话仍跟随原终端。
+如果终端消失、新进程正等待替换原进程或前台身份不再匹配，通话以 `agent_changed` 结束。
 
 | 启动错误 | 含义 |
 | --- | --- |
 | `agent_not_found` | 找不到与目标匹配的窗格。 |
 | `voice_not_agy` | 无法确定唯一的前台 `agy` 进程。 |
 | `agent_changed` | 提交前目标智能体已更换。 |
+| `voice_call_ended` | 通话在启动期间结束。重试前请先检查窗格。 |
 | `input_box_has_text` 或 `input_box_unread` | 清空草稿，确保空输入框可见后重试。 |
 | `voice_needs_restart` | 运行中的智能体缺少 `ANTIGRAVITY_MIC`，或其值与 `127.0.0.1:<port>` 不符。如果 Herdr 无法读取环境，则允许尝试启动。 |
 | `voice_busy` | 主机已有通话。错误数据中包含 `active_call_id` 和 `active_pane_id`。并发启动导致的 `busy` 也返回此错误码。 |
 | `voice_port_in_use` | 通话进程无法绑定回环端口（`port_in_use`）。 |
 
-`voice.call.stop` 请求挂断，最多等待 4 秒让通话进入 `ended` 状态。若无法确认通话已结束，则返回 `timeout`。对已结束的
+`voice.call.stop` 请求挂断，最多等待 4 秒让通话进入 `ended` 状态。报告 `ended` 时音频套接字和通话锁均已释放，可立即重拨。
+若无法确认通话已结束，则返回 `timeout`。对已结束的
 通话可重复调用。`voice.call.status` 按从新到旧的顺序列出当前通话和过去 24 小时
 内结束的通话。如果记录显示通话仍在进行，但通话进程已消失，则返回 `ended` 和
 `reason: "host_died"`。`calls` 中每条记录的结构如下。
@@ -432,6 +438,11 @@ agy 保存语音对话后，`agent.transcript` 会返回一条 `note`，其中�
 角色为 `user` 或 `talker`，时间戳保留原时区偏移量。
 对于 agy 对话记录，访客、受围栏限制的客户端和联邦对等端只能收到用户、助手和工具的对话轮次。
 系统备注（类型 101）及其在 `resent` 中的 ID 仅对所有者可见。代理转发的页面也遵循此规则。
+
+受限页面仍会反映子智能体已完成或因服务器重启而中止的状态。
+`agent.transcript` 的可选字段 `source_kind` 标记记录来源（`agy`、`omp`、`claude` 或 `codex`），
+与所选模型无关。旧版对等端返回的页面若缺少此字段，中继会移除来源不明的备注及其在
+`resent` 中的 ID，保留中继条目、摘要、话题建议和原始分页游标。
 
 ## 智能体视图查询
 

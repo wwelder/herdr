@@ -1,0 +1,166 @@
+#![cfg(unix)]
+
+//! Exercise the hidden SSH and host entry points with an isolated JSON API.
+use std::fs;
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixListener;
+use tokio::process::Command;
+use tokio::time::timeout;
+
+fn command(root: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_herdr"));
+    cmd.env_clear()
+        .env("HOME", root)
+        .env("XDG_CONFIG_HOME", root)
+        .env("XDG_STATE_HOME", root)
+        .kill_on_drop(true);
+    cmd
+}
+
+async fn response(stream: &mut (impl tokio::io::AsyncRead + Unpin), expected: u8) -> Value {
+    loop {
+        let kind = stream.read_u8().await.unwrap();
+        let len = stream.read_u32_le().await.unwrap();
+        assert!(len <= 1024 * 1024);
+        let mut body = vec![0; len as usize];
+        stream.read_exact(&mut body).await.unwrap();
+        if kind == expected {
+            return serde_json::from_slice(&body).unwrap();
+        }
+        assert_eq!(kind, b'S');
+    }
+}
+
+async fn voice_commands(root: &Path) {
+    let app = if cfg!(debug_assertions) {
+        "herdr-dev"
+    } else {
+        "herdr"
+    };
+    let dir = root.join(app).join("voice");
+    let socket = root.join("stub.sock");
+    let api = UnixListener::bind(&socket).unwrap();
+    let (requests, mut seen) = tokio::sync::mpsc::channel(8);
+    let stub = tokio::spawn(async move {
+        loop {
+            let mut stream = BufReader::new(api.accept().await.unwrap().0);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            let request: Value = serde_json::from_str(&line).unwrap();
+            let result = match request["method"].as_str().unwrap() {
+                "pane.process_info" => json!({"process_info": {}}),
+                "agent.prompt_into_empty_box" => {
+                    assert_eq!(request["params"]["target"], "w1:p1");
+                    requests
+                        .send(request["params"]["text"].clone())
+                        .await
+                        .unwrap();
+                    json!({})
+                }
+                "agent.read" => {
+                    assert_eq!(request["params"]["source"], "detection");
+                    json!({"read":{"text":"● Live 00:01 · listening · You: welcome · f6 mute"}})
+                }
+                "agent.get" => json!({"agent":{"agent_status":"working"}}),
+                "pane.send_keys" => {
+                    assert_eq!(request["params"]["pane_id"], "w1:p1");
+                    requests
+                        .send(request["params"]["keys"].clone())
+                        .await
+                        .unwrap();
+                    json!({})
+                }
+                other => panic!("unexpected method {other}"),
+            };
+            let reply = json!({"id": request["id"], "result": result});
+            stream
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+
+    let mut host = command(root)
+        .args([
+            "voice-call-host",
+            "--call-id",
+            "id",
+            "--pane",
+            "w1:p1",
+            "--agent-label",
+            "fleet",
+            "--port",
+            "0",
+            "--dir",
+        ])
+        .arg(&dir)
+        .arg("--api-socket")
+        .arg(&socket)
+        .spawn()
+        .unwrap();
+    assert_eq!(seen.recv().await.unwrap(), "/voice live");
+    let mut phone = command(root)
+        .args(["voice-attach", "--active"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = phone.stdout.take().unwrap();
+    let mut stdin = phone.stdin.take().unwrap();
+    let mut initial = response(&mut stdout, b'S').await;
+    assert_eq!(initial["call_id"], "id");
+    assert_eq!(initial["state"], "starting");
+    while initial["user_caption"].is_null() {
+        initial = response(&mut stdout, b'S').await;
+    }
+    assert_eq!(initial["user_caption"], "welcome");
+    stdin
+        .write_all(b"C\x0d\0\0\0{\"op\":\"mute\"}")
+        .await
+        .unwrap();
+    assert_eq!(seen.recv().await.unwrap(), json!(["F6"]));
+    stdin
+        .write_all(b"C\x0f\0\0\0{\"op\":\"hangup\"}")
+        .await
+        .unwrap();
+    assert_eq!(seen.recv().await.unwrap(), "/voice stop");
+    loop {
+        let state = response(&mut stdout, b'S').await;
+        if state["state"] == "ended" {
+            assert_eq!(state["reason"], "hangup");
+            break;
+        }
+    }
+    assert!(host.wait().await.unwrap().success());
+    assert!(phone.wait().await.unwrap().success());
+    stub.abort();
+    assert!(dir.join("id.log").is_file());
+    for id in ["id", "unknown"] {
+        let result = command(root)
+            .args(["voice-attach", "--call", id])
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2));
+        let mut bytes = result.stdout.as_slice();
+        assert_eq!(
+            response(&mut bytes, b'S').await,
+            json!({"v":1,"call_id":id,"state":"ended","reason":"no_such_call"})
+        );
+        assert!(bytes.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn voice_hidden_commands_use_supplied_socket_and_pipe_framed_bytes() {
+    let root = std::env::temp_dir().join(format!("vh-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let result = timeout(Duration::from_secs(8), voice_commands(&root)).await;
+    fs::remove_dir_all(root).unwrap();
+    result.unwrap();
+}

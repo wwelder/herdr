@@ -1347,6 +1347,23 @@ mod tests {
                 let mut bytes = vec![0; text.len()];
                 peer.read_exact(&mut bytes).unwrap();
                 assert_eq!(bytes, text);
+            } else if !text.is_empty() {
+                // Make the first authorized text write hit EAGAIN. Free
+                // space before invalidating the call and retrying the write.
+                let mut filled = 0;
+                for chunk in [&[0u8; 8192][..], &[0u8][..]] {
+                    loop {
+                        match runner.file.as_ref().write(chunk) {
+                            Ok(0) => panic!("actor socket closed"),
+                            Ok(n) => filled += n,
+                            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(err) => panic!("filling actor socket: {err}"),
+                        }
+                    }
+                }
+                assert_eq!(runner.flush_pending_writes_once().unwrap(), None);
+                assert!(runner.active_submission.is_some());
+                peer.read_exact(&mut vec![0; filled]).unwrap();
             }
             runner.schedule_submission_enter();
             // Already queued and scheduled, still awaiting fd readiness.

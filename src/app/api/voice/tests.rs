@@ -249,6 +249,25 @@ async fn voice_stalled_app_rejects_expired_actions_and_stale_f6_after_new_call()
 }
 
 #[tokio::test]
+async fn voice_call_change_after_prompt_text_withholds_enter() {
+    let mut f = Fixture::new(&[RULE, "\x1b[94m>\x1b[39m ", RULE, "? for shortcuts\x1b[2;3H"]);
+    let params = f.params(VoiceAction::Stop);
+    let (tx, rx) = std::sync::mpsc::channel();
+    f.app
+        .handle_voice_pane_in("v".into(), params, tx, f.dir.0.clone());
+    let text = tokio::time::timeout(Duration::from_secs(1), f.rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(text, "/voice stop");
+    fs::write(f.dir.0.join("active.lock"), "next").unwrap();
+    let response: Value =
+        serde_json::from_str(&rx.recv_timeout(Duration::from_secs(2)).unwrap()).unwrap();
+    assert_eq!(response["error"]["code"], "agent_prompt_failed");
+    assert!(f.rx.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn voice_pinned_prompt_is_independent_of_screen_agent_hints() {
     let mut f = Fixture::new(&[RULE, "\x1b[94m>\x1b[39m ", RULE, "? for shortcuts\x1b[2;3H"]);
     f.app

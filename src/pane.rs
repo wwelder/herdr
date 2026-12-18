@@ -1764,8 +1764,9 @@ impl ScreenDrawScanner {
             (Osc, _) => Osc,
             (ControlString, _) => ControlString,
             (_, 0x1b) => Escape,
-            // C0 controls run inside a sequence without ending it.
-            (Escape | EscapeIntermediate | Csi, 0x00..=0x1f) => self.state,
+            // C0 controls run inside a sequence without ending it; DEL is
+            // ignored there.
+            (Escape | EscapeIntermediate | Csi, 0x00..=0x1f | 0x7f) => self.state,
             (Escape, b'[') => Csi,
             (Escape, b']') => Osc,
             (Escape, b'P' | b'X' | b'^' | b'_') => ControlString,
@@ -1806,6 +1807,10 @@ pub struct PaneRuntime {
     last_resize: Cell<Option<ResizeObservation>>,
     /// When herdr last nudged the child to redraw (`nudge_child_redraw`).
     last_redraw_nudge: Cell<Option<std::time::Instant>>,
+    /// `test_process_pty_bytes`'s reader state, kept across calls as a PTY
+    /// reader keeps its own.
+    #[cfg(test)]
+    test_screen_draws: Mutex<ScreenDrawScanner>,
     child_pid: Arc<AtomicU32>,
     reported_cwd: Arc<Mutex<Option<std::path::PathBuf>>>,
     persistence_cwd: Mutex<Option<std::path::PathBuf>>,
@@ -3115,6 +3120,8 @@ impl PaneRuntime {
             current_size: Cell::new((rows, cols, cell_width_px, cell_height_px)),
             last_resize: Cell::new(None),
             last_redraw_nudge: Cell::new(None),
+            #[cfg(test)]
+            test_screen_draws: Mutex::new(ScreenDrawScanner::default()),
             child_pid,
             reported_cwd,
             persistence_cwd: Mutex::new(None),
@@ -3809,6 +3816,8 @@ impl PaneRuntime {
             current_size: Cell::new((rows, cols, 0, 0)),
             last_resize: Cell::new(None),
             last_redraw_nudge: Cell::new(None),
+            #[cfg(test)]
+            test_screen_draws: Mutex::new(ScreenDrawScanner::default()),
             child_pid,
             reported_cwd,
             persistence_cwd: Mutex::new(None),
@@ -4695,7 +4704,12 @@ impl PaneRuntime {
         self.content_seq.fetch_add(1, Ordering::AcqRel);
         let (tx, _rx) = mpsc::channel(1);
         let result = self.terminal.process_pty_bytes(self.pane_id, 0, bytes, &tx);
-        if ScreenDrawScanner::default().draws(bytes) {
+        let draws = self
+            .test_screen_draws
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .draws(bytes);
+        if draws {
             self.pty_screen_output_seq.fetch_add(1, Ordering::Release);
         }
         self.content_seq.fetch_add(1, Ordering::Release);
@@ -4744,6 +4758,8 @@ impl PaneRuntime {
                 current_size: Cell::new((rows, cols, 0, 0)),
                 last_resize: Cell::new(None),
                 last_redraw_nudge: Cell::new(None),
+                #[cfg(test)]
+                test_screen_draws: Mutex::new(ScreenDrawScanner::default()),
                 child_pid: Arc::new(AtomicU32::new(0)),
                 reported_cwd: Arc::new(Mutex::new(None)),
                 persistence_cwd: Mutex::new(None),
@@ -4807,6 +4823,8 @@ mod tests {
             b"\x1b_foo\x07abc\x1b\\",
             b"\x1b\x07[0m",
             b"\x1b[3\x08;3H",
+            b"\x1b]0;title\x1b\x7f[?25h\x07",
+            b"\x1b\x7f[0m",
             b"\xc2\x9b",
             b"\xe2",
             b"\x9b\x80\xff",
@@ -6325,6 +6343,8 @@ mod tests {
             current_size: Cell::new((80, 24, 0, 0)),
             last_resize: Cell::new(None),
             last_redraw_nudge: Cell::new(None),
+            #[cfg(test)]
+            test_screen_draws: Mutex::new(ScreenDrawScanner::default()),
             child_pid: Arc::new(AtomicU32::new(0)),
             reported_cwd: Arc::new(Mutex::new(None)),
             child_wait_completed: None,
@@ -6371,6 +6391,8 @@ mod tests {
             current_size: Cell::new((80, 24, 0, 0)),
             last_resize: Cell::new(None),
             last_redraw_nudge: Cell::new(None),
+            #[cfg(test)]
+            test_screen_draws: Mutex::new(ScreenDrawScanner::default()),
             child_pid: Arc::new(AtomicU32::new(0)),
             reported_cwd: Arc::new(Mutex::new(None)),
             child_wait_completed: None,

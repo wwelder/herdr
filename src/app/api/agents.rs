@@ -1873,9 +1873,7 @@ fn input_box_refusal(
     target: &str,
     now: std::time::Instant,
 ) -> Option<InputBoxRefusal> {
-    use crate::terminal::{
-        InputBoxReading, INPUT_BOX_RESIZE_OUTPUT_GRACE, INPUT_BOX_RESIZE_SETTLE,
-    };
+    use crate::terminal::{InputBoxReading, INPUT_BOX_RESIZE_OUTPUT_GRACE};
 
     let unread = |why: String| {
         Some(InputBoxRefusal::Immediate(
@@ -1884,8 +1882,8 @@ fn input_box_refusal(
         ))
     };
     let last_resize = runtime.last_resize();
-    let recently_resized =
-        last_resize.is_some_and(|resize| now < resize.at + INPUT_BOX_RESIZE_SETTLE);
+    let settle = crate::terminal::input_box_resize_settle(agent);
+    let recently_resized = last_resize.is_some_and(|resize| now < resize.at + settle);
     let awaiting_post_resize_output = last_resize
         .is_some_and(|resize| runtime.pty_screen_output_seq() == resize.pty_screen_output_seq);
     let unredrawn_shrink =
@@ -1950,22 +1948,33 @@ fn input_box_refusal(
     }
     match crate::terminal::read_input_box(agent, &frame.lines, frame.cursor) {
         InputBoxReading::Empty => {
-            if awaiting_post_resize_output && (recently_resized || unredrawn_shrink) {
-                let message = format!(
+            let message = || {
+                format!(
                     "agent {target} has not redrawn its screen after a resize; nothing was written"
-                );
-                // Only printing clears this guard (a cursor show or a style
-                // reset does not), so the redraw a nudge asks for must print
-                // the box again, bringing back any draft a shrink cut off.
+                )
+            };
+            if unredrawn_shrink {
+                // The shrink may have cut a draft off the box. Only printing
+                // clears this guard (a cursor show or a style reset does
+                // not), so the redraw a nudge asks for must print the box
+                // again, bringing back the draft.
                 Some(if recently_resized && !resize_missed {
-                    InputBoxRefusal::ResizeSettling("input_box_unread", message)
+                    InputBoxRefusal::ResizeSettling("input_box_unread", message())
                 } else {
                     InputBoxRefusal::Stale {
                         code: "input_box_unread",
-                        message,
+                        message: message(),
                         settling: recently_resized,
                     }
                 })
+            } else if awaiting_post_resize_output && recently_resized && !resize_missed {
+                // A redraw may still be on its way; past the grace the child
+                // did not see the resize, and with no shrink a whole box that
+                // reads empty is empty.
+                Some(InputBoxRefusal::ResizeSettling(
+                    "input_box_unread",
+                    message(),
+                ))
             } else {
                 None
             }
@@ -4001,6 +4010,69 @@ mod tests {
         ));
         draw();
         assert_eq!(check(resized.at + Duration::from_millis(1_800)), None);
+    }
+
+    /// Claude and Codex redraw at once on `SIGWINCH`, so they wait for a
+    /// resize's redraw no longer than before (only agy's full redraw is slow),
+    /// and a shrink they did not redraw refuses once that wait is over. A whole
+    /// box that reads empty after a resize that did not narrow the pane is
+    /// empty once the child has had the grace to answer, for agy too.
+    #[tokio::test]
+    async fn into_empty_box_check_waits_briefly_unless_a_shrink_may_hide_a_draft() {
+        use crate::terminal::INPUT_BOX_RESIZE_OUTPUT_GRACE;
+
+        let screens = [
+            (Agent::Claude, "\u{276f}\u{a0}"),
+            (Agent::Antigravity, "\x1b[94m>\x1b[39m "),
+        ];
+        for (agent, glyph) in screens {
+            let (runtime, _rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+            runtime.test_process_pty_bytes(
+                [
+                    "\x1b[H\x1b[2Jearlier output",
+                    BOX_RULE,
+                    glyph,
+                    BOX_RULE,
+                    "  footer\x1b[3;3H",
+                ]
+                .join("\r\n")
+                .as_bytes(),
+            );
+            let check = |now| input_box_refusal(&runtime, agent, "reviewer", now);
+            // A height change no child saw (it cancelled out before the PTY).
+            runtime.resize(25, 80, 0, 0);
+            let taller = runtime.last_resize().expect("resize recorded");
+            assert!(!taller.unredrawn_shrink);
+            assert!(
+                matches!(
+                    check(taller.at + Duration::from_millis(100)),
+                    Some(InputBoxRefusal::ResizeSettling("input_box_unread", _))
+                ),
+                "{agent:?}"
+            );
+            assert_eq!(
+                check(taller.at + INPUT_BOX_RESIZE_OUTPUT_GRACE),
+                None,
+                "{agent:?}"
+            );
+            // A shrink the child did not redraw.
+            runtime.resize(25, 60, 0, 0);
+            let narrower = runtime.last_resize().expect("resize recorded");
+            assert!(narrower.unredrawn_shrink);
+            let after_grace = check(narrower.at + INPUT_BOX_RESIZE_OUTPUT_GRACE);
+            let settling = agent == Agent::Antigravity;
+            assert!(
+                matches!(
+                    after_grace,
+                    Some(InputBoxRefusal::Stale {
+                        code: "input_box_unread",
+                        settling: s,
+                        ..
+                    }) if s == settling
+                ),
+                "{agent:?}: {after_grace:?}"
+            );
+        }
     }
 
     /// A width shrink can cut a draft off the right edge of its box, and a

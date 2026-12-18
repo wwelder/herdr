@@ -290,6 +290,17 @@ impl TerminalRuntime {
         self.0.last_redraw_nudge()
     }
 
+    /// A redraw nudge within `INPUT_BOX_RESIZE_SETTLE` before `now` that the
+    /// child has begun answering: it printed since the last resize or nudge.
+    #[cfg(unix)]
+    pub(crate) fn nudged_redraw_in_progress(&self, now: std::time::Instant) -> bool {
+        self.last_redraw_nudge()
+            .is_some_and(|at| now < at + super::INPUT_BOX_RESIZE_SETTLE)
+            && self
+                .last_resize()
+                .is_some_and(|resize| self.pty_screen_output_seq() != resize.pty_screen_output_seq)
+    }
+
     /// No redraw nudge within `INPUT_BOX_REDRAW_NUDGE_COOLDOWN` before `now`.
     pub(crate) fn redraw_nudge_cooled_down(&self, now: std::time::Instant) -> bool {
         self.last_redraw_nudge()

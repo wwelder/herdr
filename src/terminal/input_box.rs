@@ -24,12 +24,25 @@ use crate::detect::Agent;
 
 /// Kinds whose input box herdr reads. Any other kind is refused unread.
 pub(crate) const INPUT_BOX_AGENTS: [Agent; 3] = [Agent::Claude, Agent::Codex, Agent::Antigravity];
-/// How long `agent.prompt_into_empty_box` may wait for a pane to redraw its
-/// input box after an actual PTY resize or redraw nudge. On `SIGWINCH` agy
-/// wipes its live region at once, clears the screen ~150ms later and only
-/// then redraws its whole conversation: up to 1.9s on agy 1.6.0 (390 full
-/// redraws in fleet logs, p99 1.75s).
+/// The longest `agent.prompt_into_empty_box` may wait for a pane to redraw
+/// its input box after an actual PTY resize or redraw nudge: agy's wait. On
+/// `SIGWINCH` agy wipes its live region at once, clears the screen ~150ms
+/// later and only then redraws its whole conversation: up to 1.9s on agy
+/// 1.6.0 (390 full redraws in fleet logs, p99 1.75s).
 pub(crate) const INPUT_BOX_RESIZE_SETTLE: Duration = Duration::from_secs(3);
+/// The wait for kinds that redraw at once on `SIGWINCH` (Claude, Codex).
+/// Waiting longer would only let unrelated output pass for their redraw.
+const INPUT_BOX_FAST_REDRAW_SETTLE: Duration = Duration::from_millis(500);
+
+/// How long `agent.prompt_into_empty_box` may wait for `agent` to redraw its
+/// input box after an actual PTY resize or redraw nudge.
+pub(crate) fn input_box_resize_settle(agent: Agent) -> Duration {
+    if agent == Agent::Antigravity {
+        INPUT_BOX_RESIZE_SETTLE
+    } else {
+        INPUT_BOX_FAST_REDRAW_SETTLE
+    }
+}
 /// A child that has drawn nothing this long after a resize did not see it (a
 /// size change that cancelled out before reaching the PTY): agy answers
 /// `SIGWINCH` within milliseconds.

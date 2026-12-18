@@ -143,6 +143,31 @@ fn protocol_schema_document() -> serde_json::Value {
 }
 
 #[test]
+fn voice_call_documented_results_decode_in_all_locales() {
+    let docs =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/next/website/src/content/docs");
+    for locale in ["", "ja", "zh-cn"] {
+        let guide = std::fs::read_to_string(docs.join(locale).join("socket-api.mdx")).unwrap();
+        for method in ["start", "stop", "status"] {
+            let prefix = format!("| `voice.call.{method}` |");
+            let row = guide
+                .lines()
+                .find(|line| line.starts_with(&prefix))
+                .unwrap();
+            let example = row.split('|').nth(3).unwrap().split('`').nth(1).unwrap();
+            let result: ResponseResult = serde_json::from_str(example)
+                .unwrap_or_else(|err| panic!("{locale} {method}: {err}"));
+            assert!(matches!(
+                (method, result),
+                ("start", ResponseResult::VoiceCallStarted(_))
+                    | ("stop", ResponseResult::VoiceCallStopped(_))
+                    | ("status", ResponseResult::VoiceCallStatus(_))
+            ));
+        }
+    }
+}
+
+#[test]
 fn voice_call_is_optional_and_the_process_probe_is_private() {
     let legacy: ServerCapabilities =
         serde_json::from_value(serde_json::json!({"live_handoff": false})).unwrap();

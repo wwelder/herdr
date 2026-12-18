@@ -15,6 +15,9 @@ conversation. Live captions are provisional. When `agy` saves a spoken
 exchange at a handoff or hangup, it appears as a **Voice call** note in the
 transcript.
 Clients recognize these notes by the optional `voice_lines` field. The source remains `other`.
+Only the owner sees these transcript notes. Mute silences the microphone
+immediately. Herdr checks the live status in `agy` and retries if the change
+has yet to take effect.
 
 Only one call can run per host. If your network changes, Herdr keeps the
 call open for 20 seconds while HerdrUp reconnects. The agent hears silence
@@ -48,8 +51,9 @@ ANTIGRAVITY_MIC=127.0.0.1:47130 agy --conversation <id>
 ```
 
 This keeps the conversation history. Herdr never restarts the agent for
-you when you call. If you use `agent.start` for `agy`, Herdr includes the
-address even in a shell opened before the upgrade.
+you when you call. When `agent.start` detects an older shell without
+`ANTIGRAVITY_MIC`, it supplies the address for that launch. It preserves
+existing values. For a manual launch in csh or tcsh, prefix the example with `env`.
 
 ## Interrupt the talker
 

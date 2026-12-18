@@ -327,13 +327,15 @@ Worktree 命令也发出生命周期事件。`worktree.create` 发出 `workspace
 访客、受隔离策略限制的客户端和联邦对等端均无权调用。设置和故障排查请参阅
 [语音通话](/zh-cn/docs/voice-calls/)。
 
+所有者通过浏览器控制通话需要 `terminal` 权限。
+
 ### 通话控制
 
 | 方法 | 参数 | 结果示例 |
 | --- | --- | --- |
-| `voice.call.start` | `{"target":"fleet"}`，可指定窗格 ID 或智能体名称。 | `{"call_id":"c1","pane_id":"w1:p2","agent":"fleet","port":47130,"state":"starting","attach":["herdr","voice-attach","--call","c1"]}` |
-| `voice.call.stop` | `{"call_id":"c1"}` | `{"call_id":"c1","state":"ended"}` |
-| `voice.call.status` | `{}`，或用 `{"call_id":"c1"}` 查询一通电话。 | 无记录时为 `{"calls":[],"port":47130}`。 |
+| `voice.call.start` | `{"target":"fleet"}`，可指定窗格 ID 或智能体名称。 | `{"type":"voice_call_started","call_id":"c1","pane_id":"w1:p2","agent":"fleet","port":47130,"state":"starting","attach":["herdr","voice-attach","--call","c1"]}` |
+| `voice.call.stop` | `{"call_id":"c1"}` | `{"type":"voice_call_stopped","call_id":"c1","state":"ended"}` |
+| `voice.call.status` | `{}`，或用 `{"call_id":"c1"}` 查询一通电话。 | 无记录时为 `{"type":"voice_call_status","calls":[],"port":47130}`。 |
 
 `voice.call.start` 检查目标并启动独立的通话进程，最多等待 2 秒，直到进程进入
 `starting` 状态或启动失败。成功返回后请立即连接。通话进程只在输入框为空时
@@ -387,11 +389,18 @@ JSON 使用 UTF-8，PCM 使用有符号 16 位小端单声道格式。
 ```json
 {
   "v": 1, "call_id": "c1", "pane_id": "w1:p2", "agent": "fleet",
-  "state": "listening", "muted": false, "user_caption": null,
+  "state": "listening", "muted": false, "agy_muted": false,
+  "user_caption": null,
   "agent_caption": null, "elapsed_ms": 1234, "mic_rate": 16000,
   "speaker_rate": 24000, "reason": null
 }
 ```
+
+`muted` 表示主机端的麦克风静音状态。静音时，主机立即清空输入缓冲区并发送静音数据。
+可选字段 `agy_muted` 表示最近一次从实时状态行确认的静音状态，无法确认时为 `null`。
+两个布尔值不一致时，更改仍在等待生效。主机根据更新后的实时状态重试 F6，间隔至少
+1.5 秒。重复发送命令或重新连接会立即触发检查。通话自然结束时，主机最多用 2 秒
+传送队列中剩余的扬声器音频，然后发送最后一帧 `S`。主动挂断时跳过此步骤。
 
 `state` 的取值为 `starting`、`listening`、`speaking`、`thinking`、`muted`、
 `reconnecting` 或 `ended`。字幕可用时为字符串，否则为 `null`。
@@ -412,6 +421,7 @@ agy 保存语音对话后，`agent.transcript` 会返回一条 `note`，其中�
 客户端通过可选字段 `voice_lines` 是否存在来识别语音备注。该字段按发言顺序列出
 `{"role":"user","at":"2026-12-17T17:59:13-08:00","text":"Hello"}` 这样的对象。
 角色为 `user` 或 `talker`，时间戳保留原时区偏移量。
+只有所有者能收到语音备注及其在 `resent` 中的 ID。
 
 ## 智能体视图查询
 

@@ -328,13 +328,15 @@ worktree コマンドはライフサイクルイベントも発行します。`w
 のピアからは操作できません。設定とトラブル対処については [音声通話](/ja/docs/voice-calls/)
 を参照してください。
 
+オーナーのブラウザーからの通話操作には `terminal` スコープが必要です。
+
 ### 通話の制御
 
 | メソッド | パラメーター | 結果の例 |
 | --- | --- | --- |
-| `voice.call.start` | `{"target":"fleet"}` にペイン ID またはエージェント名を指定します。 | `{"call_id":"c1","pane_id":"w1:p2","agent":"fleet","port":47130,"state":"starting","attach":["herdr","voice-attach","--call","c1"]}` |
-| `voice.call.stop` | `{"call_id":"c1"}` | `{"call_id":"c1","state":"ended"}` |
-| `voice.call.status` | `{}` または 1 件に絞る場合は `{"call_id":"c1"}`。 | 記録がないときは `{"calls":[],"port":47130}`。 |
+| `voice.call.start` | `{"target":"fleet"}` にペイン ID またはエージェント名を指定します。 | `{"type":"voice_call_started","call_id":"c1","pane_id":"w1:p2","agent":"fleet","port":47130,"state":"starting","attach":["herdr","voice-attach","--call","c1"]}` |
+| `voice.call.stop` | `{"call_id":"c1"}` | `{"type":"voice_call_stopped","call_id":"c1","state":"ended"}` |
+| `voice.call.status` | `{}` または 1 件に絞る場合は `{"call_id":"c1"}`。 | 記録がないときは `{"type":"voice_call_status","calls":[],"port":47130}`。 |
 
 `voice.call.start` は対象を確認し、独立した通話プロセスを起動します。`starting` に
 なるか起動に失敗するまで、最大 2 秒待ちます。成功したらすぐに接続してください。
@@ -392,11 +394,20 @@ JSON は UTF-8、PCM は符号付き 16 ビットのリトルエンディアン�
 ```json
 {
   "v": 1, "call_id": "c1", "pane_id": "w1:p2", "agent": "fleet",
-  "state": "listening", "muted": false, "user_caption": null,
+  "state": "listening", "muted": false, "agy_muted": false,
+  "user_caption": null,
   "agent_caption": null, "elapsed_ms": 1234, "mic_rate": 16000,
   "speaker_rate": 24000, "reason": null
 }
 ```
+
+`muted` はホスト側のマイクのミュート状態です。ミュートすると入力バッファが
+空になり、直ちに無音を送ります。任意の `agy_muted` は最新のライブ状態行で
+確認したミュート状態で、確認できない場合は `null` です。2 つの真偽値が異なる間は
+変更が反映されていません。ホストは最新の表示を確認し、1.5 秒以上の間隔で F6 を
+再試行します。同じ操作を繰り返すか再接続すると、すぐに状態を再確認します。
+自然に終了した場合、最後の `S` の前に最大 2 秒間、送信待ちの音声を転送します。
+明示的に切断するとこの処理を省きます。
 
 `state` は `starting`、`listening`、`speaking`、`thinking`、`muted`、
 `reconnecting`、`ended` のいずれかです。字幕は取得できれば文字列、なければ
@@ -420,6 +431,7 @@ agy が音声のやり取りを保存すると、`agent.transcript` は `source:
 `{"role":"user","at":"2026-12-17T17:59:13-08:00","text":"Hello"}` のような
 オブジェクトが発話順に並びます。ロールは `user` と `talker` で、タイムスタンプは
 元の時差を保持します。
+音声メモとその `resent` 内の ID はオーナーにのみ返します。
 
 ## エージェントビューのクエリ
 

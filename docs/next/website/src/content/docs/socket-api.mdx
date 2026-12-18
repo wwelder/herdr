@@ -627,14 +627,13 @@ objects in order. Roles are `user` and `talker`. The timestamp retains its
 original offset.
 For agy transcripts, guests, fenced readers and federation peers receive
 only user, assistant and tool turns. System notes (type 101) and their IDs
-in `resent` are owner-only. This also applies to proxied pages.
+in `resent` are owner-only. Restricted pages still reflect subagent
+completions and aborts after a server restart.
 
-Restricted pages still reflect subagent completions and aborts after a server restart.
-The optional `source_kind` on `agent.transcript` identifies the reader
-(`agy`, `omp`, `claude` or `codex`), independently of the selected model.
-For older peers without this field, the relay omits ambiguous notes and
-their `resent` IDs. It preserves relay entries, summaries, topic suggestions
-and the peer's paging cursors.
+The server that reads the transcript enforces these rules. Relays forward
+the entire page unchanged, including notes, resent IDs and paging cursors.
+Older servers keep their existing behavior. Update the server that hosts
+the agy session to apply these restrictions.
 
 ## Agent view queries
 

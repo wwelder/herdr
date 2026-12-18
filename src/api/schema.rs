@@ -378,10 +378,14 @@ impl Method {
         )
     }
 
-    /// Forget the request's `input_source` claim. Only the owner may say a
-    /// write acts for the owner; guests and federation peers never can.
-    pub(crate) fn clear_input_source(&mut self) {
+    /// Apply the same restrictions at guest, fence and federation ingress.
+    /// Only owners can attribute input to themselves or read agy system steps.
+    /// A proxy never sends this internal flag or rewrites the returned page.
+    pub(crate) fn restrict_non_owner(&mut self) {
         self.set_input_source(None);
+        if let Self::AgentTranscript(params) = self {
+            params.agy_turns_only = true;
+        }
     }
 
     /// Replace the request's `input_source` claim on every write that

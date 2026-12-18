@@ -477,7 +477,6 @@ fn project_history(result: ResponseResult) -> Option<serde_json::Value> {
 /// may call `agent.answer*` and `agent.dismiss_ask`).
 fn project_transcript(result: ResponseResult) -> Option<serde_json::Value> {
     let ResponseResult::AgentTranscript {
-        source_kind,
         agent,
         pane_id,
         session_id,
@@ -571,9 +570,6 @@ fn project_transcript(result: ResponseResult) -> Option<serde_json::Value> {
         "recap": serde_json::Value::Null,
         "now_unix_ms": now_unix_ms,
     });
-    if let Some(kind) = source_kind {
-        projected["source_kind"] = kind.into();
-    }
     if let Some(subagents) = subagents {
         projected["subagents"] = serde_json::to_value(subagents).ok()?;
     }
@@ -704,7 +700,7 @@ fn serve_request(
     ends: &Cell<bool>,
 ) -> std::io::Result<()> {
     // A guest never acts for the owner, whatever it claims.
-    request.method.clear_input_source();
+    request.method.restrict_non_owner();
     let id = request.id.clone();
     let method = crate::api::api_method_name(&request.method);
     let forbidden = |stream: &mut ApiStream| {
@@ -902,7 +898,6 @@ fn serve_request(
             let request = Request {
                 id: id.clone(),
                 method: Method::AgentTranscript(AgentTranscriptParams {
-                    agy_turns_only: true,
                     target: agent.pane_id,
                     ..params
                 }),
@@ -3455,7 +3450,6 @@ pub(super) mod tests {
             by: Some("Ana (via HerdrUp)".into()),
         };
         let projected = project_transcript(ResponseResult::AgentTranscript {
-            source_kind: None,
             agent: "a".into(),
             pane_id: "p".into(),
             session_id: "s".into(),
@@ -3491,7 +3485,6 @@ pub(super) mod tests {
         };
         let to_topic = relay("r1", TranscriptRelayDirection::ToTopic);
         let projected = project_transcript(ResponseResult::AgentTranscript {
-            source_kind: None,
             agent: "a".into(),
             pane_id: "p".into(),
             session_id: "s".into(),
@@ -4136,7 +4129,6 @@ pub(super) mod tests {
             }]),
         };
         let page = |resent: Option<Vec<String>>| ResponseResult::AgentTranscript {
-            source_kind: None,
             agent: "a".into(),
             pane_id: "p".into(),
             session_id: "s".into(),

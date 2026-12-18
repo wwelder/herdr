@@ -51,23 +51,6 @@ pub(crate) enum TranscriptReadError {
     Read(agent_transcript::TranscriptError),
 }
 
-impl TranscriptKind {
-    fn source_kind(&self) -> &'static str {
-        match self {
-            Self::Omp { .. } => "omp",
-            Self::Agy { .. } => "agy",
-            Self::Harness {
-                harness: Harness::Claude,
-                ..
-            } => "claude",
-            Self::Harness {
-                harness: Harness::Codex,
-                ..
-            } => "codex",
-        }
-    }
-}
-
 impl TranscriptSource {
     /// Read one page of this agent's transcript. Disk I/O: call it on a
     /// worker thread, never on the main loop.
@@ -296,7 +279,6 @@ fn transcript_response(
         Ok(page) => encode_success(
             id,
             ResponseResult::AgentTranscript {
-                source_kind: Some(source.kind.source_kind().into()),
                 agent: source.agent.clone(),
                 pane_id: source.pane_id.clone(),
                 session_id: page.session_id,
@@ -368,7 +350,6 @@ mod tests {
         let now = fresh["result"]["now_unix_ms"].as_u64().unwrap();
         assert!(now >= before_read && now <= crate::app::actions::current_unix_ms());
         assert_eq!(fresh["result"]["entries"], json!([]));
-        assert_eq!(fresh["result"]["source_kind"], "omp");
         assert_eq!(fresh["result"]["pending_ask"], Value::Null);
         let after = fresh["result"]["after"].as_str().unwrap();
 
@@ -378,6 +359,38 @@ mod tests {
         let first = respond(&source, Some(after));
         assert_eq!(first["result"]["entries"][0]["kind"], "user", "{first}");
         assert_eq!(first["result"]["entries"][0]["text"], "first");
+    }
+
+    #[test]
+    fn non_owner_omp_transcript_keeps_notes_with_or_without_an_agy_model() {
+        let mut session = Fixture::new("omp-notes");
+        let source = TranscriptSource {
+            kind: TranscriptKind::Omp {
+                path: session.path.clone(),
+            },
+            agent: "agy".into(),
+            pane_id: "w1:p1".into(),
+            other_prompts: Vec::new(),
+        };
+        session.user("check inbox");
+        session.note("gitmoot-inbox", "please review", true, Value::Null);
+        session.note("advisor", "review done", true, Value::Null);
+        for with_model in [false, true] {
+            if with_model {
+                session.push(json!({"type":"model_change","model":"agy-cli/gemini-4-neon-medium"}));
+            }
+            let owner = respond(&source, None);
+            let mut params: AgentTranscriptParams =
+                serde_json::from_value(json!({"target":"agy"})).unwrap();
+            params.agy_turns_only = true;
+            let page: Value =
+                serde_json::from_str(&transcript_response("t".into(), &source, params)).unwrap();
+            let entries = &page["result"]["entries"];
+            assert_eq!(entries, &owner["result"]["entries"]);
+            assert_eq!(entries[1]["kind"], "note");
+            assert_eq!(entries[2]["kind"], "note");
+            assert_eq!(page["result"]["model"]["harness"] == "agy", with_model);
+        }
     }
 
     #[test]
@@ -424,7 +437,6 @@ mod tests {
         let reply = respond(&source, None);
         assert_eq!(reply["result"]["type"], "agent_transcript", "{reply}");
         assert_eq!(reply["result"]["agent"], "agy");
-        assert_eq!(reply["result"]["source_kind"], "agy");
         assert_eq!(reply["result"]["session_id"], "conv-fixture-0001");
         assert_eq!(reply["result"]["entries"][0]["kind"], "user");
         assert_eq!(reply["result"]["entries"][0]["text"], "Hey");

@@ -2211,7 +2211,7 @@ fn input_source_is_set_and_cleared_on_every_write_that_carries_it() {
         request.method.set_input_source(Some(InputSource::App));
         let stamped = serde_json::to_value(&request).unwrap();
         assert_eq!(stamped["params"]["input_source"], "app", "{write}");
-        request.method.clear_input_source();
+        request.method.restrict_non_owner();
         let cleared = serde_json::to_value(&request).unwrap();
         assert!(cleared["params"].get("input_source").is_none(), "{write}");
     }

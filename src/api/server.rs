@@ -70,7 +70,6 @@ mod peer_channel_tests;
 mod stream_read;
 #[cfg(test)]
 mod subscription_socket_tests;
-mod transcript;
 #[cfg(herdr_voice)]
 mod voice;
 
@@ -1712,7 +1711,7 @@ fn handle_principal_connection(
     // `input_source: "app"` speaks for the owner, so only the owner's own
     // connection may claim it.
     if federation.is_some() {
-        request.method.clear_input_source();
+        request.method.restrict_non_owner();
     }
 
     // Federation capability gate. Local (unix-socket) connections carry `None`
@@ -1756,13 +1755,12 @@ fn handle_principal_connection(
     // owner connections are checked, and only while a fence can exist: with the
     // fence off and no fenced pane alive this costs one atomic load.
     let mut fenced_stream_namespace = None;
-    let mut caller_fence = crate::platform::FencePeer::Unfenced;
     if matches!(principal, ConnectionPrincipal::Owner) && crate::fence::api_gate_active() {
-        caller_fence = match &stream {
+        let peer = match &stream {
             ApiStream::Local(local) => crate::platform::local_stream_fence_peer(local),
             ApiStream::Tcp(_) => crate::platform::FencePeer::Unfenced,
         };
-        match fence_gate(&mut request, caller_fence, federation_peers) {
+        match fence_gate(&mut request, peer, federation_peers) {
             FenceGate::Pass => {}
             FenceGate::Stream(mount_namespace) => fenced_stream_namespace = Some(mount_namespace),
             FenceGate::Refuse(message) => {
@@ -2133,10 +2131,6 @@ fn handle_principal_connection(
             finish_wait_response(&mut stream, response, &request_id, method, changes_ui)
         }
         mut method_body => {
-            if let Method::AgentTranscript(params) = &mut method_body {
-                params.agy_turns_only =
-                    federation.is_some() || caller_fence != crate::platform::FencePeer::Unfenced;
-            }
             if let Method::FeedAsk(params) = &mut method_body {
                 params.caller_pids = match &stream {
                     ApiStream::Local(local) => crate::platform::local_stream_peer_lineage(local),
@@ -2163,11 +2157,6 @@ fn handle_principal_connection(
                 stop_caller,
                 Some(response_write_rx),
             );
-            let response = if method == "agent.transcript" {
-                transcript::for_caller(&request_id, response, &principal, caller_fence)
-            } else {
-                response
-            };
             let result = write_text_line_allow_disconnect(&mut stream, &response);
             let _ = response_write_tx.send(());
             match &result {
@@ -2351,7 +2340,7 @@ fn fence_gate<T>(
     };
     let name = api_method_name(&request.method);
     // `input_source: "app"` speaks for the owner.
-    request.method.clear_input_source();
+    request.method.restrict_non_owner();
     let remote = {
         let mut probe = request.method.clone();
         routable_target_mut(&mut probe)
@@ -2585,10 +2574,7 @@ fn maybe_route_to_peer(
     let response = if matches!(method, "workspace.get" | "tab.get" | "tab.list") {
         qualify_routed_response(&alias, &peer_target.presentation(&alias), response)
     } else if method == "agent.transcript" {
-        transcript::non_owner(
-            request_id,
-            unknown_transcript_as_unsupported(&alias, response),
-        )
+        unknown_transcript_as_unsupported(&alias, response)
     } else if method == "agent.prompt_into_empty_box" {
         unknown_empty_box_prompt_as_unread(&alias, response)
     } else {
@@ -9491,48 +9477,99 @@ mod federation_tests {
         assert_eq!(value["error"]["code"], "invalid_request");
     }
 
+    #[cfg(unix)]
     #[test]
-    fn voice_transcript_observe_peer_cannot_read_voice_notes_even_without_a_proxy() {
+    fn fenced_and_observe_transcript_reads_exclude_local_agy_system_steps_and_ids() {
+        use serde_json::{json, Value};
+        let app = remote_gate::test_app::start("transcript-agy");
+        let stores = app.dir.0.join("conversations");
+        fs::create_dir_all(&stores).unwrap();
+        let path = app.dir.0.join("brain/conv-fixture-0001");
+        app.with_granted_terminal(move |terminal| {
+            terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                source: "herdr".into(),
+                agent: "agy".into(),
+                session_ref: crate::agent_resume::AgentSessionRef::path(path.to_string_lossy())
+                    .unwrap(),
+            });
+        });
+        let read = |request| dispatch_to_app_with_timeout(request, &app.api_tx, None);
+        let mut request: Request = serde_json::from_value(json!({
+            "id":"t","method":"agent.transcript","params":{"target":app.pane_ids[0]}
+        }))
+        .unwrap();
+        let empty: Value = serde_json::from_str(&read(request.clone())).unwrap();
+        let Method::AgentTranscript(params) = &mut request.method else {
+            unreachable!()
+        };
+        params.after = Some(
+            empty["result"]["after"]
+                .as_str()
+                .expect("empty agy cursor")
+                .into(),
+        );
+        let db = stores.join("conv-fixture-0001.db");
+        fs::write(&db, include_bytes!("../agent_transcript/agy_fixture.db")).unwrap();
+        // Replace the fixture's normally hidden reminder with a visible type-101
+        // note (protobuf field 114, body field 1), keeping its id step-n7.
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .execute(
+                "UPDATE steps SET step_payload = ?1 WHERE step_type = 101",
+                [b"\x92\x07\x09\x0a\x07private".as_slice()],
+            )
+            .unwrap();
+        let owner: Value = serde_json::from_str(&read(request.clone())).unwrap();
+        let mut public = owner["result"]["entries"].as_array().unwrap().clone();
+        assert!(
+            public
+                .iter()
+                .any(|e| e["id"] == "step-n7" && e["body"] == "private"),
+            "{owner}"
+        );
+        public.retain(|e| e["id"] != "step-n7");
+        assert!(!public.is_empty());
+        let check = |page: Value| {
+            assert_eq!(page["result"]["entries"], json!(public));
+            assert_eq!(page["result"]["resent"], json!([]));
+            assert!(!page.to_string().contains("step-n7"));
+        };
+
+        let mut fenced = request.clone();
+        let peer = crate::platform::FencePeer::Fenced { mount_namespace: 3 };
+        assert!(matches!(
+            fence_gate(&mut fenced, peer, &HashMap::<String, ()>::new()),
+            FenceGate::Pass
+        ));
+        check(serde_json::from_str(&read(fenced)).unwrap());
+
         let mut fed = start_federation(one_peer("obs", CapabilityTier::Observe));
         let mut stream = raw_hello(fed.addr, "obs");
-        send_request(&mut stream, "t", fence_request(r#"{"id":"t","method":"agent.transcript","params":{"target":"a","after":"prev","relay_entries":true}}"#).method);
+        send_request(&mut stream, "t", request.method);
         let message = fed.api_rx.blocking_recv().unwrap();
-        assert!(
-            matches!(message.request.method, Method::AgentTranscript(params) if params.agy_turns_only)
-        );
-        message
-            .respond_to
-            .send(transcript::voice_page("t"))
-            .unwrap();
-        transcript::check_public_page(read_json_line(&stream));
+        message.respond_to.send(read(message.request)).unwrap();
+        check(read_json_line(&stream));
     }
 
     #[test]
-    fn voice_transcript_proxy_filters_relayed_pages_from_older_peers() {
-        let mut legacy: serde_json::Value =
-            serde_json::from_str(&transcript::voice_page("t")).unwrap();
-        legacy["result"]
-            .as_object_mut()
-            .unwrap()
-            .remove("source_kind");
-        let (_peer, route) =
-            polled_rename_peer(default_capabilities().unwrap(), legacy.to_string());
-        let mut home = drive_home_routes(HashMap::from([("remote".to_string(), route)]));
-        let line = home_roundtrip(
-            &mut home,
-            serde_json::json!({
-                "id":"t","method":"agent.transcript","params":{"target":"remote/a","after":"prev","relay_entries":true}
-            }),
-        );
-        let page: serde_json::Value = serde_json::from_str(&line).unwrap();
-        let result = &page["result"];
-        assert_eq!(result["entries"][0]["kind"], "relay");
-        assert_eq!(
-            result["resent"],
-            serde_json::json!(["relay", "question", "tool"])
-        );
-        assert_eq!(result["after"], "next");
-        assert!(!line.contains("private speech") && !line.contains("private legacy body"));
+    fn transcript_proxy_preserves_legacy_pages_byte_for_byte() {
+        // The source alone knows the reader. An OMP peer can have an agy
+        // model or no model, and can return Inbox handoffs as ordinary notes.
+        let legacy = r#"{"id":"t", "result": {"type":"agent_transcript","agent":"a","pane_id":"p","session_id":"s","entries":[{"kind":"note","id":"n","source":"other","title":"Inbox","body":"handoff"},{"kind":"relay","id":"r"},{"kind":"summary","id":"s"},{"kind":"topic_suggestion","id":"t"},{"kind":"future","id":"f"}],"resent":["n","r","s","t","f"],"before":"older","after":"next","relay_entries":true,"extra":42}}"#;
+        for page in [
+            legacy.to_owned(),
+            legacy.replace(r#""extra":42"#, r#""model":{"harness":"agy"}"#),
+        ] {
+            let (_peer, route) = polled_rename_peer(default_capabilities().unwrap(), page.clone());
+            let mut home = drive_home_routes(HashMap::from([("remote".to_string(), route)]));
+            let line = home_roundtrip(
+                &mut home,
+                serde_json::json!({
+                    "id":"t","method":"agent.transcript","params":{"target":"remote/a","after":"prev","relay_entries":true}
+                }),
+            );
+            assert_eq!(line, page);
+        }
     }
 
     #[test]

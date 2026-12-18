@@ -9,6 +9,10 @@ use crate::cli::projection::{cli_params, Field};
 cli_params! {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
     pub struct AgentTranscriptParams => AgentTranscriptProjection {
+        // Set by the connection gate. A request on the wire cannot claim ownership.
+        #[serde(skip)]
+        #[schemars(skip)]
+        pub(crate) agy_turns_only: bool => Field::new(false),
         pub target: String => Field::new(String::new()).input(bindings::target()),
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub before: Option<String> => Field::new(None).input(bindings::transcript_before()),

@@ -264,6 +264,7 @@ fn transcript_response(
     params: AgentTranscriptParams,
 ) -> String {
     let request = PageRequest {
+        agy_turns_only: params.agy_turns_only,
         other_prompts: source.other_prompts.clone(),
         before: params.before,
         after: params.after,
@@ -313,6 +314,7 @@ mod tests {
 
     fn respond(source: &TranscriptSource, after: Option<&str>) -> Value {
         let params = AgentTranscriptParams {
+            agy_turns_only: false,
             target: source.agent.clone(),
             before: None,
             after: after.map(str::to_owned),

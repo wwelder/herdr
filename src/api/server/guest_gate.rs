@@ -898,12 +898,12 @@ fn serve_request(
             let request = Request {
                 id: id.clone(),
                 method: Method::AgentTranscript(AgentTranscriptParams {
+                    agy_turns_only: true,
                     target: agent.pane_id,
                     ..params
                 }),
             };
             let response = dispatch_to_app_with_timeout(request, api_tx, None);
-            let response = super::transcript::non_owner(&id, response);
             write_text_line_allow_disconnect(
                 stream,
                 &guest_reply(&id, &response, project_transcript),
@@ -4023,6 +4023,7 @@ pub(super) mod tests {
                 id: "o".into(),
                 method: Method::AgentTranscript(AgentTranscriptParams {
                     target: harness.pane_ids[0].clone(),
+                    agy_turns_only: false,
                     before: None,
                     after: None,
                     limit: None,

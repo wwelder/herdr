@@ -2133,6 +2133,10 @@ fn handle_principal_connection(
             finish_wait_response(&mut stream, response, &request_id, method, changes_ui)
         }
         mut method_body => {
+            if let Method::AgentTranscript(params) = &mut method_body {
+                params.agy_turns_only =
+                    federation.is_some() || caller_fence != crate::platform::FencePeer::Unfenced;
+            }
             if let Method::FeedAsk(params) = &mut method_body {
                 params.caller_pids = match &stream {
                     ApiStream::Local(local) => crate::platform::local_stream_peer_lineage(local),
@@ -9505,6 +9509,9 @@ mod federation_tests {
         let mut stream = raw_hello(fed.addr, "obs");
         send_request(&mut stream, "t", fence_request(r#"{"id":"t","method":"agent.transcript","params":{"target":"a","after":"prev","relay_entries":true}}"#).method);
         let message = fed.api_rx.blocking_recv().unwrap();
+        assert!(
+            matches!(message.request.method, Method::AgentTranscript(params) if params.agy_turns_only)
+        );
         message
             .respond_to
             .send(transcript::voice_page("t"))

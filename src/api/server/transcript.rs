@@ -1,6 +1,6 @@
 //! The origin and the outbound proxy both enforce transcript privacy. A
 //! relayed response may come from an older server. Project the wire page so
-//! unknown entry kinds and other additive fields survive unchanged.
+//! only conversation turns survive, including their additive fields.
 use super::{error_response_json, ConnectionPrincipal};
 use crate::platform::FencePeer;
 use serde_json::Value;
@@ -20,7 +20,7 @@ pub(super) fn for_caller(
 }
 
 /// Remove whole entries, including the legacy body, and publish only resent
-/// ids that remain on this page. Guests apply their stricter projection next.
+/// ids that remain on this page. Never inspect note contents.
 pub(super) fn non_owner(id: &str, line: String) -> String {
     let invalid = || {
         error_response_json(
@@ -35,6 +35,15 @@ pub(super) fn non_owner(id: &str, line: String) -> String {
     let Some(page) = response.get_mut("result") else {
         return line;
     };
+    // `agent` is a user-defined name. Only an identified non-agy harness
+    // may carry other entry kinds. Older peers and pages without model
+    // metadata get the same conservative projection as agy.
+    if matches!(
+        page["model"]["harness"].as_str(),
+        Some("omp" | "claude" | "codex")
+    ) {
+        return line;
+    }
     let Some(entries) = page.get_mut("entries").and_then(Value::as_array_mut) else {
         return if page["type"] == "agent_transcript" {
             invalid()
@@ -43,7 +52,12 @@ pub(super) fn non_owner(id: &str, line: String) -> String {
         };
     };
     let count = entries.len();
-    entries.retain(|entry| !is_voice_note(entry));
+    entries.retain(|entry| {
+        matches!(
+            entry["kind"].as_str(),
+            Some("user" | "reply" | "thinking" | "step" | "plan" | "ask" | "turn_end")
+        )
+    });
     let mut changed = entries.len() != count;
     if page.get("resent").is_some_and(|ids| !ids.is_null()) {
         let mut resent = page["resent"].take();
@@ -68,24 +82,6 @@ pub(super) fn non_owner(id: &str, line: String) -> String {
     }
 }
 
-fn is_voice_note(entry: &Value) -> bool {
-    if !entry["voice_lines"].is_null() || entry["source"] == "voice_call" {
-        return true;
-    }
-    if entry["kind"] != "note" {
-        return false;
-    }
-    let Some(body) = entry["body"].as_str() else {
-        return false;
-    };
-    // An older relay can drop the optional voice_lines while re-encoding
-    // the readable fallback. Older origins also sent raw system notices.
-    (entry["source"] == "other"
-        && entry["title"] == "Voice call"
-        && (body.starts_with("You: ") || body.starts_with("Talker: ")))
-        || crate::agent_transcript::agy::is_legacy_voice_body(body)
-}
-
 #[cfg(test)]
 pub(super) fn voice_page(id: &str) -> String {
     serde_json::json!({"id":id,"result":{
@@ -97,8 +93,16 @@ pub(super) fn voice_page(id: &str) -> String {
             {"kind":"note","source":"other","id":"fallback","ts_ms":3,"title":"Voice call","body":"Talker: private fallback"},
             {"kind":"note","source":"other","id":"ordinary","ts_ms":4,"title":"Job","body":"result","future_field":true},
             {"kind":"note","source":"other","id":"malformed","ts_ms":4,"title":"System notice","body":"<voice_call_context>broken</voice_call_context>"},
-            {"kind":"relay","id":"relay","ts_ms":5,"direction":"to_topic","from":"a","text":"unchanged"}
-        ], "relay_entries":true,"resent":["call","old","raw","fallback","ordinary","relay","absent"],
+            {"kind":"relay","id":"relay","ts_ms":5,"direction":"to_topic","from":"a","text":"private"},
+            {"kind":"unknown","id":"new","body":"private"},
+            {"kind":"user","id":"question","text":"hello"},
+            {"kind":"reply","id":"answer","text":"hi","future_field":true},
+            {"kind":"thinking","id":"thought"},
+            {"kind":"step","id":"tool"},
+            {"kind":"plan","id":"plan"},
+            {"kind":"ask","id":"ask"},
+            {"kind":"turn_end","id":"end"}
+        ], "model":{"harness":"agy"}, "relay_entries":true,"resent":["call","old","raw","fallback","ordinary","relay","absent","new","question","tool"],
         "before":null,"after":"next","pending_ask":null,"working":null
     }}).to_string()
 }
@@ -110,9 +114,9 @@ pub(super) fn check_public_page(page: Value) {
     let result = &page["result"];
     assert_eq!(
         result["entries"].as_array().unwrap(),
-        &original["result"]["entries"].as_array().unwrap()[4..]
+        &original["result"]["entries"].as_array().unwrap()[8..]
     );
-    assert_eq!(result["resent"], serde_json::json!(["ordinary", "relay"]));
+    assert_eq!(result["resent"], serde_json::json!(["question", "tool"]));
     assert_eq!(result["after"], "next");
     assert_eq!(result["relay_entries"], true);
 }
@@ -127,4 +131,16 @@ fn voice_transcript_fenced_reader_loses_notes_and_resent_ids_owner_keeps_both() 
     );
     let response = for_caller("t", page, &owner, FencePeer::Fenced { mount_namespace: 3 });
     check_public_page(serde_json::from_str(&response).unwrap());
+}
+
+#[test]
+fn voice_transcript_missing_harness_is_restricted_but_other_harnesses_keep_their_notes() {
+    let mut page: Value = serde_json::from_str(&voice_page("t")).unwrap();
+    page["result"]["model"] = Value::Null;
+    check_public_page(serde_json::from_str(&non_owner("t", page.to_string())).unwrap());
+    for harness in ["omp", "claude", "codex"] {
+        page["result"]["model"] = serde_json::json!({"harness":harness});
+        let line = page.to_string();
+        assert_eq!(non_owner("t", line.clone()), line);
+    }
 }

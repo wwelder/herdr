@@ -863,7 +863,7 @@ pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, Tran
         if !is_valid_subagent_id(sub_id) || !path.exists() {
             return Err(TranscriptError::SubagentNotFound);
         }
-        let (parent_session_id, parent_steps, _) = load_conversation(path)?;
+        let (parent_session_id, parent_steps, _) = load_conversation(path, request.agy_turns_only)?;
         if sub_id == parent_session_id || !has_spawned_subagent(&parent_steps, sub_id) {
             return Err(TranscriptError::SubagentNotFound);
         }
@@ -873,7 +873,8 @@ pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, Tran
             other_prompts: Vec::new(),
             ..request.clone()
         };
-        let (child_session_id, child_steps, child_model) = load_conversation(&child_path)?;
+        let (child_session_id, child_steps, child_model) =
+            load_conversation(&child_path, request.agy_turns_only)?;
         let mut page = page_steps_with_db(
             &child_session_id,
             &child_steps,
@@ -895,7 +896,7 @@ pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, Tran
         )));
     }
 
-    let (session_id, steps, model) = load_conversation(path)?;
+    let (session_id, steps, model) = load_conversation(path, request.agy_turns_only)?;
     let mut page = page_steps_with_db(&session_id, &steps, request, limit, Some(path))?;
     page.model = model;
     Ok(page)
@@ -903,7 +904,7 @@ pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, Tran
 
 /// The newest pending `ask_question` in an `agy` conversation `.db`.
 pub(crate) fn pending_ask(db_path: &Path) -> std::io::Result<Option<PendingAsk>> {
-    let (_, steps, _) = load_conversation(db_path).map_err(|err| match err {
+    let (_, steps, _) = load_conversation(db_path, true).map_err(|err| match err {
         TranscriptError::Unavailable(io) => io,
         other => std::io::Error::other(other.message()),
     })?;
@@ -923,7 +924,7 @@ pub(crate) enum AgyAskOutcome {
 /// The settled outcome of `ask_id` in an `agy` conversation `.db`; `None` while
 /// the step is still pending/running or not present.
 pub(crate) fn ask_outcome(db_path: &Path, ask_id: &str) -> std::io::Result<Option<AgyAskOutcome>> {
-    let (_, steps, _) = load_conversation(db_path).map_err(|err| match err {
+    let (_, steps, _) = load_conversation(db_path, true).map_err(|err| match err {
         TranscriptError::Unavailable(io) => io,
         other => std::io::Error::other(other.message()),
     })?;
@@ -985,6 +986,7 @@ fn empty_page(path: &Path, request: &PageRequest) -> Result<Page, TranscriptErro
 
 fn load_conversation(
     path: &Path,
+    turns_only: bool,
 ) -> Result<(String, Vec<DecodedStep>, Option<TranscriptModel>), TranscriptError> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(path, flags)
@@ -1006,30 +1008,41 @@ fn load_conversation(
         .filter(|s| !s.is_empty())
         .unwrap_or(fallback_session);
 
+    // Filter before decoding payloads or constructing cursors, subagent
+    // summaries and resent ids. No system step is public, even if malformed.
     let mut stmt = conn
         .prepare(
             "SELECT idx, step_type, status, metadata, error_details, step_payload \
-             FROM steps WHERE step_format = 0 ORDER BY idx ASC",
+             FROM steps WHERE step_format = 0 AND (NOT ?1 OR step_type IN (?2, ?3, ?4)) \
+             ORDER BY idx ASC",
         )
         .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
 
     let rows = stmt
-        .query_map([], |row| {
-            let idx: i64 = row.get(0)?;
-            let step_type: i64 = row.get(1)?;
-            let status: i64 = row.get(2)?;
-            let metadata: Option<Vec<u8>> = row.get(3)?;
-            let error_details: Option<Vec<u8>> = row.get(4)?;
-            let step_payload: Option<Vec<u8>> = row.get(5)?;
-            Ok((
-                idx,
-                step_type,
-                status,
-                metadata,
-                error_details,
-                step_payload,
-            ))
-        })
+        .query_map(
+            rusqlite::params![
+                turns_only,
+                STEP_TYPE_USER_INPUT,
+                STEP_TYPE_PLANNER_RESPONSE,
+                STEP_TYPE_GENERIC
+            ],
+            |row| {
+                let idx: i64 = row.get(0)?;
+                let step_type: i64 = row.get(1)?;
+                let status: i64 = row.get(2)?;
+                let metadata: Option<Vec<u8>> = row.get(3)?;
+                let error_details: Option<Vec<u8>> = row.get(4)?;
+                let step_payload: Option<Vec<u8>> = row.get(5)?;
+                Ok((
+                    idx,
+                    step_type,
+                    status,
+                    metadata,
+                    error_details,
+                    step_payload,
+                ))
+            },
+        )
         .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
 
     let mut steps = Vec::new();
@@ -2018,15 +2031,6 @@ fn voice_message_content(message: &str) -> Option<&str> {
     content.strip_prefix(VOICE_CALL_CONTEXT)
 }
 
-/// Previous servers sent these envelopes as ordinary system notices. Their
-/// note length limit could cut a spoken exchange before its closing tag.
-pub(crate) fn is_legacy_voice_body(body: &str) -> bool {
-    parse_voice_call(body).is_some()
-        || (body.ends_with('…')
-            && body.chars().count() == NOTE_BODY_MAX_CHARS + 1
-            && voice_message_content(body).is_some())
-}
-
 /// Accept the complete system message agy stores, or its bare content.
 /// An arbitrary task result can quote either marker without becoming a call.
 fn parse_voice_call(message: &str) -> Option<(String, Vec<VoiceLine>)> {
@@ -2515,6 +2519,13 @@ fn read_child_db_summary(child_path: &Path) -> Option<ChildDbSummary> {
         let Ok(idx) = u32::try_from(row.0) else {
             continue;
         };
+        // Child summaries only inspect conversation turns, never system messages.
+        if !matches!(
+            row.1,
+            STEP_TYPE_USER_INPUT | STEP_TYPE_PLANNER_RESPONSE | STEP_TYPE_GENERIC
+        ) {
+            continue;
+        }
         tail.push(decode_step_row(
             idx,
             row.1,
@@ -3196,7 +3207,7 @@ mod tests {
             };
             ends += 1;
             let step = id.trim_end_matches(":end");
-            let (_, steps, _) = load_conversation(&path).unwrap();
+            let (_, steps, _) = load_conversation(&path, false).unwrap();
             let reply = steps.iter().find(|s| s.step_id == step).unwrap();
             assert_eq!(*seq, u64::from(reply.idx) + 1, "turn end {at}");
         }
@@ -5496,8 +5507,27 @@ mod tests {
             )
             .unwrap();
         }
-        drop(conn);
+        let restricted = PageRequest {
+            agy_turns_only: true,
+            ..PageRequest::default()
+        };
+        let empty = read_page(&path, &restricted).unwrap();
+        assert!(empty.entries.is_empty());
+        assert!(load_conversation(&path, true).unwrap().1.is_empty());
         let entries = read_page(&path, &PageRequest::default()).unwrap().entries;
+        insert_user_step(&conn, 10, "public", 2000, "public question");
+        let next = read_page(
+            &path,
+            &PageRequest {
+                after: Some(empty.after),
+                ..restricted
+            },
+        )
+        .unwrap();
+        assert_eq!(next.entries.len(), 1);
+        assert_eq!(next.entries[0].id(), "public");
+        assert_eq!(next.resent, Some(Vec::new()));
+        drop(conn);
         std::fs::remove_dir_all(dir).unwrap();
         let notes = serde_json::to_value(&entries).unwrap();
         assert_eq!(entries.len(), 6);
@@ -5566,15 +5596,7 @@ mod tests {
             r#"<voice_call_context>[2026-12-17T19:00:00Z] user: ""</voice_call_context>"#.into(),
         ] {
             assert!(parse_voice_call(&invalid).is_none());
-            assert!(!is_legacy_voice_body(&invalid));
         }
-        assert!(is_legacy_voice_body(real));
-        let truncated = truncate_chars(
-            &real.replace("</voice_call_context>", &"x".repeat(NOTE_BODY_MAX_CHARS)),
-            NOTE_BODY_MAX_CHARS,
-        );
-        assert!(is_legacy_voice_body(&truncated));
-        assert!(!is_legacy_voice_body(&format!("task: {truncated}")));
     }
 
     #[test]

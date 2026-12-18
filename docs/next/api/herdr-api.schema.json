@@ -1195,6 +1195,11 @@
               "type": "string"
             },
             {
+              "const": "order",
+              "description": "The owner's order of the source's cards changed (`feed.order`), on this server or, on\ndisk, another sharing the Feed.",
+              "type": "string"
+            },
+            {
               "const": "unknown",
               "description": "A kind this build does not know, from a newer server: refresh everything.",
               "type": "string"
@@ -3475,7 +3480,7 @@
           "type": "object"
         },
         "FeedActParams": {
-          "description": "Parameters for `feed.act` — the owner answers card `id` of `source`: one of the\ncard's `actions` by id, and/or `text` when the card takes `input`.",
+          "description": "Parameters for `feed.act` — the owner answers card `id` of `source`: one of the\ncard's `actions` by id, and/or `text` when the card takes `input`. The reply herdr writes\ncarries `revision`, the SHA-256 of the card as it was answered: every delivery of it\n(`reply` in `feed.list`, `feed.reply`, `<id>.reply.json`, `on-reply`'s stdin) says which\ncard it answers, and a source that rewrote the card since compares it with the one it has.",
           "properties": {
             "action": {
               "type": [
@@ -3506,6 +3511,43 @@
           "required": [
             "source",
             "id"
+          ],
+          "type": "object"
+        },
+        "FeedActShownParams": {
+          "description": "Parameters for `feed.act_shown`: `feed.act`, answering only the card the owner was shown,\n`revision` as `feed.list` served it. herdr reads the card and refuses with\n`feed_card_changed`, before anything is written, when it is another revision; it compares\nthe card's bytes again under its lock as it records the answer, so the answer it keeps is\nto that revision. Each delivery says so: the reply's `revision` is the revision answered\n(`feed.reply`, `reply` in `feed.list`, `on-reply`'s stdin), `feed.list` serves the card\nas answered beside it (`<id>/<answer>`), and `on-reply` gets a copy of it. A source that\nrewrote the card since compares the reply's `revision` with the card it has. Any rewrite\ncounts, one that leaves the question as it was too (a priority renumbered, a history step\nadded): a client that is refused lists the Feed again, shows the card as it is now, and may\nanswer again with the new revision when what it showed did not change.\n\nOnly an answer herdr records under its lock can be held to a revision: a card of a\nreceipt-mode source that was posted with receipts, or a question an agent is waiting on\n(`feed ask --wait`). Every other card is `feed_card_unguarded`, before anything is written:\none answered with a reply file beside its publisher's own file, which the publisher can\nrewrite while the reply is handed on, and a question `feed.ask` posted without waiting\n(`receipt_mode: false`). herdr checks in that order: the revision first\n(`feed_card_changed`), then whether the card can be held (`feed_card_unguarded`), then the\ngeneration. So `feed_card_unguarded` comes only while the card is the revision sent, and a\nclient answers the card it showed with `feed.act`. A method of its own, so an older server\nrefuses it rather than answer without the check.",
+          "properties": {
+            "action": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "generation": {
+              "description": "The question's generation the app showed, as `feed.act`'s: every card this answers has\none, and a card that now has another is `feed_card_changed`.",
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "revision": {
+              "type": "string"
+            },
+            "source": {
+              "type": "string"
+            },
+            "text": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "source",
+            "id",
+            "revision",
+            "generation"
           ],
           "type": "object"
         },
@@ -3725,6 +3767,34 @@
           "required": [
             "source",
             "id"
+          ],
+          "type": "object"
+        },
+        "FeedOrderParams": {
+          "description": "Parameters for `feed.order`: the owner's order of the cards of source `source`, top first,\nas they dragged them, which replaces the order the source had. A source reads it\n(`feed.orders`, `feed.list`) and applies it to what it publishes; herdr decides nothing\nfrom it. `order` lists at most 1000 card ids, each once, as `feed.list` lists the\nsource's own cards (an answer's `<id>/<answer>` is no card id); ids of cards not on disk are\nkept as listed. An order whose record would be larger than 256 KiB is refused\n(`invalid_params`). `source` must be a source this machine's Feed has, or it is\n`feed_source_not_found`. The same order as the one there keeps it as it is, `order_at` and\nall, whatever `base_order_at` or `shown_none` says, so a request resent after its answer was\nlost succeeds.\nOtherwise, with `base_order_at`, the `order_at` of the order the owner was shown exactly as\nit was served, the order is set only over that one: an order set since (on another device,\nsay) is `feed_order_changed`, and so is any order at all when the source had none and this\nis given. With `shown_none`, sent when the owner was shown no order for the source, it is\nset only while there still is none: an order another device set first is\n`feed_order_changed`. Without either, the newest order sent wins; with both, it is\n`invalid_params`. herdr keeps orders in its own state folder, never a source's, until the\nowner sets another.",
+          "properties": {
+            "base_order_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "order": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "shown_none": {
+              "type": "boolean"
+            },
+            "source": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "source",
+            "order"
           ],
           "type": "object"
         },
@@ -9739,6 +9809,56 @@
           "type": "object"
         },
         {
+          "description": "`feed.act`, kept only while the card is the revision the owner was shown.",
+          "properties": {
+            "method": {
+              "const": "feed.act_shown",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/FeedActShownParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The owner sets the order of a source's cards (the Board's drag order).",
+          "properties": {
+            "method": {
+              "const": "feed.order",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/FeedOrderParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "feed.orders",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/EmptyParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "method": {
               "const": "pane.split",
@@ -12871,6 +12991,11 @@
             {
               "const": "all",
               "description": "Anything in the Feed may have changed: refresh all of it. `source` is `*` and there is\nno `id`. Said once a server starts watching the Feed, and in place of more changes\nthan one look names.",
+              "type": "string"
+            },
+            {
+              "const": "order",
+              "description": "The owner's order of the source's cards changed (`feed.order`), on this server or, on\ndisk, another sharing the Feed.",
               "type": "string"
             },
             {
@@ -16458,7 +16583,7 @@
           "type": "object"
         },
         "FeedCardInfo": {
-          "description": "One card returned by `feed.list`: `<config>/feeds/<source>/<id>.json`, a JSON\nobject a script wrote for HerdrUp's feed. `card` is the file's text, unparsed,\nor absent with an `error` when it can't be served. `reply` is the text of the\nowner's answer (`<id>.reply.json`, written by `feed.act`), when there is one.\n\nA managed answer (or a legacy answer whose script removed its card) has the stable\nid `<id>/<answer>`, where `<answer>` is the token in the reply. It cannot be\nanswered again.\n\nOne card's thread is every entry of its `source` whose `id`, up to any `/`, is the\ncard's id: the card it asks now and the answers kept for it, each with the card as the\nowner answered it. Its history is the publisher's, in `history`; the answers, their\nreceipts and wakes are herdr's.",
+          "description": "One card returned by `feed.list`: `<config>/feeds/<source>/<id>.json`, a JSON\nobject a script wrote for HerdrUp's feed. `card` is the file's text, unparsed,\nor absent with an `error` when it can't be served. `reply` is the text of the\nowner's answer (`<id>.reply.json`, written by `feed.act`), when there is one. Every reply\nherdr writes carries `revision`, the `revision` of the card it answers.\n\nA managed answer (or a legacy answer whose script removed its card) has the stable\nid `<id>/<answer>`, where `<answer>` is the token in the reply. It cannot be\nanswered again.\n\nOne card's thread is every entry of its `source` whose `id`, up to any `/`, is the\ncard's id: the card it asks now and the answers kept for it, each with the card as the\nowner answered it. Its history is the publisher's, in `history`; the answers, their\nreceipts and wakes are herdr's.",
           "properties": {
             "answer": {
               "description": "A managed answer's token, for `feed.receipt` and `feed.recover`.",
@@ -16537,6 +16662,13 @@
                 "null"
               ]
             },
+            "revision": {
+              "description": "The SHA-256 of `card`, as 64 lowercase hex digits, whenever `card` is sent: which\nversion of the card this is. `feed.act_shown` takes it, so the owner answers only the\ncard they were shown. Absent from an older server.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "source": {
               "type": "string"
             },
@@ -16603,6 +16735,11 @@
             {
               "const": "all",
               "description": "Anything in the Feed may have changed: refresh all of it. `source` is `*` and there is\nno `id`. Said once a server starts watching the Feed, and in place of more changes\nthan one look names.",
+              "type": "string"
+            },
+            {
+              "const": "order",
+              "description": "The owner's order of the source's cards changed (`feed.order`), on this server or, on\ndisk, another sharing the Feed.",
               "type": "string"
             },
             {
@@ -16693,6 +16830,31 @@
             "message",
             "at",
             "text"
+          ],
+          "type": "object"
+        },
+        "FeedOrder": {
+          "description": "A source's order as herdr keeps it (`feed.order`).",
+          "properties": {
+            "order": {
+              "description": "Card ids, top first.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "order_at": {
+              "description": "When herdr set it (RFC 3339, UTC, to the second), by herdr's clock, never a client's:\nlater than the order it replaced, when herdr could read that one (a record it can't\nread, a newer herdr's say, is replaced as if there were none). A source compares it with\nthe `order_at` it last\napplied to tell a newer order; a client sends it back, as served, as `base_order_at`.",
+              "type": "string"
+            },
+            "source": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "source",
+            "order",
+            "order_at"
           ],
           "type": "object"
         },
@@ -20653,6 +20815,23 @@
                     "null"
                   ]
                 },
+                "orders": {
+                  "description": "The owner's orders of the sources' cards (`feed.order`), one per source that has\none, by source. Sent, empty or not, by a server that keeps them, which also serves\n`feed.order` and `feed.orders`: a client offers reordering only then. Absent from an\nolder server.",
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/FeedOrder"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
+                "orders_error": {
+                  "description": "Why `orders` is empty, when they can't be read or are busy past the listing's few\nseconds of waiting; absent when they are listed.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "requests": {
                   "description": "The requests the owner opened (`feed.create`), the newest 50 kept, newest first;\n`feed.requests` serves all kept. Sent, empty or not, by a server that keeps them,\nwhich also serves `feed.create`, `feed.requests` and the `feed.changed`\nsubscription: a client offers them only then. Absent from an older server.",
                   "items": {
@@ -20715,6 +20894,54 @@
               "required": [
                 "type",
                 "requests"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`feed.order`: the source's order as kept, with the `order_at` herdr set it at.",
+              "properties": {
+                "order": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "order_at": {
+                  "type": "string"
+                },
+                "source": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "feed_ordered",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "source",
+                "order",
+                "order_at"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`feed.orders`: every order kept, by source.",
+              "properties": {
+                "orders": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/FeedOrder"
+                  },
+                  "type": "array"
+                },
+                "type": {
+                  "const": "feed_orders",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "orders"
               ],
               "type": "object"
             },

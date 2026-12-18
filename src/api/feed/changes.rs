@@ -8,8 +8,9 @@
 //! time and version ([`crate::platform::file_version`]) of every card file there (one look
 //! at each, far less than `feed.list` reads of them each time it lists), of its receipt-mode
 //! marker, of herdr's folders in it (its answers, receipts, read marks and question images,
-//! each folder whose entries herdr creates, renames or removes) and of its messages, and of
-//! the request store. A
+//! each folder whose entries herdr creates, renames or removes) and of its messages; of every
+//! order in the order store, a source's folder there or not (an order of a source that went
+//! is announced as `all`, its source unknown by name); and of the request store. A
 //! publisher's write, fleet's rsync say, is announced within a look; so is what another
 //! server sharing the Feed or herdr's own upkeep wrote. Nothing is read but names and times,
 //! and nothing is written. Once its first look is taken, and only then, the watcher says the
@@ -96,6 +97,9 @@ struct Source {
 pub(super) struct Look {
     sources: HashMap<String, Source>,
     requests: Stamp,
+    /// Every record of the order store (`<key>.json`), whether or not its source is here: an
+    /// order kept for a source that went is served all the same.
+    orders: HashMap<String, Stamp>,
 }
 
 /// The card a file of a source's folder is, `<id>.json` or `<id>.reply.json`; none for any
@@ -106,9 +110,9 @@ fn card_of(name: &str) -> Option<&str> {
         .filter(|id| !id.is_empty())
 }
 
-/// Looks at the Feed's folder `feeds`, the message store `messages` and the request store
-/// `requests`.
-pub(super) fn look(feeds: &Path, messages_store: &Path, requests: &Path) -> Look {
+/// Looks at the Feed's folder `feeds`, the message store `messages`, the request store
+/// `requests` and the order store `orders`.
+pub(super) fn look(feeds: &Path, messages_store: &Path, requests: &Path, orders: &Path) -> Look {
     let mut sources = HashMap::new();
     for name in names(feeds) {
         let folder = feeds.join(&name);
@@ -143,13 +147,23 @@ pub(super) fn look(feeds: &Path, messages_store: &Path, requests: &Path) -> Look
             },
         );
     }
+    let orders = names(orders)
+        .into_iter()
+        .filter(|file| file.strip_suffix(".json").is_some_and(messages::is_key))
+        .map(|file| {
+            let at = stamp(&orders.join(&file));
+            (file, at)
+        })
+        .collect();
     Look {
         sources,
         requests: stamp(requests),
+        orders,
     }
 }
 
-/// What changed from look `was` to look `now`: each change once, by source, then card.
+/// What changed from look `was` to look `now`: each change once, by source, then card, then
+/// the orders and the requests.
 pub(super) fn changes(was: &Look, now: &Look) -> Vec<(String, Option<String>, FeedChangeKind)> {
     let mut found = Vec::new();
     let names: BTreeSet<&String> = was.sources.keys().chain(now.sources.keys()).collect();
@@ -180,6 +194,26 @@ pub(super) fn changes(was: &Look, now: &Look) -> Vec<(String, Option<String>, Fe
         if before.messages != after.messages {
             found.push((name.clone(), None, FeedChangeKind::Message));
         }
+    }
+    // An order changed: its source's, when that source is here now; else the whole Feed's,
+    // since herdr can't tell whose it is from its name.
+    let mut unknown = false;
+    let records: BTreeSet<&String> = was.orders.keys().chain(now.orders.keys()).collect();
+    for record in records {
+        if was.orders.get(record) == now.orders.get(record) {
+            continue;
+        }
+        match now
+            .sources
+            .keys()
+            .find(|name| format!("{}.json", messages::key(name)) == *record)
+        {
+            Some(name) => found.push((name.clone(), None, FeedChangeKind::Order)),
+            None => unknown = true,
+        }
+    }
+    if unknown {
+        found.push((ALL.to_owned(), None, FeedChangeKind::All));
     }
     if was.requests != now.requests {
         found.push((OWNER.to_owned(), None, FeedChangeKind::Request));
@@ -230,6 +264,7 @@ pub(super) fn start(hub: EventHub) {
                     &super::feeds_dir(),
                     &super::messages_dir(),
                     &super::requests_dir(),
+                    &super::orders_dir(),
                 ),
             );
             std::thread::sleep(WATCH);

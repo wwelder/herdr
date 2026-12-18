@@ -16,7 +16,8 @@ const USAGE: &str = "usage: herdr feed ask [--source NAME] [--image PATH]... [--
        herdr feed discuss SOURCE/ID --text TEXT [--generation GENERATION]
        herdr feed messages SOURCE/ID
        herdr feed create SOURCE --title TITLE [--body BODY]
-       herdr feed requests";
+       herdr feed requests
+       herdr feed orders";
 
 pub(super) fn run_feed_command(args: &[String]) -> std::io::Result<i32> {
     match args {
@@ -141,6 +142,9 @@ pub(super) fn run_feed_command(args: &[String]) -> std::io::Result<i32> {
         }
         [requests] if requests == "requests" => {
             super::print_response(&request(Method::FeedRequests(EmptyParams {}))?)
+        }
+        [orders] if orders == "orders" => {
+            super::print_response(&request(Method::FeedOrders(EmptyParams {}))?)
         }
         [messages, reference] if messages == "messages" => {
             let Some((source, id)) = card_reference(reference) else {

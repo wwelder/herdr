@@ -396,6 +396,8 @@ fn a_history_changes_nothing_herdr_decides() {
         card.card = None;
         card.history.clear();
         card.history_error = None;
+        // The revision says which bytes the card is, history and all.
+        card.revision = None;
         card
     };
     assert_eq!(shape(&cards[0]), shape(&cards[1]));

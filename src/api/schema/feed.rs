@@ -3,7 +3,8 @@ use serde::{Deserialize, Serialize};
 /// One card returned by `feed.list`: `<config>/feeds/<source>/<id>.json`, a JSON
 /// object a script wrote for HerdrUp's feed. `card` is the file's text, unparsed,
 /// or absent with an `error` when it can't be served. `reply` is the text of the
-/// owner's answer (`<id>.reply.json`, written by `feed.act`), when there is one.
+/// owner's answer (`<id>.reply.json`, written by `feed.act`), when there is one. Every reply
+/// herdr writes carries `revision`, the `revision` of the card it answers.
 ///
 /// A managed answer (or a legacy answer whose script removed its card) has the stable
 /// id `<id>/<answer>`, where `<answer>` is the token in the reply. It cannot be
@@ -65,6 +66,11 @@ pub struct FeedCardInfo {
     /// Why steps of the card's `history` field are not in `history`, when any are not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_error: Option<String>,
+    /// The SHA-256 of `card`, as 64 lowercase hex digits, whenever `card` is sent: which
+    /// version of the card this is. `feed.act_shown` takes it, so the owner answers only the
+    /// card they were shown. Absent from an older server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
 }
 
 /// One step of a card's history, as its publisher wrote it in the card's optional
@@ -177,6 +183,48 @@ pub struct FeedRequest {
     pub at: String,
 }
 
+/// Parameters for `feed.order`: the owner's order of the cards of source `source`, top first,
+/// as they dragged them, which replaces the order the source had. A source reads it
+/// (`feed.orders`, `feed.list`) and applies it to what it publishes; herdr decides nothing
+/// from it. `order` lists at most 1000 card ids, each once, as `feed.list` lists the
+/// source's own cards (an answer's `<id>/<answer>` is no card id); ids of cards not on disk are
+/// kept as listed. An order whose record would be larger than 256 KiB is refused
+/// (`invalid_params`). `source` must be a source this machine's Feed has, or it is
+/// `feed_source_not_found`. The same order as the one there keeps it as it is, `order_at` and
+/// all, whatever `base_order_at` or `shown_none` says, so a request resent after its answer was
+/// lost succeeds.
+/// Otherwise, with `base_order_at`, the `order_at` of the order the owner was shown exactly as
+/// it was served, the order is set only over that one: an order set since (on another device,
+/// say) is `feed_order_changed`, and so is any order at all when the source had none and this
+/// is given. With `shown_none`, sent when the owner was shown no order for the source, it is
+/// set only while there still is none: an order another device set first is
+/// `feed_order_changed`. Without either, the newest order sent wins; with both, it is
+/// `invalid_params`. herdr keeps orders in its own state folder, never a source's, until the
+/// owner sets another.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedOrderParams {
+    pub source: String,
+    pub order: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_order_at: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shown_none: bool,
+}
+
+/// A source's order as herdr keeps it (`feed.order`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedOrder {
+    pub source: String,
+    /// Card ids, top first.
+    pub order: Vec<String>,
+    /// When herdr set it (RFC 3339, UTC, to the second), by herdr's clock, never a client's:
+    /// later than the order it replaced, when herdr could read that one (a record it can't
+    /// read, a newer herdr's say, is replaced as if there were none). A source compares it with
+    /// the `order_at` it last
+    /// applied to tell a newer order; a client sends it back, as served, as `base_order_at`.
+    pub order_at: String,
+}
+
 /// What a `feed.changed` event says changed. A client refreshes what it shows on any of them,
 /// and on a kind it does not know. What herdr writes itself is said as it writes it, with the
 /// card's `id`; what its watcher sees on disk is said by the folder it changed, mostly
@@ -210,6 +258,9 @@ pub enum FeedChangeKind {
     /// no `id`. Said once a server starts watching the Feed, and in place of more changes
     /// than one look names.
     All,
+    /// The owner's order of the source's cards changed (`feed.order`), on this server or, on
+    /// disk, another sharing the Feed.
+    Order,
     /// A kind this build does not know, from a newer server: refresh everything.
     #[serde(other)]
     Unknown,
@@ -352,7 +403,10 @@ pub struct FeedAskWaitParams {
 }
 
 /// Parameters for `feed.act` — the owner answers card `id` of `source`: one of the
-/// card's `actions` by id, and/or `text` when the card takes `input`.
+/// card's `actions` by id, and/or `text` when the card takes `input`. The reply herdr writes
+/// carries `revision`, the SHA-256 of the card as it was answered: every delivery of it
+/// (`reply` in `feed.list`, `feed.reply`, `<id>.reply.json`, `on-reply`'s stdin) says which
+/// card it answers, and a source that rewrote the card since compares it with the one it has.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FeedActParams {
     pub source: String,
@@ -361,6 +415,42 @@ pub struct FeedActParams {
     /// the card now has another (or none); required in a receipt-mode source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+/// Parameters for `feed.act_shown`: `feed.act`, answering only the card the owner was shown,
+/// `revision` as `feed.list` served it. herdr reads the card and refuses with
+/// `feed_card_changed`, before anything is written, when it is another revision; it compares
+/// the card's bytes again under its lock as it records the answer, so the answer it keeps is
+/// to that revision. Each delivery says so: the reply's `revision` is the revision answered
+/// (`feed.reply`, `reply` in `feed.list`, `on-reply`'s stdin), `feed.list` serves the card
+/// as answered beside it (`<id>/<answer>`), and `on-reply` gets a copy of it. A source that
+/// rewrote the card since compares the reply's `revision` with the card it has. Any rewrite
+/// counts, one that leaves the question as it was too (a priority renumbered, a history step
+/// added): a client that is refused lists the Feed again, shows the card as it is now, and may
+/// answer again with the new revision when what it showed did not change.
+///
+/// Only an answer herdr records under its lock can be held to a revision: a card of a
+/// receipt-mode source that was posted with receipts, or a question an agent is waiting on
+/// (`feed ask --wait`). Every other card is `feed_card_unguarded`, before anything is written:
+/// one answered with a reply file beside its publisher's own file, which the publisher can
+/// rewrite while the reply is handed on, and a question `feed.ask` posted without waiting
+/// (`receipt_mode: false`). herdr checks in that order: the revision first
+/// (`feed_card_changed`), then whether the card can be held (`feed_card_unguarded`), then the
+/// generation. So `feed_card_unguarded` comes only while the card is the revision sent, and a
+/// client answers the card it showed with `feed.act`. A method of its own, so an older server
+/// refuses it rather than answer without the check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedActShownParams {
+    pub source: String,
+    pub id: String,
+    pub revision: String,
+    /// The question's generation the app showed, as `feed.act`'s: every card this answers has
+    /// one, and a card that now has another is `feed_card_changed`.
+    pub generation: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

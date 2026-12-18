@@ -23,11 +23,18 @@ impl Feed {
     }
 
     fn say(&self, source: &str, id: &str, text: &str, at: OffsetDateTime) -> FeedMessage {
-        discuss(&self.feeds, &self.store, &params(source, id, text), at).unwrap()
+        discuss(
+            &self.feeds,
+            &self.store,
+            &params(source, id, text),
+            None,
+            at,
+        )
+        .unwrap()
     }
 
     fn refused(&self, params: &FeedDiscussParams) -> String {
-        discuss(&self.feeds, &self.store, params, now())
+        discuss(&self.feeds, &self.store, params, None, now())
             .unwrap_err()
             .code
     }
@@ -163,6 +170,7 @@ fn params(source: &str, id: &str, text: &str) -> FeedDiscussParams {
         id: id.to_owned(),
         text: text.to_owned(),
         generation: None,
+        images: None,
     }
 }
 
@@ -175,6 +183,7 @@ fn answer(feed: &Feed, source: &str, generation: Option<&str>, at: OffsetDateTim
             generation: generation.map(str::to_owned),
             action: Some("yes".to_owned()),
             text: None,
+            images: None,
         },
         HANDLER_TIMEOUT,
         at,
@@ -217,6 +226,7 @@ fn a_message_answers_nothing_and_changes_no_card() {
             generation: Some("g1".to_owned()),
             ..params("fleet", "q", "Why staging first?")
         },
+        None,
         now() + time::Duration::milliseconds(300),
     )
     .unwrap();
@@ -497,6 +507,24 @@ fn a_record_herdr_did_not_write_is_not_listed() {
     feed.forged("kg", "1800000001-00000000000000a6", &|record| {
         record["source"] = "fleet".into()
     });
+    // Images not as herdr lists them: too many, a bad name, a type it never takes, too large,
+    // one twice.
+    let image = |sha256: &str, mime: &str, size: u64| serde_json::json!({"sha256": sha256, "mime": mime, "size": size, "name": "x.png"});
+    let a = "a".repeat(64);
+    let bad = [
+        (0..5)
+            .map(|n| image(&n.to_string().repeat(64), "image/png", 10))
+            .collect::<Vec<_>>(),
+        vec![image("ABC", "image/png", 10)],
+        vec![image(&a, "image/gif", 10)],
+        vec![image(&a, "image/png", 5 * 1024 * 1024 + 1)],
+        vec![image(&a, "image/png", 10), image(&a, "image/jpeg", 10)],
+    ];
+    for (n, images) in bad.into_iter().enumerate() {
+        feed.forged("kg", &format!("1800000001-00000000000000b{n}"), &|record| {
+            record["images"] = serde_json::Value::Array(images.clone())
+        });
+    }
     std::fs::create_dir(feed.kept("kg", &named("1800000001-00000000000000a7", "q"))).unwrap();
     feed.forged("kg", "1800000001-00000000000000a3", &|record| {
         record["text"] = "another token's".into()
@@ -763,7 +791,14 @@ fn a_store_that_cant_be_read_is_said_and_takes_no_message() {
     let (messages, error) = feed.listing(now());
     assert!(messages.unwrap().is_empty());
     assert!(error.is_some_and(|error| error.contains("kg")));
-    assert!(discuss(&feed.feeds, &feed.store, &params("kg", "q", "hi"), now()).is_err());
+    assert!(discuss(
+        &feed.feeds,
+        &feed.store,
+        &params("kg", "q", "hi"),
+        None,
+        now()
+    )
+    .is_err());
 }
 
 #[cfg(unix)]
@@ -888,6 +923,7 @@ fn a_card_shows_only_its_newest_messages_wherever_they_are_read() {
             &feed.feeds,
             &feed.store,
             &params("kg", "q", "late"),
+            None,
             later(-60)
         )
         .unwrap_err()

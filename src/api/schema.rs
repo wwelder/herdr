@@ -220,6 +220,9 @@ operations::define_operations! {
     /// The owner sets the order of a source's cards (the Board's drag order).
     FeedOrder(FeedOrderParams) => "feed.order", false, false;
     FeedOrders(EmptyParams) => "feed.orders", false, false;
+    /// The owner uploads an image, in chunks, to send with an answer, message or request.
+    FeedUploadChunk(FeedUploadChunkParams) => "feed.upload_chunk", false, false;
+    FeedUploadDiscard(FeedUploadDiscardParams) => "feed.upload_discard", false, false;
     PaneSplit(PaneSplitParams) => "pane.split", true, true;
     PaneSwap(PaneSwapParams) => "pane.swap", true, true;
     PaneMove(PaneMoveParams) => "pane.move", true, false;

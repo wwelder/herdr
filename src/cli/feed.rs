@@ -128,6 +128,7 @@ pub(super) fn run_feed_command(args: &[String]) -> std::io::Result<i32> {
                 id: id.into(),
                 text: args.text,
                 generation: args.generation,
+                images: None,
             }))?)
         }
         [create, source, flags @ ..] if create == "create" => {
@@ -138,6 +139,7 @@ pub(super) fn run_feed_command(args: &[String]) -> std::io::Result<i32> {
                 source: source.clone(),
                 title: args.title,
                 body: args.body,
+                images: None,
             }))?)
         }
         [requests] if requests == "requests" => {

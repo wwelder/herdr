@@ -1985,7 +1985,9 @@ impl App {
             | Method::FeedRequests(_)
             | Method::FeedActShown(_)
             | Method::FeedOrder(_)
-            | Method::FeedOrders(_) => {
+            | Method::FeedOrders(_)
+            | Method::FeedUploadChunk(_)
+            | Method::FeedUploadDiscard(_) => {
                 return responses::encode_error(
                     request.id,
                     "invalid_request",

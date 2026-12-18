@@ -3,7 +3,7 @@ use crate::api::server::remote_gate::test_app;
 use crate::detect::AgentState;
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
-use std::fs;
+use std::fs::{self, File};
 
 struct FakeHost {
     app: test_app::Harness,
@@ -12,6 +12,8 @@ struct FakeHost {
     spawns: Cell<usize>,
     end_reason: Option<&'static str>,
     socket_error: bool,
+    ignore_stop: bool,
+    lock: RefCell<Option<File>>,
     stops: RefCell<Vec<&'static str>>,
 }
 
@@ -60,8 +62,19 @@ impl FakeHost {
             spawns: Cell::default(),
             end_reason: None,
             socket_error: false,
+            ignore_stop: false,
+            lock: RefCell::default(),
             stops: RefCell::default(),
         }
+    }
+
+    fn hold(&self, id: &str) {
+        let path = self.app.dir.0.join("active.lock");
+        fs::create_dir_all(&self.app.dir.0).unwrap();
+        fs::write(&path, id).unwrap();
+        let lock = File::open(path).unwrap();
+        lock.try_lock().unwrap();
+        self.lock.replace(Some(lock));
     }
 
     fn write(&self, call: &CallStatus) {
@@ -148,11 +161,14 @@ impl CallHost for FakeHost {
         call.state = "starting".into();
         if let Some(reason) = self.end_reason {
             if reason == "busy" {
+                self.hold("winner");
                 self.write(&fixture("winner", now_ms()));
             }
             call.state = "ended".into();
             call.reason = Some(reason.into());
             call.ended_unix_ms = Some(now_ms());
+        } else {
+            self.hold(id);
         }
         self.write(&call);
         Ok(call.pid)
@@ -164,7 +180,9 @@ impl CallHost for FakeHost {
         if self.socket_error {
             return Err(io::ErrorKind::ConnectionRefused.into());
         }
-        self.end(call_id);
+        if !self.ignore_stop {
+            self.end(call_id);
+        }
         Ok(())
     }
 
@@ -179,6 +197,7 @@ impl CallHost for FakeHost {
 #[test]
 fn checks_target_and_agent_before_environment_then_busy_before_spawn() {
     let mut host = FakeHost::new();
+    host.hold("active");
     host.write(&fixture("active", now_ms()));
     let correct = host.mic.take();
     host.mic = Some(None);
@@ -268,6 +287,7 @@ fn stop_uses_socket_then_falls_back_and_is_idempotent() {
     for socket_error in [false, true] {
         let mut host = FakeHost::new();
         host.socket_error = socket_error;
+        host.hold("active");
         host.write(&fixture("active", now_ms()));
         for _ in 0..2 {
             let reply = host.request("stop", json!({"call_id":"active"}));
@@ -297,6 +317,7 @@ fn status_filters_by_id_and_end_time_and_reports_dead_hosts_newest_first() {
         json!({"type":"voice_call_status","calls":[],"port":voice::voice_port()})
     );
     let live = fixture("active", now - DAY_MS * 2);
+    host.hold("active");
     host.write(&live);
     let mut expired = fixture("old", now - DAY_MS * 3);
     expired.state = "ended".into();
@@ -361,10 +382,46 @@ fn normal_exit_wins_a_race_with_a_live_snapshot_and_a_dead_host_allows_a_new_sta
     snapshot.pid = u32::MAX;
     host.write(&snapshot);
     host.end(&snapshot.call_id);
-    let final_call = check_host(&host.app.dir.0, snapshot);
+    let final_call = check_host(&host.app.dir.0, snapshot).unwrap();
     assert_eq!(final_call.reason.as_deref(), Some("hangup"));
     let mut orphan = fixture("orphan", now_ms());
     orphan.pid = u32::MAX;
     host.write(&orphan);
     assert_eq!(host.start("llm-opt")["result"]["state"], "starting");
+}
+
+#[test]
+fn reused_pid_cannot_revive_an_orphan_or_hang_up_another_call() {
+    let host = FakeHost::new();
+    host.write(&fixture("stale", now_ms()));
+    fs::write(host.app.dir.0.join("active.lock"), "stale").unwrap();
+    assert_eq!(host.start("llm-opt")["result"]["state"], "starting");
+    let read = |id| voice::read_status(&host.app.dir.0, id).unwrap();
+    assert_eq!(read("stale").reason.as_deref(), Some("host_died"));
+    host.write(&fixture("unrelated", now_ms()));
+    assert_eq!(
+        host.request("stop", json!({"call_id":"unrelated"}))["result"]["state"],
+        "ended"
+    );
+    assert!(host.stops.borrow().is_empty());
+    let retired = read("unrelated");
+    assert_eq!(retired.reason.as_deref(), Some("host_died"));
+    drop(host.lock.take());
+    host.hold("unrelated");
+    assert_eq!(
+        host.request("status", json!({"call_id":"unrelated"}))["result"]["calls"],
+        json!([retired])
+    );
+}
+
+#[test]
+fn unconfirmed_hangup_reports_timeout() {
+    let mut host = FakeHost::new();
+    host.ignore_stop = true;
+    host.hold("active");
+    host.write(&fixture("active", now_ms()));
+    assert!(matches!(
+        stop("active", &host, Duration::ZERO),
+        Err(Failure::Error("timeout", _))
+    ));
 }

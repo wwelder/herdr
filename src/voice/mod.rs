@@ -1,8 +1,8 @@
 //! Per-host call registry shared with the server. Only the detached host owns
-//! live sockets or writes a call's status.
+//! live sockets. The server can retire a record after the host loses its lock.
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 mod attach;
@@ -52,6 +52,7 @@ pub(crate) struct CallStatus {
 
 fn validate_id(id: &str) -> io::Result<()> {
     if id.is_empty()
+        || id.len() > 64
         || !id
             .bytes()
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_'))
@@ -65,9 +66,17 @@ fn validate_id(id: &str) -> io::Result<()> {
 }
 
 impl CallStatus {
-    fn save(&self, dir: &Path) -> io::Result<()> {
+    pub(crate) fn save(&self, dir: &Path) -> io::Result<()> {
         let path = dir.join(format!("{}.json", self.call_id));
-        let temp = dir.join(format!(".{}.{}.tmp", self.call_id, self.pid));
+        // Concurrent status readers may both retire the same orphan. A crashed
+        // writer can also leave its temporary file behind.
+        let mut nonce = [0; 8];
+        getrandom::getrandom(&mut nonce).map_err(io::Error::other)?;
+        let temp = dir.join(format!(
+            ".{}.{:016x}.tmp",
+            self.call_id,
+            u64::from_ne_bytes(nonce)
+        ));
         let mut file = crate::platform::create_private_file(&temp)?;
         let result = (|| {
             file.write_all(&serde_json::to_vec(self)?)?;
@@ -93,8 +102,25 @@ pub(crate) fn read_status(dir: &Path, call_id: &str) -> io::Result<CallStatus> {
     Ok(status)
 }
 
-// Registry entry point used by the voice.call.status server handler.
-#[allow(dead_code)]
+/// Only a held lock is authoritative. A host takes it before writing its id,
+/// so an empty id can briefly mean startup, but never authenticates a record.
+pub(crate) fn locked_call(dir: &Path) -> io::Result<Option<String>> {
+    let file = match fs::File::open(dir.join("active.lock")) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    match file.try_lock_shared() {
+        Ok(()) => Ok(None),
+        Err(fs::TryLockError::WouldBlock) => {
+            let mut id = String::new();
+            file.take(65).read_to_string(&mut id)?;
+            Ok(Some(id.trim().to_owned()))
+        }
+        Err(fs::TryLockError::Error(err)) => Err(err),
+    }
+}
+
 pub(crate) fn list_statuses(dir: &Path) -> io::Result<Vec<CallStatus>> {
     let mut calls = Vec::new();
     for entry in fs::read_dir(dir)? {
@@ -110,11 +136,13 @@ pub(crate) fn list_statuses(dir: &Path) -> io::Result<Vec<CallStatus>> {
     Ok(calls)
 }
 
-// Registry entry point used by the voice.call.stop server handler.
-#[allow(dead_code)]
 pub(crate) fn send_hangup(dir: &Path, call_id: &str) -> io::Result<()> {
     validate_id(call_id)?;
-    let mut stream = std::os::unix::net::UnixStream::connect(dir.join(format!("{call_id}.sock")))?;
+    if locked_call(dir)?.as_deref() != Some(call_id) {
+        return Err(io::Error::other("voice host no longer owns this call"));
+    }
+    let path = crate::platform::voice_socket_path(call_id, true)?;
+    let mut stream = std::os::unix::net::UnixStream::connect(path)?;
     stream.set_write_timeout(Some(std::time::Duration::from_millis(250)))?;
     stream.write_all(&frames::encode(b'C', br#"{"op":"hangup"}"#)?)
 }

@@ -11,7 +11,13 @@ use tokio::time::sleep;
 
 const WAIT: Duration = Duration::from_secs(4);
 const GRACE: Duration = Duration::from_millis(350);
-const CALL: &str = "abc-123";
+fn call_id(dir: &Path) -> &str {
+    dir.file_name().unwrap().to_str().unwrap()
+}
+
+fn endpoint(dir: &Path, control: bool) -> PathBuf {
+    crate::platform::voice_socket_path(call_id(dir), control).unwrap()
+}
 
 fn timing() -> Timing {
     Timing {
@@ -88,7 +94,7 @@ fn state(id: &str, port: u16) -> State {
 async fn wait_status(dir: &Path, name: &str) -> CallStatus {
     timeout(WAIT, async {
         loop {
-            if let Ok(status) = read_status(dir, CALL) {
+            if let Ok(status) = read_status(dir, call_id(dir)) {
                 if status.state == name {
                     return status;
                 }
@@ -107,17 +113,24 @@ impl Host {
         let api = Arc::new(FakePane::default());
         let path = dir.0.clone();
         let pane = api.clone();
-        let task = tokio::spawn(async move { serve(&path, state(CALL, 0), pane, timing()).await });
+        let task =
+            tokio::spawn(
+                async move { serve(&path, state(call_id(&path), 0), pane, timing()).await },
+            );
         let status = wait_status(&dir.0, "starting").await;
         assert!(!status.attached);
-        assert_eq!(fs::read_to_string(dir.0.join("active.lock")).unwrap(), CALL);
+        assert_eq!(
+            fs::read_to_string(dir.0.join("active.lock")).unwrap(),
+            call_id(&dir.0)
+        );
         for (path, mode) in [
-            ("", 0o700),
-            ("abc-123.sock", 0o600),
-            ("abc-123.json", 0o600),
+            (dir.0.clone(), 0o700),
+            (endpoint(&dir.0, false), 0o600),
+            (endpoint(&dir.0, true), 0o600),
+            (dir.0.join(format!("{}.json", call_id(&dir.0))), 0o600),
         ] {
             assert_eq!(
-                fs::metadata(dir.0.join(path)).unwrap().permissions().mode() & 0o777,
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
                 mode
             );
         }
@@ -130,7 +143,7 @@ impl Host {
     }
 
     async fn attach(&self) -> UnixStream {
-        UnixStream::connect(self.dir.0.join("abc-123.sock"))
+        UnixStream::connect(endpoint(&self.dir.0, false))
             .await
             .unwrap()
     }
@@ -154,12 +167,13 @@ impl Host {
 
     async fn ended(self, reason: &str, stop: bool) {
         assert_eq!(timeout(WAIT, self.task).await.unwrap().unwrap().unwrap(), 0);
-        let status = read_status(&self.dir.0, CALL).unwrap();
+        let status = read_status(&self.dir.0, call_id(&self.dir.0)).unwrap();
         assert_eq!(status.reason.as_deref(), Some(reason));
         assert_eq!(status.state, "ended");
         assert!(!status.attached);
         assert!(status.ended_unix_ms.unwrap() >= status.started_unix_ms);
-        assert!(!self.dir.0.join("abc-123.sock").exists());
+        assert!(!endpoint(&self.dir.0, false).exists());
+        assert!(!endpoint(&self.dir.0, true).exists());
         fs::File::open(self.dir.0.join("active.lock"))
             .unwrap()
             .try_lock()
@@ -220,7 +234,7 @@ async fn duplex_call_keeps_mic_alive_across_reconnect_then_expires() {
     let mut phone = host.attach().await;
     let starting = phone_state(&mut phone, "starting").await;
     assert_eq!(starting["mic_rate"], 16000);
-    assert_eq!(starting["call_id"], CALL);
+    assert_eq!(starting["call_id"], call_id(&host.dir.0));
     assert_eq!(starting["agent"], "fleet");
     let (mut mic, mut speaker) = host.agy().await;
     let listening = phone_state(&mut phone, "listening").await;
@@ -331,7 +345,7 @@ async fn busy_lock_duplicate_leg_and_registry_stop() {
     assert_eq!(duplicate, 3);
     assert_eq!(
         fs::read_to_string(host.dir.0.join("active.lock")).unwrap(),
-        CALL
+        call_id(&host.dir.0)
     );
     let calls = list_statuses(&host.dir.0).unwrap();
     assert_eq!(calls.len(), 2);
@@ -349,7 +363,7 @@ async fn busy_lock_duplicate_leg_and_registry_stop() {
         .unwrap()
         .unwrap();
     assert_eq!(reply, b"\nJETSKI-AUDIO/1 ERR busy\n");
-    send_hangup(&host.dir.0, CALL).unwrap();
+    send_hangup(&host.dir.0, call_id(&host.dir.0)).unwrap();
     assert_eq!(phone_state(&mut phone, "ended").await["reason"], "hangup");
     host.ended("hangup", true).await;
 }
@@ -381,7 +395,7 @@ async fn bind_refusal_and_startup_failures_are_terminal() {
     let api = Arc::new(FakePane::default());
     let code = serve(
         &dir.0,
-        state(CALL, busy.local_addr().unwrap().port()),
+        state(call_id(&dir.0), busy.local_addr().unwrap().port()),
         api.clone(),
         timing(),
     )
@@ -390,7 +404,10 @@ async fn bind_refusal_and_startup_failures_are_terminal() {
     assert_eq!(code, 4);
     assert!(api.prompts.lock().unwrap().is_empty());
     assert_eq!(
-        read_status(&dir.0, CALL).unwrap().reason.as_deref(),
+        read_status(&dir.0, call_id(&dir.0))
+            .unwrap()
+            .reason
+            .as_deref(),
         Some("port_in_use")
     );
     let draft = Arc::new(FakePane {
@@ -436,5 +453,21 @@ async fn oversized_phone_frame_only_drops_the_attachment() {
     let heartbeat = phone_state(&mut replacement, "listening").await;
     assert!(heartbeat["elapsed_ms"].as_u64().unwrap() > 0);
     control(&mut replacement, json!({"op":"hangup"})).await;
+    host.ended("hangup", true).await;
+}
+
+#[tokio::test]
+async fn reconnect_cannot_displace_a_pending_control_hangup() {
+    let host = Host::start().await;
+    let (_mic, _speaker) = host.agy().await;
+    wait_status(&host.dir.0, "reconnecting").await;
+    let mut stop = UnixStream::connect(endpoint(&host.dir.0, true))
+        .await
+        .unwrap();
+    stop.write_all(b"C\x0f").await.unwrap();
+    let mut phone = host.attach().await;
+    phone_state(&mut phone, "listening").await;
+    stop.write_all(b"\0\0\0{\"op\":\"hangup\"}").await.unwrap();
+    assert_eq!(phone_state(&mut phone, "ended").await["reason"], "hangup");
     host.ended("hangup", true).await;
 }

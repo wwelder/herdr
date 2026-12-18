@@ -80,6 +80,40 @@ pub(crate) fn run(args: &[String]) -> io::Result<i32> {
     result
 }
 
+struct Endpoint {
+    listener: UnixListener,
+    path: PathBuf,
+}
+
+impl Endpoint {
+    fn bind(id: &str, control: bool) -> io::Result<Self> {
+        validate_id(id)?;
+        let path = crate::platform::voice_socket_path(id, control)?;
+        let endpoint = Self {
+            listener: UnixListener::bind(&path)?,
+            path,
+        };
+        crate::platform::protect_voice_socket(&endpoint.path)?;
+        Ok(endpoint)
+    }
+
+    async fn accept_owner(&self) -> io::Result<tokio::net::UnixStream> {
+        loop {
+            let (stream, _) = self.listener.accept().await?;
+            if crate::platform::voice_owner(&stream) {
+                return Ok(stream);
+            }
+            tracing::warn!("refusing voice connection from a fenced or unidentified peer");
+        }
+    }
+}
+
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
 async fn serve(
     dir: &Path,
     mut state: State,
@@ -112,14 +146,6 @@ async fn serve(
         }
     };
     state.status.port = tcp.local_addr()?.port();
-    let path = dir.join(format!("{}.sock", state.status.call_id));
-    let unix = match UnixListener::bind(&path) {
-        Ok(listener) => listener,
-        Err(err) => {
-            state.end(dir, &format!("error:{err}"))?;
-            return Err(err);
-        }
-    };
     let mut call = Call {
         dir,
         state,
@@ -129,10 +155,11 @@ async fn serve(
         legs: Legs::new(),
     };
     let result = async {
-        crate::platform::protect_voice_socket(&path)?;
+        let phones = Endpoint::bind(&call.state.status.call_id, false)?;
+        let control = Endpoint::bind(&call.state.status.call_id, true)?;
         call.state.status.save(dir)?;
         tracing::info!(port = call.state.status.port, "starting voice call");
-        call.drive(tcp, unix).await
+        call.drive(tcp, phones, control).await
     }
     .await;
     let (reason, exit) = match result {
@@ -148,7 +175,6 @@ async fn serve(
             phone.finish(frame).await;
         }
     }
-    fs::remove_file(path)?;
     saved?;
     Ok(exit)
 }
@@ -176,7 +202,12 @@ impl Call<'_> {
         self.legs.mic.clear();
     }
 
-    async fn drive(&mut self, tcp: TcpListener, unix: UnixListener) -> io::Result<&'static str> {
+    async fn drive(
+        &mut self,
+        tcp: TcpListener,
+        phones: Endpoint,
+        control: Endpoint,
+    ) -> io::Result<&'static str> {
         let mut terminate = crate::platform::voice_termination_signal()?;
         let api = self.api.clone();
         let shell_pid = spawn_blocking(move || api.shell_pid()).await?;
@@ -186,6 +217,7 @@ impl Call<'_> {
         let mut connect_by = Instant::now() + self.timing.connect;
         let mut muted = false;
         let mut pane_muted = false;
+        let mut hangups = JoinSet::new();
         let mut mute_keys = JoinSet::new();
         let mut polls = JoinSet::new();
         let mut poll = interval(self.timing.poll);
@@ -225,11 +257,20 @@ impl Call<'_> {
                         self.send(frames::encode(b'A', &bytes)?);
                     }
                 }
-                result = unix.accept() => {
-                    let mut phone = Phone::new(result?.0);
-                    if self.phone.is_some() && phone.stop_only().await {
+                result = control.accept_owner(), if hangups.len() < 4 => {
+                    let mut stream = result?;
+                    hangups.spawn(async move {
+                        matches!(timeout(Duration::from_millis(250), frames::input(&mut stream)).await,
+                            Ok(Ok(Input::Control(Control::Hangup))))
+                    });
+                }
+                Some(result) = hangups.join_next() => {
+                    if result? {
                         break "hangup";
                     }
+                }
+                result = phones.accept_owner() => {
+                    let phone = Phone::new(result?);
                     self.detach();
                     tracing::info!("phone attached");
                     self.phone = Some(phone);

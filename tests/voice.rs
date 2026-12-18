@@ -42,7 +42,9 @@ async fn voice_commands(root: &Path) {
     } else {
         "herdr"
     };
-    let dir = root.join(app).join("voice");
+    let call_id = format!("{:032x}", std::process::id());
+    let state = root.join("s".repeat(120));
+    let dir = state.join(app).join("voice");
     let socket = root.join("stub.sock");
     let api = UnixListener::bind(&socket).unwrap();
     let (requests, mut seen) = tokio::sync::mpsc::channel(8);
@@ -89,7 +91,7 @@ async fn voice_commands(root: &Path) {
         .args([
             "voice-call-host",
             "--call-id",
-            "id",
+            &call_id,
             "--pane",
             "w1:p1",
             "--agent-label",
@@ -105,7 +107,7 @@ async fn voice_commands(root: &Path) {
         .unwrap();
     assert_eq!(seen.recv().await.unwrap(), "/voice live");
     let mut phone = command(root)
-        .args(["voice-attach", "--active"])
+        .args(["voice-attach", "--call", &call_id])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -113,7 +115,7 @@ async fn voice_commands(root: &Path) {
     let mut stdout = phone.stdout.take().unwrap();
     let mut stdin = phone.stdin.take().unwrap();
     let mut initial = response(&mut stdout, b'S').await;
-    assert_eq!(initial["call_id"], "id");
+    assert_eq!(initial["call_id"], call_id);
     assert_eq!(initial["state"], "starting");
     while initial["user_caption"].is_null() {
         initial = response(&mut stdout, b'S').await;
@@ -139,8 +141,8 @@ async fn voice_commands(root: &Path) {
     assert!(host.wait().await.unwrap().success());
     assert!(phone.wait().await.unwrap().success());
     stub.abort();
-    assert!(dir.join("id.log").is_file());
-    for id in ["id", "unknown"] {
+    assert!(dir.join(format!("{call_id}.log")).is_file());
+    for id in [call_id.as_str(), "unknown"] {
         let result = command(root)
             .args(["voice-attach", "--call", id])
             .output()

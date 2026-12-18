@@ -1,6 +1,5 @@
 //! The SSH exec command is a byte pipe. Framing belongs to the call host.
 use std::io::{self, Write};
-use std::path::Path;
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
@@ -8,16 +7,12 @@ use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
-use super::{frames, read_status, voice_dir};
+use super::{frames, locked_call, validate_id, voice_dir};
 
 pub(crate) fn run(args: &[String]) -> io::Result<i32> {
-    let dir = voice_dir()?;
     let call = match args {
         [option, id] if option == "--call" => id.clone(),
-        [option] if option == "--active" => std::fs::read_to_string(dir.join("active.lock"))
-            .unwrap_or_default()
-            .trim()
-            .to_owned(),
+        [option] if option == "--active" => locked_call(&voice_dir()?)?.unwrap_or_default(),
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -25,7 +20,7 @@ pub(crate) fn run(args: &[String]) -> io::Result<i32> {
             ))
         }
     };
-    if let Some(stream) = connect(&dir, &call) {
+    if let Some(stream) = connect(&call) {
         crate::platform::forward_remote_bridge_stdio(stream, false)?;
         return Ok(0);
     }
@@ -40,18 +35,16 @@ pub(crate) fn run(args: &[String]) -> io::Result<i32> {
     Ok(2)
 }
 
-fn connect(dir: &Path, call: &str) -> Option<crate::ipc::LocalStream> {
-    if read_status(dir, call).ok()?.state == "ended" {
-        return None;
-    }
-    crate::ipc::connect_local_stream(&dir.join(format!("{call}.sock"))).ok()
+fn connect(call: &str) -> Option<crate::ipc::LocalStream> {
+    validate_id(call).ok()?;
+    let path = crate::platform::voice_socket_path(call, false).ok()?;
+    crate::ipc::connect_local_stream(&path).ok()
 }
 
 /// Both halves are owned by this attachment. Replacing it cancels both
 /// tasks and discards its input, even a partially received frame.
 pub(super) struct Phone {
     input: mpsc::Receiver<frames::Input>,
-    first: Option<frames::Input>,
     output: mpsc::Sender<Vec<u8>>,
     tasks: JoinSet<()>,
     reader: tokio::task::AbortHandle,
@@ -79,34 +72,16 @@ impl Phone {
         });
         Self {
             input,
-            first: None,
             output,
             tasks,
             reader,
         }
     }
 
-    // voice.call.stop connects, immediately writes one hangup and closes.
-    // Give that local write one mic tick to arrive before evicting a phone
-    // that should receive the final state. The reader keeps partial frames.
-    pub async fn stop_only(&mut self) -> bool {
-        self.first = tokio::time::timeout(Duration::from_millis(20), self.input.recv())
-            .await
-            .ok()
-            .flatten();
-        matches!(
-            self.first,
-            Some(frames::Input::Control(frames::Control::Hangup))
-        )
-    }
-
     pub async fn receive(phone: &mut Option<Self>) -> Option<frames::Input> {
         let Some(phone) = phone else {
             return std::future::pending().await;
         };
-        if let Some(first) = phone.first.take() {
-            return Some(first);
-        }
         phone.input.recv().await
     }
 

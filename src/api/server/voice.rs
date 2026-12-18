@@ -1,7 +1,6 @@
 //! Owner-only calls. Only the target lookup touches the app loop. In particular,
 //! the host needs that loop free to send its own prompt during start and stop.
-use std::fs::{File, TryLockError};
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -130,7 +129,7 @@ fn handle_with(request: Request, api_tx: &ApiRequestSender, host: &impl CallHost
     let id = request.id;
     let result = match request.method {
         Method::VoiceCallStart(params) => start(&id, params, api_tx, host),
-        Method::VoiceCallStop(params) => stop(&params.call_id, host),
+        Method::VoiceCallStop(params) => stop(&params.call_id, host, STOP_TIMEOUT),
         Method::VoiceCallStatus(params) => status(params.call_id.as_deref(), host),
         _ => unreachable!("server only dispatches voice.call methods"),
     };
@@ -254,7 +253,7 @@ fn start(
     }))
 }
 
-fn stop(call_id: &str, host: &impl CallHost) -> Result<ResponseResult, Failure> {
+fn stop(call_id: &str, host: &impl CallHost, timeout: Duration) -> Result<ResponseResult, Failure> {
     validate_id(call_id)?;
     let dir = host.dir()?;
     let mut call = read_call(&dir, call_id).map_err(|err| {
@@ -265,15 +264,21 @@ fn stop(call_id: &str, host: &impl CallHost) -> Result<ResponseResult, Failure> 
         }
     })?;
     if call.state != "ended" {
-        let deadline = Instant::now() + STOP_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         if let Err(err) = host.hangup(&dir, call_id) {
             tracing::warn!(%err, %call_id, "voice socket hangup failed, trying SIGTERM");
             host.terminate(call.pid, call_id)?;
         }
         loop {
             call = read_call(&dir, call_id)?;
-            if call.state == "ended" || Instant::now() >= deadline {
+            if call.state == "ended" {
                 break;
+            }
+            if Instant::now() >= deadline {
+                return Err(Failure::Error(
+                    "timeout",
+                    "voice call termination was not confirmed".into(),
+                ));
             }
             std::thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
         }
@@ -300,23 +305,20 @@ fn validate_id(id: &str) -> Result<(), Failure> {
 }
 
 fn read_call(dir: &Path, id: &str) -> io::Result<CallStatus> {
-    let call = voice::read_status(dir, id)?;
-    if call.call_id != id {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "mismatched voice call_id",
-        ));
-    }
-    Ok(check_host(dir, call))
+    check_host(dir, voice::read_status(dir, id)?)
 }
 
-fn check_host(dir: &Path, mut call: CallStatus) -> CallStatus {
-    if call.state != "ended" && (call.pid <= 1 || !crate::platform::process_alive(call.pid)) {
-        // A normal exit can race our first read. Prefer the host's final record.
-        if let Ok(last) = voice::read_status(dir, &call.call_id) {
-            if last.call_id == call.call_id && last.state == "ended" {
-                return last;
-            }
+fn check_host(dir: &Path, mut call: CallStatus) -> io::Result<CallStatus> {
+    if call.state != "ended"
+        && (voice::locked_call(dir)?.as_deref() != Some(&call.call_id)
+            || call.pid <= 1
+            || !crate::platform::process_alive(call.pid))
+    {
+        // A normal exit can race our first read. The host publishes its
+        // final record before releasing the lock. Call ids are never reused.
+        call = voice::read_status(dir, &call.call_id)?;
+        if call.state == "ended" {
+            return Ok(call);
         }
         // Anchor the retention window to the last write, not to each new poll.
         let last_write = std::fs::metadata(dir.join(format!("{}.json", call.call_id)))
@@ -329,8 +331,9 @@ fn check_host(dir: &Path, mut call: CallStatus) -> CallStatus {
         call.muted = false;
         call.reason = Some("host_died".into());
         call.ended_unix_ms = Some(last_write.unwrap_or(call.started_unix_ms));
+        call.save(dir)?;
     }
-    call
+    Ok(call)
 }
 
 fn calls(dir: &Path) -> io::Result<Vec<CallStatus>> {
@@ -339,42 +342,24 @@ fn calls(dir: &Path) -> io::Result<Vec<CallStatus>> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => return Err(err),
     };
-    Ok(calls
+    calls
         .into_iter()
         .filter(|call| validate_id(&call.call_id).is_ok())
         .map(|call| check_host(dir, call))
-        .collect())
+        .collect()
 }
 
 /// The host holds an exclusive lock before publishing its first status.
 /// An unlocked file is just a remnant of an earlier call.
 fn active_call(dir: &Path) -> io::Result<Option<Failure>> {
-    let locked = match File::open(dir.join("active.lock")) {
-        Ok(file) => match file.try_lock_shared() {
-            Ok(()) => None,
-            Err(TryLockError::WouldBlock) => {
-                let mut id = String::new();
-                file.take(65).read_to_string(&mut id)?;
-                Some(id.trim().to_owned())
-            }
-            Err(TryLockError::Error(err)) => return Err(err),
-        },
-        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-        Err(err) => return Err(err),
-    };
-    let active = calls(dir)?
-        .into_iter()
-        .filter(|call| call.state != "ended")
-        .max_by_key(|call| call.started_unix_ms);
-    if let Some(call) = active {
-        return Ok(Some(Failure::Busy {
-            call_id: Some(call.call_id),
-            pane_id: Some(call.pane_id),
-        }));
-    }
-    Ok(locked.map(|id| Failure::Busy {
+    // Retire old records even if the only operation after a crash is a start.
+    let calls = calls(dir)?;
+    Ok(voice::locked_call(dir)?.map(|id| Failure::Busy {
+        pane_id: calls
+            .into_iter()
+            .find(|call| call.call_id == id && call.state != "ended")
+            .map(|call| call.pane_id),
         call_id: validate_id(&id).is_ok().then_some(id),
-        pane_id: None,
     }))
 }
 

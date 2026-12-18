@@ -538,6 +538,11 @@ identity ends it with `agent_changed`.
 `voice.call.stop` waits up to 5 seconds for an `ended` record and returns
 `timeout` if none arrives. Stopping an ended call is safe to repeat.
 
+Herdr reads the live row only in the current tray below agy's input box.
+It ignores quoted rows in the conversation. A blank, incomplete or
+unrecognized screen blocks a start with `input_box_unread`. During hangup
+the host retries these screens within the same 3-second limit.
+
 On hangup or reconnect expiry, the host closes both audio connections,
 then holds the call lock for up to 3 seconds while it checks whether agy's
 live row has disappeared or the pinned agent has gone. It releases the

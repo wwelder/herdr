@@ -1975,11 +1975,20 @@ fn input_box_refusal(
         PromptWrite::Standard => {}
         #[cfg(herdr_voice)]
         PromptWrite::VoiceStart { .. } => {
-            if frame.has_live_voice_row() {
-                return Some(InputBoxRefusal::Immediate(
-                    "voice_agy_live",
-                    "agy is still in a voice call. Try again in a moment.".into(),
-                ));
+            use crate::terminal::AgyLive;
+            match frame.agy_live() {
+                AgyLive::Live(_) => {
+                    return Some(InputBoxRefusal::Immediate(
+                        "voice_agy_live",
+                        "agy is still in a voice call. Try again in a moment.".into(),
+                    ))
+                }
+                AgyLive::Unknown => {
+                    return unread_or_settling(format!(
+                        "agent {target}'s voice tray is not readable"
+                    ))
+                }
+                AgyLive::Inactive => {}
             }
         }
     }

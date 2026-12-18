@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use crate::api::client::{ApiClient, ApiClientError, ConnectionTarget};
 use crate::api::schema::{Method, Request, VoiceTarget};
+use crate::terminal::AgyLive;
 
 #[derive(Debug)]
 pub(super) enum PaneError {
@@ -103,7 +104,10 @@ fn parse_check(response: Result<serde_json::Value, ApiClientError>) -> PaneCheck
             "invalid voice snapshot",
         )));
     };
-    let mut snapshot = Snapshot::parse(text);
+    // Older same-host servers may lack this private field after an update.
+    // No tray evidence is always inconclusive, even if Recent looks idle.
+    let live = serde_json::from_value(screen["agy_live"].clone()).unwrap_or_default();
+    let mut snapshot = Snapshot::parse(text, live);
     snapshot.pane_id = Some(pane.to_owned());
     snapshot.working = working;
     Ok(Some(snapshot))
@@ -134,7 +138,7 @@ impl Notice {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Snapshot {
     pub pane_id: Option<String>,
-    pub live: bool,
+    pub live: AgyLive,
     pub(super) notices: Vec<Notice>,
     pub stopped: bool,
     pub working: bool,
@@ -144,8 +148,11 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
-    pub(crate) fn parse(text: &str) -> Self {
-        let mut snapshot = Self::default();
+    pub(crate) fn parse(text: &str, live: AgyLive) -> Self {
+        let mut snapshot = Self {
+            live,
+            ..Self::default()
+        };
         let styled: Vec<StyledLine> = text.lines().map(StyledLine::parse).collect();
         let lines: Vec<&str> = styled.iter().map(|line| line.plain.trim()).collect();
         let mut last_notice = None;
@@ -155,45 +162,27 @@ impl Snapshot {
                 snapshot.notices.push(notice);
             }
         }
-        // Newest first. A previous call's stop notice stays on screen above a
-        // new `/voice` and its "Started voice chat", which supersede it.
-        for (row, line) in lines
-            .iter()
-            .enumerate()
-            .rev()
-            .filter(|(_, line)| !line.is_empty())
-            .take(12)
-        {
-            if line
-                .strip_prefix("● ")
-                .is_some_and(crate::terminal::is_live_voice_row)
-            {
-                snapshot.live = true;
-                snapshot.speaking = line.split(" · ").nth(1) == Some("speaking");
-                snapshot.user_caption = line
-                    .split_once(" · You:")
-                    .map(|(_, text)| {
-                        text.rsplit_once(" · f6 ")
-                            .map_or(text, |(caption, _)| caption)
-                            .trim()
-                    })
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                break;
-            }
-            if Some(row) == last_notice {
-                snapshot.stopped = matches!(snapshot.notices.last(), Some(Notice::Stopped(_)));
-                break;
-            }
-            if line.starts_with("> /voice") {
-                break;
-            }
-        }
-        // Captions only once the call is live: before that the screen holds
-        // whatever preceded it (agy's banner, an earlier answer).
-        if !snapshot.live {
+        // Notices are ordered call events. Recent text alone cannot prove
+        // that the agent is live, speaking, or out of live mode.
+        let AgyLive::Live(row) = &snapshot.live else {
+            snapshot.stopped = matches!(snapshot.notices.last(), Some(Notice::Stopped(_)))
+                && last_notice.is_some_and(|index| {
+                    !lines[index + 1..]
+                        .iter()
+                        .any(|line| line.starts_with("> /voice"))
+                });
             return snapshot;
-        }
+        };
+        snapshot.speaking = row.split(" · ").nth(1) == Some("speaking");
+        snapshot.user_caption = row
+            .split_once(" · You:")
+            .map(|(_, text)| {
+                text.rsplit_once(" · f6 ")
+                    .map_or(text, |(caption, _)| caption)
+                    .trim()
+            })
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         // agy's input starts with a horizontal rule followed by a '>' row.
         let Some(top) = lines
             .windows(2)
@@ -355,26 +344,53 @@ mod tests {
     }
 
     #[test]
+    fn voice_snapshot_never_uses_historical_trays_as_evidence_or_captions() {
+        let text = "────\n> old\n────\n ● Live 00:14 · speaking · You: old · f6 mute\n────\n? for shortcuts";
+        let result = serde_json::json!({"pane_id":"p","text":text,"working":false});
+        let unknown = parse_check(Ok(serde_json::json!({"result":result})))
+            .unwrap()
+            .unwrap();
+        assert_eq!(unknown.live, AgyLive::Unknown);
+        assert!(!unknown.speaking);
+        assert!(unknown.user_caption.is_none());
+        let inactive = Snapshot::parse(text, AgyLive::Inactive);
+        assert!(!inactive.speaking);
+        assert!(inactive.user_caption.is_none());
+        assert!(inactive.agent_caption.is_none());
+    }
+
+    #[test]
     fn bottom_live_row_supersedes_old_stop_and_skips_draft() {
-        let row = Snapshot::parse("🎤 Stopped voice chat · 00:01\nAnswer\n\n────────\n> draft\n────────\n ● Live 00:14 · speaking · You: hello there · f6 mute · esc hang up");
-        assert!(row.live && row.speaking && !row.stopped);
+        let row = Snapshot::parse(
+            "🎤 Stopped voice chat · 00:01\nAnswer\n\n────────\n> draft\n────────",
+            AgyLive::Live(
+                "Live 00:14 · speaking · You: hello there · f6 mute · esc hang up".into(),
+            ),
+        );
+        assert!(row.speaking && !row.stopped);
         assert_eq!(row.user_caption.as_deref(), Some("hello there"));
         assert_eq!(row.agent_caption.as_deref(), Some("Answer"));
         let row = Snapshot::parse(
             "● Live 00:14 · listening · f6 mute · esc hang up\nStopped voice chat · 00:15",
+            AgyLive::Inactive,
         );
         assert!(row.stopped);
         assert_eq!(row.user_caption, None);
         assert_eq!(
-            Snapshot::parse("> this is a draft\n──────\n? for shortcuts"),
+            Snapshot::parse(
+                "> this is a draft\n──────\n? for shortcuts",
+                AgyLive::Unknown
+            ),
             Snapshot::default()
         );
         // Before the live row, agy's banner is not a caption.
         let banner = Snapshot::parse(
             "      ▄▀▀▄        Antigravity CLI 1.6.0\n> /voice\n────\n>\n────\n? for shortcuts",
+            AgyLive::Inactive,
         );
         assert_eq!(banner.agent_caption, None);
-        assert!(!banner.live && !banner.stopped);
+        assert_eq!(banner.live, AgyLive::Inactive);
+        assert!(!banner.stopped);
     }
 
     /// agy 1.6.0 on r2, 2026-12-17: the user's spoken turn is bold blue, the
@@ -393,16 +409,22 @@ mod tests {
             format!("Old answer\n{started}\n{body}\n{rule}\n\u{1b}[38;5;12m>\u{1b}[0m\n{rule}\n{live}\n{rule}\n? for shortcuts")
         };
 
+        let parse = |s: &str| {
+            Snapshot::parse(
+                s,
+                AgyLive::Live("Live 00:41 · listening · f6 mute · esc hang up".into()),
+            )
+        };
         // Only notices so far: no caption, not the help line or the old answer.
-        assert_eq!(Snapshot::parse(&screen("")).agent_caption, None);
+        assert_eq!(parse(&screen("")).agent_caption, None);
         // The user's turn alone is not the agent speaking.
-        assert_eq!(Snapshot::parse(&screen(&user)).agent_caption, None);
+        assert_eq!(parse(&screen(&user)).agent_caption, None);
         // A wrapped reply is joined.
         let reply = format!(
             "{user}\n  Hey, could you tell me what 7 times 6 is\n  and then list three colors?"
         );
-        let row = Snapshot::parse(&screen(&reply));
-        assert!(row.live);
+        let row = parse(&screen(&reply));
+        assert!(matches!(row.live, AgyLive::Live(_)));
         assert_eq!(
             row.agent_caption.as_deref(),
             Some("Hey, could you tell me what 7 times 6 is and then list three colors?")
@@ -410,7 +432,7 @@ mod tests {
         // The newest reply wins over an older one.
         let later = format!("{reply}\n{blue}> thanks{reset}\n  Any time.");
         assert_eq!(
-            Snapshot::parse(&screen(&later)).agent_caption.as_deref(),
+            parse(&screen(&later)).agent_caption.as_deref(),
             Some("Any time.")
         );
     }
@@ -424,7 +446,7 @@ mod tests {
             let mut text = vec!["> /voice", old];
             text.extend_from_slice(rows);
             text.extend_from_slice(&["────", ">", "────", "? for shortcuts"]);
-            Snapshot::parse(&text.join("\n"))
+            Snapshot::parse(&text.join("\n"), AgyLive::Inactive)
         };
         assert!(after(&[]).stopped);
         assert!(!after(&["> /voice"]).stopped);

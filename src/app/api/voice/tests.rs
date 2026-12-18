@@ -135,7 +135,8 @@ async fn voice_snapshot_preserves_ansi_through_the_api_and_follows_a_moved_termi
     let before = f.snapshot();
     let screen = before["result"]["text"].as_str().unwrap();
     assert!(screen.contains("\x1b["));
-    let parsed = crate::voice::Snapshot::parse(screen);
+    let live = serde_json::from_value(before["result"]["agy_live"].clone()).unwrap();
+    let parsed = crate::voice::Snapshot::parse(screen, live);
     assert_eq!(parsed.agent_caption.as_deref(), Some("Actual answer"));
     assert_eq!(parsed.user_caption.as_deref(), Some("hello"));
     let other = f.app.state.workspaces[1].tabs[0].root_pane;
@@ -186,6 +187,38 @@ async fn voice_start_is_one_owner_prompt_and_refuses_drafts_and_unread_boxes() {
     let mut unread = Fixture::new(&["no input box"]);
     assert_eq!(unread.start()["error"]["code"], "input_box_unread");
     assert!(unread.rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn voice_start_ignores_a_quoted_live_row_above_the_current_box() {
+    let mut f = Fixture::new(&[
+        RULE,
+        "> old",
+        RULE,
+        LIVE,
+        RULE,
+        "? for shortcuts",
+        "The previous status was",
+        LIVE,
+        RULE,
+        "> ",
+        RULE,
+        "? for shortcuts\x1b[10;3H",
+    ]);
+    assert_eq!(f.snapshot()["result"]["agy_live"], "inactive");
+    assert!(f.start()["result"].is_object());
+    assert_eq!(f.rx.try_recv().unwrap().as_ref(), b"/voice live\r");
+    assert!(f.rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn voice_start_treats_an_incomplete_or_unrecognized_tray_as_unreadable() {
+    for row in ["", "  ● Live 00:14 · speaking", "  ● Other", "? for short"] {
+        let mut f = Fixture::new(&[RULE, "> ", RULE, row, "\x1b[2;3H"]);
+        assert_eq!(f.snapshot()["result"]["agy_live"], "unknown", "{row}");
+        assert_eq!(f.start()["error"]["code"], "input_box_unread", "{row}");
+        assert!(f.rx.try_recv().is_err());
+    }
 }
 
 #[tokio::test]

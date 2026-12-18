@@ -106,7 +106,14 @@ async fn voice_commands(root: &Path, agent_changed: bool) {
     let expected = json!({
         "terminal_id":"t-stable", "pin":{"pid":pid, "start":start, "executable":exe}
     });
-    let (screen, current) = tokio::sync::watch::channel(Some(String::new()));
+    let inactive = |text: String| Some((text, json!("inactive")));
+    let active_screen = |text: String| {
+        Some((
+            text,
+            json!({"live":"Live 00:01 · listening · You: welcome · f6 mute · f7 hang up"}),
+        ))
+    };
+    let (screen, current) = tokio::sync::watch::channel(inactive(String::new()));
     let stub = tokio::spawn(async move {
         loop {
             let mut stream = BufReader::new(api.accept().await.unwrap().0);
@@ -115,8 +122,8 @@ async fn voice_commands(root: &Path, agent_changed: bool) {
             let request: Value = serde_json::from_str(&line).unwrap();
             assert_eq!(request["method"], "voice.call.snapshot");
             assert_eq!(request["params"], expected);
-            let reply = if let Some(text) = current.borrow().as_ref() {
-                json!({"id": request["id"], "result":{"pane_id":"w2:p3","text":text,"working":false}})
+            let reply = if let Some((text, live)) = current.borrow().as_ref() {
+                json!({"id": request["id"], "result":{"pane_id":"w2:p3","text":text,"working":false,"agy_live":live}})
             } else {
                 json!({"id": request["id"], "error":{"code":"agent_changed","message":"terminal replaced"}})
             };
@@ -160,7 +167,9 @@ async fn voice_commands(root: &Path, agent_changed: bool) {
     seen.recv().await.unwrap(); // pre-write baseline
     let started = "> /voice\nStarted voice chat · 10:23PM";
     let live = "● Live 00:01 · listening · You: welcome · f6 mute · f7 hang up";
-    screen.send(Some(format!("{started}\n{live}"))).unwrap();
+    screen
+        .send(active_screen(format!("{started}\n{live}")))
+        .unwrap();
     // The optional --active lookup uses the host registry. The returned
     // --call command must also work in a fresh SSH environment without it.
     let mut active = command(root)
@@ -232,7 +241,7 @@ async fn voice_commands(root: &Path, agent_changed: bool) {
             serde_json::from_slice(&fs::read(dir.join(format!("{call_id}.json"))).unwrap())
                 .unwrap();
         assert_ne!(status["state"], "ended");
-        screen.send(Some(stopped.clone())).unwrap();
+        screen.send(inactive(stopped.clone())).unwrap();
         "hangup"
     };
     loop {
@@ -263,7 +272,7 @@ async fn voice_commands(root: &Path, agent_changed: bool) {
         assert_eq!(initial["state"], "starting");
         assert_eq!(initial["call_id"], next);
         screen
-            .send(Some(format!("{stopped}\n{started}\n{live}")))
+            .send(active_screen(format!("{stopped}\n{started}\n{live}")))
             .unwrap();
         let (mut mic, _speaker) = audio_legs(port).await;
         loop {
@@ -282,7 +291,9 @@ async fn voice_commands(root: &Path, agent_changed: bool) {
             .await
             .unwrap();
         mic.read_to_end(&mut Vec::new()).await.unwrap();
-        screen.send(Some(format!("{stopped}\n{stopped}"))).unwrap();
+        screen
+            .send(inactive(format!("{stopped}\n{stopped}")))
+            .unwrap();
         loop {
             let state = response(out, b'S').await;
             if state["state"] == "ended" {

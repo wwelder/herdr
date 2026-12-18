@@ -824,6 +824,8 @@ pub enum ResponseResult {
     #[schemars(skip)]
     VoiceCallSnapshot {
         pane_id: String,
+        #[serde(default)]
+        agy_live: crate::terminal::AgyLive,
         text: String,
         working: bool,
     },

@@ -18,6 +18,7 @@ use super::pane::{LocalPane, Notice, Pane, PaneError, Snapshot};
 use super::state::State;
 use super::{ensure_dir, validate_id, voice_port};
 use crate::api::schema::VoiceTarget;
+use crate::terminal::AgyLive;
 
 struct Timing {
     connect: Duration,
@@ -314,7 +315,9 @@ impl CallProgress {
                 }
             }
         }
-        (self.started && screen.stopped).then_some("agy_ended")
+        // A stop notice can be quoted or replayed during redraw. The
+        // current tray must also positively show an inactive call.
+        (self.started && screen.stopped && screen.live == AgyLive::Inactive).then_some("agy_ended")
     }
 }
 
@@ -349,7 +352,7 @@ impl Call<'_> {
             loop {
                 let api = self.api.clone();
                 match tokio::task::spawn_blocking(move || api.checked_snapshot()).await {
-                    Ok(Ok(Some(screen))) if !screen.live => return,
+                    Ok(Ok(Some(screen))) if screen.live == AgyLive::Inactive => return,
                     Ok(Err(PaneError::AgentChanged)) => return,
                     _ => tokio::time::sleep(STOP_POLL).await,
                 }

@@ -108,6 +108,7 @@ impl Host {
     async fn start() -> Self {
         let dir = TempDir::new();
         let api = Arc::new(FakePane::default());
+        api.screen.lock().unwrap().live = AgyLive::Inactive;
         let path = dir.0.clone();
         let pane = api.clone();
         let task =
@@ -321,7 +322,7 @@ async fn newest_attach_mute_caption_and_phone_hangup() {
         .unwrap();
     *host.api.screen.lock().unwrap() = Snapshot {
         working: true,
-        live: true,
+        live: AgyLive::Live("Live 00:02 · listening".into()),
         user_caption: Some("hi".into()),
         agent_caption: Some("hello".into()),
         ..Snapshot::default()
@@ -383,8 +384,10 @@ async fn voice_control_stop_closes_legs_but_holds_lock_until_agy_settles() {
     let mut phone = host.attach().await;
     let (mut mic, mut speaker) = host.agy().await;
     phone_state(&mut phone, "listening").await;
-    *host.api.screen.lock().unwrap() =
-        Snapshot::parse("Started voice chat · 7:33PM\n● Live 00:03 · speaking · esc hang up");
+    *host.api.screen.lock().unwrap() = Snapshot::parse(
+        "Started voice chat · 7:33PM",
+        AgyLive::Live("Live 00:03 · speaking · esc hang up".into()),
+    );
     phone_state(&mut phone, "speaking").await;
     let dir = &host.dir.0;
     let id = call_id(dir);
@@ -416,8 +419,10 @@ async fn voice_control_stop_closes_legs_but_holds_lock_until_agy_settles() {
         .await
         .unwrap()
         .unwrap();
-    *host.api.screen.lock().unwrap() =
-        Snapshot::parse("Stopped voice chat · 00:03: the microphone stopped");
+    *host.api.screen.lock().unwrap() = Snapshot::parse(
+        "Stopped voice chat · 00:03: the microphone stopped",
+        AgyLive::Inactive,
+    );
     let end = phone_state(&mut reconnected, "ended").await;
     assert_eq!(end["agy_stop_confirmed"], true);
     assert_eq!(end["reason"], "hangup");
@@ -432,12 +437,45 @@ async fn voice_leg_protocol_failure_is_a_host_stop_not_a_natural_end() {
     phone_state(&mut phone, "listening").await;
     // A mic is receive-only on the agy side. A protocol error makes the
     // host close it without any evidence that agy has left live mode.
-    host.api.screen.lock().unwrap().live = true;
+    host.api.screen.lock().unwrap().live = AgyLive::Live("Live 00:02 · listening".into());
     mic.write_all(b"X").await.unwrap();
     let end = phone_state(&mut phone, "ended").await;
     assert_eq!(end["reason"], "error:unexpected mic input");
     assert_eq!(end["agy_stop_confirmed"], false);
     assert_eq!(host.task.await.unwrap().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn voice_stop_retries_blank_resize_frames_until_inactive_or_timeout() {
+    for redraw in [true, false] {
+        let host = Host::start().await;
+        let mut phone = host.attach().await;
+        phone_state(&mut phone, "starting").await;
+        *host.api.screen.lock().unwrap() = Snapshot::default();
+        control(&mut phone, json!({"op":"hangup"})).await;
+        let dir = &host.dir.0;
+        let id = call_id(dir);
+        timeout(WAIT, async {
+            while !read_status(dir, id).unwrap().stopping {
+                sleep(Duration::from_millis(5)).await;
+            }
+            let count = host.api.snapshots.load(Ordering::Relaxed);
+            while host.api.snapshots.load(Ordering::Relaxed) < count + 2 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(read_status(dir, id).unwrap().stopping);
+        if redraw {
+            host.api.screen.lock().unwrap().live = AgyLive::Inactive;
+        }
+        assert_eq!(
+            phone_state(&mut phone, "ended").await["agy_stop_confirmed"],
+            redraw
+        );
+        assert_eq!(host.ended("hangup").await.agy_stop_confirmed, Some(redraw));
+    }
 }
 
 #[tokio::test]
@@ -528,10 +566,14 @@ async fn agy_disconnect_or_stop_row_ends_the_call() {
             _ => {
                 *host.api.screen.lock().unwrap() = Snapshot {
                     working: true,
-                    ..Snapshot::parse("Started voice chat · 7:33PM\n● Live 00:02 · listening")
+                    ..Snapshot::parse(
+                        "Started voice chat · 7:33PM",
+                        AgyLive::Live("Live 00:02 · listening".into()),
+                    )
                 };
                 phone_state(&mut phone, "thinking").await;
-                *host.api.screen.lock().unwrap() = Snapshot::parse("Stopped voice chat · 00:04");
+                *host.api.screen.lock().unwrap() =
+                    Snapshot::parse("Stopped voice chat · 00:04", AgyLive::Inactive);
             }
         }
         assert_eq!(
@@ -589,7 +631,8 @@ async fn voice_start_needs_both_a_new_notice_and_audio_connections() {
             phone_state(&mut phone, "listening").await;
             Some(legs)
         } else {
-            *host.api.screen.lock().unwrap() = Snapshot::parse("Started voice chat · 7:33PM");
+            *host.api.screen.lock().unwrap() =
+                Snapshot::parse("Started voice chat · 7:33PM", AgyLive::Inactive);
             None
         };
         host.ended(if connected {
@@ -863,38 +906,42 @@ async fn voice_hangup_interrupts_a_natural_drain() {
     }
 }
 
+fn inactive(text: &str) -> Snapshot {
+    Snapshot::parse(text, AgyLive::Inactive)
+}
+
 #[test]
 fn voice_notices_only_end_the_call_after_its_own_start() {
     let start = "> /voice\n  ⎿  🎤 Started voice chat · 10:23PM";
     let stop = "> /voice\n  ⎿  🎤 Stopped voice chat · 00:03: the microphone stopped";
     let live = "  ● Live 00:14 · listening · esc hang up";
     let old = format!("{start}\n{stop}");
-    let mut progress = CallProgress::new(Snapshot::parse(&old));
+    let mut progress = CallProgress::new(inactive(&old));
     for screen in [
         format!("{old}\n{live}"),
         start.to_owned(),
         old.clone(),
         stop.to_owned(),
     ] {
-        assert_eq!(progress.observe(&Snapshot::parse(&screen)), None);
+        assert_eq!(progress.observe(&inactive(&screen)), None);
         assert!(!progress.started);
     }
     // The old start scrolled away, and the new one has the same clock time.
     let current = format!("{stop}\n{start}\n{live}");
-    assert_eq!(progress.observe(&Snapshot::parse(&current)), None);
+    assert_eq!(progress.observe(&inactive(&current)), None);
     assert!(progress.started);
-    assert_eq!(progress.observe(&Snapshot::parse(&old)), None);
-    assert_eq!(progress.observe(&Snapshot::parse(stop)), None);
+    assert_eq!(progress.observe(&inactive(&old)), None);
+    assert_eq!(progress.observe(&inactive(stop)), None);
     // Both starts have scrolled off by the time the new stop arrives.
     assert_eq!(
-        progress.observe(&Snapshot::parse("Stopped voice chat · 00:27")),
+        progress.observe(&inactive("Stopped voice chat · 00:27")),
         Some("agy_ended")
     );
 
     // A short call can start and stop between two snapshots.
-    let mut quick = CallProgress::new(Snapshot::parse(&old));
+    let mut quick = CallProgress::new(inactive(&old));
     assert_eq!(
-        quick.observe(&Snapshot::parse(&format!("{old}\n{start}\n{stop}"))),
+        quick.observe(&inactive(&format!("{old}\n{start}\n{stop}"))),
         Some("agy_ended")
     );
 }
@@ -904,15 +951,15 @@ fn voice_already_live_beats_the_previous_calls_stop_in_the_same_snapshot() {
     let start = "> /voice\nStarted voice chat · 10:23PM";
     let refused = "> /voice\nLive mode is already on. /voice stop ends it.";
     let stop = "> /voice\nStopped voice chat · 00:03: the microphone stopped";
-    let mut progress = CallProgress::new(Snapshot::parse(start));
-    let ended = Snapshot::parse(&format!("{start}\n{refused}\n{stop}"));
+    let mut progress = CallProgress::new(inactive(start));
+    let ended = inactive(&format!("{start}\n{refused}\n{stop}"));
     assert_eq!(progress.observe(&ended), Some("agy_already_live"));
     let mut blank = CallProgress::new(Snapshot::default());
     assert_eq!(blank.observe(&ended), Some("agy_already_live"));
 
     // An old refusal must not poison the next redial.
     let mut redial = CallProgress::new(ended);
-    let new = Snapshot::parse(&format!("{start}\n{refused}\n{stop}\n{start}"));
+    let new = inactive(&format!("{start}\n{refused}\n{stop}\n{start}"));
     assert_eq!(redial.observe(&new), None);
     assert!(redial.started);
 }

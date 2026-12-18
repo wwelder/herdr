@@ -62,7 +62,10 @@ impl App {
         let Some((pane_id, runtime, working)) = self.voice_pane(&target) else {
             return agent_changed(id);
         };
-        // Recent preserves ANSI styles on wrapped lines independent of scrolling.
+        // Recent preserves ANSI styles for captions and notices, but can
+        // contain old trays. Observe the physical box separately. A resize
+        // awaiting its redraw or output racing either read is inconclusive.
+        let seq = runtime.detection_content_seq();
         let text = api_helpers::read_terminal_snapshot(
             runtime,
             ReadSource::Recent,
@@ -70,10 +73,18 @@ impl App {
             Some(32),
         )
         .text;
+        let mut frame = runtime.input_box_frame();
+        frame.frame_stable &= seq == runtime.detection_content_seq()
+            && !runtime.last_resize().is_some_and(|resize| {
+                runtime.pty_screen_output_seq() == resize.pty_screen_output_seq
+                    && (resize.unredrawn_shrink
+                        || resize.at.elapsed() < crate::terminal::INPUT_BOX_RESIZE_SETTLE)
+            });
         encode_success(
             id,
             ResponseResult::VoiceCallSnapshot {
                 pane_id,
+                agy_live: frame.agy_live(),
                 working,
                 text,
             },

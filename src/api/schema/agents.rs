@@ -503,6 +503,9 @@ pub(crate) struct EmptyBoxRetryState {
     /// When `Some`, `validate_agent_prompt` refuses any retry that reaches the
     /// app thread at or after this deadline, before queueing any PTY write.
     pub(crate) admission_deadline: Option<std::time::Instant>,
+    /// When `Some`, the request retries no later than this: a redraw nudge
+    /// that no retry could read before it is not asked for.
+    pub(crate) retry_until: Option<std::time::Instant>,
 }
 
 impl EmptyBoxRetryState {
@@ -516,7 +519,13 @@ impl EmptyBoxRetryState {
             pinned_terminal_id,
             pinned_agent,
             admission_deadline,
+            retry_until: None,
         }
+    }
+
+    pub(crate) fn retrying_until(mut self, retry_until: std::time::Instant) -> Self {
+        self.retry_until = Some(retry_until);
+        self
     }
 
     pub(crate) fn mark_settling(&self, terminal_id: String, agent: Option<crate::detect::Agent>) {

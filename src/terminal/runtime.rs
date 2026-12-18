@@ -383,6 +383,10 @@ impl TerminalRuntime {
         self.0.alternate_screen_active()
     }
 
+    pub(crate) fn shrink_reflows(&self) -> bool {
+        self.0.shrink_reflows()
+    }
+
     pub fn active_screen(&self) -> Option<crate::ghostty::ActiveScreen> {
         self.0.active_screen()
     }

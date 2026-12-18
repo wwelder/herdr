@@ -4129,6 +4129,14 @@ impl PaneRuntime {
         self.terminal.alternate_screen_active()
     }
 
+    /// Whether a width shrink rewraps this screen's lines rather than cutting
+    /// them off: Ghostty reflows the primary screen while wraparound is set,
+    /// and never the alternate screen. Only a shrink that cuts lines off can
+    /// hide a draft.
+    pub(crate) fn shrink_reflows(&self) -> bool {
+        !self.alternate_screen_active() && self.terminal.wraparound_enabled()
+    }
+
     pub fn active_screen(&self) -> Option<crate::ghostty::ActiveScreen> {
         self.terminal.active_screen()
     }

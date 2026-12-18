@@ -15,11 +15,9 @@ use crate::api::server::{
 use crate::api::subscriptions::ActiveSubscription;
 use crate::api::subscriptions::{match_output, output_match_read_source};
 use crate::api::{ApiRequestSender, ApiStream, EventHub};
+use crate::terminal::INPUT_BOX_RESIZE_POLL;
 
 const AGENT_PROMPT_EFFECT_TIMEOUT_MS: u64 = 5_000;
-/// Polling cadence while `agent.prompt_into_empty_box` waits for a recently
-/// resized pane to finish redrawing its input box.
-const INPUT_BOX_RESIZE_POLL: std::time::Duration = std::time::Duration::from_millis(40);
 
 pub(super) fn wait_for_output(
     request_id: String,
@@ -270,6 +268,7 @@ fn prompt_agent_with_effect_timeout(
                     pinned_agent,
                     (attempt_idx > 0).then_some(settle_deadline),
                 )
+                .retrying_until(settle_deadline)
             });
             attempt.resize_settling = retry_state.clone();
             let response = dispatch_to_app_with_timeout(
@@ -402,6 +401,7 @@ fn prompt_agent_with_effect_timeout(
                 pinned_agent,
                 (attempt_idx > 0).then_some(settle_deadline),
             )
+            .retrying_until(settle_deadline)
         });
         attempt.resize_settling = retry_state.clone();
         let last_event_sequence = event_hub.current_sequence();

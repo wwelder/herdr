@@ -1405,7 +1405,13 @@ impl App {
                         let mut redraw_nudged = false;
                         if let Some(signal) = params.resize_settling.as_ref() {
                             let now = std::time::Instant::now();
-                            if may_nudge_redraw(runtime, expected_agent, terminal.state, now) {
+                            // No retry could read a redraw asked for this late.
+                            let retry_left = signal.retry_until.is_none_or(|until| {
+                                now + crate::terminal::INPUT_BOX_RESIZE_POLL < until
+                            });
+                            if retry_left
+                                && may_nudge_redraw(runtime, expected_agent, terminal.state, now)
+                            {
                                 #[cfg(unix)]
                                 runtime.nudge_child_redraw();
                                 signal.mark_redraw_nudged(
@@ -1867,7 +1873,13 @@ fn input_box_refusal(
         ))
     };
     let last_resize = runtime.last_resize();
-    let settle = crate::terminal::input_box_resize_settle(agent);
+    // agy's long wait is for a redraw it has begun; on a screen a shrink cuts
+    // lines off, unrelated output during it could pass for that redraw.
+    let settle = if runtime.shrink_reflows() {
+        crate::terminal::input_box_resize_settle(agent)
+    } else {
+        crate::terminal::INPUT_BOX_FAST_REDRAW_SETTLE
+    };
     let recently_resized = last_resize.is_some_and(|resize| now < resize.at + settle);
     let awaiting_post_resize_output = last_resize
         .is_some_and(|resize| runtime.pty_screen_output_seq() == resize.pty_screen_output_seq);
@@ -1876,17 +1888,17 @@ fn input_box_refusal(
     // trusted to show the box as it is.
     let unredrawn = awaiting_post_resize_output
         && last_resize.is_some_and(|resize| resize.unredrawn_shrink || resize.redraw_nudged);
+    // A child that printed nothing well after a resize never saw it.
+    let resize_missed = awaiting_post_resize_output
+        && last_resize.is_some_and(|resize| now >= resize.at + INPUT_BOX_RESIZE_OUTPUT_GRACE);
     let unread_or_settling = |why: String| {
         let message = format!("{why}; nothing was written");
-        Some(if recently_resized {
+        Some(if recently_resized && !resize_missed {
             InputBoxRefusal::ResizeSettling("input_box_unread", message)
         } else {
             InputBoxRefusal::Immediate("input_box_unread", message)
         })
     };
-    // A child that printed nothing well after a resize never saw it.
-    let resize_missed = awaiting_post_resize_output
-        && last_resize.is_some_and(|resize| now >= resize.at + INPUT_BOX_RESIZE_OUTPUT_GRACE);
     if !crate::terminal::INPUT_BOX_AGENTS.contains(&agent) {
         return unread(format!(
             "herdr cannot read the input box of a {} agent",
@@ -1991,18 +2003,23 @@ fn input_box_refusal(
 /// Whether `agent.prompt_into_empty_box` may ask the agent in `runtime` to
 /// redraw a screen on which its box was not read: a kind whose redraw restores
 /// its box, not working (it redraws by itself; a blocked agent is refused before
-/// its box is read), on the primary screen (not a viewer), and not nudged within
-/// the cooldown (a box still missing after a nudge is a real dialog).
+/// its box is read), on a screen a shrink rewraps rather than cuts off (the
+/// primary screen with wraparound set: no viewer, and no draft a shrink could
+/// hide from the redraw's evidence), large enough for the nudge's size change,
+/// and not nudged within the cooldown (a box still missing after a nudge is a
+/// real dialog).
 fn may_nudge_redraw(
     runtime: &crate::terminal::TerminalRuntime,
     agent: crate::detect::Agent,
     state: crate::detect::AgentState,
     now: std::time::Instant,
 ) -> bool {
+    let (rows, cols) = runtime.current_size();
     cfg!(unix)
         && crate::terminal::INPUT_BOX_REDRAW_NUDGE_AGENTS.contains(&agent)
         && state != crate::detect::AgentState::Working
-        && !runtime.alternate_screen_active()
+        && runtime.shrink_reflows()
+        && (rows > 2 || cols > 4)
         && runtime.redraw_nudge_cooled_down(now)
 }
 
@@ -4082,6 +4099,59 @@ mod tests {
         ));
     }
 
+    /// agy's long wait is only for a redraw it began on a screen a shrink
+    /// rewraps. With wraparound off a shrink cuts lines off, so the wait is as
+    /// short as before; and a frame still being drawn long after a resize agy
+    /// printed nothing for refuses once the output grace is over.
+    #[tokio::test]
+    async fn into_empty_box_check_waits_long_only_for_a_redraw_begun_on_a_rewrapped_screen() {
+        use crate::terminal::INPUT_BOX_RESIZE_OUTPUT_GRACE;
+
+        let (runtime, _rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        runtime.test_process_pty_bytes(
+            format!(
+                "\x1b[?7l\x1b[2J\x1b[Hearlier\r\n{BOX_RULE}\r\n\x1b[94m>\x1b[39m \r\n{BOX_RULE}\r\n? for shortcuts\x1b[3;3H"
+            )
+            .as_bytes(),
+        );
+        let check = |now| input_box_refusal(&runtime, Agent::Antigravity, "reviewer", now);
+        runtime.resize(30, 80, 0, 0);
+        let resized = runtime.last_resize().expect("resize recorded");
+        // agy's wipe and clear: a redraw begun, but on a screen that clips.
+        runtime.test_process_pty_bytes(
+            b"\x1b[?25l\r\x1b[2A\x1b[J\x1b[A\x1b[90m? for shortcuts\x1b[m\x1b[2J\x1b[3J\x1b[H",
+        );
+        assert!(matches!(
+            check(resized.at + Duration::from_millis(200)),
+            Some(InputBoxRefusal::ResizeSettling("input_box_unread", _))
+        ));
+        assert!(matches!(
+            check(resized.at + Duration::from_millis(900)),
+            Some(InputBoxRefusal::Stale("input_box_unread", _))
+        ));
+
+        // A shrink agy printed nothing for, then a frame opened and left open.
+        let (runtime, _rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        runtime.test_process_pty_bytes(
+            format!(
+                "\x1b[2J\x1b[Hearlier\r\n{BOX_RULE}\r\n\x1b[94m>\x1b[39m \r\n{BOX_RULE}\r\n? for shortcuts\x1b[3;3H"
+            )
+            .as_bytes(),
+        );
+        runtime.resize(24, 60, 0, 0);
+        let shrink = runtime.last_resize().expect("resize recorded");
+        runtime.test_process_pty_bytes(b"\x1b[?2026h");
+        let check = |now| input_box_refusal(&runtime, Agent::Antigravity, "reviewer", now);
+        assert!(matches!(
+            check(shrink.at + Duration::from_millis(100)),
+            Some(InputBoxRefusal::ResizeSettling("input_box_unread", _))
+        ));
+        assert!(matches!(
+            check(shrink.at + INPUT_BOX_RESIZE_OUTPUT_GRACE + Duration::from_millis(200)),
+            Some(InputBoxRefusal::Immediate("input_box_unread", _))
+        ));
+    }
+
     /// A nudge is asked of a screen herdr could not read (a live handoff may
     /// have brought a draft a shrink had cut off). Until the child prints, the
     /// box is not trusted, even once a cursor move makes it read empty, and
@@ -4227,12 +4297,20 @@ mod tests {
         // No retry would read a redraw: refuse as before, without a nudge.
         unread(&send(&mut app, None));
         assert_eq!(last_resize(&app), None);
+        let spent = retry(None).retrying_until(std::time::Instant::now());
+        unread(&send(&mut app, Some(spent.clone())));
+        assert!(spent.settling_occupant().is_none());
+        assert_eq!(last_resize(&app), None);
 
         let first = retry(None);
         unread(&send(&mut app, Some(first.clone())));
         assert!(first.settling_occupant().is_some(), "retry was not armed");
         let nudge = last_resize(&app).expect("redraw nudge recorded");
-        assert_nothing_written(&mut rx).await;
+        // (Read at once: the retry below must come within the output grace.)
+        assert!(
+            rx.try_recv().is_err(),
+            "a refused prompt wrote terminal input"
+        );
 
         // Until agy draws, retries settle without nudging it again.
         let waiting = retry(Some(Agent::Antigravity));
@@ -4325,6 +4403,26 @@ mod tests {
             AgentState::Idle,
             now
         ));
+        // A pane too small for the nudge's size change is not nudged.
+        let (tiny, _tiny_rx) = crate::terminal::TerminalRuntime::test_with_channel(4, 2);
+        assert!(!may_nudge_redraw(
+            &tiny,
+            Agent::Antigravity,
+            AgentState::Idle,
+            now
+        ));
+        // Nor is a screen a shrink cuts lines off: a draft it hid could not
+        // be told from the redraw.
+        let (clipping, _clipping_rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        clipping.test_process_pty_bytes(b"\x1b[?7l");
+        assert!(!clipping.shrink_reflows());
+        assert!(!may_nudge_redraw(
+            &clipping,
+            Agent::Antigravity,
+            AgentState::Idle,
+            now
+        ));
+        assert!(runtime.shrink_reflows());
         #[cfg(unix)]
         {
             use crate::terminal::INPUT_BOX_REDRAW_NUDGE_COOLDOWN;

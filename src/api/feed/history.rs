@@ -6,10 +6,14 @@
 //! wrote it. `feed.list` serves the steps it can show in [`FeedCardInfo::history`], in that
 //! order, and says what it left out in [`FeedCardInfo::history_error`]. What herdr knows
 //! itself, each answer and its receipt, is already listed beside the card, and a kept answer
-//! carries the card as the owner answered it, with the history it had then.
+//! carries the card as the owner answered it, with the history it had then. An answer in
+//! receipt mode whose card its publisher still keeps under the generation answered has that
+//! card's history instead, as current as the publisher wrote it: a step written after the
+//! answer, such as one that answers the owner's message (`re`), shows on the answer.
 //!
 //! A step is `{"at": RFC 3339, "kind": short lowercase word, "text"?: ..., "by"?: ...,
-//! "generation"?: the receipt_generation of the question it is about}`. Unknown fields are
+//! "generation"?: the receipt_generation of the question it is about, "re"?: the token of
+//! the owner's message it answers}`. Unknown fields are
 //! skipped unread. A publisher keeps its list short: the card stays within
 //! `CARD_MAX_BYTES` or it isn't served at all, and only the last [`MAX_STEPS`] steps are
 //! served.
@@ -166,6 +170,7 @@ struct Step {
     text: Field,
     by: Field,
     generation: Field,
+    re: Field,
     /// A field the step gives more than once.
     twice: Option<&'static str>,
 }
@@ -187,6 +192,7 @@ enum Key {
     Text,
     By,
     Generation,
+    Re,
     #[serde(other)]
     Other,
 }
@@ -232,7 +238,7 @@ fn step(item: &str) -> Result<FeedHistoryStep, String> {
     let by = text(step.by, "by")?;
     if by
         .as_deref()
-        .is_some_and(|by| by.is_empty() || by.chars().count() > MAX_BY_CHARS)
+        .is_some_and(|by| by.trim().is_empty() || by.chars().count() > MAX_BY_CHARS)
     {
         return Err(format!(
             "`by` is empty or longer than {MAX_BY_CHARS} characters"
@@ -248,12 +254,20 @@ fn step(item: &str) -> Result<FeedHistoryStep, String> {
                 .to_owned(),
         );
     }
+    let re = text(step.re, "re")?;
+    if re
+        .as_deref()
+        .is_some_and(|re| !super::messages::is_token(re))
+    {
+        return Err("`re` is not a message's token".to_owned());
+    }
     Ok(FeedHistoryStep {
         at,
         kind,
         text: text_of_step,
         by,
         generation,
+        re,
     })
 }
 
@@ -276,8 +290,8 @@ impl<'de> Deserialize<'de> for Step {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Step, A::Error> {
                 let mut step = Step::default();
-                // Which of `at`, `kind`, `text`, `by` and `generation` came already.
-                let mut given = [false; 5];
+                // Which of `at`, `kind`, `text`, `by`, `generation` and `re` came already.
+                let mut given = [false; 6];
                 while let Some(key) = map.next_key::<Key>()? {
                     let (field, name, index) = match key {
                         Key::At => (&mut step.at, "at", 0),
@@ -285,6 +299,7 @@ impl<'de> Deserialize<'de> for Step {
                         Key::Text => (&mut step.text, "text", 2),
                         Key::By => (&mut step.by, "by", 3),
                         Key::Generation => (&mut step.generation, "generation", 4),
+                        Key::Re => (&mut step.re, "re", 5),
                         Key::Other => {
                             map.next_value::<IgnoredAny>()?;
                             continue;

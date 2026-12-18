@@ -27,12 +27,17 @@
 //! `feed.list` serves the steps it can show and decides nothing from them, see [`history`].
 //! herdr keeps no history of its own: a card asked again under its id carries its history
 //! forward, and each answer keeps the card as the owner answered it.
+//!
+//! What the owner says about a card without answering it (`feed.discuss`) is not the
+//! source's: herdr keeps it in its own state folder, never in a source's, see [`messages`].
 
 mod history;
 mod images;
+mod messages;
 mod receipts;
 
 pub(crate) use images::PendingImages;
+pub(crate) use messages::is_token as is_answer_token;
 
 pub(crate) use receipts::{claim_overdue, overdue_sent, overdue_unsent, record as record_receipt};
 
@@ -47,9 +52,9 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 use crate::api::schema::{
-    ErrorBody, ErrorResponse, FeedActParams, FeedAskWaitParams, FeedCardInfo, FeedImageParams,
-    FeedMarkParams, FeedReceiptParams, FeedRecoverParams, FeedReplyParams, FeedWake,
-    ResponseResult, SuccessResponse,
+    ErrorBody, ErrorResponse, FeedActParams, FeedAskWaitParams, FeedCardInfo, FeedDiscussParams,
+    FeedImageParams, FeedMarkParams, FeedMessagesParams, FeedReceiptParams, FeedRecoverParams,
+    FeedReplyParams, FeedWake, ResponseResult, SuccessResponse,
 };
 
 /// A card is served whole, up to this size; a larger one is listed with an error.
@@ -86,12 +91,19 @@ pub(crate) fn feeds_dir() -> PathBuf {
     crate::config::config_dir().join("feeds")
 }
 
+/// herdr's own folder for the owner's messages about cards ([`messages`]): in its state
+/// folder, never a source's.
+pub(crate) fn messages_dir() -> PathBuf {
+    crate::config::state_dir().join("feed-messages")
+}
+
 /// Starts the Feed host's background work on this server: every [`TICK`], retention and
 /// the `on-reply` wakes that are due ([`receipts::tick`]). Every server sharing the feeds
 /// folder runs it; each answer's lock keeps two from waking it at once.
 pub(crate) fn start_ticker() {
     let spawned = crate::thread_spawn::spawn_named("herdr-feed", || loop {
         receipts::tick(&feeds_dir(), OffsetDateTime::now_utc());
+        messages::tick(&messages_dir(), OffsetDateTime::now_utc());
         images::prune_now_and_then(&feeds_dir());
         std::thread::sleep(TICK);
     });
@@ -115,7 +127,7 @@ pub(crate) fn list(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
     let oldest = now.unix_timestamp() - ANSWERED_KEEP.as_secs() as i64;
     let mut found = scan_dated(dir);
     let managed = receipts::all(dir);
-    receipts::reconcile(dir, &managed, &mut found, now);
+    let answered = receipts::reconcile(dir, &managed, &mut found, now);
     // The answers the scripts' own cards carry now, by source, card and answer id.
     let live: std::collections::HashSet<(String, String, String)> = found
         .iter()
@@ -149,8 +161,14 @@ pub(crate) fn list(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
     for (_, card) in &mut found {
         receipts::decorate_legacy(card, now);
     }
+    // The text each managed answer's history is read from, by source and listed id.
+    let mut history_text = std::collections::HashMap::new();
     for saved in &managed.saved {
         if let Some(card) = saved.info(dir, now, oldest) {
+            history_text.insert(
+                (card.source.clone(), card.id.clone()),
+                saved.history_text(&answered),
+            );
             found.push((saved.modified, card));
         }
     }
@@ -175,7 +193,11 @@ pub(crate) fn list(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
             card.read =
                 card.reply.is_some() || marks.contains(&(card.source.clone(), card.id.clone()));
             card.images = images::held(dir, &card);
-            if let Some(text) = card.card.as_deref() {
+            let text = history_text
+                .get(&(card.source.clone(), card.id.clone()))
+                .copied()
+                .or(card.card.as_deref());
+            if let Some(text) = text {
                 (card.history, card.history_error) = history::of(text);
             }
             card
@@ -261,7 +283,7 @@ fn answer_of(reply: &str) -> Option<String> {
 fn scan(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
     let mut found = scan_dated(dir);
     let managed = receipts::all(dir);
-    receipts::reconcile(dir, &managed, &mut found, now);
+    let _ = receipts::reconcile(dir, &managed, &mut found, now);
     found.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
     found.into_iter().map(|(_, card)| card).collect()
 }
@@ -482,7 +504,8 @@ impl Kept {
     }
 }
 
-/// herdr's own folder in a source's folder, made if it is not there.
+/// A folder for the owner alone, made if it is not there: herdr's own in a source's folder,
+/// or one for the owner's messages ([`messages`]).
 fn private_dir(path: &Path) -> std::io::Result<()> {
     match crate::platform::create_remote_private_dir(path) {
         Err(exists) if exists.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
@@ -731,6 +754,65 @@ pub(crate) fn image_response(request_id: String, params: &FeedImageParams) -> St
         })
         .expect("feed.image error serializes"),
     }
+}
+
+/// `feed.discuss`, on the API connection thread like `feed.act`: keeps the message
+/// ([`messages`]).
+pub(crate) fn discuss_response(request_id: String, params: &FeedDiscussParams) -> String {
+    match messages::discuss(
+        &feeds_dir(),
+        &messages_dir(),
+        params,
+        OffsetDateTime::now_utc(),
+    ) {
+        Ok(message) => serde_json::to_string(&SuccessResponse {
+            id: request_id,
+            result: ResponseResult::FeedDiscussed { message },
+        }),
+        Err(error) => serde_json::to_string(&ErrorResponse {
+            id: request_id,
+            error,
+        }),
+    }
+    .expect("feed.discuss response serializes")
+}
+
+/// `feed.messages`: what the owner said about one card ([`messages`]).
+pub(crate) fn messages_response(request_id: String, params: &FeedMessagesParams) -> String {
+    match messages::about(
+        &messages_dir(),
+        &params.source,
+        &params.id,
+        OffsetDateTime::now_utc(),
+    ) {
+        Ok(messages) => serde_json::to_string(&SuccessResponse {
+            id: request_id,
+            result: ResponseResult::FeedMessages { messages },
+        }),
+        Err(error) => serde_json::to_string(&ErrorResponse {
+            id: request_id,
+            error,
+        }),
+    }
+    .expect("feed.messages response serializes")
+}
+
+/// `feed.list`, on the API connection thread like the other Feed requests, so reading the
+/// cards and the owner's messages about them ([`messages`]) never holds up the app loop.
+pub(crate) fn list_response(request_id: String) -> String {
+    let dir = feeds_dir();
+    let now = OffsetDateTime::now_utc();
+    let cards = list(&dir, now);
+    let (messages, messages_error) = messages::listed(&messages_dir(), &cards, now);
+    serde_json::to_string(&SuccessResponse {
+        id: request_id,
+        result: ResponseResult::FeedList {
+            cards,
+            messages,
+            messages_error,
+        },
+    })
+    .expect("feed.list response serializes")
 }
 
 /// Takes the staged uploads a `feed.ask_images` names ([`images::claim`]).

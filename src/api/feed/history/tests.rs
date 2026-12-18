@@ -38,6 +38,7 @@ fn step_at(at: &str, kind: &str) -> FeedHistoryStep {
         text: None,
         by: None,
         generation: None,
+        re: None,
     }
 }
 
@@ -91,7 +92,7 @@ fn a_card_without_history_has_none_and_nothing_to_say() {
 #[test]
 fn steps_are_served_in_the_publishers_order_as_written() {
     let card = card_with(json!([
-        {"at": "2026-12-18T09:00:00Z", "kind": "deployed", "text": "Deployed to prod", "by": "fleet", "generation": "g1"},
+        {"at": "2026-12-18T09:00:00Z", "kind": "deployed", "text": "Deployed to prod", "by": "fleet", "generation": "g1", "re": "1800000000-00000000000000ab"},
         {"at": "2026-12-18T08:00:00Z", "kind": "merged", "text": "PR #7 merged"},
         {"at": "2026-12-18T08:30:00Z", "kind": "note", "extra": "ignored"},
     ]));
@@ -106,6 +107,7 @@ fn steps_are_served_in_the_publishers_order_as_written() {
                 text: Some("Deployed to prod".to_owned()),
                 by: Some("fleet".to_owned()),
                 generation: Some("g1".to_owned()),
+                re: Some("1800000000-00000000000000ab".to_owned()),
             },
             FeedHistoryStep {
                 text: Some("PR #7 merged".to_owned()),
@@ -185,6 +187,10 @@ fn steps_that_dont_fit_are_left_out_and_said() {
             "`by` is empty",
         ),
         (
+            json!({"at": "2026-12-18T08:00:00Z", "kind": "note", "by": " \t\n"}),
+            "`by` is empty",
+        ),
+        (
             json!({"at": "2026-12-18T08:00:00Z", "kind": "note", "by": "b".repeat(65)}),
             "`by` is empty or longer",
         ),
@@ -195,6 +201,22 @@ fn steps_that_dont_fit_are_left_out_and_said() {
         (
             json!({"at": "2026-12-18T08:00:00Z", "kind": "note", "generation": "g".repeat(129)}),
             "`generation` is not",
+        ),
+        (
+            json!({"at": "2026-12-18T08:00:00Z", "kind": "note", "re": 1}),
+            "`re` is not text",
+        ),
+        (
+            json!({"at": "2026-12-18T08:00:00Z", "kind": "note", "re": "a/b"}),
+            "`re` is not a message's token",
+        ),
+        (
+            json!({"at": "2026-12-18T08:00:00Z", "kind": "note", "re": "1800000000-ab@q"}),
+            "`re` is not a message's token",
+        ),
+        (
+            json!({"at": "2026-12-18T08:00:00Z", "kind": "note", "re": "not-a-time"}),
+            "`re` is not a message's token",
         ),
     ];
     for (bad, why) in cases {

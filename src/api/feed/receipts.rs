@@ -23,7 +23,9 @@ use crate::api::schema::{
 };
 use serde::Serialize;
 
-const STORE: &str = "receipts";
+pub(super) const STORE: &str = "receipts";
+/// Under the store: the questions that wait for an answer, `<id>.json`.
+pub(super) const QUESTIONS: &str = "questions";
 /// Under the store: the answered card as `on-reply` gets it, `<answer>@<id>/<id>.json`.
 pub(super) const CARDS: &str = "cards";
 /// The format of a stored answer. One in another format is listed with an error, refuses
@@ -74,7 +76,24 @@ pub(super) struct Store {
     pub(super) unreadable: Vec<Unreadable>,
 }
 
+/// The live cards [`reconcile`] serves as their answers, by source, id and generation: their
+/// text, as their publishers keep them now.
+pub(super) type Answered = std::collections::HashMap<(String, String, String), String>;
+
 impl Saved {
+    /// The card text its history is read from: the live card while its publisher keeps it
+    /// under the generation answered, as current as the publisher wrote it, so a step written
+    /// after the answer (a reply to the owner's message, say) shows; otherwise the card as the
+    /// owner answered it. Its `card` is the one answered either way.
+    pub(super) fn history_text<'a>(&'a self, live: &'a Answered) -> &'a str {
+        live.get(&(
+            self.source.clone(),
+            self.id.clone(),
+            self.generation.clone(),
+        ))
+        .unwrap_or(&self.card)
+    }
+
     pub(super) fn info(
         &self,
         dir: &Path,
@@ -164,7 +183,7 @@ pub(super) fn mode_enabled(source: &Path) -> bool {
 }
 
 pub(super) fn waiting_dir(source: &Path) -> PathBuf {
-    store(source).join("questions")
+    store(source).join(QUESTIONS)
 }
 
 pub(super) fn create_waiting_dir(source: &Path) -> std::io::Result<PathBuf> {
@@ -313,21 +332,32 @@ fn saved_for<'a>(
 /// herdr) still stands as that card's answer. An open question in a receipt-mode source
 /// without a valid generation, or under an id with an answer this herdr can't read, is
 /// served with an error and is not counted, since it can't be answered. Every card with a
-/// valid generation is served with its `question`.
+/// valid generation is served with its `question`. Returns the live cards served as their
+/// answers, whose history is theirs ([`Saved::history_text`]).
 pub(super) fn reconcile(
     dir: &Path,
     store: &Store,
     found: &mut Vec<(SystemTime, FeedCardInfo)>,
     now: OffsetDateTime,
-) {
+) -> Answered {
     let mut receipt_mode = std::collections::HashMap::new();
+    let mut answered = Answered::new();
     found.retain_mut(|(_, card)| {
         let generation = card.card.as_deref().and_then(card_generation);
-        if store.saved.iter().any(|saved| {
-            saved.source == card.source
-                && saved.id == card.id
-                && Some(&saved.generation) == generation.as_ref()
-        }) {
+        let served_as_answer = generation.as_ref().filter(|generation| {
+            store.saved.iter().any(|saved| {
+                saved.source == card.source
+                    && saved.id == card.id
+                    && saved.generation == **generation
+            })
+        });
+        if let Some(generation) = served_as_answer {
+            if let Some(text) = card.card.take() {
+                answered.insert(
+                    (card.source.clone(), card.id.clone(), generation.clone()),
+                    text,
+                );
+            }
             return false;
         }
         if let (Some(generation), Some(reply)) = (&generation, card.reply.as_deref()) {
@@ -362,6 +392,7 @@ pub(super) fn reconcile(
         });
         true
     });
+    answered
 }
 
 /// The answer `feed.reply` returns for `source/id`: the one to `generation`, or without

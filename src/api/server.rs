@@ -2117,6 +2117,18 @@ fn handle_principal_connection(
             let response = crate::api::feed::recover_response(request_id.clone(), &params);
             finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
         }
+        Method::FeedList(_) => {
+            let response = crate::api::feed::list_response(request_id.clone());
+            finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
+        }
+        Method::FeedDiscuss(params) => {
+            let response = crate::api::feed::discuss_response(request_id.clone(), &params);
+            finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
+        }
+        Method::FeedMessages(params) => {
+            let response = crate::api::feed::messages_response(request_id.clone(), &params);
+            finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
+        }
         Method::AgentAnswerForm(params) => {
             let response = answer_agent_form(request_id.clone(), params, api_tx);
             finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
@@ -5955,6 +5967,8 @@ mod federation_tests {
             ("feed.ask_images", Denied),
             ("feed.receipt", Denied),
             ("feed.recover", Denied),
+            ("feed.discuss", Denied),
+            ("feed.messages", Denied),
             ("agent.prompt", AllowedAt(Interact)),
             ("agent.prompt_into_empty_box", AllowedAt(Interact)),
             ("agent.wait", AllowedAt(Observe)),

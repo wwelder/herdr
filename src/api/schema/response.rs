@@ -305,10 +305,14 @@ pub enum ResponseResult {
         rows: u32,
         cursor: Option<String>,
     },
-    /// One page of an omp agent's conversation (`agent.transcript`), entries
+    /// One page of an agent's conversation (`agent.transcript`), entries
     /// oldest first. `before` pages older turns and is `null` at the start;
     /// `after` returns what was appended or changed since this page.
     AgentTranscript {
+        /// Transcript reader (agy, omp, claude or codex), independent of the model provider.
+        /// Absent on pages returned by older peers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_kind: Option<String>,
         agent: String,
         pane_id: String,
         session_id: String,

@@ -9505,8 +9505,14 @@ mod federation_tests {
 
     #[test]
     fn voice_transcript_proxy_filters_relayed_pages_from_older_peers() {
+        let mut legacy: serde_json::Value =
+            serde_json::from_str(&transcript::voice_page("t")).unwrap();
+        legacy["result"]
+            .as_object_mut()
+            .unwrap()
+            .remove("source_kind");
         let (_peer, route) =
-            polled_rename_peer(default_capabilities().unwrap(), transcript::voice_page("t"));
+            polled_rename_peer(default_capabilities().unwrap(), legacy.to_string());
         let mut home = drive_home_routes(HashMap::from([("remote".to_string(), route)]));
         let line = home_roundtrip(
             &mut home,
@@ -9514,7 +9520,15 @@ mod federation_tests {
                 "id":"t","method":"agent.transcript","params":{"target":"remote/a","after":"prev","relay_entries":true}
             }),
         );
-        transcript::check_public_page(serde_json::from_str(&line).unwrap());
+        let page: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let result = &page["result"];
+        assert_eq!(result["entries"][0]["kind"], "relay");
+        assert_eq!(
+            result["resent"],
+            serde_json::json!(["relay", "question", "tool"])
+        );
+        assert_eq!(result["after"], "next");
+        assert!(!line.contains("private speech") && !line.contains("private legacy body"));
     }
 
     #[test]

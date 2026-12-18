@@ -1,6 +1,6 @@
 //! The origin and the outbound proxy both enforce transcript privacy. A
 //! relayed response may come from an older server. Project the wire page so
-//! only conversation turns survive, including their additive fields.
+//! agy exposes only conversation turns, independent of the model provider.
 use super::{error_response_json, ConnectionPrincipal};
 use crate::platform::FencePeer;
 use serde_json::Value;
@@ -35,15 +35,12 @@ pub(super) fn non_owner(id: &str, line: String) -> String {
     let Some(page) = response.get_mut("result") else {
         return line;
     };
-    // `agent` is a user-defined name. Only an identified non-agy harness
-    // may carry other entry kinds. Older peers and pages without model
-    // metadata get the same conservative projection as agy.
-    if matches!(
-        page["model"]["harness"].as_str(),
-        Some("omp" | "claude" | "codex")
-    ) {
-        return line;
-    }
+    // An OMP session can use the agy provider or have no model at all.
+    // Only a reader stamp identifies the store. Without one a note can be
+    // private, while a relay, summary or suggestion is unambiguously non-agy.
+    let source = page["source_kind"].as_str();
+    let agy = source == Some("agy");
+    let known_other = matches!(source, Some("omp" | "claude" | "codex"));
     let Some(entries) = page.get_mut("entries").and_then(Value::as_array_mut) else {
         return if page["type"] == "agent_transcript" {
             invalid()
@@ -53,10 +50,12 @@ pub(super) fn non_owner(id: &str, line: String) -> String {
     };
     let count = entries.len();
     entries.retain(|entry| {
-        matches!(
-            entry["kind"].as_str(),
-            Some("user" | "reply" | "thinking" | "step" | "plan" | "ask" | "turn_end")
-        )
+        known_other
+            || match entry["kind"].as_str() {
+                Some("user" | "reply" | "thinking" | "step" | "plan" | "ask" | "turn_end") => true,
+                Some("relay" | "summary" | "topic_suggestion") => !agy,
+                _ => false,
+            }
     });
     let mut changed = entries.len() != count;
     if page.get("resent").is_some_and(|ids| !ids.is_null()) {
@@ -85,7 +84,7 @@ pub(super) fn non_owner(id: &str, line: String) -> String {
 #[cfg(test)]
 pub(super) fn voice_page(id: &str) -> String {
     serde_json::json!({"id":id,"result":{
-        "type":"agent_transcript","agent":"a","pane_id":"w1:p1","session_id":"s",
+        "type":"agent_transcript","source_kind":"agy","agent":"a","pane_id":"w1:p1","session_id":"s",
         "entries":[
             {"kind":"note","source":"other","id":"call","ts_ms":1,"title":"Voice call","body":"private body","voice_lines":[{"role":"user","at":"now","text":"private speech"}]},
             {"kind":"note","source":"voice_call","id":"old","ts_ms":2,"title":"Voice call","body":"private legacy body"},
@@ -134,13 +133,45 @@ fn voice_transcript_fenced_reader_loses_notes_and_resent_ids_owner_keeps_both() 
 }
 
 #[test]
-fn voice_transcript_missing_harness_is_restricted_but_other_harnesses_keep_their_notes() {
+fn voice_transcript_projection_uses_the_reader_even_when_the_model_disagrees() {
     let mut page: Value = serde_json::from_str(&voice_page("t")).unwrap();
-    page["result"]["model"] = Value::Null;
+    page["result"]["model"] = serde_json::json!({"harness":"omp"});
     check_public_page(serde_json::from_str(&non_owner("t", page.to_string())).unwrap());
-    for harness in ["omp", "claude", "codex"] {
-        page["result"]["model"] = serde_json::json!({"harness":harness});
-        let line = page.to_string();
-        assert_eq!(non_owner("t", line.clone()), line);
+
+    let result = &mut page["result"];
+    result["agent"] = "agy".into();
+    result["entries"] = serde_json::json!([
+        {"kind":"note","id":"n"}, {"kind":"relay","id":"r"},
+        {"kind":"summary","id":"s"}, {"kind":"topic_suggestion","id":"t"},
+        {"kind":"user","id":"u"}
+    ]);
+    result["resent"] = serde_json::json!(["n", "r", "s", "t", "u", "absent"]);
+    for model in [serde_json::json!({"harness":"agy"}), Value::Null] {
+        page["result"]["model"] = model;
+        for source in ["omp", "claude", "codex"] {
+            page["result"]["source_kind"] = source.into();
+            let projected: Value = serde_json::from_str(&non_owner("t", page.to_string())).unwrap();
+            assert_eq!(projected["result"]["entries"], page["result"]["entries"]);
+            assert_eq!(
+                projected["result"]["resent"],
+                serde_json::json!(["n", "r", "s", "t", "u"])
+            );
+            assert_eq!(projected["result"]["after"], "next");
+        }
+        page["result"]
+            .as_object_mut()
+            .unwrap()
+            .remove("source_kind");
+        let legacy: Value = serde_json::from_str(&non_owner("t", page.to_string())).unwrap();
+        assert_eq!(
+            legacy["result"]["entries"].as_array().unwrap(),
+            &page["result"]["entries"].as_array().unwrap()[1..]
+        );
+        assert_eq!(
+            legacy["result"]["resent"],
+            serde_json::json!(["r", "s", "t", "u"])
+        );
+        assert_eq!(legacy["result"]["relay_entries"], true);
+        assert_eq!(legacy["result"]["after"], "next");
     }
 }

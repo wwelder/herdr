@@ -20652,7 +20652,7 @@
               "type": "object"
             },
             {
-              "description": "One page of an omp agent's conversation (`agent.transcript`), entries\noldest first. `before` pages older turns and is `null` at the start;\n`after` returns what was appended or changed since this page.",
+              "description": "One page of an agent's conversation (`agent.transcript`), entries\noldest first. `before` pages older turns and is `null` at the start;\n`after` returns what was appended or changed since this page.",
               "properties": {
                 "after": {
                   "type": "string"
@@ -20737,6 +20737,13 @@
                 },
                 "session_id": {
                   "type": "string"
+                },
+                "source_kind": {
+                  "description": "Transcript reader (agy, omp, claude or codex), independent of the model provider.\nAbsent on pages returned by older peers.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "subagents": {
                   "description": "Running subagents, then those that finished in the newest turn;\nnewest first, at most 20.",

@@ -51,6 +51,23 @@ pub(crate) enum TranscriptReadError {
     Read(agent_transcript::TranscriptError),
 }
 
+impl TranscriptKind {
+    fn source_kind(&self) -> &'static str {
+        match self {
+            Self::Omp { .. } => "omp",
+            Self::Agy { .. } => "agy",
+            Self::Harness {
+                harness: Harness::Claude,
+                ..
+            } => "claude",
+            Self::Harness {
+                harness: Harness::Codex,
+                ..
+            } => "codex",
+        }
+    }
+}
+
 impl TranscriptSource {
     /// Read one page of this agent's transcript. Disk I/O: call it on a
     /// worker thread, never on the main loop.
@@ -264,7 +281,7 @@ fn transcript_response(
     params: AgentTranscriptParams,
 ) -> String {
     let request = PageRequest {
-        agy_turns_only: params.agy_turns_only,
+        agy_turns_only: params.agy_turns_only && matches!(source.kind, TranscriptKind::Agy { .. }),
         other_prompts: source.other_prompts.clone(),
         before: params.before,
         after: params.after,
@@ -279,6 +296,7 @@ fn transcript_response(
         Ok(page) => encode_success(
             id,
             ResponseResult::AgentTranscript {
+                source_kind: Some(source.kind.source_kind().into()),
                 agent: source.agent.clone(),
                 pane_id: source.pane_id.clone(),
                 session_id: page.session_id,
@@ -350,6 +368,7 @@ mod tests {
         let now = fresh["result"]["now_unix_ms"].as_u64().unwrap();
         assert!(now >= before_read && now <= crate::app::actions::current_unix_ms());
         assert_eq!(fresh["result"]["entries"], json!([]));
+        assert_eq!(fresh["result"]["source_kind"], "omp");
         assert_eq!(fresh["result"]["pending_ask"], Value::Null);
         let after = fresh["result"]["after"].as_str().unwrap();
 
@@ -405,6 +424,7 @@ mod tests {
         let reply = respond(&source, None);
         assert_eq!(reply["result"]["type"], "agent_transcript", "{reply}");
         assert_eq!(reply["result"]["agent"], "agy");
+        assert_eq!(reply["result"]["source_kind"], "agy");
         assert_eq!(reply["result"]["session_id"], "conv-fixture-0001");
         assert_eq!(reply["result"]["entries"][0]["kind"], "user");
         assert_eq!(reply["result"]["entries"][0]["text"], "Hey");

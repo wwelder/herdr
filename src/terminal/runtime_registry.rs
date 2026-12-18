@@ -60,13 +60,14 @@ impl TerminalRuntimeRegistry {
         self.runtimes.len()
     }
 
-    /// Nudges every imported pane that has not been nudged since the handoff
-    /// (an API prompt may already have asked a stale agy to redraw; a second
-    /// nudge would restart that redraw).
+    /// Nudges every imported pane not nudged within the cooldown (an API
+    /// prompt may just have asked a stale agy to redraw; a second nudge would
+    /// restart that redraw, while an older one may have gone unanswered).
     #[cfg(unix)]
     pub(crate) fn nudge_child_redraw_after_handoff(&self) {
+        let now = std::time::Instant::now();
         for runtime in self.runtimes.values() {
-            if runtime.last_redraw_nudge().is_none() {
+            if runtime.redraw_nudge_cooled_down(now) {
                 runtime.nudge_child_redraw();
             }
         }

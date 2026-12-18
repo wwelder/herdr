@@ -290,6 +290,12 @@ impl TerminalRuntime {
         self.0.last_redraw_nudge()
     }
 
+    /// No redraw nudge within `INPUT_BOX_REDRAW_NUDGE_COOLDOWN` before `now`.
+    pub(crate) fn redraw_nudge_cooled_down(&self, now: std::time::Instant) -> bool {
+        self.last_redraw_nudge()
+            .is_none_or(|at| now >= at + super::INPUT_BOX_REDRAW_NUDGE_COOLDOWN)
+    }
+
     #[cfg(unix)]
     pub fn nudge_child_redraw(&self) {
         self.0.nudge_child_redraw();

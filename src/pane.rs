@@ -1675,26 +1675,31 @@ async fn run_terminal_compression_task(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ResizeObservation {
     pub(crate) at: std::time::Instant,
-    /// `pty_screen_output_seq` (child output that drew on the screen) right
+    /// `pty_screen_output_seq` (child output that printed on the screen) right
     /// after Ghostty resized and `io.resize` queued the PTY resize under
     /// `content_write_lock`.
     pub(crate) pty_screen_output_seq: u64,
-    /// True when the terminal width shrank and no child PTY output has drawn
+    /// True when the terminal width shrank and no child PTY output has printed
     /// on the screen yet since the shrink (so Ghostty may have truncated
     /// draft text off the right edge of a line).
     pub(crate) unredrawn_shrink: bool,
 }
 
-/// Tells child output that draws on the screen (prints a character, or erases,
-/// inserts, deletes or repeats cells) from output that only styles, moves or
-/// shows the cursor, sets modes, reports (OSC, DCS, APC) or rings the bell.
-/// Only drawing redraws a resized screen: a lone cursor show or style reset
-/// must not pass for the redraw that would bring back a draft a width shrink
-/// cut off. Keeps escape-sequence state across PTY reads, so a sequence split
-/// between two reads is not taken for printed text.
+/// Tells child output that prints a character on the screen from output that
+/// only erases, styles, moves or shows the cursor, sets modes, reports (OSC,
+/// DCS, APC, PM, SOS) or rings the bell. Only printing redraws a resized
+/// screen: an agent that redraws prints its box again, while a lone cursor
+/// show or style reset must not pass for the redraw that would bring back a
+/// draft a width shrink cut off. Anything this does not read as printing
+/// (a malformed or unusual sequence) counts as not printing, which keeps that
+/// guard. Keeps parser state across PTY reads, so a sequence or character
+/// split between two reads is read whole.
 #[derive(Debug, Default)]
 struct ScreenDrawScanner {
     state: DrawScanState,
+    /// The code point of a UTF-8 character still being read, and how many
+    /// continuation bytes it still needs.
+    utf8: Option<(u32, u8)>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -1704,62 +1709,89 @@ enum DrawScanState {
     Escape,
     EscapeIntermediate,
     Csi,
-    /// OSC, DCS, APC, PM or SOS: a string ended by BEL or ST.
-    String,
+    /// OSC: a string ended by BEL or ST.
+    Osc,
+    /// DCS, APC, PM or SOS: a string ended by ST only.
+    ControlString,
+    /// ESC inside an OSC or control string: ST when a backslash follows,
+    /// otherwise the end of the string and the start of a new sequence.
     StringEscape,
 }
 
 impl ScreenDrawScanner {
-    /// Whether `bytes` draw on the screen.
+    /// Whether `bytes` print a character on the screen.
     fn draws(&mut self, bytes: &[u8]) -> bool {
         let mut draws = false;
         for &byte in bytes {
-            self.state = match (self.state, byte) {
-                (_, 0x18 | 0x1a) => DrawScanState::Ground,
-                (DrawScanState::String, 0x07) => DrawScanState::Ground,
-                (DrawScanState::String, 0x1b) => DrawScanState::StringEscape,
-                (DrawScanState::String, _) => DrawScanState::String,
-                (DrawScanState::StringEscape, b'\\') => DrawScanState::Ground,
-                (DrawScanState::StringEscape, _) => self.escape(byte, &mut draws),
-                (_, 0x1b) => DrawScanState::Escape,
-                (DrawScanState::Escape, _) => self.escape(byte, &mut draws),
-                (DrawScanState::EscapeIntermediate, 0x20..=0x2f) => {
-                    DrawScanState::EscapeIntermediate
-                }
-                (DrawScanState::EscapeIntermediate, _) => DrawScanState::Ground,
-                (DrawScanState::Csi, 0x20..=0x3f) => DrawScanState::Csi,
-                (DrawScanState::Csi, 0x40..=0x7e) => {
-                    // ED, EL, ECH, DCH, ICH, IL, DL, SU, SD, REP.
-                    draws |= matches!(
-                        byte,
-                        b'J' | b'K' | b'X' | b'P' | b'@' | b'L' | b'M' | b'S' | b'T' | b'b'
-                    );
-                    DrawScanState::Ground
-                }
-                (DrawScanState::Csi, _) => DrawScanState::Csi,
-                (DrawScanState::Ground, 0x20..=0x7e | 0x80..=0xff) => {
-                    draws = true;
-                    DrawScanState::Ground
-                }
-                (DrawScanState::Ground, _) => DrawScanState::Ground,
-            };
+            draws |= self.advance(byte);
         }
         draws
     }
 
-    /// The state after `byte` follows ESC.
-    fn escape(&self, byte: u8, draws: &mut bool) -> DrawScanState {
-        match byte {
-            b'[' => DrawScanState::Csi,
-            b']' | b'P' | b'X' | b'^' | b'_' => DrawScanState::String,
-            0x20..=0x2f => DrawScanState::EscapeIntermediate,
-            b'c' => {
-                // RIS resets and clears the screen.
-                *draws = true;
-                DrawScanState::Ground
+    /// Reads `byte`; true when it completes a printed character.
+    fn advance(&mut self, byte: u8) -> bool {
+        use DrawScanState::{
+            ControlString, Csi, Escape, EscapeIntermediate, Ground, Osc, StringEscape,
+        };
+        if let Some((code_point, needed)) = self.utf8.take() {
+            if (0x80..=0xbf).contains(&byte) {
+                let code_point = (code_point << 6) | u32::from(byte & 0x3f);
+                if needed > 1 {
+                    self.utf8 = Some((code_point, needed - 1));
+                    return false;
+                }
+                // A C1 control encoded in UTF-8 prints nothing.
+                return !(0x80..=0x9f).contains(&code_point);
             }
-            _ => DrawScanState::Ground,
+            // A broken character prints nothing; read this byte afresh.
         }
+        if matches!(byte, 0x18 | 0x1a) {
+            self.state = Ground;
+            return false;
+        }
+        if self.state == StringEscape {
+            if byte == b'\\' {
+                self.state = Ground;
+                return false;
+            }
+            // The ESC ended the string and starts a new sequence.
+            self.state = Escape;
+        }
+        let mut prints = false;
+        self.state = match (self.state, byte) {
+            (Osc, 0x07) => Ground,
+            (Osc | ControlString, 0x1b) => StringEscape,
+            (Osc, _) => Osc,
+            (ControlString, _) => ControlString,
+            (_, 0x1b) => Escape,
+            // C0 controls run inside a sequence without ending it.
+            (Escape | EscapeIntermediate | Csi, 0x00..=0x1f) => self.state,
+            (Escape, b'[') => Csi,
+            (Escape, b']') => Osc,
+            (Escape, b'P' | b'X' | b'^' | b'_') => ControlString,
+            (Escape | EscapeIntermediate, 0x20..=0x2f) => EscapeIntermediate,
+            (Escape | EscapeIntermediate, _) => Ground,
+            (Csi, 0x40..=0x7e) => Ground,
+            (Csi, _) => Csi,
+            (Ground, 0x20..=0x7e) => {
+                prints = true;
+                Ground
+            }
+            (Ground, 0xc2..=0xdf) => {
+                self.utf8 = Some((u32::from(byte & 0x1f), 1));
+                Ground
+            }
+            (Ground, 0xe0..=0xef) => {
+                self.utf8 = Some((u32::from(byte & 0x0f), 2));
+                Ground
+            }
+            (Ground, 0xf0..=0xf4) => {
+                self.utf8 = Some((u32::from(byte & 0x07), 3));
+                Ground
+            }
+            (Ground, _) | (StringEscape, _) => Ground,
+        };
+        prints
     }
 }
 
@@ -4742,11 +4774,12 @@ mod tests {
     use super::*;
     use std::ffi::OsStr;
 
-    /// Only output that draws counts as a child redraw after a resize; a cursor
-    /// show, a style reset, a cursor move, a title or a mode switch does not,
-    /// even when a read splits its escape sequence.
+    /// Only printing counts as a child redraw after a resize. A cursor show, a
+    /// style reset, a cursor move, an erase, a title, a mode switch, a string
+    /// a BEL does not end, a UTF-8 encoded C1 control or half a character does
+    /// not, even when a read splits it.
     #[test]
-    fn only_output_that_draws_counts_as_a_redraw() {
+    fn only_printing_counts_as_a_redraw() {
         let draws = |chunks: &[&[u8]]| {
             let mut scanner = ScreenDrawScanner::default();
             chunks
@@ -4761,34 +4794,42 @@ mod tests {
             b"\x1b[38;5;42m",
             b"\x1b[3;3H",
             b"\x1b[2A\x1b[5C",
-            b"\r\n\x08\x07",
+            b"\r\n\x08\t\x07",
+            b"\x1b[J\x1b[2J\x1b[3J\x1b[2K\x1b[5X\x1b[P\x1b[@\x1b[L\x1b[M\x1b[S\x1b[T",
+            b"\x1b[?1;1;0S",
+            b"\x1bc",
             b"\x1b]0;working\x07",
             b"\x1b]8;;https://example.com\x1b\\",
             b"\x1b[?2026h\x1b[?2004h\x1b[>4;2m\x1b[=5;1u\x1b[?u",
             b"\x1b(B\x1b7\x1b8\x1b=",
             b"\x1b_Gf=100;AAAA\x1b\\",
+            b"\x1bPq\x07abc\x1b\\",
+            b"\x1b_foo\x07abc\x1b\\",
+            b"\x1b\x07[0m",
+            b"\x1b[3\x08;3H",
+            b"\xc2\x9b",
+            b"\xe2",
+            b"\x9b\x80\xff",
         ] {
             assert_eq!(draws(&[quiet]), [false], "{quiet:?}");
         }
-        for drawn in [
+        for printed in [
             &b"x"[..],
+            b" ",
             "─".as_bytes(),
-            b"\x1b[J",
-            b"\x1b[2J",
-            b"\x1b[2K",
-            b"\x1b[5X",
-            b"\x1bc",
+            "😀".as_bytes(),
             b"\x1b[?25l\x1b[8A\x1b[J> draft",
+            b"\x1b]0;t\x1b[1mx",
+            b"\x1bPq\x18x",
         ] {
-            assert_eq!(draws(&[drawn]), [true], "{drawn:?}");
+            assert_eq!(draws(&[printed]), [true], "{printed:?}");
         }
-        // A sequence split across reads is still not text.
+        // A sequence or character split across reads is read whole.
         assert_eq!(draws(&[b"\x1b[", b"?25h"]), [false, false]);
         assert_eq!(draws(&[b"\x1b]0;wor", b"king\x07ok"]), [false, true]);
-        assert_eq!(
-            draws(&[b"\x1b]0;wor", b"king\x1b", b"\\"]),
-            [false, false, false]
-        );
+        assert_eq!(draws(&[b"\x1b]0;t\x1b", b"\\"]), [false, false]);
+        assert_eq!(draws(&[b"\xe2\x94", b"\x80"]), [false, true]);
+        assert_eq!(draws(&[b"\xc2", b"\x9b"]), [false, false]);
     }
 
     #[tokio::test]

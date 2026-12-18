@@ -1954,9 +1954,9 @@ fn input_box_refusal(
                 let message = format!(
                     "agent {target} has not redrawn its screen after a resize; nothing was written"
                 );
-                // Only drawing output clears this guard (a cursor show or a
-                // style reset does not), so the redraw a nudge asks for must
-                // repaint the box, bringing back any draft a shrink cut off.
+                // Only printing clears this guard (a cursor show or a style
+                // reset does not), so the redraw a nudge asks for must print
+                // the box again, bringing back any draft a shrink cut off.
                 Some(if recently_resized && !resize_missed {
                     InputBoxRefusal::ResizeSettling("input_box_unread", message)
                 } else {
@@ -2012,9 +2012,7 @@ fn may_nudge_redraw(
         && crate::terminal::INPUT_BOX_REDRAW_NUDGE_AGENTS.contains(&agent)
         && state != crate::detect::AgentState::Working
         && !runtime.alternate_screen_active()
-        && runtime
-            .last_redraw_nudge()
-            .is_none_or(|at| now >= at + crate::terminal::INPUT_BOX_REDRAW_NUDGE_COOLDOWN)
+        && runtime.redraw_nudge_cooled_down(now)
 }
 
 /// Logs why `agent.prompt_into_empty_box` refused `target`: the API log keeps
@@ -3969,7 +3967,7 @@ mod tests {
         let draw = || {
             runtime.test_process_pty_bytes(
                 format!(
-                    "\x1b[2J\x1b[Hearlier\r\n{BOX_RULE}\r\n\x1b[94m>\x1b[39m \r\n{BOX_RULE}\r\n? for shortcuts\x1b[3;3H"
+                    "\x1b[2J\x1b[Hearlier\r\n{BOX_RULE}\r\n\x1b[94m>\x1b[39m \r\n{BOX_RULE}\r\n? for shortcuts\x1b[3;3H\x1b[?25h"
                 )
                 .as_bytes(),
             );
@@ -3977,8 +3975,12 @@ mod tests {
         draw();
         runtime.resize(30, 80, 0, 0);
         let resized = runtime.last_resize().expect("resize recorded");
-        // The live region's wipe, then the clear that precedes the slow redraw.
-        runtime.test_process_pty_bytes(b"\x1b[?25l\x1b[2A\x1b[J\x1b[?25h\x1b[2J\x1b[3J\x1b[H");
+        // agy's wipe of its live region 17ms after `SIGWINCH` (it prints the
+        // footer alone), then the clear that precedes the slow redraw.
+        runtime.test_process_pty_bytes(
+            b"\x1b[?25l\x1b[0 q\r\x1b[2A\x1b[J\x1b[A\x1b[90m? for shortcuts\x1b[m",
+        );
+        runtime.test_process_pty_bytes(b"\x1b[2J\x1b[3J\x1b[H");
         let check = |now| input_box_refusal(&runtime, Agent::Antigravity, "reviewer", now);
         for elapsed in [200, 900, 1_700] {
             assert!(

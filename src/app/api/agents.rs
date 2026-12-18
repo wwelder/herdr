@@ -3897,19 +3897,22 @@ mod tests {
         ));
 
         // agy's SIGWINCH blackout: cursor hidden, box cleared, sync-output closed.
+        // The shrink above cut lines off for good, so even with wraparound back
+        // on, agy waits only the short window for its redraw.
         runtime.test_process_pty_bytes(
             b"\x1b[?7h\x1b[?2026h\x1b[?25l\x1b[2J\x1b[H\x1b[90m? for shortcuts\x1b[m\x1b[?2026l",
         );
+        let short = crate::terminal::INPUT_BOX_FAST_REDRAW_SETTLE;
         assert!(matches!(
             check(resized.at),
             Some(InputBoxRefusal::ResizeSettling("input_box_unread", _))
         ));
         assert!(matches!(
-            check(resized.at + INPUT_BOX_RESIZE_SETTLE - Duration::from_millis(1)),
+            check(resized.at + short - Duration::from_millis(1)),
             Some(InputBoxRefusal::ResizeSettling("input_box_unread", _))
         ));
         assert!(matches!(
-            check(resized.at + INPUT_BOX_RESIZE_SETTLE),
+            check(resized.at + short),
             Some(InputBoxRefusal::Stale("input_box_unread", _))
         ));
 
@@ -4158,8 +4161,8 @@ mod tests {
     /// A nudge is asked of a screen herdr could not read (a live handoff
     /// leaves agy's cursor off its box). Until the child prints, the box is
     /// not trusted, even once a cursor move makes it read empty, and past the
-    /// output grace the child did not answer. (A nudge is only asked where no
-    /// shrink cut lines off since the child printed, so no draft is hidden.)
+    /// output grace the child did not answer. (A nudge is only asked in a pane
+    /// where no shrink has cut lines off, so no draft is hidden.)
     #[cfg(unix)]
     #[tokio::test]
     async fn into_empty_box_check_trusts_a_nudged_screen_only_once_the_child_prints() {
@@ -4432,37 +4435,57 @@ mod tests {
         }
     }
 
-    /// A shrink that cut lines off (wraparound off, or the alternate screen)
-    /// may hide a draft until the child prints, even once that mode is gone:
-    /// agy is not nudged and waits only briefly. A height change cuts nothing.
+    /// A shrink with wraparound off cuts the primary screen's lines off for
+    /// good: no later output or mode switch brings them back, so agy is never
+    /// nudged there and waits only briefly, and a live handoff keeps that. The
+    /// primary screen rewraps under the alternate screen, and a height change
+    /// cuts nothing.
     #[tokio::test]
-    async fn a_shrink_that_cut_lines_off_is_remembered_until_the_child_prints() {
-        for (cut, restore) in [
-            (&b"\x1b[?7l"[..], &b"\x1b[?7h"[..]),
-            (b"\x1b[?1049h", b"\x1b[?1049l"),
-        ] {
-            let (runtime, _rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
-            runtime.test_process_pty_bytes(cut);
-            runtime.resize(24, 60, 0, 0);
-            runtime.test_process_pty_bytes(restore);
-            let may = |runtime: &crate::terminal::TerminalRuntime| {
-                may_nudge_redraw(
-                    runtime,
-                    Agent::Antigravity,
-                    AgentState::Idle,
-                    std::time::Instant::now(),
-                )
-            };
-            assert!(!runtime.shrink_reflows(), "{cut:?}");
-            assert!(!may(&runtime), "{cut:?}");
-            // Later resizes keep the doubt while nothing prints.
-            runtime.resize(25, 80, 0, 0);
-            assert!(!runtime.shrink_reflows(), "{cut:?}");
-            runtime.test_process_pty_bytes(b"x");
-            assert!(runtime.shrink_reflows(), "{cut:?}");
-            assert_eq!(may(&runtime), cfg!(unix), "{cut:?}");
+    async fn a_shrink_that_cut_lines_off_rules_out_nudges_for_good() {
+        use crate::terminal::TerminalRuntime;
+
+        let may = |runtime: &TerminalRuntime| {
+            may_nudge_redraw(
+                runtime,
+                Agent::Antigravity,
+                AgentState::Idle,
+                std::time::Instant::now(),
+            )
+        };
+        let tail = format!("> {}TAILEND", "x".repeat(45));
+
+        let (runtime, _rx) = TerminalRuntime::test_with_channel(80, 24);
+        runtime.test_process_pty_bytes(format!("\x1b[?7l{tail}").as_bytes());
+        runtime.resize(24, 40, 0, 0);
+        assert!(!runtime.visible_text().contains("TAILEND"));
+        runtime.test_process_pty_bytes(b"\x1b[?7h\x1b[5;1H? for shortcuts");
+        runtime.resize(25, 80, 0, 0);
+        assert!(!runtime.shrink_reflows());
+        assert!(!may(&runtime));
+        #[cfg(unix)]
+        {
+            let state = runtime.handoff_runtime_state(1);
+            assert!(state.primary_clipped);
+            let mut json = serde_json::to_value(&state).unwrap();
+            assert_eq!(json["primary_clipped"], true);
+            // An older server's state, without the field, reads as unclipped.
+            json.as_object_mut().unwrap().remove("primary_clipped");
+            let older: crate::handoff_runtime::HandoffRuntimeState =
+                serde_json::from_value(json).unwrap();
+            assert!(!older.primary_clipped);
         }
-        let (runtime, _rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+
+        let (runtime, _rx) = TerminalRuntime::test_with_channel(80, 24);
+        runtime.test_process_pty_bytes(format!("{tail}\x1b[?1049h").as_bytes());
+        runtime.resize(24, 40, 0, 0);
+        runtime.test_process_pty_bytes(b"\x1b[?1049l");
+        assert!(runtime.visible_text().contains("TAILEND"));
+        assert!(runtime.shrink_reflows());
+        assert_eq!(may(&runtime), cfg!(unix));
+        #[cfg(unix)]
+        assert!(!runtime.handoff_runtime_state(1).primary_clipped);
+
+        let (runtime, _rx) = TerminalRuntime::test_with_channel(80, 24);
         runtime.test_process_pty_bytes(b"\x1b[?7l");
         runtime.resize(30, 80, 0, 0);
         runtime.test_process_pty_bytes(b"\x1b[?7h");

@@ -804,6 +804,14 @@ pub(crate) fn available_pane_shell_from_job(child_pid: u32, job: ForegroundJob) 
         .filter(|name| is_pane_shell_process_name(name))
 }
 
+#[cfg(unix)]
+pub(crate) fn shell_supports_inline_assignment(name: &str) -> bool {
+    matches!(
+        normalized_process_name(name).as_str(),
+        "sh" | "bash" | "dash" | "zsh" | "fish" | "ksh" | "mksh" | "ash"
+    )
+}
+
 fn normalized_process_name(name: &str) -> String {
     name.rsplit(['/', '\\'])
         .next()

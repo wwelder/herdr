@@ -1052,7 +1052,7 @@ fn comm_from_bsdinfo(info: &libc::proc_bsdinfo) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-fn process_argv(pid: u32) -> Option<Vec<String>> {
+pub(crate) fn process_argv(pid: u32) -> Option<Vec<String>> {
     let buf = kern_procargs2(pid)?;
     procargs2_argv(&buf)
 }
@@ -1064,6 +1064,15 @@ pub fn process_agent_hint(pid: u32) -> Option<crate::detect::Agent> {
     }
     let buf = kern_procargs2(pid)?;
     super::parse_agent_env_hint(procargs2_env(&buf)?)
+}
+
+/// None if unreadable, Some(None) if readable but unset.
+pub(crate) fn process_env_var(pid: u32, name: &str) -> Option<Option<String>> {
+    if pid == 0 {
+        return None;
+    }
+    let buf = kern_procargs2(pid)?;
+    Some(super::env_value(procargs2_env(&buf)?, name))
 }
 
 fn procargs2_argv_start(rest: &[u8]) -> Option<usize> {

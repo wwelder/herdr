@@ -260,7 +260,8 @@ impl ChildExitReason {
 
 #[cfg(unix)]
 pub(crate) use unix_common::{
-    classify_child_exit, poll_fd_readable, process_alive, read_fd, shared_ssh_control_path,
+    classify_child_exit, detach_command, poll_fd_readable, process_alive, read_fd,
+    shared_ssh_control_path,
 };
 
 // Tests inject their own probe because the recorded hangup is process-global.
@@ -481,19 +482,10 @@ pub(crate) fn voice_peer_in_pane(
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn detach_server_daemon_command(command: &mut std::process::Command) {
-    use std::os::unix::process::CommandExt;
-
     #[cfg(target_os = "macos")]
     macos::configure_server_daemon_context(command);
 
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    detach_command(command);
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1020,6 +1012,25 @@ pub fn process_agent_hint(_pid: u32) -> Option<crate::detect::Agent> {
     None
 }
 
+/// The outer option distinguishes an unreadable environment from a missing key.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+pub(crate) fn process_env_var(_pid: u32, _name: &str) -> Option<Option<String>> {
+    None
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+pub(crate) fn process_argv(_pid: u32) -> Option<Vec<String>> {
+    None
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn env_value(environ: &[u8], name: &str) -> Option<String> {
+    environ.split(|&byte| byte == 0).find_map(|entry| {
+        let value = entry.strip_prefix(name.as_bytes())?.strip_prefix(b"=")?;
+        Some(String::from_utf8_lossy(value).into_owned())
+    })
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn parse_agent_env_hint(environ: &[u8]) -> Option<crate::detect::Agent> {
     for record in environ.split(|&byte| byte == 0) {
@@ -1243,6 +1254,23 @@ mod tests {
             pane_custom_command_pty_builder("echo hello").get_argv(),
             &expected
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn voice_env_reads_only_the_named_key_and_distinguishes_missing_from_unreadable() {
+        let env =
+            b"X=\xff\0OTHER_ANTIGRAVITY_MIC=a\0ANTIGRAVITY_MIC_EXTRA=b\0ANTIGRAVITY_MIC=host=1\0";
+        assert_eq!(env_value(env, "ANTIGRAVITY_MIC").as_deref(), Some("host=1"));
+        assert_eq!(
+            env_value(b"ANTIGRAVITY_MIC=\0", "ANTIGRAVITY_MIC").as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            process_env_var(std::process::id(), "HERDR_TEST_UNSET_MIC_27C1"),
+            Some(None)
+        );
+        assert_eq!(process_env_var(0, "ANTIGRAVITY_MIC"), None);
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

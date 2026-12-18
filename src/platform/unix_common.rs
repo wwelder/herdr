@@ -652,6 +652,21 @@ pub(crate) fn status_commands_supported() -> bool {
     true
 }
 
+/// Start a child in a new session, independent of the server's process group.
+pub(crate) fn detach_command(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+
+    // SAFETY: setsid is async-signal-safe and only affects the child.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 pub(crate) fn configure_status_command(process: &mut std::process::Command) {
     use std::os::unix::process::CommandExt;
 

@@ -780,7 +780,7 @@ fn process_allows_remote_memory_read(state: char, comm: &str, running_inside_wsl
         && (!running_inside_wsl || crate::detect::identify_agent(comm).is_none())
 }
 
-fn process_argv(pid: u32) -> Option<Vec<String>> {
+pub(crate) fn process_argv(pid: u32) -> Option<Vec<String>> {
     let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
     if bytes.is_empty() {
         return None;
@@ -824,6 +824,15 @@ pub fn process_open_files(pid: u32) -> Vec<PathBuf> {
 
 /// Read a Herdr agent identity hint from a process environment.
 pub fn process_agent_hint(pid: u32) -> Option<crate::detect::Agent> {
+    super::parse_agent_env_hint(&process_environment(pid)?)
+}
+
+/// None if unreadable, Some(None) if readable but unset.
+pub(crate) fn process_env_var(pid: u32, name: &str) -> Option<Option<String>> {
+    Some(super::env_value(&process_environment(pid)?, name))
+}
+
+fn process_environment(pid: u32) -> Option<Vec<u8>> {
     if pid == 0 {
         return None;
     }
@@ -831,8 +840,7 @@ pub fn process_agent_hint(pid: u32) -> Option<crate::detect::Agent> {
     if !process_allows_remote_memory_read(state, &comm, running_inside_wsl()) {
         return None;
     }
-    let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
-    super::parse_agent_env_hint(&environ)
+    std::fs::read(format!("/proc/{pid}/environ")).ok()
 }
 
 pub fn session_processes(child_pid: u32) -> Vec<u32> {

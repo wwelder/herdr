@@ -510,7 +510,7 @@ fn a_store_another_holds_is_left_for_the_next_tick() {
     say(dir, "kg", "q", "old", now());
     let source = Dir::open(&kg, &[], false).unwrap();
     let held = store_in(&source, false).unwrap();
-    assert!(held.lock(Lock::Write).unwrap());
+    assert!(held.lock(Lock::TryWrite).unwrap());
     tick(dir, later(KEEP_SECS));
     assert_eq!(std::fs::read_dir(store_of(&kg)).unwrap().count(), 1);
     drop(held);
@@ -569,6 +569,8 @@ fn a_source_or_card_is_found_by_its_exact_name_and_a_lookup_that_fails_is_said()
         refused(dir, &params("plain", "q", "hi")),
         "feed_card_not_found"
     );
+    // ... and no messages, not an error.
+    assert!(about(dir, "plain", "q", now()).unwrap().is_empty());
     // A lookup that fails is not "no card".
     #[cfg(unix)]
     {
@@ -706,6 +708,11 @@ fn a_record_that_cant_be_read_is_said_and_nothing_is_written_past_it() {
     tick(dir, later(KEEP_SECS + 1));
     assert!(record.exists());
     assert!(!kept(&kg, &named(&after.message, "r")).exists());
+    // Once its name says it is past its time, it is not read, and blocks nothing.
+    assert!(about(dir, "kg", "q", later(KEEP_SECS + 1))
+        .unwrap()
+        .is_empty());
+    say(dir, "kg", "q", "new", later(KEEP_SECS + 1));
 }
 
 #[cfg(unix)]
@@ -852,13 +859,12 @@ fn nothing_in_the_store_inherits_access_from_above_it() {
     std::fs::create_dir_all(store_of(&fleet)).unwrap();
     assert!(!acl(&store_of(&fleet)).is_empty());
     let other = say(dir, "fleet", "q", "private too", now());
-    // And one the tick comes to first.
+    // The tick coming first makes nothing in it.
     let team = legacy(dir, "team");
     allow(&team);
     std::fs::create_dir_all(store_of(&team)).unwrap();
-    assert!(!acl(&store_of(&team)).is_empty());
     tick(dir, now());
-    assert!(acl(&store_of(&team)).is_empty(), "the tick made it private");
+    assert_eq!(std::fs::read_dir(store_of(&team)).unwrap().count(), 0);
     for (source, token) in [(&kg, &message.message), (&fleet, &other.message)] {
         for path in [store_of(source), kept(source, &named(token, "q"))] {
             assert!(acl(&path).is_empty(), "{} inherited access", path.display());
@@ -878,11 +884,15 @@ fn a_store_is_owner_only_however_it_was_made() {
     let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&store_of(&kg)), 0o700);
     assert_eq!(mode(&kept(&kg, &named(&message.message, "q"))), 0o600);
-    // The tick, coming first to a store made otherwise, makes it private too.
+    // The tick, coming first to a store made otherwise, makes nothing in it and leaves it be:
+    // the first message makes it private.
     let fleet = legacy(dir, "fleet");
     std::fs::create_dir_all(store_of(&fleet)).unwrap();
     std::fs::set_permissions(store_of(&fleet), std::fs::Permissions::from_mode(0o755)).unwrap();
     tick(dir, now());
+    assert_eq!(mode(&store_of(&fleet)), 0o755);
+    assert_eq!(std::fs::read_dir(store_of(&fleet)).unwrap().count(), 0);
+    say(dir, "fleet", "q", "private now", now());
     assert_eq!(mode(&store_of(&fleet)), 0o700);
     // Locking it made nothing in it.
     assert_eq!(
@@ -900,7 +910,7 @@ fn a_reader_reads_the_store_whole_never_halfway_through_a_change() {
     say(&dir, "kg", "q", "first", now());
     let source = Dir::open(&kg, &[], false).unwrap();
     let held = store_in(&source, false).unwrap();
-    assert!(held.lock(Lock::Write).unwrap());
+    assert!(held.lock(Lock::TryWrite).unwrap());
     let (sent, read) = std::sync::mpsc::channel();
     let reader = {
         let dir = dir.clone();
@@ -945,4 +955,24 @@ fn a_host_that_keeps_messages_always_says_so_in_the_listing() {
         listed(dir, &list(dir, now()), now()),
         (Some(Vec::new()), None)
     );
+}
+
+#[test]
+fn a_reader_waits_only_so_long_for_a_store_held_by_another() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let kg = legacy(dir, "kg");
+    say(dir, "kg", "q", "kept", now());
+    let source = Dir::open(&kg, &[], false).unwrap();
+    let held = store_in(&source, false).unwrap();
+    assert!(held.lock(Lock::TryWrite).unwrap());
+    let started = std::time::Instant::now();
+    assert_eq!(
+        about(dir, "kg", "q", now()).unwrap_err().code,
+        "feed_read_failed"
+    );
+    assert!(started.elapsed() >= LOCK_WAIT);
+    let (messages, error) = listed(dir, &list(dir, now()), now());
+    assert_eq!(messages, Some(Vec::new()));
+    assert!(error.is_some_and(|error| error.contains("busy")));
 }

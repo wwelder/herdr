@@ -177,7 +177,12 @@ pub(crate) fn clear_inherited_acl(folder: std::os::fd::BorrowedFd<'_>) -> std::i
             || acl_set_fd_np(folder.as_raw_fd(), acl, ACL_TYPE_EXTENDED) != 0
     };
     let result = if failed {
-        Err(std::io::Error::last_os_error())
+        let err = std::io::Error::last_os_error();
+        // A volume without access lists (exFAT, some network ones) has none to pass on.
+        match err.raw_os_error() {
+            Some(code) if code == libc::ENOTSUP || code == libc::EOPNOTSUPP => Ok(()),
+            _ => Err(err),
+        }
     } else {
         Ok(())
     };

@@ -116,7 +116,7 @@ pub(super) fn run_feed_command(args: &[String]) -> std::io::Result<i32> {
         }
         [ask, flags @ ..] if ask == "ask" => ask_command(flags),
         [discuss, reference, flags @ ..] if discuss == "discuss" => {
-            let (Some((source, id)), Some(args)) = (reference.split_once('/'), discuss_args(flags))
+            let (Some((source, id)), Some(args)) = (card_reference(reference), discuss_args(flags))
             else {
                 return Ok(usage());
             };
@@ -128,7 +128,7 @@ pub(super) fn run_feed_command(args: &[String]) -> std::io::Result<i32> {
             }))?)
         }
         [messages, reference] if messages == "messages" => {
-            let Some((source, id)) = reference.split_once('/') else {
+            let Some((source, id)) = card_reference(reference) else {
                 return Ok(usage());
             };
             super::print_response(&request(Method::FeedMessages(FeedMessagesParams {
@@ -143,6 +143,13 @@ pub(super) fn run_feed_command(args: &[String]) -> std::io::Result<i32> {
 fn usage() -> i32 {
     eprintln!("{USAGE}");
     2
+}
+
+/// `SOURCE/ID` of a card as `feed.list` shows it; an entry of its thread (`SOURCE/ID/ANSWER`)
+/// names its card.
+fn card_reference(reference: &str) -> Option<(&str, &str)> {
+    let (source, rest) = reference.split_once('/')?;
+    Some((source, rest.split_once('/').map_or(rest, |(id, _)| id)))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -592,6 +599,16 @@ mod tests {
         assert!(recover_args(&flags(&["--confirm-not-executed", "--answer", "id"])).is_none());
         assert!(recover_args(&flags(&["--local"])).is_none());
         assert!(recover_args(&flags(&["--answer", "a", "--answer", "b"])).is_none());
+    }
+
+    #[test]
+    fn a_thread_entry_names_its_card() {
+        assert_eq!(card_reference("kg/q"), Some(("kg", "q")));
+        assert_eq!(
+            card_reference("kg/q/1800000000-00000000000000ab"),
+            Some(("kg", "q"))
+        );
+        assert_eq!(card_reference("kg"), None);
     }
 
     #[test]

@@ -10,11 +10,13 @@
 //! [`MAX_PER_CARD`] ([`current`]), wherever they are read; the others go when the card next
 //! takes a message or on the tick.
 //!
-//! The store is locked through its own handle, so locking makes nothing in it. A reader reads
-//! it whole under a shared lock, so it never sees a write half done. Whoever changes it, the
-//! owner's `feed.discuss` or the tick, gets it only through [`Changing`]: made owner-only and
-//! passing no access on before anything is made in it, then locked alone. A store that can't
-//! be read is said, never taken for an empty one. A source is found by its exact name and
+//! The store is locked through its own handle, so locking makes nothing in it; it needs a
+//! filesystem whose `flock` locks folders (a local one). A reader reads it whole under a
+//! shared lock, so it never sees a write half done, and waits for a lock at most
+//! [`LOCK_WAIT`]. Whoever changes it gets it only through [`Changing`], locked alone: the
+//! owner's `feed.discuss` makes it owner-only and passing no access on first, before it
+//! writes anything; the tick only removes, and makes nothing. A store that can't be read is
+//! said, never taken for an empty one. A source is found by its exact name and
 //! opened once ([`Feeds`]), and its card is looked up relative to that folder.
 
 use std::collections::{HashMap, HashSet};
@@ -42,6 +44,8 @@ const NAME_MAX_BYTES: usize = 1024;
 const RECORD_MAX_BYTES: u64 = 64 * 1024;
 /// How long a message is kept after it was sent: 90 days.
 const KEEP_SECS: i64 = 90 * 24 * 60 * 60;
+/// The longest a request waits for a store another holds: then it is said to be busy.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// One message as herdr keeps it, written once.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -203,28 +207,81 @@ fn store_in(source: &Dir, create: bool) -> std::io::Result<Dir> {
     source.sub(STATE_DIR, create)?.sub(STORE, create)
 }
 
-/// A source's message store; none when it has none. One that is there but can't be opened
-/// as herdr's (a link, not a folder, unreadable) is an error.
-fn open_store(source: &Dir) -> std::io::Result<Option<Dir>> {
-    match store_in(source, false) {
-        Ok(store) => Ok(Some(store)),
+/// Folder `name` in `dir`, herdr's and not a link: none when it isn't there or is a file,
+/// which holds no records. Any other error (a link, say) is said.
+fn folder(dir: &Dir, name: &str) -> std::io::Result<Option<Dir>> {
+    match dir.sub(name, false) {
+        Ok(sub) => Ok(Some(sub)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) if dir.kind(name)? == Some(Kind::File) => {
+            drop(err);
+            Ok(None)
+        }
         Err(err) => Err(err),
     }
 }
 
-/// A message store opened to change: owner-only and passing no access on to what is made in
-/// it, then locked against every other reader and writer. The only way anything is written
-/// to or removed from a store.
-struct Changing(Dir);
+/// A source's message store; none when it has none. One that is there but can't be opened
+/// as herdr's (a link, unreadable) is an error.
+fn open_store(source: &Dir) -> std::io::Result<Option<Dir>> {
+    match folder(source, STATE_DIR)? {
+        Some(state) => folder(&state, STORE),
+        None => Ok(None),
+    }
+}
+
+/// Locks `store` (`how`), waiting at most [`LOCK_WAIT`] for another to let it go.
+fn lock_within(store: &Dir, how: Lock) -> std::io::Result<()> {
+    let deadline = std::time::Instant::now() + LOCK_WAIT;
+    while !store.lock(how)? {
+        if std::time::Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the message store is busy",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+/// A message store opened to change, locked against every other reader and writer: the only
+/// way anything is removed from a store, and, once made private, written to it.
+struct Changing {
+    store: Dir,
+    private: bool,
+}
 
 impl Changing {
-    /// `store`, made private ([`Dir::keep_private`]: one made by hand, by an older herdr or
-    /// before its owner could make it private is made so now, whoever comes first) and then
-    /// locked alone (`how`); none when `how` is [`Lock::TryWrite`] and another holds it.
-    fn take(store: Dir, how: Lock) -> std::io::Result<Option<Self>> {
+    /// `store` for `feed.discuss`: made private first ([`Dir::keep_private`]; one made by
+    /// hand, by an older herdr or before it could be made private is made so now, before
+    /// anything is written in it), then locked alone.
+    fn to_write(store: Dir) -> std::io::Result<Self> {
         store.keep_private()?;
-        Ok(store.lock(how)?.then_some(Self(store)))
+        lock_within(&store, Lock::TryWrite)?;
+        Ok(Self {
+            store,
+            private: true,
+        })
+    }
+
+    /// `store` for the tick, which only removes: locked alone, or none while another holds
+    /// it.
+    fn to_tidy(store: Dir) -> std::io::Result<Option<Self>> {
+        Ok(store.lock(Lock::TryWrite)?.then_some(Self {
+            store,
+            private: false,
+        }))
+    }
+
+    /// Writes `name` ([`Dir::write`]), only into a store made private.
+    fn write(&self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+        if !self.private {
+            return Err(std::io::Error::other(
+                "the message store was not made private",
+            ));
+        }
+        self.store.write(name, bytes)
     }
 }
 
@@ -232,7 +289,7 @@ impl std::ops::Deref for Changing {
     type Target = Dir;
 
     fn deref(&self) -> &Dir {
-        &self.0
+        &self.store
     }
 }
 
@@ -266,16 +323,19 @@ fn read(store: &Dir, source_name: &str, key: &str, token: &str) -> std::io::Resu
         }))
 }
 
-/// Every message in `store` of `source_name` about the cards whose keys `wanted` takes, each
-/// record read and checked ([`read`]), in no order.
+/// Every message in `store` of `source_name` about the cards whose keys `wanted` takes and
+/// not [`expired`] at `now`, each record read and checked ([`read`]), in no order.
 fn records(
     store: &Dir,
     source_name: &str,
     wanted: &dyn Fn(&str) -> bool,
+    now: OffsetDateTime,
 ) -> std::io::Result<Vec<Record>> {
     let mut found = Vec::new();
     for entry in entries(store)? {
-        if entry.part == Part::Record && wanted(&entry.key) {
+        // One sent too long ago, as its name says, is not read: no longer a message, it
+        // can't keep the others from being read.
+        if entry.part == Part::Record && wanted(&entry.key) && !expired(&entry.token, now) {
             if let Some(record) = read(store, source_name, &entry.key, &entry.token)? {
                 found.push(record);
             }
@@ -357,8 +417,8 @@ fn gather(
         let read = store.and_then(|store| match store.flatten() {
             None => Ok(Vec::new()),
             Some(store) => {
-                store.lock(Lock::Read)?;
-                records(&store, source_name, &|key| keys(source_name, key))
+                lock_within(&store, Lock::TryRead)?;
+                records(&store, source_name, &|key| keys(source_name, key), now)
             }
         });
         match read {
@@ -450,15 +510,9 @@ pub(in crate::api::feed) fn about(
 fn entries_under(dir: &Dir, names: &[&str]) -> std::io::Result<Vec<(String, Kind)>> {
     match names.split_first() {
         None => dir.entries(),
-        Some((first, rest)) => match dir.sub(first, false) {
-            Ok(sub) => entries_under(&sub, rest),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-            // A file holds no records; a link is not herdr's folder, and is said.
-            Err(err) if dir.kind(first)? == Some(Kind::File) => {
-                drop(err);
-                Ok(Vec::new())
-            }
-            Err(err) => Err(err),
+        Some((first, rest)) => match folder(dir, first)? {
+            Some(sub) => entries_under(&sub, rest),
+            None => Ok(Vec::new()),
         },
     }
 }
@@ -567,11 +621,10 @@ pub(in crate::api::feed) fn discuss(
         return Err(not_found());
     }
     let store = store_in(&source, true)
-        .and_then(|store| Changing::take(store, Lock::Write))
-        .map_err(write_failed)?
-        .ok_or_else(|| write_failed("the message store is locked"))?;
+        .and_then(Changing::to_write)
+        .map_err(write_failed)?;
     let key = card_key(&params.id);
-    let mut all = records(&store, &params.source, &|of| of == key)
+    let mut all = records(&store, &params.source, &|of| of == key, now)
         .map_err(|err| {
             error(
                 "feed_read_failed",
@@ -628,7 +681,7 @@ pub(in crate::api::feed) fn tick(dir: &Path, now: OffsetDateTime) {
             .source(source_name)
             .and_then(|source| source.map(|source| open_store(&source)).transpose());
         let store = store.and_then(|store| match store.flatten() {
-            Some(store) => Changing::take(store, Lock::TryWrite),
+            Some(store) => Changing::to_tidy(store),
             None => Ok(None),
         });
         let store = match store {

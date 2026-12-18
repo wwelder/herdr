@@ -104,7 +104,7 @@ fn a_folder_is_locked_through_its_handle_and_nothing_is_made_for_it() {
     let root = TestDir::new();
     let one = Dir::open(&root.0, &["store"], true).unwrap();
     let other = Dir::open(&root.0, &["store"], false).unwrap();
-    assert!(one.lock(Lock::Write).unwrap());
+    assert!(one.lock(Lock::TryWrite).unwrap());
     assert!(!other.lock(Lock::TryWrite).unwrap());
     drop(one);
     assert!(other.lock(Lock::TryWrite).unwrap());
@@ -112,8 +112,8 @@ fn a_folder_is_locked_through_its_handle_and_nothing_is_made_for_it() {
     // Readers share it; a writer waits for them.
     let reader = Dir::open(&root.0, &["store"], false).unwrap();
     let another = Dir::open(&root.0, &["store"], false).unwrap();
-    assert!(reader.lock(Lock::Read).unwrap());
-    assert!(another.lock(Lock::Read).unwrap());
+    assert!(reader.lock(Lock::TryRead).unwrap());
+    assert!(another.lock(Lock::TryRead).unwrap());
     let writer = Dir::open(&root.0, &["store"], false).unwrap();
     assert!(!writer.lock(Lock::TryWrite).unwrap());
     drop((reader, another));

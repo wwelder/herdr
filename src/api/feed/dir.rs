@@ -9,7 +9,7 @@
 //! up again after checking them.
 
 use std::io::{self, Read as _, Write as _};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// What an entry of a folder is, not following links.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,21 +28,17 @@ enum Open {
     CreateNew,
 }
 
-/// How [`Dir::lock`] locks a folder.
+/// How [`Dir::lock`] locks a folder, never waiting: not at all when another holds it so.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Lock {
-    /// Shared with other readers, waiting for a writer to finish.
-    Read,
-    /// Alone, waiting for the others to finish.
-    Write,
-    /// Alone, or not at all when another holds it.
+    /// Shared with other readers.
+    TryRead,
+    /// Alone.
     TryWrite,
 }
 
-/// A folder herdr opened, and the path it was opened at (for messages only: nothing is
-/// opened by it).
+/// A folder herdr opened.
 pub(super) struct Dir {
-    path: PathBuf,
     fd: std::os::fd::OwnedFd,
 }
 
@@ -96,8 +92,8 @@ impl Dir {
     }
 
     /// Replaces `name` with `bytes`: written to a new owner-only temp file beside it
-    /// (`.<name>.<pid>.tmp`), then renamed over it, so a reader sees all of it or none. The
-    /// caller holds the lock that keeps writers apart.
+    /// (`.<name>.<pid>.tmp`) and to disk, then renamed over it, so a reader sees all of it or
+    /// none, even after a crash. The caller holds the lock that keeps writers apart.
     pub(super) fn write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
         plain(name)?;
         let temp = format!(".{name}.{}.tmp", std::process::id());
@@ -106,6 +102,7 @@ impl Dir {
         let written = (|| {
             let mut file = self.open_file(&temp, Open::CreateNew)?;
             file.write_all(bytes)?;
+            file.sync_all()?;
             self.rename(&temp, name)
         })();
         if written.is_err() {
@@ -208,10 +205,7 @@ mod unix {
                 .read(true)
                 .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
                 .open(path)?;
-            Ok(Dir {
-                path: path.to_path_buf(),
-                fd: file.into(),
-            })
+            Ok(Dir { fd: file.into() })
         }
 
         /// The folder `name` in this one, not through a link: made first when `create`,
@@ -240,7 +234,6 @@ mod unix {
                 )
             })?;
             let sub = Dir {
-                path: self.path.join(name),
                 // SAFETY: a new descriptor openat returned, owned by nothing else.
                 fd: unsafe { OwnedFd::from_raw_fd(fd) },
             };
@@ -257,12 +250,11 @@ mod unix {
         }
 
         /// Locks this folder itself (`flock` on its handle), so locking makes nothing in it.
-        /// Held until this handle is dropped; false when `how` is [`Lock::TryWrite`] and
-        /// another holds it.
+        /// Held until this handle is dropped; false when another holds it so `how` can't be
+        /// had now.
         pub(in super::super) fn lock(&self, how: Lock) -> io::Result<bool> {
             let operation = match how {
-                Lock::Read => libc::LOCK_SH,
-                Lock::Write => libc::LOCK_EX,
+                Lock::TryRead => libc::LOCK_SH | libc::LOCK_NB,
                 Lock::TryWrite => libc::LOCK_EX | libc::LOCK_NB,
             };
             loop {
@@ -273,7 +265,7 @@ mod unix {
                 let err = io::Error::last_os_error();
                 match err.kind() {
                     io::ErrorKind::Interrupted => continue,
-                    io::ErrorKind::WouldBlock if how == Lock::TryWrite => return Ok(false),
+                    io::ErrorKind::WouldBlock => return Ok(false),
                     _ => return Err(err),
                 }
             }

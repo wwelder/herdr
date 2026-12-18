@@ -2392,6 +2392,9 @@ fn maybe_route_to_peer(
         (alias.to_string(), rest.to_string())
     };
     let peer_route = peers.get(&alias)?.clone();
+    // Take the stamp before checking the poll. A boot change invalidates
+    // both the capability and the pending forward.
+    let stamp = peer_route.stamp();
     if !peer_route.identity_validated() {
         let response = federation_identity_unverified_error(request_id.to_owned(), &alias);
         let result = write_json_line_allow_disconnect(stream, &response);
@@ -2569,7 +2572,6 @@ fn maybe_route_to_peer(
         return Some(result);
     }
 
-    let stamp = peer_target.stamp();
     let response = proxy_federated_response(&alias, &peer_target, &stamp, request, running);
     let response = if matches!(method, "workspace.get" | "tab.get" | "tab.list") {
         qualify_routed_response(&alias, &peer_target.presentation(&alias), response)
@@ -8832,6 +8834,15 @@ mod federation_tests {
         capabilities: ServerCapabilities,
         reply: String,
     ) -> (ProxyPeer, PeerRoute) {
+        let (peer, route) = proxy_peer_with_capabilities(capabilities, reply);
+        poll_proxy_peer(&route);
+        (peer, route)
+    }
+
+    fn proxy_peer_with_capabilities(
+        capabilities: ServerCapabilities,
+        reply: String,
+    ) -> (ProxyPeer, PeerRoute) {
         let peer = start_proxy_peer(move |request, mut sock| {
             let parsed: serde_json::Value =
                 serde_json::from_str(request).expect("peer request is json");
@@ -8858,13 +8869,16 @@ mod federation_tests {
             addr: peer.addr,
             token: Some("tok".into()),
         };
-        let route = PeerRoute::for_test(target.clone());
+        (peer, PeerRoute::for_test(target))
+    }
+
+    fn poll_proxy_peer(route: &PeerRoute) {
         assert_eq!(
             poll_once_into_cache(
-                &ApiClient::for_target(target),
+                &route.client(),
                 "remote",
                 None,
-                Some(&route),
+                Some(route),
                 &shared_presentation("remote"),
                 &Mutex::new(FederationStore::default()),
                 &mut ReachabilityTracker::default(),
@@ -8873,7 +8887,6 @@ mod federation_tests {
             ),
             Reachability::Reachable
         );
-        (peer, route)
     }
 
     /// #377: an `agent.rename` for a peer's agent carries its preconditions to
@@ -9008,6 +9021,41 @@ mod federation_tests {
         );
         assert_eq!(response, sent);
         assert_eq!(peer.seen.lock().expect("seen lock").len(), 2);
+    }
+
+    #[test]
+    fn proxy_refuses_bracketed_text_when_a_poll_replaces_the_peer_before_forwarding() {
+        let capable = default_capabilities().expect("capabilities");
+        let replacement = ServerCapabilities {
+            pane_send_text_bracketed: false,
+            ..capable.clone()
+        };
+        let (peer, mut route) = proxy_peer_with_capabilities(
+            replacement,
+            serde_json::json!({"id":"paste","result":{"type":"ok"}}).to_string(),
+        );
+        route.force_remote_boot_for_test("boot-before");
+        route.observe_capabilities(Some(&capable));
+        // Finish the replacement's agent.list poll after reading the old
+        // daemon's capability, before the proxy can send any request bytes.
+        route.poll_after_bracketed_check = Some(poll_proxy_peer);
+        let mut home = drive_home_routes(HashMap::from([("remote".to_string(), route.clone())]));
+        let response = home_roundtrip(
+            &mut home,
+            serde_json::json!({
+                "id":"paste", "method":"pane.send_text",
+                "params":{"pane_id":"remote/w1:p1","text":"a\nb\n","bracketed":true}
+            }),
+        );
+        let value: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(value["id"], "paste");
+        assert_eq!(value["error"]["code"], "stale_peer_generation", "{value}");
+        assert_eq!(route.stamp().remote_boot_id.as_deref(), Some("boot-peer"));
+        assert!(home.api_rx.try_recv().is_err());
+        let seen = peer.seen.lock().expect("seen lock");
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        let poll: serde_json::Value = serde_json::from_str(&seen[0]).unwrap();
+        assert_eq!(poll["method"], "agent.list");
     }
 
     /// `agent.prompt_into_empty_box` is forwarded as itself whatever the

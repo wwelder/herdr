@@ -170,7 +170,9 @@ impl Call<'_> {
     }
 
     fn detach(&mut self) {
-        self.phone = None;
+        if self.phone.take().is_some() {
+            tracing::info!("phone detached, holding the call");
+        }
         self.legs.mic.clear();
     }
 
@@ -229,6 +231,7 @@ impl Call<'_> {
                         break "hangup";
                     }
                     self.detach();
+                    tracing::info!("phone attached");
                     self.phone = Some(phone);
                     announce = true;
                 }

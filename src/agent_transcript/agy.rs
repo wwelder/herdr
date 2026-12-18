@@ -21,7 +21,7 @@ use crate::api::schema::{
     AskForm, AskFormAnswer, AskFormField, AskFormFieldKind, AskFormOption, AskFormStatus,
     AskQuestion, PendingAsk, TranscriptEntry, TranscriptModel, TranscriptNoteSource,
     TranscriptPlanItem, TranscriptStepStatus, TranscriptSubagent, TranscriptSubagentStatus,
-    TranscriptTaskStatus, TranscriptTurnStatus, TranscriptWorking,
+    TranscriptTaskStatus, TranscriptTurnStatus, TranscriptWorking, VoiceLine, VoiceRole,
 };
 
 use super::normalize::{self, DETAIL_MAX_CHARS, NOTE_BODY_MAX_CHARS};
@@ -35,6 +35,7 @@ const STEP_TYPE_USER_INPUT: i64 = 14;
 const STEP_TYPE_PLANNER_RESPONSE: i64 = 15;
 const STEP_TYPE_EPHEMERAL: i64 = 101;
 const STEP_TYPE_GENERIC: i64 = 132;
+const VOICE_CALL_CONTEXT: &str = "<voice_call_context>";
 
 const STATUS_PENDING: i64 = 1;
 const STATUS_RUNNING: i64 = 2;
@@ -537,7 +538,8 @@ impl DecodedStep {
             } => !thinking.trim().is_empty() || !reply.trim().is_empty(),
             StepPayload::Tool { .. } => true,
             StepPayload::Ephemeral { tag, body } => {
-                tag != "work_efficiently_reminder" && !body.trim().is_empty()
+                !body.trim().is_empty()
+                    && (tag != "work_efficiently_reminder" || body.contains(VOICE_CALL_CONTEXT))
             }
             StepPayload::Ignored => false,
         }
@@ -1956,21 +1958,39 @@ fn render_step(
             });
         }
         StepPayload::Ephemeral { tag, body } => {
-            if tag == "work_efficiently_reminder" || body.trim().is_empty() {
+            if !step.is_rendered() {
                 return;
             }
-            let (source, title) = if tag == "task_notification" {
-                (TranscriptNoteSource::AsyncResult, "Task notification")
-            } else {
-                (TranscriptNoteSource::Other, "System notice")
-            };
+            let (source, title, body, voice_lines) =
+                if let Some((_, context)) = body.split_once(VOICE_CALL_CONTEXT) {
+                    let (body, lines) = parse_voice_call(context);
+                    (
+                        TranscriptNoteSource::VoiceCall,
+                        "Voice call",
+                        body,
+                        Some(lines),
+                    )
+                } else {
+                    let (source, title) = if tag == "task_notification" {
+                        (TranscriptNoteSource::AsyncResult, "Task notification")
+                    } else {
+                        (TranscriptNoteSource::Other, "System notice")
+                    };
+                    (
+                        source,
+                        title,
+                        truncate_chars(body.trim(), NOTE_BODY_MAX_CHARS),
+                        None,
+                    )
+                };
             out.push(TranscriptEntry::Note {
                 id: step.step_id.clone(),
                 ts_ms: step.created_ms,
                 source,
                 title: title.to_owned(),
                 from: None,
-                body: truncate_chars(body.trim(), NOTE_BODY_MAX_CHARS),
+                body,
+                voice_lines,
             });
         }
         StepPayload::Ignored => {}
@@ -1987,6 +2007,45 @@ fn render_step(
             });
         }
     }
+}
+
+fn parse_voice_call(context: &str) -> (String, Vec<VoiceLine>) {
+    let mut body = String::new();
+    let mut lines = Vec::new();
+    for line in context.lines().map(str::trim) {
+        if line.starts_with("</voice_call_context>") {
+            break;
+        }
+        let Some((at, rest)) = line.strip_prefix('[').and_then(|s| s.split_once(']')) else {
+            continue;
+        };
+        let Some((speaker, speech)) = rest.split_once(':') else {
+            continue;
+        };
+        let (role, label) = match speaker.trim() {
+            "user" => (VoiceRole::User, "You: "),
+            "talker" => (VoiceRole::Talker, "Talker: "),
+            _ => continue,
+        };
+        // agy can leave quotes inside the utterance unescaped.
+        let Some((text, _)) = speech.split_once('"').and_then(|(_, s)| s.rsplit_once('"')) else {
+            continue;
+        };
+        if at.trim().is_empty() {
+            continue;
+        }
+        if !body.is_empty() {
+            body.push('\n');
+        }
+        body.push_str(label);
+        body.push_str(text);
+        lines.push(VoiceLine {
+            role,
+            at: at.to_owned(),
+            text: text.to_owned(),
+        });
+    }
+    (truncate_chars(&body, NOTE_BODY_MAX_CHARS), lines)
 }
 
 fn agy_ask_questions(args_json: Option<&Value>, kv_args: &[(String, String)]) -> Vec<AskQuestion> {
@@ -3079,7 +3138,7 @@ pub(crate) fn settle_test_ask_db(
 mod tests {
     use super::*;
 
-    fn fixture_copy(name: &str) -> PathBuf {
+    fn fixture_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "herdr-agy-test-{}-{}-{}",
             std::process::id(),
@@ -3090,7 +3149,11 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("conv-fixture-0001.db");
+        dir
+    }
+
+    fn fixture_copy(name: &str) -> PathBuf {
+        let path = fixture_dir(name).join("conv-fixture-0001.db");
         std::fs::write(&path, include_bytes!("agy_fixture.db")).unwrap();
         path
     }
@@ -5372,6 +5435,104 @@ mod tests {
             rusqlite::params![idx, STEP_TYPE_USER_INPUT, STATUS_DONE, meta, payload],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn voice_call_contexts_become_ordered_notes_and_other_ephemerals_keep_their_shape() {
+        let dir = fixture_dir("voice");
+        let path = dir.join("voice.db");
+        let conn = init_agy_db(&path, "voice");
+        // The first two bodies are from agy 1.6.0 calls, with synthetic step metadata.
+        for (idx, (tag, body)) in [
+            ("", include_str!("fixtures/agy-voice-talker.txt")),
+            ("", include_str!("fixtures/agy-voice-mixed.txt")),
+            ("", "  System message  "),
+            ("task_notification", "Task done"),
+            ("work_efficiently_reminder", "Skip me"),
+            ("", "  "),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let meta = encode_meta(&format!("s{idx}"), 1000 + idx as u64, None, None);
+            let mut ephemeral = pb_len_delim(1, body.as_bytes());
+            ephemeral.extend(pb_len_delim(3, tag.as_bytes()));
+            let mut payload = pb_len_delim(5, &meta);
+            payload.extend(pb_len_delim(114, &ephemeral));
+            conn.execute(
+                "INSERT INTO steps (idx, step_format, step_type, status, metadata, step_payload) \
+                 VALUES (?1, 0, 101, 3, ?2, ?3)",
+                rusqlite::params![idx as i64, meta, payload],
+            )
+            .unwrap();
+        }
+        drop(conn);
+        let entries = read_page(&path, &PageRequest::default()).unwrap().entries;
+        std::fs::remove_dir_all(dir).unwrap();
+        let notes = serde_json::to_value(&entries).unwrap();
+        assert_eq!(entries.len(), 4);
+        assert_eq!(
+            notes[0],
+            serde_json::json!({
+                "kind": "note", "id": "s0", "ts_ms": 1000, "source": "voice_call", "title": "Voice call",
+                "body": "Talker: I see your note in the chat and will gladly say hello.\nTalker: Hello! How can I help you today?",
+                "voice_lines": [
+                    {"role":"talker", "at":"2026-12-17T17:55:48-08:00", "text":"I see your note in the chat and will gladly say hello."},
+                    {"role":"talker", "at":"2026-12-17T17:55:53-08:00", "text":"Hello! How can I help you today?"}
+                ]
+            })
+        );
+        let mixed = notes[1]["voice_lines"].as_array().unwrap();
+        assert_eq!(mixed.len(), 6);
+        assert_eq!(mixed[0]["role"], "user");
+        assert_eq!(mixed[0]["at"], "2026-12-17T17:59:13-08:00");
+        assert_eq!(mixed[1]["at"], mixed[0]["at"]);
+        assert_eq!(mixed[1]["role"], "talker");
+        assert_eq!(
+            mixed[2]["text"],
+            "I see that request come in andI'll get right on it."
+        );
+        assert_eq!(mixed[5]["text"], "One. Two.-");
+        let body = notes[1]["body"].as_str().unwrap();
+        assert!(body.starts_with("You: I see the question"));
+        assert!(body.ends_with("\nTalker: One. Two.-"));
+        assert_eq!(body.lines().count(), mixed.len());
+
+        assert_eq!(
+            notes[2],
+            serde_json::json!({
+                "kind":"note", "id":"s2", "ts_ms":1002, "source":"other", "title":"System notice", "body":"System message"
+            })
+        );
+        assert_eq!(
+            notes[3],
+            serde_json::json!({
+                "kind":"note", "id":"s3", "ts_ms":1003, "source":"async_result", "title":"Task notification", "body":"Task done"
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<Vec<TranscriptEntry>>(notes).unwrap(),
+            entries
+        );
+    }
+
+    #[test]
+    fn voice_lines_preserve_inner_quotes_and_spacing_and_ignore_non_speech() {
+        let (body, lines) = parse_voice_call(
+            r#"
+            [2026-12-17T19:00:00Z]  user :  "  Say "hello"  again  "
+            [2026-12-17T19:00:01Z] listener: "unknown role"
+            [2026-12-17T19:00:02Z] talker: "unterminated
+            [] talker: "no timestamp"
+            [2026-12-17T19:00:03.200Z] talker: "你好!"
+            </voice_call_context>
+            [2026-12-17T19:00:04Z] user: "outside"
+        "#,
+        );
+        assert_eq!(body, "You:   Say \"hello\"  again  \nTalker: 你好!");
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "  Say \"hello\"  again  ");
+        assert_eq!(lines[1].at, "2026-12-17T19:00:03.200Z");
     }
 
     fn insert_planner_step(

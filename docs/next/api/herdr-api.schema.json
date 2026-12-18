@@ -23120,7 +23120,7 @@
               "type": "object"
             },
             {
-              "description": "Fleet traffic delivered into the session (gitmoot inbox, async job\nresults, advisors); owner only.",
+              "description": "Owner-only context such as fleet messages, job results and voice calls.",
               "properties": {
                 "body": {
                   "type": "string"
@@ -23148,6 +23148,16 @@
                   "format": "uint64",
                   "minimum": 0,
                   "type": "integer"
+                },
+                "voice_lines": {
+                  "description": "Spoken lines in order for a `voice_call` note. The body is a readable fallback.",
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/VoiceLine"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
                 }
               },
               "required": [
@@ -23427,6 +23437,7 @@
             "gitmoot",
             "async_result",
             "advisor",
+            "voice_call",
             "other"
           ],
           "type": "string"
@@ -23958,6 +23969,34 @@
             "label"
           ],
           "type": "object"
+        },
+        "VoiceLine": {
+          "properties": {
+            "at": {
+              "description": "RFC 3339 timestamp as recorded by agy, including its original offset.",
+              "type": "string"
+            },
+            "role": {
+              "$ref": "#/schemas/success_response/$defs/VoiceRole"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "role",
+            "at",
+            "text"
+          ],
+          "type": "object"
+        },
+        "VoiceRole": {
+          "enum": [
+            "user",
+            "talker",
+            "unknown"
+          ],
+          "type": "string"
         },
         "WorkspaceInfo": {
           "properties": {

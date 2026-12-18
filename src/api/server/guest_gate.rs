@@ -4080,7 +4080,7 @@ pub(super) mod tests {
 
     #[test]
     fn guest_transcript_lists_only_the_visible_resent_entries() {
-        use crate::api::schema::{TranscriptAuthor, TranscriptNoteSource};
+        use crate::api::schema::{TranscriptAuthor, TranscriptNoteSource, VoiceLine, VoiceRole};
         let user = |id: &str| TranscriptEntry::User {
             id: id.into(),
             ts_ms: 1,
@@ -4096,12 +4096,26 @@ pub(super) mod tests {
             title: "inbox".into(),
             from: None,
             body: "owner only".into(),
+            voice_lines: None,
+        };
+        let voice = TranscriptEntry::Note {
+            id: "voice".into(),
+            ts_ms: 1,
+            source: TranscriptNoteSource::VoiceCall,
+            title: "Voice call".into(),
+            from: None,
+            body: "You: owner only".into(),
+            voice_lines: Some(vec![VoiceLine {
+                role: VoiceRole::User,
+                at: "2026-12-17T19:00:00Z".into(),
+                text: "owner only".into(),
+            }]),
         };
         let page = |resent: Option<Vec<String>>| ResponseResult::AgentTranscript {
             agent: "a".into(),
             pane_id: "p".into(),
             session_id: "s".into(),
-            entries: vec![user("old"), note.clone(), user("new")],
+            entries: vec![user("old"), note.clone(), voice.clone(), user("new")],
             before: None,
             after: "cursor".into(),
             pending_ask: None,
@@ -4114,7 +4128,12 @@ pub(super) mod tests {
             relay_entries: false,
             now_unix_ms: 7,
         };
-        let projected = project_transcript(page(Some(vec!["old".into(), "note".into()]))).unwrap();
+        let projected = project_transcript(page(Some(vec![
+            "old".into(),
+            "note".into(),
+            "voice".into(),
+        ])))
+        .unwrap();
         assert_eq!(projected["resent"], json!(["old"]));
         let ids: Vec<&str> = projected["entries"]
             .as_array()

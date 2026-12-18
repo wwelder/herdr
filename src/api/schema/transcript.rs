@@ -78,7 +78,26 @@ pub enum TranscriptNoteSource {
     Gitmoot,
     AsyncResult,
     Advisor,
+    VoiceCall,
+    #[serde(other)]
     Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceRole {
+    User,
+    Talker,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct VoiceLine {
+    pub role: VoiceRole,
+    /// RFC 3339 timestamp as recorded by agy, including its original offset.
+    pub at: String,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -376,8 +395,7 @@ pub enum TranscriptEntry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
     },
-    /// Fleet traffic delivered into the session (gitmoot inbox, async job
-    /// results, advisors); owner only.
+    /// Owner-only context such as fleet messages, job results and voice calls.
     Note {
         id: String,
         ts_ms: u64,
@@ -386,6 +404,9 @@ pub enum TranscriptEntry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
         body: String,
+        /// Spoken lines in order for a `voice_call` note. The body is a readable fallback.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voice_lines: Option<Vec<VoiceLine>>,
     },
     /// The turn's todo list; one per turn, re-sent with the same id when it changes.
     Plan {

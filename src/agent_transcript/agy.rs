@@ -539,7 +539,7 @@ impl DecodedStep {
             StepPayload::Tool { .. } => true,
             StepPayload::Ephemeral { tag, body } => {
                 !body.trim().is_empty()
-                    && (tag != "work_efficiently_reminder" || body.contains(VOICE_CALL_CONTEXT))
+                    && (tag != "work_efficiently_reminder" || parse_voice_call(body).is_some())
             }
             StepPayload::Ignored => false,
         }
@@ -1962,14 +1962,8 @@ fn render_step(
                 return;
             }
             let (source, title, body, voice_lines) =
-                if let Some((_, context)) = body.split_once(VOICE_CALL_CONTEXT) {
-                    let (body, lines) = parse_voice_call(context);
-                    (
-                        TranscriptNoteSource::VoiceCall,
-                        "Voice call",
-                        body,
-                        Some(lines),
-                    )
+                if let Some((body, lines)) = parse_voice_call(body) {
+                    (TranscriptNoteSource::Other, "Voice call", body, Some(lines))
                 } else {
                     let (source, title) = if tag == "task_notification" {
                         (TranscriptNoteSource::AsyncResult, "Task notification")
@@ -2009,13 +2003,29 @@ fn render_step(
     }
 }
 
-fn parse_voice_call(context: &str) -> (String, Vec<VoiceLine>) {
+/// Accept the complete system message agy stores, or its bare content.
+/// An arbitrary task result can quote either marker without becoming a call.
+fn parse_voice_call(message: &str) -> Option<(String, Vec<VoiceLine>)> {
+    use time::format_description::well_known::Rfc3339;
+
+    let message = message.trim();
+    let content = if let Some(rest) = message.strip_prefix("[Message] timestamp=") {
+        let (stamp, content) =
+            rest.split_once(" sender=system priority=MESSAGE_PRIORITY_LOW content=")?;
+        time::OffsetDateTime::parse(stamp, &Rfc3339).ok()?;
+        content
+    } else {
+        message
+    };
+    let context = content
+        .strip_prefix(VOICE_CALL_CONTEXT)?
+        .strip_suffix("</voice_call_context>")?;
+    if context.contains(VOICE_CALL_CONTEXT) || context.contains("</voice_call_context>") {
+        return None;
+    }
     let mut body = String::new();
     let mut lines = Vec::new();
     for line in context.lines().map(str::trim) {
-        if line.starts_with("</voice_call_context>") {
-            break;
-        }
         let Some((at, rest)) = line.strip_prefix('[').and_then(|s| s.split_once(']')) else {
             continue;
         };
@@ -2028,10 +2038,14 @@ fn parse_voice_call(context: &str) -> (String, Vec<VoiceLine>) {
             _ => continue,
         };
         // agy can leave quotes inside the utterance unescaped.
-        let Some((text, _)) = speech.split_once('"').and_then(|(_, s)| s.rsplit_once('"')) else {
+        let Some(text) = speech
+            .trim()
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+        else {
             continue;
         };
-        if at.trim().is_empty() {
+        if text.trim().is_empty() || time::OffsetDateTime::parse(at, &Rfc3339).is_err() {
             continue;
         }
         if !body.is_empty() {
@@ -2045,7 +2059,7 @@ fn parse_voice_call(context: &str) -> (String, Vec<VoiceLine>) {
             text: text.to_owned(),
         });
     }
-    (truncate_chars(&body, NOTE_BODY_MAX_CHARS), lines)
+    (!lines.is_empty()).then(|| (truncate_chars(&body, NOTE_BODY_MAX_CHARS), lines))
 }
 
 fn agy_ask_questions(args_json: Option<&Value>, kv_args: &[(String, String)]) -> Vec<AskQuestion> {
@@ -5450,6 +5464,9 @@ mod tests {
             ("task_notification", "Task done"),
             ("work_efficiently_reminder", "Skip me"),
             ("", "  "),
+            ("work_efficiently_reminder", "Skip <voice_call_context> too"),
+            ("task_notification", "Task printed <voice_call_context>"),
+            ("", "<voice_call_context>broken</voice_call_context>"),
         ]
         .into_iter()
         .enumerate()
@@ -5470,11 +5487,19 @@ mod tests {
         let entries = read_page(&path, &PageRequest::default()).unwrap().entries;
         std::fs::remove_dir_all(dir).unwrap();
         let notes = serde_json::to_value(&entries).unwrap();
-        assert_eq!(entries.len(), 4);
+        assert_eq!(entries.len(), 6);
+        assert_eq!(notes[4]["source"], "async_result");
+        assert_eq!(notes[4]["body"], "Task printed <voice_call_context>");
+        assert_eq!(notes[5]["title"], "System notice");
+        assert_eq!(
+            notes[5]["body"],
+            "<voice_call_context>broken</voice_call_context>"
+        );
+        assert!(notes[5].get("voice_lines").is_none());
         assert_eq!(
             notes[0],
             serde_json::json!({
-                "kind": "note", "id": "s0", "ts_ms": 1000, "source": "voice_call", "title": "Voice call",
+                "kind": "note", "id": "s0", "ts_ms": 1000, "source": "other", "title": "Voice call",
                 "body": "Talker: I see your note in the chat and will gladly say hello.\nTalker: Hello! How can I help you today?",
                 "voice_lines": [
                     {"role":"talker", "at":"2026-12-17T17:55:48-08:00", "text":"I see your note in the chat and will gladly say hello."},
@@ -5517,18 +5542,32 @@ mod tests {
     }
 
     #[test]
+    fn voice_envelope_requires_complete_unquoted_context_and_valid_speech() {
+        let real = include_str!("fixtures/agy-voice-mixed.txt");
+        for invalid in [
+            format!("task output: {real}"),
+            format!("{real} more"),
+            real.replace("</voice_call_context>", ""),
+            real.replace("sender=system", "sender=user"),
+            r#"<voice_call_context>[bad] user: "hi"</voice_call_context>"#.into(),
+            r#"<voice_call_context>[2026-12-17T19:00:00Z] user: ""</voice_call_context>"#.into(),
+        ] {
+            assert!(parse_voice_call(&invalid).is_none());
+        }
+    }
+
+    #[test]
     fn voice_lines_preserve_inner_quotes_and_spacing_and_ignore_non_speech() {
         let (body, lines) = parse_voice_call(
-            r#"
+            r#"<voice_call_context>
             [2026-12-17T19:00:00Z]  user :  "  Say "hello"  again  "
             [2026-12-17T19:00:01Z] listener: "unknown role"
             [2026-12-17T19:00:02Z] talker: "unterminated
             [] talker: "no timestamp"
             [2026-12-17T19:00:03.200Z] talker: "你好!"
-            </voice_call_context>
-            [2026-12-17T19:00:04Z] user: "outside"
-        "#,
-        );
+            </voice_call_context>"#,
+        )
+        .unwrap();
         assert_eq!(body, "You:   Say \"hello\"  again  \nTalker: 你好!");
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].text, "  Say \"hello\"  again  ");

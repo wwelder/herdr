@@ -403,8 +403,8 @@ agy 的实时状态，智能体工作时报告 `thinking`。用户字幕来自�
 请在 20 秒内使用同一通话 ID 重新连接，否则通话会以 `connection_lost` 结束。
 
 agy 保存语音对话后，`agent.transcript` 会返回一条 `note`，其中包含
-`source: "voice_call"`、`title: "Voice call"` 和可读的 `body`。
-可选的 `voice_lines` 按发言顺序列出
+`source: "other"`、`title: "Voice call"` 和可读的 `body`。
+客户端通过可选字段 `voice_lines` 是否存在来识别语音备注。该字段按发言顺序列出
 `{"role":"user","at":"2026-12-17T17:59:13-08:00","text":"Hello"}` 这样的对象。
 角色为 `user` 或 `talker`，时间戳保留原时区偏移量。
 

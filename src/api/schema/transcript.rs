@@ -78,7 +78,6 @@ pub enum TranscriptNoteSource {
     Gitmoot,
     AsyncResult,
     Advisor,
-    VoiceCall,
     #[serde(other)]
     Other,
 }
@@ -404,7 +403,7 @@ pub enum TranscriptEntry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
         body: String,
-        /// Spoken lines in order for a `voice_call` note. The body is a readable fallback.
+        /// Identifies a voice note (source `other`) and lists spoken lines in order. The body is a readable fallback.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         voice_lines: Option<Vec<VoiceLine>>,
     },

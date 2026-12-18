@@ -14,6 +14,7 @@ audio over SSH to a local call host on the agent's machine. The talker in
 conversation. Live captions are provisional. When `agy` saves a spoken
 exchange at a handoff or hangup, it appears as a **Voice call** note in the
 transcript.
+Clients recognize these notes by the optional `voice_lines` field. The source remains `other`.
 
 Only one call can run per host. If your network changes, Herdr keeps the
 call open for 20 seconds while HerdrUp reconnects. The agent hears silence
@@ -21,7 +22,7 @@ during the gap and missed audio is not replayed.
 
 ## Set the voice port
 
-New panes export `ANTIGRAVITY_MIC=127.0.0.1:47130` unless the pane already
+On Linux and macOS, new panes export `ANTIGRAVITY_MIC=127.0.0.1:47130` unless the pane already
 inherits a value or the caller supplies one. Despite its name, this address
 carries both microphone and speaker audio. Herdr listens on loopback only
 while a call is active.

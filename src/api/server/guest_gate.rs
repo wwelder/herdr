@@ -4115,7 +4115,7 @@ pub(super) mod tests {
         let voice = TranscriptEntry::Note {
             id: "voice".into(),
             ts_ms: 1,
-            source: TranscriptNoteSource::VoiceCall,
+            source: TranscriptNoteSource::Other,
             title: "Voice call".into(),
             from: None,
             body: "You: owner only".into(),

@@ -569,8 +569,8 @@ shows `reconnecting`. Reattach with the same call ID within 20 seconds or
 the call ends with `connection_lost`.
 
 When agy saves a spoken exchange, `agent.transcript` returns a `note` with
-`source: "voice_call"`, `title: "Voice call"` and a readable `body`. Optional
-`voice_lines` lists `{"role":"user","at":"2026-12-17T17:59:13-08:00","text":"Hello"}`
+`source: "other"`, `title: "Voice call"` and a readable `body`. Identify voice notes by the presence of the optional
+`voice_lines` field. It lists `{"role":"user","at":"2026-12-17T17:59:13-08:00","text":"Hello"}`
 objects in order. Roles are `user` and `talker`. The timestamp retains its
 original offset.
 

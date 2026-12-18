@@ -23313,7 +23313,7 @@
                   "type": "integer"
                 },
                 "voice_lines": {
-                  "description": "Spoken lines in order for a `voice_call` note. The body is a readable fallback.",
+                  "description": "Identifies a voice note (source `other`) and lists spoken lines in order. The body is a readable fallback.",
                   "items": {
                     "$ref": "#/schemas/success_response/$defs/VoiceLine"
                   },
@@ -23600,7 +23600,6 @@
             "gitmoot",
             "async_result",
             "advisor",
-            "voice_call",
             "other"
           ],
           "type": "string"

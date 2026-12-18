@@ -407,9 +407,9 @@ JSON は UTF-8、PCM は符号付き 16 ビットのリトルエンディアン�
 新しい接続が既存の接続を置き換えます。切断中は状態が `reconnecting` になります。
 20 秒以内に同じ通話 ID で再接続しないと、`connection_lost` で通話が終了します。
 
-agy が音声のやり取りを保存すると、`agent.transcript` は `source: "voice_call"`、
+agy が音声のやり取りを保存すると、`agent.transcript` は `source: "other"`、
 `title: "Voice call"` と読みやすい `body` を持つ `note` を返します。
-任意の `voice_lines` には
+任意の `voice_lines` の有無で音声メモを識別します。このフィールドには
 `{"role":"user","at":"2026-12-17T17:59:13-08:00","text":"Hello"}` のような
 オブジェクトが発話順に並びます。ロールは `user` と `talker` で、タイムスタンプは
 元の時差を保持します。

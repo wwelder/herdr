@@ -13,7 +13,7 @@ use tokio::time::{interval, timeout, Instant, MissedTickBehavior};
 
 use super::attach::Phone;
 use super::frames::{self, Control, Input};
-use super::legs::Legs;
+use super::legs::{Admission, Legs};
 use super::pane::{LocalPane, Pane, PaneError};
 use super::state::State;
 use super::{ensure_dir, validate_id, voice_port};
@@ -290,9 +290,9 @@ impl Call<'_> {
                 }
                 Some(result) = self.legs.pending.join_next() => {
                     match result? {
-                        Ok((_, Err(err))) => return err.end_reason(),
-                        Ok((_, Ok(None))) => tracing::warn!("cannot verify voice terminal for audio admission"),
-                        Ok((leg, Ok(Some(_)))) => {
+                        Ok(Admission::End(err)) => return err.end_reason(),
+                        Ok(Admission::Unavailable) => tracing::warn!("cannot verify voice terminal for audio admission"),
+                        Ok(Admission::Verified(leg)) => {
                             if let Err(err) = self.legs.start(&mut self.state, leg).await {
                                 tracing::warn!(%err, "voice handshake failed");
                             }

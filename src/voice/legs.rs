@@ -10,8 +10,14 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use super::micwire::{self, Leg, Mic};
-use super::pane::{Pane, PaneCheck};
+use super::pane::{Pane, PaneError};
 use super::state::State;
+
+pub(super) enum Admission {
+    Verified(VerifiedLeg),
+    Unavailable,
+    End(PaneError),
+}
 
 pub(super) struct VerifiedLeg {
     stream: TcpStream,
@@ -19,7 +25,7 @@ pub(super) struct VerifiedLeg {
 }
 
 pub(super) struct Legs {
-    pub pending: JoinSet<io::Result<(VerifiedLeg, PaneCheck)>>,
+    pub pending: JoinSet<io::Result<Admission>>,
     pub running: JoinSet<io::Result<()>>,
     pub audio: mpsc::Receiver<Vec<u8>>,
     speaker: Option<mpsc::Sender<Vec<u8>>>,
@@ -61,7 +67,11 @@ impl Legs {
             // Verify terminal identity *after* the potentially slow peer lookup
             // and hello. Keep the socket here so shutdown can cancel admission.
             let check = tokio::task::spawn_blocking(move || pane.checked_snapshot()).await?;
-            Ok((VerifiedLeg { stream, leg }, check))
+            Ok(match check {
+                Ok(Some(_)) => Admission::Verified(VerifiedLeg { stream, leg }),
+                Ok(None) => Admission::Unavailable,
+                Err(err) => Admission::End(err),
+            })
         });
     }
 

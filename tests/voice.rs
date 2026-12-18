@@ -72,13 +72,13 @@ fn own_start_token() -> u64 {
     info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
 }
 
-async fn voice_commands(root: &Path) {
+async fn voice_commands(root: &Path, agent_changed: bool) {
     let app = if cfg!(debug_assertions) {
         "herdr-dev"
     } else {
         "herdr"
     };
-    let call_id = format!("{:032x}", std::process::id());
+    let call_id = format!("{:031x}{}", std::process::id(), u8::from(agent_changed));
     let state = root.join("s".repeat(120));
     let dir = state.join(app).join("voice");
     let socket = root.join("stub.sock");
@@ -90,6 +90,7 @@ async fn voice_commands(root: &Path) {
     let expected = json!({
         "terminal_id":"t-stable", "pin":{"pid":pid, "start":start, "executable":exe}
     });
+    let (change, changed) = tokio::sync::watch::channel(false);
     let stub = tokio::spawn(async move {
         loop {
             let mut stream = BufReader::new(api.accept().await.unwrap().0);
@@ -100,7 +101,11 @@ async fn voice_commands(root: &Path) {
             assert_eq!(request["params"], expected);
             let _ = requests.try_send(());
             let result = json!({"pane_id":"w2:p3","text":"● Live 00:01 · listening · You: welcome · f6 mute · f7 hang up","working":true});
-            let reply = json!({"id": request["id"], "result": result});
+            let reply = if *changed.borrow() {
+                json!({"id": request["id"], "error":{"code":"agent_changed","message":"terminal replaced"}})
+            } else {
+                json!({"id": request["id"], "result": result})
+            };
             stream
                 .write_all(format!("{reply}\n").as_bytes())
                 .await
@@ -174,14 +179,22 @@ async fn voice_commands(root: &Path) {
         .await
         .unwrap();
     while response(&mut stdout, b'S').await["muted"] != true {}
-    stdin
-        .write_all(b"C\x0f\0\0\0{\"op\":\"hangup\"}")
-        .await
-        .unwrap();
+    let reason = if agent_changed {
+        // The pinned test process remains alive while the app rejects the
+        // terminal. The host must honor that response across the API socket.
+        change.send(true).unwrap();
+        "agent_changed"
+    } else {
+        stdin
+            .write_all(b"C\x0f\0\0\0{\"op\":\"hangup\"}")
+            .await
+            .unwrap();
+        "hangup"
+    };
     loop {
         let state = response(&mut stdout, b'S').await;
         if state["state"] == "ended" {
-            assert_eq!(state["reason"], "hangup");
+            assert_eq!(state["reason"], reason);
             break;
         }
     }
@@ -208,9 +221,22 @@ async fn voice_commands(root: &Path) {
 
 #[tokio::test]
 async fn voice_hidden_commands_use_supplied_socket_and_pipe_framed_bytes() {
-    let root = std::env::temp_dir().join(format!("vh-{}", std::process::id()));
+    isolated_commands(false).await;
+}
+
+#[tokio::test]
+async fn voice_hidden_host_honors_agent_changed_while_pid_is_alive() {
+    isolated_commands(true).await;
+}
+
+async fn isolated_commands(agent_changed: bool) {
+    let root = std::env::temp_dir().join(format!(
+        "vh-{}-{}",
+        std::process::id(),
+        u8::from(agent_changed)
+    ));
     fs::create_dir(&root).unwrap();
-    let result = timeout(Duration::from_secs(8), voice_commands(&root)).await;
+    let result = timeout(Duration::from_secs(8), voice_commands(&root, agent_changed)).await;
     fs::remove_dir_all(root).unwrap();
     result.unwrap();
 }

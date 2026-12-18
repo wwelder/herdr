@@ -579,13 +579,12 @@ async fn voice_audio_admission_needs_a_positive_terminal_check_in_both_direction
                     .await
                     .unwrap();
             }
-            let (leg, check) = legs.pending.join_next().await.unwrap().unwrap().unwrap();
+            let admission = legs.pending.join_next().await.unwrap().unwrap().unwrap();
             if changed {
-                assert!(matches!(check, Err(PaneError::AgentChanged)));
+                assert!(matches!(admission, Admission::End(PaneError::AgentChanged)));
             } else {
-                assert!(check.unwrap().is_none());
+                assert!(matches!(admission, Admission::Unavailable));
             }
-            drop(leg);
             assert_eq!(stream.read(&mut [0; 1]).await.unwrap(), 0);
         }
     }

@@ -5,10 +5,12 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 const FRAME_LIMIT: usize = 1024 * 1024;
-const MIC_LIMIT: usize = 64 * 1024;
+// 100 ms of 16 kHz mono s16le. Keep individual frames well below the
+// 600 ms jitter budget so a frame never truncates itself.
+pub(super) const MIC_LIMIT: usize = 3200;
 
 pub(super) fn encode(kind: u8, body: &[u8]) -> io::Result<Vec<u8>> {
-    check_size(body.len(), FRAME_LIMIT)?;
+    check_size(body.len(), kind == b'M')?;
     let mut frame = Vec::with_capacity(5 + body.len());
     frame.push(kind);
     frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
@@ -20,8 +22,14 @@ pub(super) fn json(kind: u8, value: &impl Serialize) -> io::Result<Vec<u8>> {
     encode(kind, &serde_json::to_vec(value)?)
 }
 
-fn check_size(size: usize, limit: usize) -> io::Result<()> {
-    if size > limit {
+fn check_size(size: usize, mic: bool) -> io::Result<()> {
+    if mic && (size == 0 || size > MIC_LIMIT || !size.is_multiple_of(2)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("M frame requires an even length of 2 to {MIC_LIMIT} bytes"),
+        ));
+    }
+    if size > FRAME_LIMIT {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "oversized voice frame",
@@ -38,14 +46,8 @@ pub(super) async fn read(
 ) -> io::Result<(u8, Vec<u8>)> {
     let kind = stream.read_u8().await?;
     let len = stream.read_u32_le().await? as usize;
-    check_size(
-        len,
-        if phone && kind == b'M' {
-            MIC_LIMIT
-        } else {
-            FRAME_LIMIT
-        },
-    )?;
+    // agy can send unrelated frame kinds on the speaker leg.
+    check_size(len, phone && kind == b'M')?;
     let mut body = vec![0; len];
     stream.read_exact(&mut body).await?;
     Ok((kind, body))
@@ -65,13 +67,16 @@ pub(super) enum Control {
 pub(super) enum Input {
     Mic(Vec<u8>),
     Control(Control),
+    Rejected(String),
 }
 
 pub(super) async fn input(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Input> {
     let (kind, body) = read(stream, true).await?;
     match kind {
         b'M' => Ok(Input::Mic(body)),
-        b'C' => Ok(Input::Control(serde_json::from_slice(&body)?)),
+        b'C' => serde_json::from_slice(&body)
+            .map(Input::Control)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid voice control")),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "unknown phone frame",
@@ -120,6 +125,13 @@ mod tests {
                 input(&mut &bytes[..]).await.unwrap_err().kind(),
                 io::ErrorKind::InvalidData
             );
+        }
+        for len in [0_u32, 3199, 3201, 3202, 65536] {
+            let mut header = vec![b'M'];
+            header.extend(len.to_le_bytes());
+            let err = input(&mut header.as_slice()).await.unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert!(err.to_string().contains("3200 bytes"));
         }
         let mic = encode(b'M', &vec![0; MIC_LIMIT]).unwrap();
         assert!(matches!(input(&mut &mic[..]).await, Ok(Input::Mic(_))));

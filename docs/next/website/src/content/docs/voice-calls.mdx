@@ -20,6 +20,10 @@ Only one call can run per host. If your network changes, Herdr keeps the
 call open for 20 seconds while HerdrUp reconnects. The agent hears silence
 during the gap and missed audio is not replayed.
 
+Microphone frames contain at most 3200 bytes (100 ms). HerdrUp normally
+sends 640 bytes every 20 ms. When a burst exceeds the 600 ms buffer, Herdr
+drops the oldest audio.
+
 ## Set the voice port
 
 On Linux and macOS, new panes export `ANTIGRAVITY_MIC=127.0.0.1:47130` unless the pane already

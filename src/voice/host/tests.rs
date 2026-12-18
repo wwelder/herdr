@@ -464,7 +464,13 @@ async fn oversized_phone_frame_only_drops_the_attachment() {
     let mut phone = host.attach().await;
     let (mut mic, _speaker) = host.agy().await;
     phone_state(&mut phone, "listening").await;
-    phone.write_all(b"M\x01\0\x01\0").await.unwrap();
+    // 3202 bytes. Refuse on the header alone, before reading a payload.
+    phone.write_all(b"M\x82\x0c\0\0").await.unwrap();
+    let error = phone_state(&mut phone, "reconnecting").await;
+    assert_eq!(
+        error["reason"],
+        "error:M frame requires an even length of 2 to 3200 bytes"
+    );
     wait_status(&host.dir.0, "reconnecting").await;
     assert_eq!(chunk(&mut mic).await, [0; 640]);
     let mut replacement = host.attach().await;

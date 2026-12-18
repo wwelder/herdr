@@ -537,11 +537,17 @@ the connection. All JSON is UTF-8. All PCM is signed 16-bit little-endian mono.
 
 | Direction | Type | Payload |
 | --- | --- | --- |
-| Client to host | `M` | Microphone PCM at 16,000 Hz, up to 64 KiB per frame, usually 640 bytes (20 ms). |
+| Client to host | `M` | Microphone PCM at 16,000 Hz, 2 to 3200 bytes per frame (100 ms maximum), usually 640 bytes (20 ms). |
 | Client to host | `C` | `{"op":"hello","client":"herdrup/<ver>"}`, `{"op":"mute"}`, `{"op":"unmute"}`, `{"op":"hangup"}` or `{"op":"ping","t":1234}` (milliseconds). |
 | Host to client | `A` | Unchanged agy speaker PCM at `speaker_rate` (typically 24,000 Hz). |
 | Host to client | `S` | State on attach, on each change and at least once per second. |
 | Host to client | `P` | Pong `{"t":1234}` echoes the ping timestamp. |
+
+Send whole 16-bit samples at the capture rate, normally 640 bytes every
+20 ms or 3200 bytes every 100 ms. A zero, odd or oversized `M` length is
+rejected before reading the payload. The host sends an `S` frame with an
+`error:` reason and closes that attachment. Bursts that exceed the 600 ms
+queue discard the oldest audio to keep latency bounded.
 
 A typical `S` frame contains the following fields.
 

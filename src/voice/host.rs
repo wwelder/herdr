@@ -293,6 +293,15 @@ impl Call<'_> {
                 input = Phone::receive(&mut self.phone) => {
                     match input {
                         None => self.detach(),
+                        Some(Input::Rejected(message)) => {
+                            tracing::warn!(%message, "invalid phone frame");
+                            self.legs.mic.clear();
+                            if let Some(phone) = self.phone.take() {
+                                self.state.update(self.dir, false, mute.desired)?;
+                                let frame = self.state.frame_with_reason(Some(&format!("error:{message}")))?;
+                                tokio::spawn(phone.finish(frame));
+                            }
+                        }
                         Some(Input::Mic(bytes)) => {
                             if !mute.desired {
                                 self.legs.mic.push(&bytes);

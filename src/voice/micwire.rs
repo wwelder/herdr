@@ -13,6 +13,7 @@ const HELLO_WAIT: Duration = Duration::from_millis(200);
 const TICK: Duration = Duration::from_millis(20);
 const CHUNK: usize = 640;
 const BUFFER: usize = 30 * CHUNK;
+const _: () = assert!(frames::MIC_LIMIT <= BUFFER);
 pub(super) const OK: &[u8] = b"\nJETSKI-AUDIO/1 OK\n";
 
 #[derive(Debug, PartialEq)]
@@ -181,6 +182,20 @@ mod tests {
     async fn silence_identifies_the_mic() {
         let (_agy, mut host) = duplex(128);
         assert_eq!(classify(&mut host).await.unwrap(), Leg::Mic);
+    }
+
+    #[test]
+    fn maximum_mic_frames_fit_whole_and_overflow_sheds_the_oldest() {
+        let mic = Mic::default();
+        for n in 1..=7 {
+            mic.push(&[n; frames::MIC_LIMIT]);
+        }
+        for n in 2..=7 {
+            for _ in 0..5 {
+                assert_eq!(mic.next(), [n; CHUNK]);
+            }
+        }
+        assert_eq!(mic.next(), [0; CHUNK]);
     }
 
     #[test]

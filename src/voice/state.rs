@@ -110,12 +110,16 @@ impl State {
     }
 
     pub fn frame(&self) -> io::Result<Vec<u8>> {
+        self.frame_with_reason(self.status.reason.as_deref())
+    }
+
+    pub fn frame_with_reason(&self, reason: Option<&str>) -> io::Result<Vec<u8>> {
         let s = &self.status;
         frames::json(
             b'S',
             &serde_json::json!({
                 "v": s.v, "call_id": s.call_id, "pane_id": s.pane_id, "agent": s.agent,
-                "state": s.state, "muted": s.muted, "reason": s.reason,
+                "state": s.state, "muted": s.muted, "reason": reason,
                 "user_caption": self.screen.user_caption, "agent_caption": self.screen.agent_caption,
                 "elapsed_ms": self.started.elapsed().as_millis() as u64,
                 "mic_rate": 16000, "speaker_rate": self.speaker_rate.unwrap_or(24000),

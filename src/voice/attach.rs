@@ -57,9 +57,19 @@ impl Phone {
         let (output, mut from_host) = mpsc::channel::<Vec<u8>>(8);
         let mut tasks = JoinSet::new();
         let reader = tasks.spawn(async move {
-            while let Ok(frame) = frames::input(&mut reader).await {
-                if to_host.send(frame).await.is_err() {
-                    break;
+            loop {
+                match frames::input(&mut reader).await {
+                    Ok(frame) => {
+                        if to_host.send(frame).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        if err.kind() == io::ErrorKind::InvalidData {
+                            let _ = to_host.send(frames::Input::Rejected(err.to_string())).await;
+                        }
+                        break;
+                    }
                 }
             }
         });

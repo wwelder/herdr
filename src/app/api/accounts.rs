@@ -250,7 +250,7 @@ impl App {
 
     /// The usage to report for one account, without ever blocking the app loop.
     ///
-    /// For a kind with a live provider (Codex/Claude): serve a fresh (< per-kind
+    /// For a kind with a live provider (Codex/Claude/agy): serve a fresh (< per-kind
     /// TTL) live-cache entry when present; otherwise kick at most one background
     /// live fetch and, for THIS response, fall back to the local read. Kimi and
     /// unknown kinds skip the fetch entirely and use the local read.
@@ -270,15 +270,14 @@ impl App {
                 self.usage_failed_at
                     .get(&account.id)
                     .is_some_and(|(at, started_with)| {
-                        at.elapsed() < ttl
-                            && *started_with == credential_snapshot(&account.config_dir)
+                        at.elapsed() < ttl && *started_with == credential_snapshot(account)
                     });
             if !fresh && !failed_recently {
                 // Missing or stale: kick a background refresh if one isn't already
                 // running for this account. `insert` returns false when present.
                 if self.usage_refresh_inflight.insert(account.id.clone()) {
                     self.usage_fetch_snapshot
-                        .insert(account.id.clone(), credential_snapshot(&account.config_dir));
+                        .insert(account.id.clone(), credential_snapshot(account));
                     spawn_usage_fetch(
                         self.event_tx.clone(),
                         account.id.clone(),
@@ -392,14 +391,19 @@ fn spawn_usage_fetch(
 /// same: a login, a new or removed token, ends the wait.
 pub(crate) type CredentialSnapshot = Vec<Option<std::time::SystemTime>>;
 
-pub(crate) fn credential_snapshot(config_dir: &str) -> CredentialSnapshot {
+pub(crate) fn credential_snapshot(account: &AccountConfig) -> CredentialSnapshot {
+    let modified = |path: &Path| {
+        std::fs::metadata(path)
+            .and_then(|meta| meta.modified())
+            .ok()
+    };
+    if account.kind == "agy" {
+        let login = super::usage_fetch::agy_login_file(&account.config_dir);
+        return vec![login.as_deref().and_then(modified)];
+    }
     ["settings.json", ".credentials.json", "auth.json"]
         .iter()
-        .map(|name| {
-            std::fs::metadata(Path::new(config_dir).join(name))
-                .and_then(|meta| meta.modified())
-                .ok()
-        })
+        .map(|name| modified(&Path::new(&account.config_dir).join(name)))
         .collect()
 }
 
@@ -1258,10 +1262,96 @@ mod tests {
         };
         app.usage_failed_at.insert(
             "work".to_string(),
-            (long_ago, credential_snapshot("/tmp/x")),
+            (
+                long_ago,
+                credential_snapshot(&account("work", "claude", "/tmp/x")),
+            ),
         );
         let _ = app.handle_accounts_list("req2".into());
         assert!(app.usage_refresh_inflight.contains("work"));
+    }
+
+    #[test]
+    fn two_agy_accounts_keep_their_own_readings_and_waits() {
+        // Two agy logins in their own homes are listed side by side: each id is served
+        // only its own reading, and one account's failed read holds back only itself.
+        let (dir_a, dir_b) = (
+            "/tmp/herdr-test-agy-a/.gemini/antigravity-cli",
+            "/tmp/herdr-test-agy-b/.gemini/antigravity-cli",
+        );
+        let mut app =
+            test_app_with_accounts(vec![account("a", "agy", dir_a), account("b", "agy", dir_b)]);
+        let reading = |used: f32| {
+            let mut usage = AccountUsage {
+                windows: vec![UsageWindow {
+                    label: "gemini weekly".to_string(),
+                    used_percent: Some(used),
+                    resets_at: None,
+                    status: Some("ok".to_string()),
+                }],
+                source: Some("live".to_string()),
+                ..Default::default()
+            };
+            usage.backfill_flat_fields();
+            usage
+        };
+        let used = |value: &serde_json::Value, index: usize| {
+            value["result"]["accounts"][index]["usage"]["windows"][0]["used_percent"].clone()
+        };
+
+        // A's read failed just now; B's landed.
+        app.usage_failed_at.insert(
+            "a".to_string(),
+            (
+                std::time::Instant::now(),
+                credential_snapshot(&account("a", "agy", dir_a)),
+            ),
+        );
+        app.handle_internal_event(crate::events::AppEvent::UsageRefreshed {
+            account_id: "b".to_string(),
+            usage: Some((reading(30.0), true)),
+        });
+        let value: serde_json::Value =
+            serde_json::from_str(&app.handle_accounts_list("req".into())).unwrap();
+        assert_eq!(value["result"]["accounts"][0]["id"], "a");
+        assert!(
+            value["result"]["accounts"][0].get("usage").is_none(),
+            "A shows no number rather than B's"
+        );
+        assert_eq!(used(&value, 1), 30.0);
+        // Neither starts agy: A waits out its failure, B's reading is fresh.
+        assert!(app.usage_refresh_inflight.is_empty());
+        assert!(app.usage_failed_at.contains_key("a"));
+        assert!(!app.usage_failed_at.contains_key("b"));
+
+        // A's own reading lands later and replaces only A's.
+        app.handle_internal_event(crate::events::AppEvent::UsageRefreshed {
+            account_id: "a".to_string(),
+            usage: Some((reading(70.0), true)),
+        });
+        let value: serde_json::Value =
+            serde_json::from_str(&app.handle_accounts_list("req2".into())).unwrap();
+        assert_eq!(used(&value, 0), 70.0);
+        assert_eq!(used(&value, 1), 30.0);
+        assert!(app.usage_failed_at.is_empty());
+    }
+
+    #[test]
+    fn an_agy_login_changes_the_credential_snapshot() {
+        // A failed agy read waits one TTL only while its login stays the same, wherever
+        // the account's config_dir puts it: agy's own directory, or the home above it.
+        let home = std::env::temp_dir().join(format!("herdr-agy-login-{}", std::process::id()));
+        let agy_dir = home.join(".gemini").join("antigravity-cli");
+        std::fs::create_dir_all(&agy_dir).unwrap();
+        let as_home = account("home", "agy", &home.display().to_string());
+        let as_dir = account("dir", "agy", &agy_dir.display().to_string());
+        let (home_before, dir_before) =
+            (credential_snapshot(&as_home), credential_snapshot(&as_dir));
+        assert_eq!(home_before, [None]);
+        std::fs::write(agy_dir.join("antigravity-oauth-token-unified"), b"test").unwrap();
+        assert_ne!(credential_snapshot(&as_dir), dir_before);
+        assert_ne!(credential_snapshot(&as_home), home_before);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

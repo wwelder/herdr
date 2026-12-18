@@ -87,7 +87,7 @@ pub(crate) fn fetch_live_usage(kind: &str, config_dir: &str) -> Option<(AccountU
     let (mut usage, active) = match kind {
         "codex" => fetch_codex_live(config_dir),
         "claude" => fetch_claude_live(config_dir),
-        "agy" => fetch_agy_live(),
+        "agy" => fetch_agy_live(config_dir),
         // Kimi and any unknown kind: no live provider endpoint.
         _ => None,
     }?;
@@ -101,41 +101,27 @@ pub(crate) fn fetch_live_usage(kind: &str, config_dir: &str) -> Option<(AccountU
 
 // --- agy (Antigravity CLI) ---------------------------------------------------
 
-/// agy's own `/usage`, in print mode: it reads the login of the user herdr runs as and
-/// prints one `group\twindow\tN%\treset` line per quota bucket. Nothing is copied or
-/// refreshed here; agy handles its own token.
-// ponytail: ignores `config_dir`, so one agy login per user; a second Google account
-// would need agy pointed at another home.
-fn fetch_agy_live() -> Option<(AccountUsage, bool)> {
-    // A failed run is not cached, so without this every `accounts.list` poll would start
-    // the CLI again during an agy outage; wait one TTL after a failure instead.
-    static LAST_FAILURE: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
-    if LAST_FAILURE
-        .lock()
-        .ok()
-        .and_then(|last| *last)
-        .is_some_and(|at| at.elapsed() < USAGE_AGY_TTL)
-    {
-        return None;
-    }
-    let usage = run_agy_usage();
-    if usage.is_none() {
-        if let Ok(mut last) = LAST_FAILURE.lock() {
-            *last = Some(Instant::now());
-        }
-    }
-    usage
-}
-
-fn run_agy_usage() -> Option<(AccountUsage, bool)> {
-    let mut child = crate::noninteractive_process::command("agy")
+/// agy's own `/usage`, in print mode: it prints one `group\twindow\tN%\treset` line per
+/// quota bucket for the login under its `HOME`. Each account's run gets the `HOME` its
+/// `config_dir` names (see [`agy_home_from_config_dir`]), so several Google accounts can
+/// be listed side by side. Nothing is copied or refreshed here; agy handles its own token.
+/// A failed run waits one TTL per account in the caller (`App::usage_failed_at`), so one
+/// broken login never holds back another account.
+fn fetch_agy_live(config_dir: &str) -> Option<(AccountUsage, bool)> {
+    let mut command = crate::noninteractive_process::command("agy");
+    command
         .args(["-p", "/usage"])
         .current_dir(std::env::temp_dir())
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(std::process::Stdio::null());
+    // Only the child's environment: the server's own `HOME` is never changed. An empty
+    // `config_dir` keeps the inherited one; a path that names no home fails the read
+    // rather than report the server user's login, which may be another account's.
+    if !config_dir.trim().is_empty() {
+        command.env("HOME", agy_home_from_config_dir(config_dir)?);
+    }
+    let mut child = command.spawn().ok()?;
     let started = Instant::now();
     while child.try_wait().ok()?.is_none() {
         if started.elapsed() > AGY_MAX_TIME {
@@ -150,6 +136,66 @@ fn run_agy_usage() -> Option<(AccountUsage, bool)> {
         return None;
     }
     parse_agy_usage(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// The home whose `.gemini/antigravity-cli` holds an account's agy login, and the `HOME`
+/// its `agy -p /usage` runs with. See [`resolve_agy_home`].
+fn agy_home_from_config_dir(config_dir: &str) -> Option<PathBuf> {
+    let user_home = crate::worktree::expand_tilde_path("~");
+    let cwd = std::env::current_dir().ok();
+    resolve_agy_home(
+        config_dir,
+        Some(user_home.as_path()).filter(|home| home.is_absolute()),
+        cwd.as_deref(),
+    )
+}
+
+/// Pure. `config_dir` may name agy's own directory, `<home>/.gemini/antigravity-cli`
+/// (the home is two levels up), or the home itself; an empty one is `user_home`. A
+/// leading `~` is `user_home`, and a relative path is taken from `cwd`, the server's
+/// working directory, as every other kind's `config_dir` is (the child itself runs in
+/// the temp directory). `None` when the path cannot be made absolute, e.g. `~` with no
+/// known home: guessing would read another account's login.
+fn resolve_agy_home(
+    config_dir: &str,
+    user_home: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Option<PathBuf> {
+    let config_dir = config_dir.trim();
+    let path = match config_dir.strip_prefix('~') {
+        _ if config_dir.is_empty() => user_home?.to_path_buf(),
+        Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+            user_home?.join(rest.trim_start_matches(['/', '\\']))
+        }
+        _ if Path::new(config_dir).is_absolute() => PathBuf::from(config_dir),
+        _ => cwd?.join(config_dir),
+    };
+    // Rebuilt from its components, the path loses any trailing separator.
+    let path: PathBuf = path.components().collect();
+    if !path.is_absolute() {
+        return None;
+    }
+    let named = |dir: Option<&Path>, name: &str| {
+        dir.and_then(Path::file_name)
+            .is_some_and(|file_name| file_name == name)
+    };
+    let home = if named(Some(&path), "antigravity-cli") && named(path.parent(), ".gemini") {
+        path.parent()?.parent()?.to_path_buf()
+    } else {
+        path
+    };
+    Some(home)
+}
+
+/// The file an account's agy login lives in, resolved exactly as its `agy -p /usage` run
+/// resolves its home, so a new login ends a failed read's wait.
+pub(crate) fn agy_login_file(config_dir: &str) -> Option<PathBuf> {
+    Some(
+        agy_home_from_config_dir(config_dir)?
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("antigravity-oauth-token-unified"),
+    )
 }
 
 /// Parse `agy -p /usage`. Pure. `Gemini Models\tFive Hour Limit Remaining\t93%\t<ISO>`
@@ -1339,6 +1385,57 @@ mod tests {
         assert!(!active, "every group used up");
         assert_eq!(usage.source.as_deref(), Some("live"));
         assert!(parse_agy_usage("Error: /usage failed: deadline exceeded").is_none());
+    }
+
+    #[test]
+    fn agy_home_comes_from_the_account_config_dir() {
+        // Absolute on every platform (`/srv/…` is not absolute on Windows), and never the
+        // real HOME, which other tests may change while this one runs.
+        let base = std::env::temp_dir().join("herdr-agy-home-test");
+        let (user_home, cwd) = (base.join("user"), base.join("cwd"));
+        let home = |dir: &str| resolve_agy_home(dir, Some(&user_home), Some(&cwd));
+        let text = |path: &Path| path.to_string_lossy().into_owned();
+        let custom = base.join("agy-b");
+        let agy_dir = custom.join(".gemini").join("antigravity-cli");
+        let sep = std::path::MAIN_SEPARATOR;
+
+        // No config_dir: the user's own home.
+        assert_eq!(home(""), Some(user_home.clone()));
+        assert_eq!(home("  "), Some(user_home.clone()));
+        // agy's own directory: the home is two levels up.
+        assert_eq!(home("~"), Some(user_home.clone()));
+        assert_eq!(home("~/.gemini/antigravity-cli"), Some(user_home.clone()));
+        assert_eq!(
+            home("~/.agy-b/.gemini/antigravity-cli"),
+            Some(user_home.join(".agy-b"))
+        );
+        assert_eq!(home(&text(&agy_dir)), Some(custom.clone()));
+        assert_eq!(
+            home(&format!("{}{sep}", text(&agy_dir))),
+            Some(custom.clone())
+        );
+        // Anything else is the home itself, without a trailing separator.
+        assert_eq!(home(&text(&custom)), Some(custom.clone()));
+        let trailing = home(&format!("{}{sep}", text(&custom))).unwrap();
+        assert_eq!(trailing, custom);
+        assert!(!text(&trailing).ends_with(['/', '\\']));
+        let not_agy = custom.join("antigravity-cli");
+        assert_eq!(home(&text(&not_agy)), Some(not_agy));
+        // A relative path is taken from the server's working directory.
+        assert_eq!(home(".gemini/antigravity-cli"), Some(cwd.clone()));
+        assert_eq!(home("agy-b"), Some(cwd.join("agy-b")));
+        assert_eq!(
+            home("~agy"),
+            Some(cwd.join("~agy")),
+            "only `~` or `~/` is the home"
+        );
+
+        // A path with nothing to resolve it against names no home.
+        let unresolved = |dir: &str| resolve_agy_home(dir, None, None);
+        assert_eq!(unresolved(""), None);
+        assert_eq!(unresolved("~/.agy-b"), None);
+        assert_eq!(unresolved("agy-b"), None);
+        assert_eq!(unresolved(&text(&custom)), Some(custom.clone()));
     }
 
     #[test]

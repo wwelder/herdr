@@ -946,9 +946,15 @@ impl PtyIoActorRunner {
         if self.state == ActorState::Released {
             return;
         }
+        let mut nudge = nudge;
         if let Some(request) = resize {
             self.resize(request.resize);
             self.enqueue_terminal_responses(request.terminal_responses);
+            // A nudge queued before this resize captured the older size;
+            // restoring that size would undo the resize.
+            if let Some(nudge) = nudge.as_mut() {
+                *nudge = request.resize;
+            }
         }
         if let Some(nudge) = nudge {
             self.nudge(nudge);
@@ -2039,6 +2045,58 @@ mod tests {
             controls.terminal_responses,
             vec![Bytes::from_static(b"response")]
         );
+    }
+
+    /// A redraw nudge queued at one size and a real resize queued after it,
+    /// both taken in one drain: the PTY must end at the resize's size, not at
+    /// the size the older nudge captured.
+    #[test]
+    fn a_nudge_does_not_undo_a_newer_resize_taken_in_the_same_drain() {
+        let mut master = -1;
+        let mut slave = -1;
+        assert_eq!(
+            unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            },
+            0
+        );
+        let _slave = unsafe { OwnedFd::from_raw_fd(slave) };
+        let (mut runner, _peer) = actor_runner_for_unit_test();
+        runner.file = Arc::new(std::fs::File::from(unsafe { OwnedFd::from_raw_fd(master) }));
+        {
+            let mut controls = runner.controls.lock().unwrap();
+            controls.nudge = Some(PtyResize {
+                rows: 20,
+                cols: 80,
+                cell_width_px: 8,
+                cell_height_px: 16,
+            });
+            controls.resize = Some(PtyResizeRequest {
+                resize: PtyResize {
+                    rows: 40,
+                    cols: 120,
+                    cell_width_px: 8,
+                    cell_height_px: 16,
+                },
+                terminal_responses: Vec::new(),
+            });
+        }
+
+        runner.apply_pending_controls();
+
+        let mut size = std::mem::MaybeUninit::<libc::winsize>::uninit();
+        assert_eq!(
+            unsafe { libc::ioctl(runner.file.as_raw_fd(), libc::TIOCGWINSZ, size.as_mut_ptr()) },
+            0
+        );
+        let size = unsafe { size.assume_init() };
+        assert_eq!((size.ws_row, size.ws_col), (40, 120));
     }
 
     #[test]

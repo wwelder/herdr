@@ -1727,6 +1727,8 @@ pub struct PaneRuntime {
     io: PaneRuntimeIo,
     current_size: Cell<(u16, u16, u32, u32)>,
     last_resize: Cell<Option<ResizeObservation>>,
+    /// When herdr last nudged the child to redraw (`nudge_child_redraw`).
+    last_redraw_nudge: Cell<Option<std::time::Instant>>,
     child_pid: Arc<AtomicU32>,
     reported_cwd: Arc<Mutex<Option<std::path::PathBuf>>>,
     persistence_cwd: Mutex<Option<std::path::PathBuf>>,
@@ -3034,6 +3036,7 @@ impl PaneRuntime {
             io,
             current_size: Cell::new((rows, cols, cell_width_px, cell_height_px)),
             last_resize: Cell::new(None),
+            last_redraw_nudge: Cell::new(None),
             child_pid,
             reported_cwd,
             persistence_cwd: Mutex::new(None),
@@ -3726,6 +3729,7 @@ impl PaneRuntime {
             io,
             current_size: Cell::new((rows, cols, 0, 0)),
             last_resize: Cell::new(None),
+            last_redraw_nudge: Cell::new(None),
             child_pid,
             reported_cwd,
             persistence_cwd: Mutex::new(None),
@@ -3875,15 +3879,21 @@ impl PaneRuntime {
             .is_some_and(|prev| prev.unredrawn_shrink && seq == prev.pty_screen_output_seq);
         self.io
             .nudge_child_redraw_after_handoff(rows, cols, cell_width_px, cell_height_px);
+        let at = std::time::Instant::now();
         self.last_resize.set(Some(ResizeObservation {
-            at: std::time::Instant::now(),
+            at,
             pty_screen_output_seq: seq,
             unredrawn_shrink,
         }));
+        self.last_redraw_nudge.set(Some(at));
     }
 
     pub(crate) fn last_resize(&self) -> Option<ResizeObservation> {
         self.last_resize.get()
+    }
+
+    pub(crate) fn last_redraw_nudge(&self) -> Option<std::time::Instant> {
+        self.last_redraw_nudge.get()
     }
 
     pub(crate) fn pty_screen_output_seq(&self) -> u64 {
@@ -4654,6 +4664,7 @@ impl PaneRuntime {
                 },
                 current_size: Cell::new((rows, cols, 0, 0)),
                 last_resize: Cell::new(None),
+                last_redraw_nudge: Cell::new(None),
                 child_pid: Arc::new(AtomicU32::new(0)),
                 reported_cwd: Arc::new(Mutex::new(None)),
                 persistence_cwd: Mutex::new(None),
@@ -6176,6 +6187,7 @@ mod tests {
             },
             current_size: Cell::new((80, 24, 0, 0)),
             last_resize: Cell::new(None),
+            last_redraw_nudge: Cell::new(None),
             child_pid: Arc::new(AtomicU32::new(0)),
             reported_cwd: Arc::new(Mutex::new(None)),
             child_wait_completed: None,
@@ -6221,6 +6233,7 @@ mod tests {
             },
             current_size: Cell::new((80, 24, 0, 0)),
             last_resize: Cell::new(None),
+            last_redraw_nudge: Cell::new(None),
             child_pid: Arc::new(AtomicU32::new(0)),
             reported_cwd: Arc::new(Mutex::new(None)),
             child_wait_completed: None,

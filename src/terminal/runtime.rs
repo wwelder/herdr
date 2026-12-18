@@ -286,6 +286,10 @@ impl TerminalRuntime {
         self.0.pty_screen_output_seq()
     }
 
+    pub(crate) fn last_redraw_nudge(&self) -> Option<std::time::Instant> {
+        self.0.last_redraw_nudge()
+    }
+
     #[cfg(unix)]
     pub fn nudge_child_redraw(&self) {
         self.0.nudge_child_redraw();

@@ -16,7 +16,8 @@ pub(crate) use history_read::{merge_scrolled_up, snapshot_text, ScreenSnapshot, 
 pub use id::TerminalId;
 pub(crate) use input_box::{
     read_input_box, InputBoxCell, InputBoxCursor, InputBoxFrame, InputBoxReading, INPUT_BOX_AGENTS,
-    INPUT_BOX_REDRAW_NUDGE_AGENTS, INPUT_BOX_RESIZE_SETTLE,
+    INPUT_BOX_REDRAW_NUDGE_AGENTS, INPUT_BOX_REDRAW_NUDGE_COOLDOWN, INPUT_BOX_RESIZE_OUTPUT_GRACE,
+    INPUT_BOX_RESIZE_SETTLE,
 };
 pub use runtime::TerminalRuntime;
 pub(crate) use runtime_registry::TerminalRuntimeRegistry;

@@ -18,7 +18,9 @@ pub(crate) fn trace(
     let (source, id) = params
         .card
         .split_once('/')
-        .filter(|(source, id)| is_card_name(source) && is_card_name(id) && !id.ends_with(".reply"))
+        .filter(|(source, id)| {
+            is_source_name(source) && is_card_name(id) && !id.ends_with(".reply")
+        })
         .ok_or_else(|| error("invalid_params", "card must be SOURCE/ID"))?;
     let mut step = trace::checked(
         &params.kind,
@@ -79,7 +81,7 @@ pub(crate) fn order(
     ids: &[String],
     now: OffsetDateTime,
 ) -> Result<String, ErrorBody> {
-    if !is_name(source) {
+    if !is_source_name(source) {
         return Err(error("invalid_params", "source must be a plain file name"));
     }
     if ids.len() > MARK_MAX_CARDS || ids.iter().any(|id| !is_card_name(id)) {

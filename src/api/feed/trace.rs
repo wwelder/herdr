@@ -56,6 +56,23 @@ pub(super) const RESERVED: [&str; 6] = [
     "delivered",
 ];
 
+/// The meta key of a receipt step that names the receipt it records ([`receipt_id`]).
+pub(super) const RECEIPT_ID: &str = "receipt";
+
+/// What identifies a receipt, all of it: its status, words, asker and time.
+pub(super) fn receipt_id(receipt: &crate::api::schema::FeedReceipt) -> String {
+    let status = match receipt.status {
+        crate::api::schema::FeedReceiptStatus::Done => "done",
+        crate::api::schema::FeedReceiptStatus::Failed => "failed",
+    };
+    let mut digest = Sha256::new();
+    for part in [status, &receipt.text, &receipt.by, &receipt.at] {
+        digest.update((part.len() as u64).to_be_bytes());
+        digest.update(part.as_bytes());
+    }
+    hex(&digest.finalize()[..16])
+}
+
 /// What the keys herdr gives its own steps start with; a publisher's key may not, so no
 /// publisher step stands in for one of herdr's.
 pub(super) const OWN_KEY: &str = "herdr:";
@@ -113,9 +130,14 @@ impl Observed {
         }
     }
 
-    fn there(&self, source: &Path) -> bool {
-        std::fs::read(source.join(&self.path))
-            .is_ok_and(|bytes| hex(&Sha256::digest(&bytes)) == self.sha256)
+    /// Whether the file is there with its bytes; an error other than its absence says
+    /// nothing either way.
+    fn there(&self, source: &Path) -> std::io::Result<bool> {
+        match std::fs::read(source.join(&self.path)) {
+            Ok(bytes) => Ok(hex(&Sha256::digest(&bytes)) == self.sha256),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -153,7 +175,7 @@ impl Recorded {
     }
 
     /// Stands, or may yet: what binds a step to a round counts it.
-    fn counts(&self) -> bool {
+    pub(super) fn counts(&self) -> bool {
         !matches!(self.standing, Standing::Aborted)
     }
 
@@ -188,6 +210,13 @@ pub(super) struct Timeline {
     /// Each segment's lines this herdr can't read, and its size in bytes.
     unread_in: BTreeMap<u64, usize>,
     sizes: BTreeMap<u64, u64>,
+    /// When each segment was last written, in Unix seconds.
+    modified: BTreeMap<u64, i64>,
+    /// Segments with lines another version of herdr wrote: never dropped by this one.
+    foreign: std::collections::BTreeSet<u64>,
+    /// Something of the thread could not be read (its folder, its id, a segment): nothing
+    /// is recorded on it or dropped from it until it can.
+    pub(super) failed: bool,
 }
 
 impl Timeline {
@@ -269,8 +298,8 @@ impl Timeline {
             .max_by_key(|round| round.answered_seq)
     }
 
-    /// The newest receipt recorded for `answer`: its status and text.
-    pub(super) fn last_receipt(&self, answer: &str) -> Option<(String, String)> {
+    /// The newest receipt recorded for `answer`, by what identifies it ([`receipt_id`]).
+    pub(super) fn last_receipt(&self, answer: &str) -> Option<&str> {
         self.steps
             .iter()
             .rev()
@@ -278,15 +307,10 @@ impl Timeline {
             .find(|step| {
                 step.event.kind == "receipt" && step.event.answer.as_deref() == Some(answer)
             })
-            .map(|step| {
-                (
-                    step.event.meta.get("status").cloned().unwrap_or_default(),
-                    step.event.text.clone(),
-                )
-            })
+            .map(|step| step.event.meta.get(RECEIPT_ID).map_or("", String::as_str))
     }
 
-    fn receipts_of(&self, answer: &str) -> usize {
+    pub(super) fn receipts_of(&self, answer: &str) -> usize {
         self.steps
             .iter()
             .filter(|step| {
@@ -312,24 +336,67 @@ impl Timeline {
     /// When a step was last recorded, in Unix seconds, by what its lines say; by the files'
     /// time when a line can't be read or dated.
     pub(super) fn newest(&self) -> Option<i64> {
-        let dated: Vec<i64> = self
-            .steps
+        let counted: Vec<&Recorded> = self.steps.iter().filter(|step| step.counts()).collect();
+        let dated: Vec<i64> = counted
             .iter()
-            .filter_map(|step| {
-                let at = step.event.recorded_at.as_deref().unwrap_or(&step.event.at);
-                OffsetDateTime::parse(at, &Rfc3339).ok()
-            })
-            .map(OffsetDateTime::unix_timestamp)
+            .filter_map(|step| recorded_at(step))
             .collect();
-        if self.unreadable > 0 || dated.len() < self.steps.len() {
+        if self.unreadable > 0 || dated.len() < counted.len() {
             return self.written.max(dated.iter().copied().max());
         }
-        dated.into_iter().max().or(self.written)
+        dated.into_iter().max()
     }
 
-    /// Whether anything is recorded.
+    /// Whether anything is recorded (a step aborted is not).
     pub(super) fn is_empty(&self) -> bool {
-        self.steps.is_empty() && self.unreadable == 0
+        !self.steps.iter().any(Recorded::counts) && self.unreadable == 0
+    }
+
+    /// Every segment there is, read or not.
+    pub(super) fn segments(&self) -> Vec<u64> {
+        let mut segments: Vec<u64> = self
+            .sizes
+            .keys()
+            .copied()
+            .chain(self.unread_in.keys().copied())
+            .chain(self.steps.iter().map(|step| step.segment))
+            .collect();
+        segments.sort_unstable();
+        segments.dedup();
+        segments
+    }
+
+    /// Whether segment `segment` may be dropped as of `oldest`: no step pending in it, no
+    /// line of another version, and nothing in it since (by its lines, and by when the
+    /// file was written when a line can't be read).
+    pub(super) fn settled(&self, segment: u64, oldest: i64) -> bool {
+        let steps = || self.steps.iter().filter(|step| step.segment == segment);
+        if self.failed
+            || self.foreign.contains(&segment)
+            || steps().any(|step| matches!(step.standing, Standing::Pending(_)))
+        {
+            return false;
+        }
+        let damaged = self.unread_in.get(&segment).copied().unwrap_or(0) > 0;
+        let newest = steps()
+            .filter(|step| step.counts())
+            .map(|step| recorded_at(step).unwrap_or(i64::MAX))
+            .max();
+        let written = self.modified.get(&segment).copied();
+        newest.is_none_or(|at| at <= oldest) && (!damaged || written.is_some_and(|at| at <= oldest))
+    }
+
+    /// Whether every step of segment `segment` was aborted: it holds nothing.
+    pub(super) fn aborted_only(&self, segment: u64) -> bool {
+        let mut steps = self
+            .steps
+            .iter()
+            .filter(|step| step.segment == segment)
+            .peekable();
+        steps.peek().is_some()
+            && steps.all(|step| matches!(step.standing, Standing::Aborted))
+            && self.unread_in.get(&segment).copied().unwrap_or(0) == 0
+            && !self.foreign.contains(&segment)
     }
 }
 
@@ -397,13 +464,48 @@ pub(super) fn ids(source: &Path) -> Vec<(String, PathBuf)> {
 /// read as standing. A missing timeline is an empty one.
 pub(super) fn read(source: &Path, id: &str) -> Timeline {
     let folder = thread_dir(source, id);
+    let failed = || Timeline {
+        failed: true,
+        ..Timeline::default()
+    };
     match std::fs::read_to_string(folder.join(ID_FILE)) {
         Ok(named) if named == id => {}
-        _ => return Timeline::default(),
+        // Another id under the same key, or a damaged one: nothing of it is this thread's.
+        Ok(_) => return failed(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            // A folder with no id holds nothing written (the id goes first), unless it
+            // can't be listed or holds lines anyway.
+            return match std::fs::read_dir(&folder) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Timeline::default(),
+                Ok(entries) => {
+                    let lines = entries
+                        .flatten()
+                        .any(|entry| entry.file_name().to_string_lossy().ends_with(SUFFIX));
+                    if lines {
+                        failed()
+                    } else {
+                        Timeline::default()
+                    }
+                }
+                Err(_) => failed(),
+            };
+        }
+        Err(_) => return failed(),
     }
     let mut timeline = Timeline::default();
     let mut controls: Vec<(u64, bool)> = Vec::new();
-    for file in names(&folder) {
+    let files = match std::fs::read_dir(&folder) {
+        Ok(entries) => {
+            let mut files: Vec<String> = entries
+                .flatten()
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .collect();
+            files.sort();
+            files
+        }
+        Err(_) => return failed(),
+    };
+    for file in files {
         let Some(segment) = file
             .strip_suffix(SUFFIX)
             .and_then(|number| number.parse::<u64>().ok())
@@ -413,6 +515,7 @@ pub(super) fn read(source: &Path, id: &str) -> Timeline {
         let path = folder.join(&file);
         let Ok(bytes) = std::fs::read(&path) else {
             timeline.unread(segment);
+            timeline.failed = true;
             continue;
         };
         let written = std::fs::metadata(&path)
@@ -421,6 +524,9 @@ pub(super) fn read(source: &Path, id: &str) -> Timeline {
             .and_then(|modified| modified.duration_since(SystemTime::UNIX_EPOCH).ok())
             .map(|since| since.as_secs() as i64);
         timeline.written = timeline.written.max(written);
+        if let Some(written) = written {
+            timeline.modified.insert(segment, written);
+        }
         timeline.sizes.insert(segment, bytes.len() as u64);
         if bytes.last().is_some_and(|last| *last != b'\n') {
             timeline.torn.insert(segment);
@@ -435,6 +541,9 @@ pub(super) fn read(source: &Path, id: &str) -> Timeline {
             };
             if value["v"] != VERSION {
                 timeline.unread(segment);
+                if value.get("v").is_some_and(|version| version.is_u64()) {
+                    timeline.foreign.insert(segment);
+                }
                 continue;
             }
             if value.get("commit").is_some() || value.get("abort").is_some() {
@@ -483,6 +592,14 @@ pub(super) fn read(source: &Path, id: &str) -> Timeline {
     timeline
 }
 
+/// When a step was recorded, in Unix seconds.
+fn recorded_at(step: &Recorded) -> Option<i64> {
+    let at = step.event.recorded_at.as_deref().unwrap_or(&step.event.at);
+    OffsetDateTime::parse(at, &Rfc3339)
+        .ok()
+        .map(OffsetDateTime::unix_timestamp)
+}
+
 fn recorded(line: Line, segment: u64) -> Recorded {
     let standing = match line.pending.clone() {
         Some(pending) => Standing::Pending(pending),
@@ -528,11 +645,17 @@ pub(super) fn locked<T>(
     private_dir(&source.join(STATE_DIR))?;
     private_dir(&dir(source))?;
     with_lock(&dir(source).join(LOCK), || {
+        let timeline = read(source, id);
+        if timeline.failed {
+            return Err(std::io::Error::other(
+                "the card's timeline can't be read; nothing is recorded on it until it can",
+            ));
+        }
         let mut log = Log {
             source,
             id,
             folder: thread_dir(source, id),
-            timeline: read(source, id),
+            timeline,
         };
         log.recover();
         f(&mut log)
@@ -758,25 +881,30 @@ impl Log<'_> {
             if pending.inflight && self.in_flight(prepared.seq) {
                 continue;
             }
-            let there = pending
+            let looked: Vec<std::io::Result<bool>> = pending
                 .observe
                 .iter()
-                .any(|observed| observed.there(self.source));
-            self.control(prepared, there);
+                .map(|observed| observed.there(self.source))
+                .collect();
+            if looked.iter().any(|there| matches!(there, Ok(true))) {
+                self.control(prepared, true);
+            } else if looked.iter().all(Result::is_ok) {
+                self.control(prepared, false);
+            }
+            // Otherwise a file could not be looked at: it stays pending until it can.
         }
     }
 
     /// Whether a writer still holds the pending step `seq`.
     fn in_flight(&self, seq: u64) -> bool {
         let path = self.folder.join(INFLIGHT).join(format!("{seq}.lock"));
-        let Ok(lock) = std::fs::OpenOptions::new().write(true).open(path) else {
-            return false;
+        let lock = match std::fs::OpenOptions::new().write(true).open(path) {
+            Ok(lock) => lock,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+            // Can't tell: taken as held, so it is never decided early.
+            Err(_) => return true,
         };
-        match lock.try_lock() {
-            Ok(()) => false,
-            Err(std::fs::TryLockError::WouldBlock) => true,
-            Err(std::fs::TryLockError::Error(_)) => false,
-        }
+        !matches!(lock.try_lock(), Ok(()))
     }
 
     /// The round an answer to `generation` goes on: the round asked for it by name, else
@@ -824,12 +952,26 @@ impl Log<'_> {
     pub(super) fn remove_rounds(&mut self, segments: &[u64]) {
         for segment in segments {
             let _ = std::fs::remove_file(self.folder.join(format!("{segment}{SUFFIX}")));
+            self.timeline.sizes.remove(segment);
+            self.timeline.unread_in.remove(segment);
         }
         self.timeline
             .steps
             .retain(|step| !segments.contains(&step.segment));
-        if self.timeline.steps.is_empty() {
-            let _ = std::fs::remove_dir_all(&self.folder);
+        // With no segment left, the thread's own files go, and its folder once nothing
+        // else (a file another version wrote) is in it.
+        if self.timeline.segments().is_empty() {
+            let _ = std::fs::remove_dir(self.folder.join(INFLIGHT));
+            let _ = std::fs::remove_file(self.folder.join(SEQ_FILE));
+            let only_id = std::fs::read_dir(&self.folder).is_ok_and(|entries| {
+                entries
+                    .flatten()
+                    .all(|entry| entry.file_name().as_os_str() == ID_FILE)
+            });
+            if only_id {
+                let _ = std::fs::remove_file(self.folder.join(ID_FILE));
+                let _ = std::fs::remove_dir(&self.folder);
+            }
             self.timeline = Timeline::default();
         }
     }
@@ -895,33 +1037,36 @@ pub(super) mod steps {
         }
     }
 
-    /// A receipt taken for `answer`: every one is a step of its own.
-    #[allow(clippy::too_many_arguments)] // ponytail: one step's fields, set once here.
+    /// The receipt `receipt` taken for `answer` (at `at`): every one is a step of its own,
+    /// naming the receipt it records.
     pub(in crate::api::feed) fn receipt(
         generation: Option<&str>,
         answer: &str,
-        status: &str,
-        text: &str,
-        by: &str,
+        receipt: &crate::api::schema::FeedReceipt,
         at: OffsetDateTime,
         derived: bool,
     ) -> NewStep {
+        let status = match receipt.status {
+            crate::api::schema::FeedReceiptStatus::Done => "done",
+            crate::api::schema::FeedReceiptStatus::Failed => "failed",
+        };
         NewStep {
             at: Some(at),
             kind: "receipt".to_owned(),
-            by: by.chars().take(BY_MAX).collect(),
-            text: receipt_text(status, text),
+            by: receipt.by.chars().take(BY_MAX).collect(),
+            text: format!("{status}: {}", receipt.text)
+                .chars()
+                .take(TEXT_MAX)
+                .collect(),
             generation: generation.map(str::to_owned),
             answer: Some(answer.to_owned()),
-            meta: BTreeMap::from([("status".to_owned(), status.to_owned())]),
+            meta: BTreeMap::from([
+                ("status".to_owned(), status.to_owned()),
+                (RECEIPT_ID.to_owned(), receipt_id(receipt)),
+            ]),
             key: None,
             derived,
         }
-    }
-
-    /// What a receipt step says.
-    pub(in crate::api::feed) fn receipt_text(status: &str, text: &str) -> String {
-        format!("{status}: {text}").chars().take(TEXT_MAX).collect()
     }
 }
 

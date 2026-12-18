@@ -25,9 +25,11 @@
 //!
 //! Everything kept under one card id is one thread ([`thread`]): the live card, every round
 //! asked under the id (each its own `receipt_generation`) and its answer, and the steps
-//! recorded on it since (`feed.trace`, kept in `.herdr/trace/<id>.jsonl`, see [`trace`]).
-//! herdr records there itself when a round is asked, answered and receipted, so the
-//! timeline is the order of record. A card may say what work it stands for in a `work`
+//! recorded on it since (`feed.trace`). Its timeline, herdr's alone, is kept in
+//! `.herdr/thread/<key>/` (`<key>` a hash of the id, one `<n>.jsonl` segment a round, see
+//! [`trace`]); herdr records there itself when a round is asked, answered and receipted,
+//! so the timeline is the order of record. Per-round read marks are kept beside `read` in
+//! `.herdr/read-rounds`. A card may say what work it stands for in a `work`
 //! block; `feed.list` sorts what needs the owner first, then what is blocked, then what is
 //! moving, then what is settled. herdr keeps the owner's order of a source's cards
 //! (`feed.order`, see [`work`]). A thread still going keeps its earlier rounds past
@@ -79,6 +81,9 @@ const STATE_DIR: &str = ".herdr";
 /// The cards of a source the owner has read, in its [`STATE_DIR`]: one JSON string (the
 /// card's id) a line, oldest first, so any name a folder can hold fits.
 const READ_FILE: &str = "read";
+/// The read marks that name a round (`{"id", "generation"}` lines), apart from `read`, whose
+/// bare ids an older herdr reads and rewrites whole.
+const ROUNDS_READ_FILE: &str = "read-rounds";
 /// The longest name `feed.mark` takes: longer than any file name.
 const MARK_NAME_MAX: usize = 1024;
 // ponytail: the newest 3000 marks of a source; older ones fall off and show unread again (HerdrUp kept
@@ -134,7 +139,7 @@ fn prune_traces(dir: &Path, now: OffsetDateTime) {
 /// [`ANSWERED_KEEP`], or while their thread goes on. The cap ([`MAX_CARDS`]) is on settled
 /// cards only: it never hides an unresolved answer or a thread that is not settled.
 pub(crate) fn list(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
-    let (mut found, sequences) = collect(dir, now);
+    let (mut found, sequences) = collect(dir, now, None);
     thread::annotate(dir, &mut found, &sequences, now);
     thread::sort(&mut found);
     let mut ordinary = 0;
@@ -159,7 +164,8 @@ pub(crate) fn list(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
 }
 
 /// `feed.thread`: the thread `id` of `source` (see [`thread`]), with every round
-/// `feed.list` would list, uncapped.
+/// `feed.list` would list, not capped as `feed.list` caps settled cards. A long thread is
+/// served with its newest rounds, cards and steps (`truncated`).
 pub(crate) fn thread_of(
     dir: &Path,
     source: &str,
@@ -167,7 +173,7 @@ pub(crate) fn thread_of(
     now: OffsetDateTime,
 ) -> Result<FeedThread, ErrorBody> {
     let id = id.split_once('/').map_or(id, |(id, _)| id);
-    if !is_card_name(source) || !is_card_name(id) {
+    if !is_source_name(source) || !is_card_name(id) {
         return Err(error(
             "invalid_params",
             "source and id must be plain file names",
@@ -186,7 +192,7 @@ pub(crate) fn thread_of(
     // One look under the thread's lock, once what its files say happened is recorded: the
     // cards, its timeline and its head's summary all come from it.
     thread::touch(&source_dir, id, now, |log| {
-        let (mut found, sequences) = collect(dir, now);
+        let (mut found, sequences) = collect(dir, now, Some(source));
         Ok(thread::thread(
             dir,
             &mut found,
@@ -208,6 +214,7 @@ pub(crate) fn thread_of(
 fn collect(
     dir: &Path,
     now: OffsetDateTime,
+    only: Option<&str>,
 ) -> (Vec<(SystemTime, FeedCardInfo)>, thread::Sequences) {
     let oldest = now.unix_timestamp() - ANSWERED_KEEP.as_secs() as i64;
     let mut keeping: std::collections::HashMap<(String, String), bool> =
@@ -218,8 +225,8 @@ fn collect(
             .or_insert_with(|| thread::keeps(&dir.join(source), id, oldest, now))
     };
     let mut sequences = thread::Sequences::new();
-    let mut found = scan_dated(dir);
-    let managed = receipts::all(dir);
+    let mut found = scan_dated(dir, only);
+    let managed = receipts::all(dir, only);
     receipts::reconcile(dir, &managed, &mut found, now);
     // The answers the scripts' own cards carry now, by source, card and answer id.
     let live: std::collections::HashSet<(String, String, String)> = found
@@ -237,7 +244,10 @@ fn collect(
             || keeps(&card.source, &card.id)
     });
     let mut marks: std::collections::HashMap<String, Vec<Mark>> = std::collections::HashMap::new();
-    for source in names(dir) {
+    for source in names(dir)
+        .into_iter()
+        .filter(|source| only.is_none_or(|only| only == source))
+    {
         let source_dir = dir.join(&source);
         for (modified, mut card, answer) in scan_kept(&source_dir, &source) {
             let fresh =
@@ -408,23 +418,34 @@ fn answer_of(reply: &str) -> Option<String> {
 /// Every card under `dir`, newest-written first, uncapped, bound to managed answers as
 /// `feed.list` binds them.
 fn scan(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
-    let mut found = scan_dated(dir);
-    let managed = receipts::all(dir);
+    let mut found = scan_dated(dir, None);
+    let managed = receipts::all(dir, None);
     receipts::reconcile(dir, &managed, &mut found, now);
     found.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
     found.into_iter().map(|(_, card)| card).collect()
 }
 
-/// Every card under `dir` with when its file was last written, in no order.
-fn scan_dated(dir: &Path) -> Vec<(SystemTime, FeedCardInfo)> {
+/// Every card under `dir` (of the source `only`, with one) with when its file was last
+/// written, in no order.
+fn scan_dated(dir: &Path, only: Option<&str>) -> Vec<(SystemTime, FeedCardInfo)> {
     let mut found: Vec<(SystemTime, FeedCardInfo)> = Vec::new();
-    for source in names(dir) {
+    for source in names(dir)
+        .into_iter()
+        .filter(|source| only.is_none_or(|only| only == source))
+    {
         let source_dir = dir.join(&source);
         if !source_dir.is_dir() {
             continue;
         }
         let waiting_dir = receipts::waiting_dir(&source_dir);
-        let live = names(&source_dir)
+        let listed = names(&source_dir);
+        // A reply is read under exactly its card's name, never another spelling of it.
+        let replies: std::collections::HashSet<String> = listed
+            .iter()
+            .filter(|file| file.ends_with(REPLY_SUFFIX))
+            .cloned()
+            .collect();
+        let live = listed
             .into_iter()
             .map(|file| (source_dir.join(&file), file, true));
         let blocking = names(&waiting_dir)
@@ -444,8 +465,9 @@ fn scan_dated(dir: &Path) -> Vec<(SystemTime, FeedCardInfo)> {
                 Ok(text) => (Some(text), None),
                 Err(error) => (None, Some(error)),
             };
-            let reply = if visible_mirror {
-                std::fs::read_to_string(source_dir.join(format!("{id}{REPLY_SUFFIX}"))).ok()
+            let reply_name = format!("{id}{REPLY_SUFFIX}");
+            let reply = if visible_mirror && replies.contains(&reply_name) {
+                std::fs::read_to_string(source_dir.join(reply_name)).ok()
             } else {
                 None
             };
@@ -475,22 +497,29 @@ fn answered_at(reply: &str) -> Option<i64> {
 
 /// The ids of the cards in `source_dir` the owner marked read.
 fn read_marks(source_dir: &Path) -> Vec<Mark> {
-    std::fs::read_to_string(source_dir.join(STATE_DIR).join(READ_FILE))
-        .map(|text| text.lines().filter_map(mark_of).collect())
-        .unwrap_or_default()
+    let state = source_dir.join(STATE_DIR);
+    [READ_FILE, ROUNDS_READ_FILE]
+        .iter()
+        .flat_map(|file| {
+            std::fs::read_to_string(state.join(file))
+                .map(|text| text.lines().filter_map(mark_of).collect::<Vec<Mark>>())
+                .unwrap_or_default()
+        })
+        .collect()
 }
 
 /// One read mark: a card's id and the generation of the question the owner read under it.
-/// A mark naming none (a bare id, as an older herdr writes every mark) is for a question
-/// with no generation, or, from an older herdr, for whichever round was live then.
+/// A mark naming none (a bare id in `read`, as an older herdr writes every mark) is for a
+/// question with no generation, or, from an older herdr, for whichever round was live then;
+/// one naming a generation is kept in `read-rounds`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Mark {
     id: String,
     generation: Option<String>,
 }
 
-/// One line of a read file: `"<id>"`, or `{"id": …, "generation": …}`, which an older herdr
-/// skips (the card reads as unread there).
+/// One line of a read file: `"<id>"` (in `read`), or `{"id": …, "generation": …}` (in
+/// `read-rounds`).
 fn mark_of(line: &str) -> Option<Mark> {
     match serde_json::from_str::<serde_json::Value>(line).ok()? {
         serde_json::Value::String(id) => Some(Mark {
@@ -539,21 +568,40 @@ fn edit_marks(source_dir: &Path, edit: impl FnOnce(&mut Vec<Mark>)) -> std::io::
     let state = source_dir.join(STATE_DIR);
     private_dir(&state)?;
     with_lock(&state.join(".lock"), || {
-        let path = state.join(READ_FILE);
-        let mut marks: Vec<Mark> = match std::fs::read_to_string(&path) {
-            Ok(text) => text.lines().filter_map(mark_of).collect(),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(err) => return Err(err),
-        };
-        edit(&mut marks);
-        let excess = marks.len().saturating_sub(READ_MARKS_MAX);
-        marks.drain(..excess);
-        let mut text = String::new();
-        for mark in &marks {
-            text.push_str(&mark_line(mark));
-            text.push('\n');
+        let mut marks: Vec<Mark> = Vec::new();
+        for file in [READ_FILE, ROUNDS_READ_FILE] {
+            match std::fs::read_to_string(state.join(file)) {
+                Ok(text) => marks.extend(text.lines().filter_map(mark_of)),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
         }
-        write_private(&path, text.as_bytes())
+        let before = marks.clone();
+        edit(&mut marks);
+        // Each kind to its own file, each within its cap; a file is written only when what
+        // it holds changed, so `read` stays as an older herdr wrote it otherwise.
+        for (file, rounds) in [(READ_FILE, false), (ROUNDS_READ_FILE, true)] {
+            let of_kind = |marks: &[Mark]| -> Vec<Mark> {
+                marks
+                    .iter()
+                    .filter(|mark| mark.generation.is_some() == rounds)
+                    .cloned()
+                    .collect()
+            };
+            let mut kept = of_kind(&marks);
+            let excess = kept.len().saturating_sub(READ_MARKS_MAX);
+            kept.drain(..excess);
+            if kept == of_kind(&before) {
+                continue;
+            }
+            let mut text = String::new();
+            for mark in &kept {
+                text.push_str(&mark_line(mark));
+                text.push('\n');
+            }
+            write_private(&state.join(file), text.as_bytes())?;
+        }
+        Ok(())
     })
 }
 
@@ -646,24 +694,35 @@ pub(crate) fn mark(dir: &Path, params: &FeedMarkParams) -> Result<(), ErrorBody>
         edit_marks(&source_dir, |marks| {
             for (round, live) in &rounds {
                 // With a round that has a generation live, a mark naming none is an older
-                // herdr's for it (one for an earlier round went when it was asked again): it
-                // becomes that round's mark first. Then only the named round's mark changes.
-                let bare = |mark: &Mark| mark.id == round.id && mark.generation.is_none();
+                // herdr's for it (one for an earlier round went when it was asked again): that
+                // round has its own mark too. Then only the named round's mark changes, and
+                // for the round live now, the bare mark an older herdr reads with it.
+                let bare = Mark {
+                    id: round.id.clone(),
+                    generation: None,
+                };
                 if let Some(Some(live)) = live {
-                    if marks.iter().any(bare) {
-                        marks.retain(|mark| !bare(mark));
-                        let read = Mark {
-                            id: round.id.clone(),
-                            generation: Some(live.clone()),
-                        };
-                        if !marks.contains(&read) {
-                            marks.push(read);
-                        }
+                    let read = Mark {
+                        id: round.id.clone(),
+                        generation: Some(live.clone()),
+                    };
+                    if marks.contains(&bare) && !marks.contains(&read) {
+                        marks.push(read);
                     }
                 }
                 marks.retain(|mark| mark != round);
                 if params.read {
                     marks.push(round.clone());
+                }
+                let is_live = match live {
+                    Some(live) => *live == round.generation,
+                    None => false,
+                };
+                if is_live && round.generation.is_some() {
+                    marks.retain(|mark| *mark != bare);
+                    if params.read {
+                        marks.push(bare);
+                    }
                 }
             }
         })
@@ -873,32 +932,48 @@ pub(crate) fn new_cards(dir: &Path, seen: &Path, now: OffsetDateTime) -> Vec<New
             })
             .collect();
         if fresh.is_empty() && known.is_some() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), true));
         }
         let mut text = ids.into_iter().collect::<Vec<_>>().join("\n");
         text.push('\n');
         let temp = seen.with_file_name(format!(".feeds-pushed.{}.tmp", std::process::id()));
         std::fs::write(&temp, text)?;
         std::fs::rename(&temp, seen)?;
-        Ok(if known.is_some() { fresh } else { Vec::new() })
+        Ok((fresh, known.is_some()))
     });
-    let (fresh, asked_again): (
+    let (fresh, pushing, asked_again): (
         Vec<FeedCardInfo>,
+        bool,
         std::collections::HashSet<(String, String)>,
     ) = match claimed {
-        Ok(fresh) => {
+        Ok((fresh, pushing)) => {
             let again = fresh
                 .iter()
                 .filter(|(_, again)| *again)
                 .map(|(info, _)| (info.source.clone(), info.id.clone()))
                 .collect();
-            (fresh.into_iter().map(|(info, _)| info).collect(), again)
+            (
+                fresh.into_iter().map(|(info, _)| info).collect(),
+                pushing,
+                again,
+            )
         }
         Err(err) => {
             tracing::warn!(error = %err, "feed: couldn't record the cards seen; no card push");
             return Vec::new();
         }
     };
+    // A new question is asked now: its thread records it (as its card stands under the
+    // lock, not as this look saw it), on the first look too, which pushes nothing.
+    for info in fresh.iter().filter(|info| info.question.is_some()) {
+        let source_dir = dir.join(&info.source);
+        if let Err(err) = thread::touch(&source_dir, &info.id, now, |_| Ok(())) {
+            tracing::warn!(error = %err, "feed: couldn't record a question asked");
+        }
+    }
+    if !pushing {
+        return Vec::new();
+    }
     let new: Vec<NewCard> = fresh
         .iter()
         .filter_map(|info| {
@@ -925,16 +1000,9 @@ pub(crate) fn new_cards(dir: &Path, seen: &Path, now: OffsetDateTime) -> Vec<New
             })
         })
         .collect();
-    // A new question is asked now: its thread records it (as its card stands under the
-    // lock, not as this look saw it), and it is unread, whatever was read under its id
-    // before.
+    // A new question is unread, whatever was read under its id before.
     for card in &new {
         let source_dir = dir.join(&card.source);
-        if card.generation.is_some() {
-            if let Err(err) = thread::touch(&source_dir, &card.id, now, |_| Ok(())) {
-                tracing::warn!(error = %err, "feed: couldn't record a question asked");
-            }
-        }
         // Asked again: a mark naming no round (an older herdr's) was for an earlier one.
         // Marks that name one are for their own round and stay, and the first round of a
         // card keeps what the owner read of it before this push.
@@ -1169,6 +1237,16 @@ pub(crate) fn thread_response(request_id: String, params: &FeedThreadParams) -> 
         )
         .map(|thread| ResponseResult::FeedThread {
             thread: Box::new(thread),
+        }),
+    )
+}
+
+/// `feed.list` ([`list`]).
+pub(crate) fn list_response(request_id: String) -> String {
+    respond(
+        request_id,
+        Ok(ResponseResult::FeedList {
+            cards: list(&feeds_dir(), OffsetDateTime::now_utc()),
         }),
     )
 }
@@ -1615,23 +1693,65 @@ fn act(
         inflight: handled,
     };
     let logged = thread::touch(&source_dir, &params.id, now, |log| {
+        // As things stand now, under the lock: the card answered is still the one checked,
+        // and nothing answered it meanwhile; else nothing is written.
+        if !read_capped(&card_path).is_ok_and(|now_text| now_text == card_text) {
+            return Ok(Err(error(
+                "feed_card_changed",
+                "the card changed before the answer was saved",
+            )));
+        }
+        if reply_path.exists() {
+            return Ok(Err(error(
+                "feed_already_answered",
+                "this card was already answered",
+            )));
+        }
         if let Some(value) = &value {
-            thread::question_seen(log, &source_dir, value, card_written, now);
+            if let Err(refused) = thread::question_seen(log, &source_dir, value, card_written, now)
+            {
+                return Ok(Err(refused));
+            }
         }
         let text = thread::answer_text(value.as_ref(), &String::from_utf8_lossy(&reply));
-        let step = trace::steps::answered(card.generation(), &answer, &text, now, false);
-        let target = log.answer_target(card.generation(), &answer);
-        let held = if handled {
-            Some(log.hold(log.next_seq())?)
-        } else {
-            None
-        };
-        let prepared = match log.prepare(step, target, pending, now) {
-            Ok(prepared) => prepared,
-            Err(refused) => return Ok(Err(refused)),
-        };
+        let mut steps = Vec::new();
+        // A question with no generation is asked, as the owner saw it, with its answer.
+        if card.generation().is_none() {
+            let by = thread::asked_by(value.as_ref(), &params.source);
+            steps.push((
+                trace::steps::asked(None, Some(&answer), &by, &card.title, card_written, false),
+                trace::Target::NewRound,
+            ));
+        }
+        steps.push((
+            trace::steps::answered(card.generation(), &answer, &text, now, false),
+            log.answer_target(card.generation(), &answer),
+        ));
+        let mut prepared: Vec<trace::Prepared> = Vec::new();
+        let mut held: Vec<std::fs::File> = Vec::new();
+        for (step, target) in steps {
+            if handled {
+                held.push(log.hold(log.next_seq())?);
+            }
+            // The answer goes on the round asked with it.
+            let target = match (target, prepared.first()) {
+                (trace::Target::NewRound, _) | (_, None) => target,
+                (_, Some(asked)) => trace::Target::Round(asked.seq),
+            };
+            match log.prepare(step, target, pending.clone(), now) {
+                Ok(step) => prepared.push(step),
+                Err(refused) => {
+                    for step in prepared {
+                        log.abort(step);
+                    }
+                    return Ok(Err(refused));
+                }
+            }
+        }
         if let Err(refused) = write_once(&reply_path, &reply) {
-            log.abort(prepared);
+            for step in prepared {
+                log.abort(step);
+            }
             return Ok(Err(refused));
         }
         if let Some(unpublished) = kept.take_if(|kept| kept.publish().is_err()) {
@@ -1639,7 +1759,9 @@ fn act(
             unpublished.discard();
         }
         if !handled {
-            log.commit(prepared);
+            for step in &prepared {
+                log.commit(*step);
+            }
         }
         Ok(Ok((prepared, held)))
     })
@@ -1667,10 +1789,12 @@ fn act(
         // Gone with the handler's refusal, the reply and what was kept: the next look
         // aborts the answer if this can't.
         let finished = trace::locked(&source_dir, &params.id, |log| {
-            if handled.is_ok() {
-                log.commit(prepared);
-            } else {
-                log.abort(prepared);
+            for step in &prepared {
+                if handled.is_ok() {
+                    log.commit(*step);
+                } else {
+                    log.abort(*step);
+                }
             }
             Ok(())
         });
@@ -1951,12 +2075,19 @@ fn is_name(name: &str) -> bool {
         && !name.contains(['/', '\\', '\0'])
 }
 
-/// A card id or source as `feed.list` lists it: a visible file name, with room for `.json`.
+/// A card id as `feed.list` lists it: a visible file name, with room for `.json`.
 fn is_card_name(name: &str) -> bool {
+    name.len() <= 250 && is_source_name(name)
+}
+
+/// A source as `feed.list` lists it: a visible folder name (a backslash is a separator only
+/// on Windows).
+fn is_source_name(name: &str) -> bool {
     !name.is_empty()
-        && name.len() <= 250
+        && name.len() <= 255
         && !name.starts_with('.')
-        && !name.contains(['/', '\\', '\0'])
+        && !name.contains(['/', '\0'])
+        && (!cfg!(windows) || !name.contains('\\'))
 }
 
 /// Visible entry names of `dir`, sorted; none when it can't be read.

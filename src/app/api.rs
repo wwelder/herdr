@@ -1959,17 +1959,8 @@ impl App {
             }
             Method::AgentKinds(_) => return self.handle_agent_kinds(request.id),
             Method::FsListDir(params) => return self.handle_fs_list_dir(request.id, params),
-            Method::FeedList(_) => {
-                let cards = crate::api::feed::list(
-                    &crate::api::feed::feeds_dir(),
-                    time::OffsetDateTime::now_utc(),
-                );
-                return responses::encode_success(
-                    request.id,
-                    crate::api::schema::ResponseResult::FeedList { cards },
-                );
-            }
-            Method::FeedAct(_)
+            Method::FeedList(_)
+            | Method::FeedAct(_)
             | Method::FeedMark(_)
             | Method::FeedPending(_)
             | Method::FeedAskWait(_)

@@ -992,8 +992,25 @@ fn a_read_mark_is_for_the_round_read() {
     write(&fleet.join("q.json"), question("Ship?", Some("g1")));
     mark_read(None);
     assert!(read("q"));
-    let marks = std::fs::read_to_string(fleet.join(STATE_DIR).join(READ_FILE)).unwrap();
-    assert_eq!(marks.trim(), r#"{"generation":"g1","id":"q"}"#);
+    let state = fleet.join(STATE_DIR);
+    let marks = |file: &str| {
+        std::fs::read_to_string(state.join(file))
+            .unwrap_or_default()
+            .trim()
+            .to_owned()
+    };
+    assert_eq!(marks(ROUNDS_READ_FILE), r#"{"generation":"g1","id":"q"}"#);
+    assert_eq!(
+        marks(READ_FILE),
+        r#""q""#,
+        "an older herdr reads it as read too"
+    );
+    // An older herdr marking another card rewrites `read` with bare ids alone: the round's
+    // mark is kept apart, so it stays.
+    std::fs::write(state.join(READ_FILE), "\"q\"\n\"other\"\n").unwrap();
+    assert!(read("q"));
+    std::fs::write(state.join(READ_FILE), "\"other\"\n").unwrap();
+    assert!(read("q"));
     // A new round is unread at once, with no push scan in between.
     write(&fleet.join("q.json"), question("Ship the fix?", Some("g2")));
     assert!(!read("q"));
@@ -1005,28 +1022,21 @@ fn a_read_mark_is_for_the_round_read() {
 
     // A mark an older herdr wrote names no round: it counts until one that does is there,
     // and the push scan drops it for a new round, never a mark that names one.
-    std::fs::write(fleet.join(STATE_DIR).join(READ_FILE), "\"q\"\n").unwrap();
+    std::fs::remove_file(state.join(ROUNDS_READ_FILE)).unwrap();
+    std::fs::write(state.join(READ_FILE), "\"q\"\n").unwrap();
     assert!(read("q"));
     let seen = dir.join("pushed");
     new_cards(dir, &seen, now());
     write(&fleet.join("q.json"), question("Ship it now?", Some("g3")));
     mark_read(Some("g3"));
-    std::fs::write(
-        fleet.join(STATE_DIR).join(READ_FILE),
-        "\"q\"\n{\"generation\":\"g3\",\"id\":\"q\"}\n",
-    )
-    .unwrap();
+    assert_eq!(marks(READ_FILE), r#""q""#);
     new_cards(dir, &seen, now());
     assert!(
         read("q"),
         "the owner read this round before the scan saw it"
     );
-    assert_eq!(
-        std::fs::read_to_string(fleet.join(STATE_DIR).join(READ_FILE))
-            .unwrap()
-            .trim(),
-        r#"{"generation":"g3","id":"q"}"#
-    );
+    assert_eq!(marks(READ_FILE), "");
+    assert_eq!(marks(ROUNDS_READ_FILE), r#"{"generation":"g3","id":"q"}"#);
 }
 
 #[test]
@@ -1952,4 +1962,310 @@ fn an_older_herdrs_read_mark_is_the_live_rounds_and_can_be_taken_back() {
     late.read = true;
     mark(dir, &late).unwrap();
     assert!(find(&list(dir, now()), "kg", "p").read);
+}
+
+#[test]
+fn retention_keeps_what_this_herdr_cannot_read_or_another_version_wrote() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let fleet = managed(dir, "fleet");
+    let t = now() - secs(40 * DAY);
+    write(&fleet.join("q.json"), question("Ship?", Some("g1")));
+    let first = answer(dir, "fleet", "q", t);
+    write(&fleet.join("q.json"), question("Ship again?", Some("g2")));
+    answer(dir, "fleet", "q", t + secs(60));
+    // The first answer's record is damaged: still kept, so its round is too.
+    let record = fleet
+        .join(STATE_DIR)
+        .join("receipts")
+        .join(format!("{first}@q.json"));
+    std::fs::write(&record, b"{").unwrap();
+    age_all(&fleet, secs(40 * DAY));
+    prune_traces(&fleet, now().unix_timestamp() - (30 * DAY) as i64);
+    let rounds = trace::read(&fleet, "q").rounds();
+    assert_eq!(rounds.len(), 2, "{rounds:?}");
+
+    // History another version wrote is never dropped; the same round without it is.
+    let kg = plain(dir, "kg");
+    let t = now() - secs(40 * DAY);
+    for generation in ["p1", "p2", "p3"] {
+        write(&kg.join("p.json"), question("Add?", Some(generation)));
+        answer(dir, "kg", "p", t);
+        std::fs::remove_file(kg.join(format!("p{REPLY_SUFFIX}"))).unwrap();
+    }
+    for file in names(&kg.join(STATE_DIR)) {
+        if file.contains("@p.") {
+            std::fs::remove_file(kg.join(STATE_DIR).join(file)).unwrap();
+        }
+    }
+    let rounds = trace::read(&kg, "p").rounds();
+    let first = trace::folder(&kg, "p").join(format!("{}.jsonl", rounds[0].segment));
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&first)
+        .unwrap()
+        .write_all(b"{\"v\":3,\"seq\":99}\n")
+        .unwrap();
+    age_all(&kg, secs(40 * DAY));
+    prune_traces(&kg, now().unix_timestamp() - (30 * DAY) as i64);
+    let left: Vec<u64> = trace::read(&kg, "p")
+        .rounds()
+        .iter()
+        .map(|round| round.segment)
+        .collect();
+    assert_eq!(left, [rounds[0].segment, rounds[2].segment]);
+}
+
+#[test]
+fn an_answer_that_waited_for_the_lock_while_its_card_was_replaced_is_refused() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let kg = plain(dir, "kg");
+    write(&kg.join("q.json"), question("Ship?", Some("g1")));
+    list(dir, now());
+    let waiting = trace::locked(&kg, "q", |_| {
+        let dir = dir.to_path_buf();
+        let act = std::thread::spawn(move || {
+            act(
+                &dir,
+                &FeedActParams {
+                    source: "kg".into(),
+                    id: "q".into(),
+                    generation: Some("g1".into()),
+                    action: Some("yes".into()),
+                    text: None,
+                },
+                HANDLER_TIMEOUT,
+                now(),
+            )
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        write(&kg.join("q.json"), question("Something else?", Some("g2")));
+        Ok(act)
+    })
+    .unwrap();
+    let refused = waiting.join().unwrap().unwrap_err();
+    assert_eq!(refused.code, "feed_card_changed");
+    assert!(!kg.join(format!("q{REPLY_SUFFIX}")).exists());
+}
+
+#[test]
+fn a_reply_beside_a_card_its_managed_answer_answered_is_nobodys_answer() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let fleet = managed(dir, "fleet");
+    write(&fleet.join("q.json"), question("Ship?", Some("g1")));
+    let token = answer(dir, "fleet", "q", now());
+    std::fs::write(
+        fleet.join(format!("q{REPLY_SUFFIX}")),
+        br#"{"action":"no"}"#,
+    )
+    .unwrap();
+    list(dir, now());
+    let (note, _) = trace_step(dir, &step("fleet/q", "note", "on it"), now()).unwrap();
+    assert_eq!(note.answer.as_deref(), Some(token.as_str()));
+    let thread = thread_of(dir, "fleet", "q", now()).unwrap();
+    assert_eq!(kinds(&thread), ["asked", "answered", "note"]);
+}
+
+#[test]
+fn an_answer_being_finished_stays_on_its_round_and_a_withdrawn_one_is_named_by_nothing() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let kg = plain(dir, "kg");
+    write(&kg.join("q.json"), question("Ship?", Some("g1")));
+    list(dir, now());
+    let token = format!("{}-00000000000000aa", now().unix_timestamp());
+    let reply =
+        serde_json::to_vec(&json!({"action": "yes", "at": stamp(now()), "answer": token})).unwrap();
+    let reply_path = kg.join(format!("q{REPLY_SUFFIX}"));
+    // A handler still running on the answer: its step is pending, its lock held.
+    let held = trace::locked(&kg, "q", |log| {
+        let held = log.hold(log.next_seq())?;
+        let step = trace::steps::answered(Some("g1"), &token, "Yes", now(), false);
+        let target = log.answer_target(Some("g1"), &token);
+        let pending = trace::Pending {
+            observe: vec![trace::Observed::file(&kg, &reply_path, &reply)],
+            inflight: true,
+        };
+        log.prepare(step, target, pending, now()).unwrap();
+        Ok(held)
+    })
+    .unwrap();
+    std::fs::write(&reply_path, &reply).unwrap();
+    let thread = thread_of(dir, "kg", "q", now()).unwrap();
+    assert_eq!(thread.rounds.len(), 1, "{:?}", thread.rounds);
+    assert_eq!(thread.rounds[0].answer.as_deref(), Some(token.as_str()));
+    let (note, _) = trace_step(dir, &step("kg/q", "note", "on it"), now()).unwrap();
+    assert_eq!(note.answer.as_deref(), Some(token.as_str()));
+    // The handler refused it: the reply goes, and the answer never stood.
+    std::fs::remove_file(&reply_path).unwrap();
+    drop(held);
+    let thread = thread_of(dir, "kg", "q", now()).unwrap();
+    assert_eq!(kinds(&thread), ["asked", "note"]);
+    assert_eq!(thread.rounds.len(), 1);
+    assert_eq!(thread.events[1].answer, None);
+}
+
+#[test]
+fn nothing_is_recorded_on_a_timeline_that_cannot_be_read() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let kg = plain(dir, "kg");
+    write(&kg.join("q.json"), question("Ship?", Some("g1")));
+    trace_step(dir, &step("kg/q", "note", "first"), now()).unwrap();
+    std::fs::write(trace::folder(&kg, "q").join("id"), "another").unwrap();
+    let refused = trace_step(dir, &step("kg/q", "note", "second"), now()).unwrap_err();
+    assert_eq!(refused.code, "feed_write_failed");
+    assert_eq!(
+        thread_of(dir, "kg", "q", now()).unwrap_err().code,
+        "feed_write_failed"
+    );
+}
+
+#[test]
+fn the_same_words_for_two_questions_are_two_answers() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let kg = plain(dir, "kg");
+    let reply = kg.join(format!("q{REPLY_SUFFIX}"));
+    write(&kg.join("q.json"), question("Ship?", Some("g1")));
+    std::fs::write(&reply, br#"{"action":"yes"}"#).unwrap();
+    list(dir, now());
+    std::fs::remove_file(&reply).unwrap();
+    write(&kg.join("q.json"), question("Ship again?", Some("g2")));
+    list(dir, now());
+    std::fs::write(&reply, br#"{"action":"yes"}"#).unwrap();
+    list(dir, now());
+    let thread = thread_of(dir, "kg", "q", now()).unwrap();
+    assert_eq!(kinds(&thread), ["asked", "answered", "asked", "answered"]);
+    assert_eq!(thread.rounds.len(), 2);
+    assert_ne!(thread.events[1].answer, thread.events[3].answer);
+}
+
+#[test]
+fn a_question_with_no_generation_is_asked_with_its_answer_and_a_first_scan_records_questions() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let kg = plain(dir, "kg");
+    write(&kg.join("q.json"), question("Ship?", None));
+    let token = answer(dir, "kg", "q", now());
+    let thread = thread_of(dir, "kg", "q", now()).unwrap();
+    assert_eq!(kinds(&thread), ["asked", "answered"]);
+    assert!(thread.events.iter().all(|event| !event.derived));
+    assert_eq!(thread.events[0].answer.as_deref(), Some(token.as_str()));
+
+    // The first push scan pushes nothing, but records what it saw asked.
+    write(&kg.join("p.json"), question("First?", Some("p1")));
+    let seen = dir.join("pushed");
+    assert!(new_cards(dir, &seen, now()).is_empty());
+    write(&kg.join("p.json"), question("Second?", Some("p2")));
+    new_cards(dir, &seen, now());
+    let thread = thread_of(dir, "kg", "p", now()).unwrap();
+    assert_eq!(thread.rounds.len(), 2);
+}
+
+#[test]
+fn every_receipt_the_files_keep_is_recorded_by_all_it_says_and_a_bare_round_says_how_it_went() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let fleet = managed(dir, "fleet");
+    write(&fleet.join("q.json"), question("Ship?", Some("g1")));
+    let token = answer(dir, "fleet", "q", now());
+    record_receipt(
+        dir,
+        "fleet/q",
+        &token,
+        FeedReceiptStatus::Failed,
+        "tests red",
+        "w1",
+        now(),
+    )
+    .unwrap();
+    // Another asker, the same words, from an older herdr: another receipt.
+    let receipts = fleet.join(STATE_DIR).join("receipts");
+    std::fs::write(
+        receipts.join(format!("{token}@q.receipt")),
+        serde_json::to_vec(
+            &json!({"status": "failed", "text": "tests red", "at": stamp(now()), "by": "w2"}),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    record_receipt(
+        dir,
+        "fleet/q",
+        &token,
+        FeedReceiptStatus::Done,
+        "shipped",
+        "w2",
+        now(),
+    )
+    .unwrap();
+    let thread = thread_of(dir, "fleet", "q", now()).unwrap();
+    let by: Vec<&str> = thread
+        .events
+        .iter()
+        .filter(|event| event.kind == "receipt")
+        .map(|event| event.by.as_str())
+        .collect();
+    assert_eq!(by, ["w1", "w2", "w2"]);
+
+    // With nothing kept of the round but its timeline, it is done, by its receipt.
+    for file in names(&receipts) {
+        if file.starts_with(&token) {
+            std::fs::remove_file(receipts.join(file)).unwrap();
+        }
+    }
+    write(&fleet.join("q.json"), question("Next?", Some("g2")));
+    let thread = thread_of(dir, "fleet", "q", now()).unwrap();
+    assert_eq!(thread.rounds[0].state, FeedState::Done);
+    assert_eq!(
+        thread.rounds[0]
+            .receipt
+            .as_ref()
+            .map(|receipt| receipt.text.as_str()),
+        Some("shipped")
+    );
+}
+
+#[test]
+fn an_answer_refused_before_it_is_written_leaves_the_timeline_as_it_was() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let kg = plain(dir, "kg");
+    write(&kg.join("q.json"), question("Ship?", Some("g1")));
+    answer(dir, "kg", "q", now());
+    list(dir, now());
+    let before = snapshot(&trace::folder(&kg, "q"));
+    let again = act(
+        dir,
+        &FeedActParams {
+            source: "kg".into(),
+            id: "q".into(),
+            generation: Some("g1".into()),
+            action: Some("yes".into()),
+            text: None,
+        },
+        HANDLER_TIMEOUT,
+        now(),
+    )
+    .unwrap_err();
+    assert_eq!(again.code, "feed_already_answered");
+    assert_eq!(snapshot(&trace::folder(&kg, "q")), before);
+}
+
+#[test]
+fn a_source_with_any_name_feed_list_lists_takes_every_thread_operation() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let source = "s".repeat(200);
+    let folder = plain(dir, &source);
+    write(&folder.join("q.json"), json!({"title": "Notes"}));
+    trace_step(dir, &step(&format!("{source}/q"), "note", "x"), now()).unwrap();
+    assert_eq!(
+        kinds(&thread_of(dir, &source, "q", now()).unwrap()),
+        ["note"]
+    );
+    order_cards(dir, &source, &["q".to_owned()], now()).unwrap();
 }

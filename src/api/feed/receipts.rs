@@ -287,12 +287,16 @@ fn saved_keys(source: &Path) -> impl Iterator<Item = (String, String)> {
     })
 }
 
-pub(super) fn all(dir: &Path) -> Store {
+/// Every managed answer under `dir` (of the source `only`, with one).
+pub(super) fn all(dir: &Path, only: Option<&str>) -> Store {
     let mut all = Store {
         saved: Vec::new(),
         unreadable: Vec::new(),
     };
-    for source in names(dir) {
+    for source in names(dir)
+        .into_iter()
+        .filter(|source| only.is_none_or(|only| only == source))
+    {
         let source_dir = dir.join(&source);
         for (answer, id) in saved_keys(&source_dir) {
             match load(&source_dir, &source, &id, &answer) {
@@ -366,6 +370,25 @@ pub(super) fn has_unresolved(source: &Path, id: &str) -> bool {
         })
 }
 
+/// The answers whose managed records under `id` are stored, by their files' names, readable
+/// by this herdr or not.
+pub(super) fn record_tokens(source: &Path, id: &str) -> Vec<String> {
+    saved_keys(source)
+        .filter(|(_, saved_id)| saved_id == id)
+        .map(|(answer, _)| answer)
+        .collect()
+}
+
+/// Whether a reply file (`raw`) answers the card beside it, whose question is
+/// `card_generation`: unless both name a generation and not the same one. Every reader of
+/// a reply beside a card goes by it.
+pub(super) fn reply_applies(card_generation: Option<&str>, raw: &str) -> bool {
+    match (card_generation, reply_generation(raw)) {
+        (Some(card), Some(answered)) => card == answered,
+        _ => true,
+    }
+}
+
 /// Whether any managed record of `id` is stored, readable by this herdr or not; also when
 /// the store can't be listed, so nothing is dropped on a guess.
 pub(super) fn has_records(source: &Path, id: &str) -> bool {
@@ -428,10 +451,12 @@ pub(super) fn reconcile(
         }) {
             return false;
         }
-        if let (Some(generation), Some(reply)) = (&generation, card.reply.as_deref()) {
-            if reply_generation(reply).is_some_and(|answered| answered != *generation) {
-                card.reply = None;
-            }
+        if card
+            .reply
+            .as_deref()
+            .is_some_and(|reply| !reply_applies(generation.as_deref(), reply))
+        {
+            card.reply = None;
         }
         let managed = *receipt_mode
             .entry(card.source.clone())
@@ -631,8 +656,19 @@ fn commit(source: &Path, new: NewAnswer<'_>, now: OffsetDateTime) -> Result<Save
         let bytes = serde_json::to_vec(&record)?;
         let id = record.id.clone();
         super::thread::touch(source, &id, now, |log| {
+            // As it stands now, under the lock: a card replaced while this waited for it is
+            // not the question answered.
+            if !read_capped(new.card_path).is_ok_and(|text| text == new.card) {
+                return Ok(Err(error(
+                    "feed_card_changed",
+                    "the card changed before the answer was saved",
+                )));
+            }
             if let Some(card) = &card {
-                super::thread::question_seen(log, source, card, written, now);
+                if let Err(refused) = super::thread::question_seen(log, source, card, written, now)
+                {
+                    return Ok(Err(refused));
+                }
             }
             let text = super::thread::answer_text(card.as_ref(), &record.reply);
             let step = super::trace::steps::answered(
@@ -1071,22 +1107,13 @@ pub(crate) fn record(
         // taken is a step, in the order taken, pending until it is saved.
         let generation = saved.as_ref().ok().map(|saved| saved.generation.as_str());
         let done = status == FeedReceiptStatus::Done;
-        let status = if done { "done" } else { "failed" };
         let receipt_path = path(&source_dir, id, answer, ".receipt");
         let bytes = serde_json::to_vec(&receipt)?;
         super::thread::touch(&source_dir, id, now, |log| {
             if let Err(refused) = log.receipt_room(answer, done) {
                 return Ok(Err(refused));
             }
-            let step = super::trace::steps::receipt(
-                generation,
-                answer,
-                status,
-                &receipt.text,
-                &receipt.by,
-                now,
-                false,
-            );
+            let step = super::trace::steps::receipt(generation, answer, &receipt, now, false);
             let target = log.answer_round(answer);
             let pending = super::trace::Pending {
                 observe: vec![super::trace::Observed::file(
@@ -2155,7 +2182,7 @@ mod tests {
         let output = act_as(dir, "agents", "pane", None, now()).unwrap().unwrap();
         assert!(output.starts_with("Not delivered: jarvis"), "{output}");
         assert!(source.join("pane.reply.json").is_file());
-        assert!(all(dir).saved.is_empty());
+        assert!(all(dir, None).saved.is_empty());
         assert_eq!(
             served(dir, "agents", &plain).state,
             FeedState::LegacyAnswered

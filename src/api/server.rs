@@ -2118,6 +2118,11 @@ fn handle_principal_connection(
             let response = crate::api::feed::trace_response(request_id.clone(), &params);
             finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
         }
+        // Listing reads every source's files and timelines: off the app loop.
+        Method::FeedList(_) => {
+            let response = crate::api::feed::list_response(request_id.clone());
+            finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
+        }
         Method::FeedThread(params) => {
             let response = crate::api::feed::thread_response(request_id.clone(), &params);
             finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)

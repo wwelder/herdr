@@ -254,10 +254,11 @@ impl<'a> Member<'a> {
                     .filter(|generation| is_name(generation))
                     .map(str::to_owned)
             });
-        let answer = card
-            .answer
-            .clone()
-            .or_else(|| card.reply.as_deref().map(reply_token));
+        let answer = card.answer.clone().or_else(|| {
+            card.reply
+                .as_deref()
+                .map(|reply| reply_token(reply, generation.as_deref()))
+        });
         let answered = card
             .reply
             .as_deref()
@@ -323,13 +324,6 @@ fn in_order(members: &[Member<'_>], mut chosen: Vec<usize>) -> Vec<usize> {
         )
     });
     chosen
-}
-
-fn receipt_status(receipt: &crate::api::schema::FeedReceipt) -> &'static str {
-    match receipt.status {
-        crate::api::schema::FeedReceiptStatus::Done => "done",
-        crate::api::schema::FeedReceiptStatus::Failed => "failed",
-    }
 }
 
 /// One round of a thread as shown: its round on the timeline, the card `feed.list` lists
@@ -398,7 +392,26 @@ fn first_at(timeline: &trace::Timeline, segment: u64, kind: &str) -> Option<i64>
 /// say what each round's card, answer and state are. Its work, and the date it states, are
 /// the live card's: a thread with no live card has no work.
 fn build(members: &[Member<'_>], timeline: &trace::Timeline, live: Option<&Live>) -> Built {
-    let log_rounds = timeline.standing_rounds();
+    // A round whose answer is still being finished counts, so its card stays on it; one with
+    // nothing standing yet is shown only for a card that stands for it.
+    let standing: Vec<u64> = timeline
+        .standing_rounds()
+        .iter()
+        .map(|round| round.segment)
+        .collect();
+    let log_rounds: Vec<trace::Round> = timeline
+        .rounds()
+        .into_iter()
+        .filter(|round| {
+            standing.contains(&round.segment)
+                || members.iter().any(|member| {
+                    member
+                        .answer
+                        .as_ref()
+                        .is_some_and(|answer| round.answers.contains(answer))
+                })
+        })
+        .collect();
     let live_member = members.iter().position(|member| member.live);
     // A live question not answered yet is the newest round asked under its generation, while
     // that round has no answer.
@@ -448,16 +461,7 @@ fn build(members: &[Member<'_>], timeline: &trace::Timeline, live: Option<&Live>
         .enumerate()
         .filter_map(|(place, view)| Some((view.log.as_ref()?.segment, place as u32 + 1)))
         .collect();
-    let events: Vec<FeedTraceEvent> = timeline
-        .steps
-        .iter()
-        .filter(|step| step.stands())
-        .map(|step| {
-            let mut event = step.event.clone();
-            event.round = numbers.get(&step.segment).copied();
-            event
-        })
-        .collect();
+    let events = shown_events(timeline, &numbers);
     let asked: Vec<Option<i64>> = rounds
         .iter()
         .map(|view| {
@@ -616,6 +620,37 @@ fn build(members: &[Member<'_>], timeline: &trace::Timeline, live: Option<&Live>
     }
 }
 
+/// The steps that stand, in their order of record, each with its round number. A step
+/// that names an answer taken back (aborted, never standing) names none.
+fn shown_events(timeline: &trace::Timeline, numbers: &HashMap<u64, u32>) -> Vec<FeedTraceEvent> {
+    let answered = |stands: bool| -> std::collections::HashSet<&str> {
+        timeline
+            .steps
+            .iter()
+            .filter(|step| step.event.kind == "answered" && step.counts() == stands)
+            .filter_map(|step| step.event.answer.as_deref())
+            .collect()
+    };
+    let (counting, aborted) = (answered(true), answered(false));
+    timeline
+        .steps
+        .iter()
+        .filter(|step| step.stands())
+        .map(|step| {
+            let mut event = step.event.clone();
+            event.round = numbers.get(&step.segment).copied();
+            if event
+                .answer
+                .as_deref()
+                .is_some_and(|answer| aborted.contains(answer) && !counting.contains(answer))
+            {
+                event.answer = None;
+            }
+            event
+        })
+        .collect()
+}
+
 /// Each member's round number, 1 for the oldest round; 0 for a member that is no round.
 fn round_numbers(built: &Built, members: usize) -> Vec<u32> {
     let mut numbers = vec![0; members];
@@ -751,14 +786,11 @@ fn behind(timeline: &trace::Timeline, members: &[Member<'_>]) -> bool {
         .any(|member| match &member.answer {
             Some(answer) => {
                 timeline.round_of(answer).is_none()
-                    || member.card.receipt.as_ref().is_some_and(|receipt| {
-                        let status = receipt_status(receipt);
-                        timeline.last_receipt(answer)
-                            != Some((
-                                status.to_owned(),
-                                trace::steps::receipt_text(status, &receipt.text),
-                            ))
-                    })
+                    || member
+                        .card
+                        .receipt
+                        .as_ref()
+                        .is_some_and(|receipt| receipt_owed(timeline, answer, receipt))
             }
             None => {
                 member.live
@@ -771,10 +803,60 @@ fn behind(timeline: &trace::Timeline, members: &[Member<'_>]) -> bool {
         })
 }
 
+/// Whether `receipt`, the newest the files keep for `answer`, is one its timeline has not
+/// got and has room for.
+fn receipt_owed(
+    timeline: &trace::Timeline,
+    answer: &str,
+    receipt: &crate::api::schema::FeedReceipt,
+) -> bool {
+    timeline.last_receipt(answer) != Some(trace::receipt_id(receipt).as_str())
+        && (receipt.status == crate::api::schema::FeedReceiptStatus::Done
+            || timeline.receipts_of(answer) < trace::RECEIPTS_MAX)
+}
+
+/// The newest receipt the timeline recorded for `answer`.
+fn timeline_receipt(
+    timeline: &trace::Timeline,
+    answer: &str,
+) -> Option<crate::api::schema::FeedReceipt> {
+    let step = timeline.steps.iter().rev().find(|step| {
+        step.stands()
+            && step.event.kind == "receipt"
+            && step.event.answer.as_deref() == Some(answer)
+    })?;
+    let (status, said) = match step.event.meta.get("status").map(String::as_str) {
+        Some("done") => (crate::api::schema::FeedReceiptStatus::Done, "done"),
+        Some("failed") => (crate::api::schema::FeedReceiptStatus::Failed, "failed"),
+        _ => return None,
+    };
+    Some(crate::api::schema::FeedReceipt {
+        status,
+        text: step
+            .event
+            .text
+            .strip_prefix(&format!("{said}: "))
+            .unwrap_or(&step.event.text)
+            .to_owned(),
+        at: step.event.at.clone(),
+        by: step.event.by.clone(),
+    })
+}
+
 /// A round of the timeline no listed card stands for any more (its card replaced before
 /// it was answered, or what was kept of its answer gone).
-fn log_round(id: &str, place: usize, built: &Built, round: Option<&trace::Round>) -> FeedRound {
+fn log_round(
+    id: &str,
+    place: usize,
+    built: &Built,
+    round: Option<&trace::Round>,
+    timeline: &trace::Timeline,
+) -> FeedRound {
     let answer = round.and_then(|round| round.answers.last().cloned());
+    // What its asker did, by the receipts the timeline recorded.
+    let receipt = answer
+        .as_deref()
+        .and_then(|answer| timeline_receipt(timeline, answer));
     FeedRound {
         round: place as u32 + 1,
         generation: round.and_then(|round| round.generation.clone()),
@@ -783,13 +865,16 @@ fn log_round(id: &str, place: usize, built: &Built, round: Option<&trace::Round>
             .map_or_else(|| id.to_owned(), |answer| format!("{id}/{answer}")),
         card: None,
         reply: None,
-        state: if answer.is_some() {
-            FeedState::LegacyAnswered
-        } else {
-            FeedState::Expired
+        state: match (&answer, &receipt) {
+            (_, Some(receipt)) if receipt.status == crate::api::schema::FeedReceiptStatus::Done => {
+                FeedState::Done
+            }
+            (_, Some(_)) => FeedState::Failed,
+            (Some(_), None) => FeedState::LegacyAnswered,
+            (None, None) => FeedState::Expired,
         },
         answer,
-        receipt: None,
+        receipt,
         asked_at: built.asked[place].and_then(time_stamp),
         answered_at: built.answered[place].and_then(time_stamp),
     }
@@ -862,16 +947,7 @@ fn build_bare(timeline: &trace::Timeline) -> Built {
         .enumerate()
         .filter_map(|(place, view)| Some((view.log.as_ref()?.segment, place as u32 + 1)))
         .collect();
-    let events: Vec<FeedTraceEvent> = timeline
-        .steps
-        .iter()
-        .filter(|step| step.stands())
-        .map(|step| {
-            let mut event = step.event.clone();
-            event.round = numbers.get(&step.segment).copied();
-            event
-        })
-        .collect();
+    let events = shown_events(timeline, &numbers);
     let at = |kind: &str| -> Vec<Option<i64>> {
         rounds
             .iter()
@@ -931,7 +1007,7 @@ fn finish(
                     answered_at: built.answered[place].and_then(time_stamp),
                 }
             }
-            None => log_round(id, place, built, view.log.as_ref()),
+            None => log_round(id, place, built, view.log.as_ref(), timeline),
         })
         .collect();
     let mut events = built.events.clone();
@@ -1135,7 +1211,7 @@ fn apply_order(
 
 /// Runs `f` holding the timeline lock of `source` on the thread `id`, once what its files
 /// say happened and its timeline has not got is recorded ([`import`]): whatever `f`
-/// records goes after it.
+/// records goes after it. When that can't be recorded, `f` does not run.
 pub(super) fn touch<T>(
     source: &Path,
     id: &str,
@@ -1143,7 +1219,8 @@ pub(super) fn touch<T>(
     f: impl FnOnce(&mut trace::Log<'_>) -> std::io::Result<T>,
 ) -> std::io::Result<T> {
     trace::locked(source, id, |log| {
-        import(log, source, id, now);
+        // Nothing is recorded after history that could not be.
+        import(log, source, id, now).map_err(|err| std::io::Error::other(err.message))?;
         f(log)
     })
 }
@@ -1216,7 +1293,7 @@ fn given(source: &Path, id: &str) -> Vec<Given> {
         });
     }
     if let Some((reply, card)) = live_reply(source, id) {
-        let token = reply_token(&reply.text);
+        let token = reply_token(&reply.text, reply.generation.as_deref());
         if !given.iter().any(|known| known.token == token) {
             given.push(Given {
                 at: answered_ns(&reply.text, &token),
@@ -1241,7 +1318,12 @@ pub(super) struct LiveReply {
     pub(super) applies: bool,
 }
 
-/// The card in the source folder under `id` and the reply beside it, when both are there.
+/// The card in the source folder under `id` and the reply beside it, when both are there
+/// under exactly those names: the one reading of that reply every reader shares (listing,
+/// history, binding and retention). Once the card's question has a managed answer, the
+/// reply beside it is no owner's answer (`feed.list` lists the managed one), and none is
+/// read. It answers the card there now unless both name a generation and not the same one
+/// ([`receipts::reply_applies`]).
 pub(super) fn live_reply(source: &Path, id: &str) -> Option<(LiveReply, serde_json::Value)> {
     if !is_card_name(id) {
         return None;
@@ -1254,8 +1336,20 @@ pub(super) fn live_reply(source: &Path, id: &str) -> Option<(LiveReply, serde_js
     let card: serde_json::Value = serde_json::from_str(&read_capped(&card_path).ok()?).ok()?;
     let text = std::fs::read_to_string(&reply_path).ok()?;
     let card_generation = generation_of(&card);
+    if let Some(generation) = &card_generation {
+        let source_name = source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        if receipts::answers(source, source_name, id)
+            .iter()
+            .any(|answer| answer.generation == *generation)
+        {
+            return None;
+        }
+    }
     let named = receipts::reply_generation(&text);
-    let applies = named.is_none() || named == card_generation;
+    let applies = receipts::reply_applies(card_generation.as_deref(), &text);
     Some((
         LiveReply {
             generation: named.or(card_generation),
@@ -1303,11 +1397,20 @@ fn live_files(source: &Path, id: &str) -> bool {
 }
 
 /// The answer id a reply stands for: the one it carries, else (a reply from before answers
-/// had ids, or one a script wrote) one made from its bytes, the same every time.
-pub(super) fn reply_token(reply: &str) -> String {
+/// had ids, or one a script wrote) one made from its bytes and the generation it answers
+/// (the one it names, else its card's), the same every time: the same words for two
+/// questions are two answers.
+pub(super) fn reply_token(reply: &str, card_generation: Option<&str>) -> String {
     use sha2::{Digest, Sha256};
     answer_of(reply).unwrap_or_else(|| {
-        let digest = Sha256::digest(reply.as_bytes());
+        let generation = receipts::reply_generation(reply)
+            .or_else(|| card_generation.map(str::to_owned))
+            .unwrap_or_default();
+        let mut digest = Sha256::new();
+        digest.update((generation.len() as u64).to_be_bytes());
+        digest.update(generation.as_bytes());
+        digest.update(reply.as_bytes());
+        let digest = digest.finalize();
         let hex: String = digest[..8]
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -1354,7 +1457,12 @@ fn time_of(nanos: i128) -> OffsetDateTime {
 /// each is `derived`, its `at` when the files say. Whoever records a step on the thread
 /// first runs this, under the lock ([`touch`]), so what follows from a file is recorded
 /// after it.
-fn import(log: &mut trace::Log<'_>, source: &Path, id: &str, now: OffsetDateTime) {
+fn import(
+    log: &mut trace::Log<'_>,
+    source: &Path,
+    id: &str,
+    now: OffsetDateTime,
+) -> Result<(), ErrorBody> {
     let source_name = source
         .file_name()
         .and_then(|name| name.to_str())
@@ -1434,11 +1542,9 @@ fn import(log: &mut trace::Log<'_>, source: &Path, id: &str, now: OffsetDateTime
     }
     facts.sort_by_key(|(at, cause, tie, _)| (*at, *cause, *tie));
     for (at, _, _, fact) in facts {
-        if let Err(err) = record_fact(log, fact, time_of(at), now) {
-            tracing::warn!(error = %err.message, "feed: couldn't record a thread's history");
-            return;
-        }
+        record_fact(log, fact, time_of(at), now)?;
     }
+    Ok(())
 }
 
 /// Records one fact, unless the timeline has it.
@@ -1498,22 +1604,13 @@ fn record_fact(
             answer,
             receipt,
         } => {
-            let status = receipt_status(&receipt);
-            let text = trace::steps::receipt_text(status, &receipt.text);
-            if log.timeline.last_receipt(&answer) == Some((status.to_owned(), text)) {
+            // Recorded once, and within the room any receipt has.
+            if !receipt_owed(&log.timeline, &answer, &receipt) {
                 return Ok(());
             }
             let target = log.answer_round(&answer);
             (
-                trace::steps::receipt(
-                    generation.as_deref(),
-                    &answer,
-                    status,
-                    &receipt.text,
-                    &receipt.by,
-                    at,
-                    true,
-                ),
+                trace::steps::receipt(generation.as_deref(), &answer, &receipt, at, true),
                 target,
             )
         }
@@ -1530,12 +1627,12 @@ pub(super) fn question_seen(
     card: &serde_json::Value,
     written: OffsetDateTime,
     now: OffsetDateTime,
-) {
+) -> Result<(), ErrorBody> {
     let Some(generation) = generation_of(card) else {
-        return;
+        return Ok(());
     };
     if !asks(card) {
-        return;
+        return Ok(());
     }
     let source_name = source
         .file_name()
@@ -1549,9 +1646,7 @@ pub(super) fn question_seen(
         derived: false,
     };
     let at = stated_ns(Some(card)).map_or(written, time_of);
-    if let Err(err) = record_fact(log, fact, at, now) {
-        tracing::warn!(error = %err.message, "feed: couldn't record a question asked");
-    }
+    record_fact(log, fact, at, now)
 }
 
 /// Who asked: the asking agent, else the card's `by`, else its source.
@@ -1728,7 +1823,9 @@ pub(super) fn resolve_round(
         }
     }
     if let Some((reply, _)) = live_reply(source, id).filter(|(reply, _)| reply.applies) {
-        return Ok(bound(timeline.round_of(&reply_token(&reply.text))));
+        return Ok(bound(
+            timeline.round_of(&reply_token(&reply.text, reply.generation.as_deref())),
+        ));
     }
     let public = source.join(format!("{id}.json"));
     if let Some(card) = named_exactly(&public)
@@ -1786,65 +1883,58 @@ pub(super) fn kept_answers(source: &Path, id: &str) -> Vec<KeptAnswer> {
 /// timeline of a thread with nothing else left (no live card or question, no kept answer,
 /// readable or not) and no step since `oldest`. A step still pending is never dropped.
 pub(super) fn prune_traces(source: &Path, oldest: i64) {
-    let source_name = source
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or_default()
-        .to_owned();
     for (id, _) in trace::ids(source) {
         let pruned = trace::locked(source, &id, |log| {
             let timeline = &log.timeline;
-            let settled = |segment: u64| {
-                let steps = || timeline.steps.iter().filter(|step| step.segment == segment);
-                !steps().any(|step| matches!(step.standing, trace::Standing::Pending(_)))
-                    && steps()
-                        .filter_map(|step| {
-                            parse_time(step.event.recorded_at.as_deref().unwrap_or(&step.event.at))
-                        })
-                        .max()
-                        .is_none_or(|at| at <= oldest)
-            };
+            // Every answer herdr keeps of the thread, by its files' names, read or not.
+            let kept: std::collections::HashSet<String> = receipts::record_tokens(source, &id)
+                .into_iter()
+                .chain(kept_tokens(source, &id))
+                .chain(
+                    live_reply(source, &id)
+                        .map(|(reply, _)| reply_token(&reply.text, reply.generation.as_deref())),
+                )
+                .collect();
+            let segments = timeline.segments();
             let gone = timeline.newest().is_none_or(|at| at <= oldest)
                 && !live_files(source, &id)
                 && !receipts::has_records(source, &id)
-                && kept_answers(source, &id).is_empty();
-            let mut segments: Vec<u64> = timeline.steps.iter().map(|step| step.segment).collect();
-            segments.dedup();
-            segments.sort_unstable();
-            segments.dedup();
-            if gone && segments.iter().all(|&segment| settled(segment)) {
+                && kept.is_empty();
+            if gone
+                && segments
+                    .iter()
+                    .all(|&segment| timeline.settled(segment, oldest))
+            {
                 log.remove_rounds(&segments);
                 return Ok(());
             }
-            let kept: std::collections::HashSet<String> =
-                receipts::answers(source, &source_name, &id)
-                    .into_iter()
-                    .map(|answer| answer.answer)
-                    .chain(
-                        kept_answers(source, &id)
-                            .into_iter()
-                            .map(|kept| kept.answer),
-                    )
-                    .chain(live_reply(source, &id).map(|(reply, _)| reply_token(&reply.text)))
-                    .collect();
             let live: Vec<u64> = live_questions(source, &id)
                 .iter()
                 .filter_map(|(card, _, _)| generation_of(card))
                 .filter_map(|generation| timeline.newest_of(&generation))
                 .map(|round| round.segment)
                 .collect();
-            let rounds = timeline.standing_rounds();
+            let rounds = timeline.rounds();
             let newest = rounds.last().map(|round| round.segment);
-            let stale: Vec<u64> = rounds
+            let mut stale: Vec<u64> = rounds
                 .iter()
                 .filter(|round| {
                     Some(round.segment) != newest
                         && !live.contains(&round.segment)
                         && !round.answers.iter().any(|answer| kept.contains(answer))
-                        && settled(round.segment)
+                        && timeline.settled(round.segment, oldest)
                 })
                 .map(|round| round.segment)
                 .collect();
+            // A segment holding only steps that were taken back holds nothing.
+            stale.extend(
+                segments
+                    .iter()
+                    .copied()
+                    .filter(|&segment| segment > 0 && timeline.aborted_only(segment)),
+            );
+            stale.sort_unstable();
+            stale.dedup();
             if !stale.is_empty() {
                 log.remove_rounds(&stale);
             }
@@ -1854,6 +1944,20 @@ pub(super) fn prune_traces(source: &Path, oldest: i64) {
             tracing::warn!(error = %err, "feed: couldn't prune a timeline");
         }
     }
+}
+
+/// The answers herdr kept of exactly `id` the old way, by their files' names.
+fn kept_tokens(source: &Path, id: &str) -> Vec<String> {
+    names(&source.join(STATE_DIR))
+        .into_iter()
+        .filter_map(|file| {
+            let (answer, rest) = file.split_once('@')?;
+            let of = rest
+                .strip_suffix(REPLY_SUFFIX)
+                .or_else(|| rest.strip_suffix(".json"))?;
+            (of == id).then(|| answer.to_owned())
+        })
+        .collect()
 }
 
 #[cfg(test)]

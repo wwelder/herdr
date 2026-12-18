@@ -486,7 +486,7 @@ impl App {
         write: PromptWrite,
         respond_to: std::sync::mpsc::Sender<String>,
     ) -> bool {
-        let validated = match self.validate_agent_prompt(id, &params, into_empty_box) {
+        let validated = match self.validate_agent_prompt(id, &params, into_empty_box, &write) {
             Ok(validated) => validated,
             Err(response) => {
                 let _ = respond_to.send(response);
@@ -1267,6 +1267,7 @@ impl App {
         id: String,
         params: &AgentPromptParams,
         into_empty_box: bool,
+        write: &PromptWrite,
     ) -> Result<ValidatedAgentPrompt, String> {
         if params.text.is_empty() {
             return Err(encode_error(
@@ -1405,6 +1406,7 @@ impl App {
                 expected_agent,
                 &params.target,
                 std::time::Instant::now(),
+                write,
             ) {
                 let (code, message) = match refusal {
                     InputBoxRefusal::Immediate(code, message) => (code, message),
@@ -1493,7 +1495,7 @@ impl App {
         let submit_deadline = None;
         let (text, submit, delay, check) = match write {
             #[cfg(herdr_voice)]
-            PromptWrite::Single { bytes, check } => (
+            PromptWrite::VoiceStart { bytes, check } => (
                 Bytes::new(),
                 bytes,
                 Duration::ZERO,
@@ -1865,7 +1867,7 @@ impl std::error::Error for PromptRefusal {}
 pub(super) enum PromptWrite {
     Standard,
     #[cfg(herdr_voice)]
-    Single {
+    VoiceStart {
         bytes: Bytes,
         check: crate::pty::actor::WritePrecondition,
     },
@@ -1895,6 +1897,7 @@ fn input_box_refusal(
     agent: crate::detect::Agent,
     target: &str,
     now: std::time::Instant,
+    write: &PromptWrite,
 ) -> Option<InputBoxRefusal> {
     use crate::terminal::{InputBoxReading, INPUT_BOX_RESIZE_SETTLE};
 
@@ -1965,6 +1968,20 @@ fn input_box_refusal(
     }
     if !frame.frame_stable {
         return unread_or_settling(format!("agent {target} was redrawing its screen"));
+    }
+    // Use the very same stable frame for both decisions. Ordinary prompts
+    // remain valid during a call, even with the live row below the box.
+    match write {
+        PromptWrite::Standard => {}
+        #[cfg(herdr_voice)]
+        PromptWrite::VoiceStart { .. } => {
+            if frame.has_live_voice_row() {
+                return Some(InputBoxRefusal::Immediate(
+                    "voice_agy_live",
+                    "agy is still in a voice call. Try again in a moment.".into(),
+                ));
+            }
+        }
     }
     match crate::terminal::read_input_box(agent, &frame.lines, frame.cursor) {
         InputBoxReading::Empty => {
@@ -3811,7 +3828,15 @@ mod tests {
             .expect("shrink resize records observation");
         assert!(shrink.at >= before_shrink);
         assert!(shrink.unredrawn_shrink);
-        let check = |now| input_box_refusal(&runtime, Agent::Antigravity, "reviewer", now);
+        let check = |now| {
+            input_box_refusal(
+                &runtime,
+                Agent::Antigravity,
+                "reviewer",
+                now,
+                &PromptWrite::Standard,
+            )
+        };
         assert!(matches!(
             check(shrink.at),
             Some(InputBoxRefusal::ResizeSettling("input_box_unread", _))
@@ -4038,7 +4063,15 @@ mod tests {
         };
         draw();
         assert_eq!(runtime.input_ledger_state().last_edit_written_at, None);
-        let check = |now| input_box_refusal(&runtime, Agent::Claude, "reviewer", now);
+        let check = |now| {
+            input_box_refusal(
+                &runtime,
+                Agent::Claude,
+                "reviewer",
+                now,
+                &PromptWrite::Standard,
+            )
+        };
         assert_eq!(check(std::time::Instant::now()), None);
 
         // A key, then a redraw that does not show it (a title or spinner

@@ -11,6 +11,7 @@ struct FakeHost {
     verified: bool,
     replaced: bool,
     draft: bool,
+    live: bool,
     lookups: Cell<usize>,
     spawns: Cell<usize>,
     end_reason: Option<&'static str>,
@@ -64,6 +65,7 @@ impl FakeHost {
             verified: true,
             replaced: false,
             draft: false,
+            live: false,
             lookups: Cell::default(),
             spawns: Cell::default(),
             end_reason: None,
@@ -202,11 +204,17 @@ impl CallHost for FakeHost {
             self.hold(id);
             // Draw the box only after the server has spawned the host.
             let draft = if self.draft { "draft" } else { "" };
+            let live = self.live;
             self.app.control.send(Box::new(move |app| {
                 let pane = app.state.workspaces[0].tabs[0].root_pane;
                 let runtime = app.state.runtime_for_pane_in_workspace(&app.terminal_runtimes, 0, pane).unwrap();
                 let rule = "─".repeat(40);
-                runtime.test_process_pty_bytes(format!("{rule}\r\n\x1b[94m>\x1b[39m {draft}\r\n{rule}\r\n? for shortcuts\x1b[2;3H").as_bytes());
+                let tray = if live {
+                    format!("  ● Live 00:14 · listening · esc hang up\r\n{rule}\r\n")
+                } else {
+                    String::new()
+                };
+                runtime.test_process_pty_bytes(format!("{rule}\r\n\x1b[94m>\x1b[39m {draft}\r\n{rule}\r\n{tray}? for shortcuts\x1b[2;3H").as_bytes());
             })).unwrap();
         }
         self.write(&call);
@@ -592,4 +600,14 @@ fn voice_start_cancels_bound_host_and_preserves_prompt_error() {
         assert_eq!(*host.stops.borrow(), ["hangup"]);
         assert!(host.app.pty.try_recv().is_err());
     }
+}
+
+#[test]
+fn voice_start_cancels_bound_host_when_agy_is_still_live() {
+    let mut host = FakeHost::new();
+    host.live = true;
+    let error = host.start("llm-opt");
+    assert_eq!(error["error"]["code"], "voice_agy_live", "{error}");
+    assert_eq!(*host.stops.borrow(), ["hangup"]);
+    assert!(host.app.pty.try_recv().is_err());
 }

@@ -187,6 +187,26 @@ async fn voice_start_is_one_owner_prompt_and_refuses_drafts_and_unread_boxes() {
 }
 
 #[tokio::test]
+async fn voice_start_refuses_a_live_row_below_an_empty_box_without_writing() {
+    for row in [
+        LIVE,
+        "  ● Live 00:14 · speaking · esc hang up",
+        "  ● Live 00:15 · muted · f7 hang up",
+    ] {
+        let mut f = Fixture::new(&[
+            RULE,
+            "\x1b[94m>\x1b[39m ",
+            RULE,
+            row,
+            RULE,
+            "? for shortcuts\x1b[2;3H",
+        ]);
+        assert_eq!(f.start()["error"]["code"], "voice_agy_live");
+        assert!(f.rx.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
 async fn voice_snapshot_rejects_pending_replacement_and_missing_terminal() {
     let mut f = Fixture::new(&[RULE, ">", RULE, LIVE, RULE]);
     let terminal = f

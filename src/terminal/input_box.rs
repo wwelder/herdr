@@ -73,6 +73,18 @@ pub(crate) struct InputBoxFrame {
     pub(crate) frame_stable: bool,
 }
 
+#[cfg(herdr_voice)]
+impl InputBoxFrame {
+    pub(crate) fn has_live_voice_row(&self) -> bool {
+        self.lines.iter().rev().any(|line| {
+            let mut cells = line.iter().map(|cell| cell.ch).skip_while(|ch| *ch == ' ');
+            cells.next() == Some('●')
+                && cells.next() == Some(' ')
+                && is_live_voice_row(cells.collect::<String>().trim_end())
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InputBoxReading {
     /// The box is on screen whole, holds nothing but its hint, and has the

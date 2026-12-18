@@ -126,7 +126,7 @@ impl App {
                 resize_settling: None,
             },
             true,
-            PromptWrite::Single {
+            PromptWrite::VoiceStart {
                 bytes: bytes::Bytes::from_static(b"/voice live\r"),
                 check: std::sync::Arc::new(move || {
                     if !target.pin.matches(shell) {

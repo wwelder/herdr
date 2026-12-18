@@ -1,5 +1,5 @@
 use super::*;
-use crate::voice::{list_statuses, read_status, send_hangup, CallStatus};
+use crate::voice::{executable, list_statuses, read_status, send_hangup, CallStatus};
 use serde_json::{json, Value};
 use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -119,6 +119,7 @@ impl Host {
             tokio::spawn(async move { serve(&path, state(call_id(&path), 0), pane, timing).await });
         let status = wait_status(&dir.0, "starting").await;
         assert!(!status.attached);
+        assert!(executable::path(&dir.0, call_id(&dir.0)).is_file());
         assert_eq!(
             fs::read_to_string(dir.0.join("active.lock")).unwrap(),
             call_id(&dir.0)
@@ -174,6 +175,7 @@ impl Host {
         assert!(status.ended_unix_ms.unwrap() >= status.started_unix_ms);
         assert!(!endpoint(&self.dir.0, false).exists());
         assert!(!endpoint(&self.dir.0, true).exists());
+        assert!(!executable::path(&self.dir.0, &status.call_id).exists());
         fs::File::open(self.dir.0.join("active.lock"))
             .unwrap()
             .try_lock()
@@ -442,6 +444,8 @@ async fn reconnect_during_teardown(host: &Host, old: &mut UnixStream) -> UnixStr
     .await
     .unwrap();
 
+    executable::cleanup(dir).unwrap();
+    assert!(executable::path(dir, id).is_file());
     let mut phone = host.attach().await;
     let initial = timeout(
         Duration::from_millis(400),
@@ -561,6 +565,7 @@ async fn voice_leg_protocol_failure_is_a_host_stop_not_a_natural_end() {
     assert_eq!(end["reason"], "error:unexpected mic input");
     assert_eq!(end["agy_stop_confirmed"], false);
     assert_eq!(host.task.await.unwrap().unwrap(), 1);
+    assert!(!executable::path(&host.dir.0, call_id(&host.dir.0)).exists());
 }
 
 #[tokio::test]
@@ -642,6 +647,7 @@ async fn voice_control_stop_releases_port_and_lock_before_slow_phone_flush() {
     let status = wait_status(&dir, "ended").await;
     assert_eq!(status.reason.as_deref(), Some("hangup"));
     assert!(!host.task.is_finished());
+    assert!(!executable::path(&dir, call_id(&dir)).exists());
     let next = format!("{}-redial", call_id(&dir));
     let redial = next.clone();
     let port = host.port;
@@ -734,6 +740,7 @@ async fn bind_refusal_and_startup_failures_are_terminal() {
         read_status(&dir.0, "missing").unwrap().reason.as_deref(),
         Some("agy_start_timeout")
     );
+    assert!(!executable::path(&dir.0, "missing").exists());
     assert!(read_status(&dir.0, "../other").is_err());
     assert!(send_hangup(&dir.0, "../other").is_err());
 }

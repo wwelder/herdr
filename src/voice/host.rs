@@ -12,6 +12,7 @@ use tokio::task::JoinSet;
 use tokio::time::{interval, timeout, timeout_at, Instant, Interval, MissedTickBehavior};
 
 use super::attach::Phone;
+use super::executable::AttachExecutable;
 use super::frames::{self, Control, Input};
 use super::legs::{Admission, Legs};
 use super::pane::{LocalPane, Notice, Pane, PaneError, Snapshot};
@@ -227,6 +228,9 @@ async fn serve(
         };
         let phones = Endpoint::bind(&call.state.status.call_id, false)?;
         let control = Endpoint::bind(&call.state.status.call_id, true)?;
+        // Hold through reconnects, the natural drain and stop confirmation.
+        // All exits from this block drop the path before releasing active.lock.
+        let _attach = AttachExecutable::create(dir, &call.state.status.call_id)?;
         call.state.status.save(dir)?;
         tracing::info!(port = call.state.status.port, "starting voice call");
         let result = call

@@ -25,10 +25,14 @@ use crate::detect::Agent;
 /// Kinds whose input box herdr reads. Any other kind is refused unread.
 pub(crate) const INPUT_BOX_AGENTS: [Agent; 3] = [Agent::Claude, Agent::Codex, Agent::Antigravity];
 /// How long `agent.prompt_into_empty_box` may wait for a pane to redraw its
-/// input box after an actual PTY resize or handoff redraw nudge. agy 1.5.32
-/// clears its input box and hides the cursor for ~150-200ms on `SIGWINCH`
-/// before redrawing the full frame.
-pub(crate) const INPUT_BOX_RESIZE_SETTLE: Duration = Duration::from_millis(500);
+/// input box after an actual PTY resize or redraw nudge. On `SIGWINCH` agy
+/// wipes its live region at once, clears the screen ~150ms later and only
+/// then redraws its whole conversation: 1.6s for 2,344 items on agy 1.6.0.
+pub(crate) const INPUT_BOX_RESIZE_SETTLE: Duration = Duration::from_secs(3);
+/// Kinds that redraw their whole screen, input box included, when herdr nudges
+/// the PTY size, so a screen herdr cannot read may be stale rather than wrong:
+/// left blank or offset by a live handoff, or by a resize the child never saw.
+pub(crate) const INPUT_BOX_REDRAW_NUDGE_AGENTS: [Agent; 1] = [Agent::Antigravity];
 
 /// A pure rule shorter than this is not taken for the box's edge.
 const MIN_RULE_CELLS: usize = 4;

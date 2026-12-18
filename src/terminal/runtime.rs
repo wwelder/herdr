@@ -287,8 +287,8 @@ impl TerminalRuntime {
     }
 
     #[cfg(unix)]
-    pub fn nudge_child_redraw_after_handoff(&self) {
-        self.0.nudge_child_redraw_after_handoff();
+    pub fn nudge_child_redraw(&self) {
+        self.0.nudge_child_redraw();
     }
 
     pub fn scroll_up(&self, lines: usize) {

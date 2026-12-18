@@ -1384,7 +1384,10 @@ impl App {
                 std::time::Instant::now(),
             ) {
                 let (code, message) = match refusal {
-                    InputBoxRefusal::Immediate(code, message) => (code, message),
+                    InputBoxRefusal::Immediate(code, message) => {
+                        log_input_box_refusal(&params.target, code, &message, false);
+                        (code, message)
+                    }
                     InputBoxRefusal::ResizeSettling(code, message) => {
                         if let Some(signal) = params.resize_settling.as_ref() {
                             signal.mark_settling(
@@ -1392,6 +1395,30 @@ impl App {
                                 Some(expected_agent),
                             );
                         }
+                        (code, message)
+                    }
+                    InputBoxRefusal::Stale(code, message) => {
+                        // A screen left stale (by a live handoff, or a resize the
+                        // child never saw) stays unreadable until the agent draws
+                        // again. Ask it to, and let the caller's retries read the
+                        // redraw as they read one after a resize.
+                        let redraw_nudged = match params.resize_settling.as_ref() {
+                            Some(signal)
+                                if cfg!(unix)
+                                    && crate::terminal::INPUT_BOX_REDRAW_NUDGE_AGENTS
+                                        .contains(&expected_agent) =>
+                            {
+                                #[cfg(unix)]
+                                runtime.nudge_child_redraw();
+                                signal.mark_settling(
+                                    terminal_id.as_str().to_owned(),
+                                    Some(expected_agent),
+                                );
+                                true
+                            }
+                            _ => false,
+                        };
+                        log_input_box_refusal(&params.target, code, &message, redraw_nudged);
                         (code, message)
                     }
                 };
@@ -1818,6 +1845,9 @@ enum InputBoxRefusal {
     /// The box was missing or mid-redraw shortly after an actual PTY resize;
     /// the API thread may briefly retry while the agent finishes redrawing.
     ResizeSettling(&'static str, String),
+    /// The box was missing or mid-redraw with no resize settling, so the
+    /// screen may be stale: a kind that redraws on a nudge may be asked to.
+    Stale(&'static str, String),
 }
 
 /// Why `agent.prompt_into_empty_box` refuses a prompt to `target` now, as an
@@ -1848,7 +1878,7 @@ fn input_box_refusal(
         Some(if recently_resized {
             InputBoxRefusal::ResizeSettling("input_box_unread", message)
         } else {
-            InputBoxRefusal::Immediate("input_box_unread", message)
+            InputBoxRefusal::Stale("input_box_unread", message)
         })
     };
     if !crate::terminal::INPUT_BOX_AGENTS.contains(&agent) {
@@ -1920,6 +1950,20 @@ fn input_box_refusal(
             crate::detect::agent_label(agent)
         )),
     }
+}
+
+/// Logs why `agent.prompt_into_empty_box` refused `target`: the API log keeps
+/// only the error code, and a refusal is diagnosed from what herdr read.
+fn log_input_box_refusal(target: &str, code: &str, reason: &str, redraw_nudged: bool) {
+    tracing::info!(
+        event = "agent.input_box.refused",
+        subsystem = "api",
+        target,
+        code,
+        redraw_nudged,
+        reason,
+        "agent input box refused a prompt"
+    );
 }
 
 fn agent_not_ready(id: String, target: &str) -> String {
@@ -3746,10 +3790,11 @@ mod tests {
             check(shrink.at),
             Some(InputBoxRefusal::ResizeSettling("input_box_unread", _))
         ));
-        // Even past INPUT_BOX_RESIZE_SETTLE, an unredrawn shrink refuses closed.
+        // Even past INPUT_BOX_RESIZE_SETTLE, an unredrawn shrink refuses closed
+        // (as a stale screen the agent may be asked to redraw).
         assert!(matches!(
             check(shrink.at + INPUT_BOX_RESIZE_SETTLE),
-            Some(InputBoxRefusal::Immediate("input_box_unread", _))
+            Some(InputBoxRefusal::Stale("input_box_unread", _))
         ));
         // Widening back without child output preserves unredrawn_shrink.
         runtime.resize(25, 80, 0, 0);
@@ -3759,7 +3804,7 @@ mod tests {
         assert!(resized.unredrawn_shrink);
         assert!(matches!(
             check(resized.at + INPUT_BOX_RESIZE_SETTLE),
-            Some(InputBoxRefusal::Immediate("input_box_unread", _))
+            Some(InputBoxRefusal::Stale("input_box_unread", _))
         ));
 
         // Non-visual OSC title updates and local clear_screen must NOT satisfy
@@ -3767,12 +3812,12 @@ mod tests {
         runtime.test_process_pty_bytes(b"\x1b]0;working\x07");
         assert!(matches!(
             check(resized.at + INPUT_BOX_RESIZE_SETTLE),
-            Some(InputBoxRefusal::Immediate("input_box_unread", _))
+            Some(InputBoxRefusal::Stale("input_box_unread", _))
         ));
         runtime.clear_screen().unwrap();
         assert!(matches!(
             check(resized.at + INPUT_BOX_RESIZE_SETTLE),
-            Some(InputBoxRefusal::Immediate("input_box_unread", _))
+            Some(InputBoxRefusal::Stale("input_box_unread", _))
         ));
 
         // agy's SIGWINCH blackout: cursor hidden, box cleared, sync-output closed.
@@ -3789,7 +3834,7 @@ mod tests {
         ));
         assert!(matches!(
             check(resized.at + INPUT_BOX_RESIZE_SETTLE),
-            Some(InputBoxRefusal::Immediate("input_box_unread", _))
+            Some(InputBoxRefusal::Stale("input_box_unread", _))
         ));
 
         // Mid-redraw (DEC 2026 still open) is also settling only within the window.
@@ -3800,7 +3845,7 @@ mod tests {
         ));
         assert!(matches!(
             check(resized.at + INPUT_BOX_RESIZE_SETTLE),
-            Some(InputBoxRefusal::Immediate("input_box_unread", _))
+            Some(InputBoxRefusal::Stale("input_box_unread", _))
         ));
 
         // A visible draft refuses immediately even right after a resize.
@@ -3824,6 +3869,153 @@ mod tests {
             .as_bytes(),
         );
         assert_eq!(check(resized.at + Duration::from_millis(10)), None);
+    }
+
+    /// agy 1.6.0 clears its screen ~150ms after `SIGWINCH` and draws again only
+    /// once it has laid out its whole conversation: 1.6s for 2,344 items. The
+    /// blank screen in between is a redraw still settling, not a missing box.
+    #[tokio::test]
+    async fn into_empty_box_check_keeps_settling_through_a_slow_full_redraw() {
+        use crate::terminal::INPUT_BOX_RESIZE_SETTLE;
+
+        let (runtime, _rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        let draw = || {
+            runtime.test_process_pty_bytes(
+                format!(
+                    "\x1b[2J\x1b[Hearlier\r\n{BOX_RULE}\r\n\x1b[94m>\x1b[39m \r\n{BOX_RULE}\r\n? for shortcuts\x1b[3;3H"
+                )
+                .as_bytes(),
+            );
+        };
+        draw();
+        runtime.resize(30, 80, 0, 0);
+        let resized = runtime.last_resize().expect("resize recorded");
+        // The live region's wipe, then the clear that precedes the slow redraw.
+        runtime.test_process_pty_bytes(b"\x1b[?25l\x1b[2A\x1b[J\x1b[?25h\x1b[2J\x1b[3J\x1b[H");
+        let check = |now| input_box_refusal(&runtime, Agent::Antigravity, "reviewer", now);
+        for elapsed in [200, 900, 1_700] {
+            assert!(
+                matches!(
+                    check(resized.at + Duration::from_millis(elapsed)),
+                    Some(InputBoxRefusal::ResizeSettling("input_box_unread", _))
+                ),
+                "{elapsed}ms after the resize"
+            );
+        }
+        assert!(matches!(
+            check(resized.at + INPUT_BOX_RESIZE_SETTLE),
+            Some(InputBoxRefusal::Stale("input_box_unread", _))
+        ));
+        draw();
+        assert_eq!(check(resized.at + Duration::from_millis(1_800)), None);
+    }
+
+    /// A screen left stale, by a live handoff that imports agy's pane without its
+    /// cursor or by a resize agy never saw, stays unreadable until agy draws
+    /// again, which an idle agy never does by itself. Only for a caller that
+    /// retries, herdr asks agy to redraw (a PTY size nudge recorded as a resize)
+    /// once per settle window, and the retry reads the redrawn box. Kinds whose
+    /// redraw is not known to restore their box are refused as before.
+    #[tokio::test]
+    async fn into_empty_box_prompt_asks_agy_to_redraw_a_stale_screen() {
+        let send = |app: &mut App, retry: Option<crate::api::schema::EmptyBoxRetryState>| {
+            let (respond_to, response_rx) = std::sync::mpsc::channel();
+            assert!(app.handle_deferred_agent_api_request(
+                crate::api::schema::Request {
+                    id: "req".into(),
+                    method: crate::api::schema::Method::AgentPromptIntoEmptyBox(
+                        AgentPromptParams {
+                            input_source: None,
+                            guest_prompt: None,
+                            resize_settling: retry,
+                            target: "reviewer".into(),
+                            text: "hello".into(),
+                            wait: None,
+                        }
+                    ),
+                },
+                respond_to,
+            ));
+            response_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("agent.prompt_into_empty_box answers")
+        };
+        let last_resize = |app: &App| {
+            let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+            app.lookup_runtime_sender(0, pane_id)
+                .expect("runtime")
+                .last_resize()
+        };
+        let retry = |pinned: Option<Agent>| {
+            crate::api::schema::EmptyBoxRetryState::new(
+                None,
+                pinned,
+                pinned.map(|_| std::time::Instant::now() + Duration::from_secs(5)),
+            )
+        };
+        let unread = |response: &str| {
+            let error: crate::api::schema::ErrorResponse =
+                serde_json::from_str(response).unwrap_or_else(|err| panic!("{err}: {response}"));
+            assert_eq!(error.error.code, "input_box_unread", "{response}");
+        };
+
+        // The box is drawn, but the cursor was left after the footer.
+        let (mut app, mut rx) = app_with_agent_screen(
+            Agent::Antigravity,
+            &[
+                "earlier output",
+                BOX_RULE,
+                "\x1b[94m>\x1b[39m ",
+                BOX_RULE,
+                "? for shortcuts",
+            ],
+        );
+        // No retry would read a redraw: refuse as before, without a nudge.
+        unread(&send(&mut app, None));
+        assert_eq!(last_resize(&app), None);
+
+        let first = retry(None);
+        unread(&send(&mut app, Some(first.clone())));
+        assert!(first.settling_occupant().is_some(), "retry was not armed");
+        let nudge = last_resize(&app).expect("redraw nudge recorded");
+        assert_nothing_written(&mut rx).await;
+
+        // Until agy draws, retries settle without nudging it again.
+        let waiting = retry(Some(Agent::Antigravity));
+        unread(&send(&mut app, Some(waiting.clone())));
+        assert!(waiting.settling_occupant().is_some());
+        assert_eq!(last_resize(&app), Some(nudge));
+        assert_nothing_written(&mut rx).await;
+
+        // agy redraws with the cursor in its box: the retry writes the prompt.
+        {
+            let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+            app.lookup_runtime_sender(0, pane_id).unwrap().test_process_pty_bytes(
+                format!(
+                    "\x1b[2J\x1b[Hearlier output\r\n{BOX_RULE}\r\n\x1b[94m>\x1b[39m \r\n{BOX_RULE}\r\n? for shortcuts\x1b[3;3H"
+                )
+                .as_bytes(),
+            );
+        }
+        let response = send(&mut app, Some(retry(Some(Agent::Antigravity))));
+        let success: SuccessResponse =
+            serde_json::from_str(&response).unwrap_or_else(|err| panic!("{err}: {response}"));
+        assert!(matches!(
+            success.result,
+            ResponseResult::AgentPrompted { .. }
+        ));
+        assert!(rx.try_recv().unwrap().starts_with(b"hello"));
+
+        // Claude Code's box is not nudged back: its stale screen refuses at once.
+        let (mut app, mut rx) = app_with_agent_screen(
+            Agent::Claude,
+            &["earlier output", BOX_RULE, "❯\u{a0}", BOX_RULE, "  footer"],
+        );
+        let claude = retry(None);
+        unread(&send(&mut app, Some(claude.clone())));
+        assert!(claude.settling_occupant().is_none());
+        assert_eq!(last_resize(&app), None);
+        assert_nothing_written(&mut rx).await;
     }
 
     #[tokio::test]

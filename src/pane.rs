@@ -1669,7 +1669,7 @@ async fn run_terminal_compression_task(
     }
 }
 
-/// Monotonic observation recorded after an actual PTY resize or handoff redraw
+/// Monotonic observation recorded after an actual PTY resize or a redraw
 /// nudge. Lets `agent.prompt_into_empty_box` wait briefly for a child redraw
 /// and avoid trusting a Ghostty-truncated pre-redraw screen as empty.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3859,8 +3859,10 @@ impl PaneRuntime {
         mark_detection_content_changed(&self.detection_content_seq);
     }
 
+    /// Asks the child to redraw its screen by briefly changing the PTY size,
+    /// recorded like a resize so `agent.prompt_into_empty_box` waits for it.
     #[cfg(unix)]
-    pub fn nudge_child_redraw_after_handoff(&self) {
+    pub fn nudge_child_redraw(&self) {
         let (rows, cols, cell_width_px, cell_height_px) = self.current_size.get();
         let _content_write_guard = match self.content_write_lock.lock() {
             Ok(guard) => guard,

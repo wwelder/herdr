@@ -32,6 +32,8 @@ const SEQ_FILE: &str = "seq";
 const INFLIGHT: &str = "inflight";
 /// The name a removed thread's folder is retired under, then a number, until it is deleted.
 const RETIRED: &str = ".retired-";
+/// The stamp of a source's timelines' lock ([`lock_stamp`]).
+const STAMP: &str = ".stamp";
 /// More than any file herdr writes and observes (a record holds a card and its reply).
 const OBSERVED_MAX: u64 = 16 * 1024 * 1024;
 const SUFFIX: &str = ".jsonl";
@@ -496,7 +498,7 @@ pub(super) fn ids(source: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
         .into_iter()
         .filter_map(|key| {
             let folder = dir(source).join(key);
-            let id = std::fs::read_to_string(folder.join(ID_FILE)).ok()?;
+            let id = try_read_text(&folder.join(ID_FILE), SMALL_MAX_BYTES).ok()??;
             (thread_dir(source, &id) == folder).then_some((id, folder))
         })
         .collect())
@@ -510,11 +512,11 @@ pub(super) fn read(source: &Path, id: &str) -> Timeline {
         failed: true,
         ..Timeline::default()
     };
-    match std::fs::read_to_string(folder.join(ID_FILE)) {
-        Ok(named) if named == id => {}
+    match try_read_text(&folder.join(ID_FILE), SMALL_MAX_BYTES) {
+        Ok(Some(named)) if named == id => {}
         // Another id under the same key, or a damaged one: nothing of it is this thread's.
-        Ok(_) => return failed(),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+        Ok(Some(_)) => return failed(),
+        Ok(None) => {
             // A folder with no id holds nothing written (the id goes first), unless it
             // can't be listed or holds lines anyway.
             return match listed(&folder) {
@@ -542,7 +544,7 @@ pub(super) fn read(source: &Path, id: &str) -> Timeline {
             continue;
         };
         let path = folder.join(&file);
-        let Ok(bytes) = std::fs::read(&path) else {
+        let Ok(Some(bytes)) = try_read_capped(&path, STATE_MAX_BYTES) else {
             timeline.unread(segment);
             timeline.failed = true;
             continue;
@@ -621,12 +623,12 @@ pub(super) fn read(source: &Path, id: &str) -> Timeline {
     }
     // The counter the lines are numbered by: none yet is none; one that can't be read is a
     // number that can't be told, so nothing is numbered after it.
-    match std::fs::read_to_string(folder.join(SEQ_FILE)) {
-        Ok(seq) => match seq.trim().parse::<u64>() {
+    match try_read_text(&folder.join(SEQ_FILE), SMALL_MAX_BYTES) {
+        Ok(Some(seq)) => match seq.trim().parse::<u64>() {
             Ok(seq) => timeline.last_seq = timeline.last_seq.max(seq),
             Err(_) => timeline.failed = true,
         },
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(None) => {}
         Err(_) => timeline.failed = true,
     }
     timeline.steps.sort_by_key(|step| step.event.seq);
@@ -724,21 +726,122 @@ pub(super) fn locked<T>(
                 "the card's timeline can't be read; nothing is recorded on it until it can",
             ));
         }
-        let mut log = Log {
-            source,
-            id,
-            folder: thread_dir(source, id),
-            timeline,
-        };
-        // Nothing goes after a step whose fate can't be told yet.
-        if !log.recover() {
-            return Err(std::io::Error::other(
-                "a step on the card's timeline can't be decided yet; nothing is recorded on it \
-                 until it can",
-            ));
+        // Odd while held: what a holder changes (a timeline, an answer, a receipt) is read by
+        // `feed.list` only from a look the stamp was even and unmoved across.
+        let held = begin(source)?;
+        let done = (|| {
+            let mut log = Log {
+                source,
+                id,
+                folder: thread_dir(source, id),
+                timeline,
+            };
+            // Nothing goes after a step whose fate can't be told yet.
+            if !log.recover() {
+                return Err(std::io::Error::other(
+                    "a step on the card's timeline can't be decided yet; nothing is recorded \
+                     on it until it can",
+                ));
+            }
+            f(&mut log)
+        })();
+        // Left odd, a look is taken under the lock instead ([`holding`]), which sets it even.
+        if let Err(err) = settle(source, held) {
+            tracing::warn!(error = %err, "feed: couldn't set a timelines' stamp even");
         }
-        f(&mut log)
+        done
     })
+}
+
+/// The stamp of `source`'s timelines' lock: every holder of it makes it odd before it changes
+/// anything and even (and larger) once it is done ([`locked`]). A look that saw every
+/// source's stamp even, and the same once it was done, saw nothing being changed. None when
+/// no lock was ever held; an error when it can't be read.
+pub(super) fn lock_stamp(source: &Path) -> std::io::Result<Option<u64>> {
+    try_read_text(&dir(source).join(STAMP), SMALL_MAX_BYTES)?
+        .map(|text| {
+            text.trim()
+                .parse::<u64>()
+                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+        })
+        .transpose()
+}
+
+/// Makes the stamp of `source` odd for a holder of its lock, and returns it: one past an even
+/// one; else (left odd by a holder that died, or not a number in a regular file) a new one no
+/// look can have seen, written over what is there.
+fn begin(source: &Path) -> std::io::Result<u64> {
+    let path = dir(source).join(STAMP);
+    let held = match lock_stamp(source) {
+        Ok(None) => 1,
+        Ok(Some(stamp)) if stamp % 2 == 0 => stamp.saturating_add(1),
+        _ => {
+            if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
+                std::fs::remove_dir_all(&path)?;
+            }
+            let nanos = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |since| since.as_nanos());
+            u64::try_from(nanos).unwrap_or(u64::MAX - 1) | 1
+        }
+    };
+    write_private(&path, held.to_string().as_bytes())?;
+    Ok(held)
+}
+
+/// Sets the stamp of `source` even, after the odd `held`.
+fn settle(source: &Path, held: u64) -> std::io::Result<()> {
+    write_private(
+        &dir(source).join(STAMP),
+        held.saturating_add(1).to_string().as_bytes(),
+    )
+}
+
+/// Runs `f` with the timelines' lock of each of `sources` (folders of `feeds`, in the order
+/// given) held, so nothing herdr changes in them meanwhile; a stamp that is not even (left odd
+/// by a holder that died, or damaged) is made even anew. Each lock is taken once, however
+/// many names its folder goes by. A source whose lock can't be taken is read as it is.
+pub(super) fn holding<T>(feeds: &Path, sources: &[String], f: impl FnOnce() -> T) -> T {
+    let mut held = Vec::new();
+    let mut taken = std::collections::HashSet::new();
+    for source in sources {
+        let source = feeds.join(source);
+        let path = dir(&source).join(LOCK);
+        let opened = private_dir(&source.join(STATE_DIR))
+            .and_then(|()| private_dir(&dir(&source)))
+            .and_then(|()| open_lock(&path, true))
+            .and_then(|lock| Ok((lock_key(&lock, &path)?, lock)));
+        let Ok((key, lock)) = opened else {
+            continue;
+        };
+        if !taken.insert(key) || lock.lock().is_err() {
+            continue;
+        }
+        if !lock_stamp(&source).is_ok_and(|stamp| stamp.is_none_or(|stamp| stamp % 2 == 0)) {
+            let _ = begin(&source).and_then(|odd| settle(&source, odd));
+        }
+        held.push(lock);
+    }
+    let done = f();
+    drop(held);
+    done
+}
+
+/// What tells the lock file open as `lock` (at `path`) from any other: its device and inode
+/// where there are such, else its path with every link followed.
+fn lock_key(lock: &std::fs::File, path: &Path) -> std::io::Result<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let _ = path;
+        let meta = lock.metadata()?;
+        Ok(format!("{}:{}", meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = lock;
+        Ok(std::fs::canonicalize(path)?.to_string_lossy().into_owned())
+    }
 }
 
 /// How much room a step may take: a publisher's is refused once its round is full; herdr's
@@ -771,7 +874,18 @@ impl Log<'_> {
         if !file.exists() {
             create_private(&file, b"")?;
         }
-        let mut out = std::fs::OpenOptions::new().append(true).open(&file)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.append(true);
+        // Never waited on to open, and only a regular file is written to.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+        let mut out = options.open(&file)?;
+        if !out.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "not a regular file",
+            ));
+        }
         let mut line = Vec::with_capacity(bytes.len() + 2);
         // A line a crash cut short stays on its own line, counted as unreadable.
         if self.timeline.torn.remove(&segment) {
@@ -888,11 +1002,7 @@ impl Log<'_> {
         let folder = self.folder.join(INFLIGHT);
         private_dir(&self.folder)?;
         private_dir(&folder)?;
-        let mut options = std::fs::OpenOptions::new();
-        options.create(true).truncate(false).write(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let lock = options.open(folder.join(format!("{seq}.lock")))?;
+        let lock = open_lock(&folder.join(format!("{seq}.lock")), true)?;
         lock.lock()?;
         Ok(lock)
     }
@@ -1002,7 +1112,7 @@ impl Log<'_> {
     /// Whether a writer still holds the pending step `seq`.
     fn in_flight(&self, seq: u64) -> std::io::Result<bool> {
         let path = self.folder.join(INFLIGHT).join(format!("{seq}.lock"));
-        let lock = match std::fs::OpenOptions::new().write(true).open(path) {
+        let lock = match open_lock(&path, false) {
             Ok(lock) => lock,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(err) => return Err(err),

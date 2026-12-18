@@ -121,6 +121,7 @@ fn answer(dir: &Path, source: &str, id: &str, at: OffsetDateTime) -> String {
     )
     .unwrap();
     receipts::lookup(dir, source, id, generation.as_deref())
+        .unwrap()
         .and_then(|reply| reply["answer"].as_str().map(str::to_owned))
         .or_else(|| {
             std::fs::read_to_string(dir.join(source).join(format!("{id}{REPLY_SUFFIX}")))
@@ -421,7 +422,12 @@ fn herdr_state_from_before_threads_lists_as_before_and_reads_as_threads() {
     assert_eq!(outside(&after), outside(&before));
     list(dir, now());
     thread_of(dir, "kg", "q", now()).unwrap();
-    assert_eq!(snapshot(dir), after);
+    // Nothing more is recorded; the stamp of the timelines' lock moves with each holder.
+    let stamped = |mut files: BTreeMap<PathBuf, Vec<u8>>| {
+        files.remove(&timelines.join(".stamp"));
+        files
+    };
+    assert_eq!(stamped(snapshot(dir)), stamped(after));
 
     // A card without a thread is served as before: no `thread` key.
     assert!(serde_json::to_value(FeedCardInfo::default())
@@ -3287,34 +3293,51 @@ fn a_thread_is_removed_all_at_once_or_not_at_all() {
 }
 
 #[test]
-fn a_listing_read_before_an_answer_is_read_again() {
+fn a_look_taken_while_herdr_writes_is_taken_again_or_under_the_locks() {
     let root = TestDir::new();
     let dir = root.0.as_path();
     let kg = plain(dir, "kg");
     let fleet = managed(dir, "fleet");
-    // A plain question, one with a generation, and a managed one.
     write(&kg.join("p.json"), question("Plain?", None));
     write(&kg.join("q.json"), question("Ship?", Some("g1")));
     write(&fleet.join("m.json"), question("Merge?", Some("g1")));
-    let look = || {
-        let (mut found, sequences) = crate::api::feed::collect(dir, now(), None);
-        annotate(dir, &mut found, &sequences, now())
-    };
-    assert!(!look());
+    list(dir, now());
+    let stamps = || ["kg", "fleet"].map(|source| trace::lock_stamp(&dir.join(source)).unwrap());
     for (source, id) in [("kg", "p"), ("kg", "q"), ("fleet", "m")] {
-        // The cards are read, then the owner's answer is given and recorded.
+        // Cards read, then an answer given however it is: the stamps say a look then is not
+        // one to take.
+        let before = stamps();
+        assert!(before.iter().flatten().all(|stamp| stamp % 2 == 0));
         let (mut found, sequences) = crate::api::feed::collect(dir, now(), None);
         answer(dir, source, id, now());
-        assert!(
-            annotate(dir, &mut found, &sequences, now()),
-            "{source}/{id}"
-        );
-        // Read again, it is shown answered, and nothing is read again for it.
-        assert!(!look(), "{source}/{id}");
+        annotate(dir, &mut found, &sequences, now(), true);
+        assert_ne!(stamps(), before, "{source}/{id}");
+        // A look taken again shows it answered, in one round.
+        // A managed answer is listed as `<id>/<answer>`, its card no longer.
+        let listed = list(dir, now());
+        let cards: Vec<&FeedCardInfo> = listed
+            .iter()
+            .filter(|card| {
+                card.source == source
+                    && card
+                        .id
+                        .split_once('/')
+                        .map_or(card.id.as_str(), |(id, _)| id)
+                        == id
+            })
+            .collect();
+        assert_eq!(cards.len(), 1, "{source}/{id}");
+        assert_ne!(cards[0].state, FeedState::Unanswered, "{source}/{id}");
+        assert_eq!(summary(cards[0]).rounds, 1, "{source}/{id}");
     }
-    // An answer whose files are gone is not looked for.
-    std::fs::remove_file(kg.join(format!("p{REPLY_SUFFIX}"))).unwrap();
-    assert!(!look());
+    // A holder that died left its stamp odd: the look is taken under the locks, which set
+    // it even.
+    std::fs::write(trace::dir(&kg).join(".stamp"), "7").unwrap();
+    let listed = list(dir, now());
+    assert_ne!(find(&listed, "kg", "q").state, FeedState::Unanswered);
+    assert!(trace::lock_stamp(&kg)
+        .unwrap()
+        .is_some_and(|stamp| stamp % 2 == 0));
 }
 
 #[test]
@@ -3348,4 +3371,210 @@ fn a_reply_holds_only_a_card_that_waits_and_it_is_pushed_once_cleared() {
     let pushed = new_cards(dir, &seen, now());
     assert_eq!(pushed.len(), 1);
     assert_eq!(pushed[0].id, "q");
+}
+
+#[test]
+fn a_reply_answers_the_question_recorded_for_it_and_history_shows_that_question() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let kg = plain(dir, "kg");
+    write(&kg.join("q.json"), question("Ship?", Some("g1")));
+    let first = answer(dir, "kg", "q", now());
+    // Written over under the same question: history shows the question as answered.
+    write(&kg.join("q.json"), question("Ship it now?", Some("g1")));
+    let thread = thread_of(dir, "kg", "q", now()).unwrap();
+    assert!(thread.rounds[0]
+        .card
+        .as_deref()
+        .is_some_and(|card| card.contains("\"Ship?\"")));
+    // herdr's copy of the card is gone: the timeline still says which question the reply
+    // answers, so it answers no other.
+    for file in names(&kg.join(STATE_DIR)) {
+        if file.starts_with(&format!("{first}@")) {
+            std::fs::remove_file(kg.join(STATE_DIR).join(file)).unwrap();
+        }
+    }
+    write(&kg.join("q.json"), question("Ship the other?", Some("g2")));
+    let listed = list(dir, now());
+    let card = find(&listed, "kg", "q");
+    assert!(card.reply.is_none());
+    assert_eq!(card.error.as_deref(), Some(receipts::REPLY_OCCUPIED));
+    let thread = thread_of(dir, "kg", "q", now()).unwrap();
+    assert_eq!(thread.rounds[0].generation.as_deref(), Some("g1"));
+    assert!(thread.rounds[0].card.is_none());
+    // The g2 question is recorded though a reply holds it from being answered.
+    assert!(trace::read(&kg, "q")
+        .events()
+        .iter()
+        .any(|step| step.kind == "asked" && step.generation.as_deref() == Some("g2")));
+}
+
+#[test]
+fn the_copy_of_a_card_its_reply_still_answers_outlives_its_keep() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let kg = plain(dir, "kg");
+    let old = now() - secs(40 * DAY);
+    write(&kg.join("q.json"), question("Ship?", Some("g1")));
+    let first = answer(dir, "kg", "q", old);
+    write(&kg.join("r.json"), question("Merge?", None));
+    // Answering another card drops the answers kept past their keep, not this one.
+    answer(dir, "kg", "r", now());
+    assert!(kg.join(STATE_DIR).join(format!("{first}@q.json")).exists());
+    // Once its reply is taken, it goes.
+    std::fs::remove_file(kg.join(format!("q{REPLY_SUFFIX}"))).unwrap();
+    std::fs::remove_file(kg.join("q.json")).unwrap();
+    age_all(&trace::folder(&kg, "q"), secs(40 * DAY));
+    write(&kg.join("s.json"), question("Tag?", None));
+    answer(dir, "kg", "s", now());
+    assert!(!kg.join(STATE_DIR).join(format!("{first}@q.json")).exists());
+}
+
+#[test]
+fn the_head_is_the_live_questions_answer() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let fleet = managed(dir, "fleet");
+    write(&fleet.join("q.json"), question("Ship?", Some("g1")));
+    answer(dir, "fleet", "q", now() - secs(60));
+    write(&fleet.join("q.json"), question("Ship again?", Some("g2")));
+    answer(dir, "fleet", "q", now());
+    // The publisher puts the g1 card back: its answer stands for the thread.
+    write(&fleet.join("q.json"), question("Ship?", Some("g1")));
+    let thread = thread_of(dir, "fleet", "q", now()).unwrap();
+    let head = thread.head.unwrap();
+    assert_eq!(
+        head.question.map(|question| question.generation).as_deref(),
+        Some("g1")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_source_that_cannot_be_listed_is_never_taken_for_one_with_no_card() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let fleet = managed(dir, "fleet");
+    write(&fleet.join("q.json"), question("Ship?", Some("g1")));
+    answer(dir, "fleet", "q", now());
+    write(&fleet.join("q.json"), question("Ship again?", Some("g2")));
+    // Searchable, not listable: whether a card is live under the id can't be told. (As root
+    // every folder can be listed: nothing to see.)
+    std::fs::set_permissions(&fleet, std::fs::Permissions::from_mode(0o311)).unwrap();
+    if std::fs::read_dir(&fleet).is_ok() {
+        std::fs::set_permissions(&fleet, std::fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    let looked = receipts::lookup(dir, "fleet", "q", None);
+    // With the question named, the live card is not looked for.
+    let named = receipts::lookup(dir, "fleet", "q", Some("g1"));
+    std::fs::set_permissions(&fleet, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(named.unwrap().is_some());
+    assert_eq!(looked.unwrap_err().code, "feed_read_failed");
+    assert!(receipts::lookup(dir, "fleet", "q", None).unwrap().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_timeline_file_that_is_no_file_holds_nothing_up() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let kg = plain(dir, "kg");
+    write(&kg.join("q.json"), question("Ship?", Some("g1")));
+    list(dir, now());
+    let segment = trace::folder(&kg, "q").join("1.jsonl");
+    std::fs::remove_file(&segment).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(&segment)
+        .status()
+        .is_ok_and(|status| status.success());
+    if !made {
+        return;
+    }
+    // Read as one that can't be read: listed, and nothing is written on it.
+    assert!(trace::read(&kg, "q").failed);
+    find(&list(dir, now()), "kg", "q");
+    let refused = act(
+        dir,
+        &FeedActParams {
+            source: "kg".into(),
+            id: "q".into(),
+            generation: Some("g1".into()),
+            action: Some("yes".into()),
+            text: None,
+        },
+        HANDLER_TIMEOUT,
+        now(),
+    )
+    .unwrap_err();
+    assert_eq!(refused.code, "feed_write_failed");
+}
+
+#[test]
+fn a_listing_records_a_question_a_reply_holds() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let kg = plain(dir, "kg");
+    write(&kg.join("q.json"), question("Ship?", Some("g1")));
+    answer(dir, "kg", "q", now());
+    write(&kg.join("q.json"), question("Ship the other?", Some("g2")));
+    let listed = list(dir, now());
+    assert_eq!(
+        find(&listed, "kg", "q").error.as_deref(),
+        Some(receipts::REPLY_OCCUPIED)
+    );
+    assert!(trace::read(&kg, "q")
+        .events()
+        .iter()
+        .any(|step| step.kind == "asked" && step.generation.as_deref() == Some("g2")));
+}
+
+#[test]
+fn a_reply_left_where_its_card_was_keeps_what_it_answered() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let kg = plain(dir, "kg");
+    let old = now() - secs(40 * DAY);
+    write(&kg.join("q.json"), question("Ship?", Some("g1")));
+    let first = answer(dir, "kg", "q", old);
+    // The publisher takes the card and leaves the reply.
+    std::fs::remove_file(kg.join("q.json")).unwrap();
+    age_all(&trace::folder(&kg, "q"), secs(40 * DAY));
+    write(&kg.join("r.json"), question("Merge?", None));
+    answer(dir, "kg", "r", now());
+    prune_traces(&kg, now().unix_timestamp() - (30 * DAY) as i64);
+    // Its copy and its timeline stay, so asked again under g2 it answers no new question.
+    assert!(kg.join(STATE_DIR).join(format!("{first}@q.json")).exists());
+    assert!(trace::folder(&kg, "q").exists());
+    write(&kg.join("q.json"), question("Ship the other?", Some("g2")));
+    assert_eq!(
+        find(&list(dir, now()), "kg", "q").error.as_deref(),
+        Some(receipts::REPLY_OCCUPIED)
+    );
+}
+
+#[test]
+fn a_stamp_that_is_not_one_holds_nothing_up() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let kg = plain(dir, "kg");
+    write(&kg.join("q.json"), question("Ship?", Some("g1")));
+    list(dir, now());
+    let stamp = trace::dir(&kg).join(".stamp");
+    // Cut short, or not a file: written anew by the next holder, and by a look under the locks.
+    std::fs::write(&stamp, b"").unwrap();
+    answer(dir, "kg", "q", now());
+    assert!(trace::lock_stamp(&kg)
+        .unwrap()
+        .is_some_and(|stamp| stamp % 2 == 0));
+    std::fs::remove_file(&stamp).unwrap();
+    std::fs::create_dir(&stamp).unwrap();
+    find(&list(dir, now()), "kg", "q");
+    assert!(trace::lock_stamp(&kg)
+        .unwrap()
+        .is_some_and(|stamp| stamp % 2 == 0));
+    // A stray file among the sources is no source.
+    std::fs::write(dir.join("notes.txt"), b"x").unwrap();
+    find(&list(dir, now()), "kg", "q");
 }

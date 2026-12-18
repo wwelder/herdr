@@ -69,6 +69,12 @@ const CARD_MAX_BYTES: u64 = 256 * 1024;
 /// The most a reply file is read of: far more than any answer's text, which was never capped
 /// as a card is; `feed.act` writes none larger.
 const REPLY_MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// What a file of herdr's own state is read within: answers it keeps, timelines' rounds,
+/// orders, read marks and what was pushed.
+const STATE_MAX_BYTES: u64 = 64 << 20;
+/// What a small file of herdr's own is read within: a timeline's id or counter, a claim, a
+/// wake.
+const SMALL_MAX_BYTES: u64 = 64 << 10;
 // ponytail: newest-written first with a flat cap, so a flood of info cards could push an
 // old unanswered one out; rank answerable cards first if that ever happens.
 const MAX_CARDS: usize = 300;
@@ -145,15 +151,7 @@ fn prune_traces(dir: &Path, now: OffsetDateTime) {
 /// [`ANSWERED_KEEP`], or while their thread goes on. The cap ([`MAX_CARDS`]) is on settled
 /// cards only: it never hides an unresolved answer or a thread that is not settled.
 pub(crate) fn list(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
-    // Read again while an answer committed after a card was read ([`thread::annotate`]).
-    let mut tries = 0;
-    let mut found = loop {
-        tries += 1;
-        let (mut found, sequences) = collect(dir, now, None);
-        if !thread::annotate(dir, &mut found, &sequences, now) || tries == 3 {
-            break found;
-        }
-    };
+    let mut found = consistent(dir, now);
     thread::sort(&mut found);
     let mut ordinary = 0;
     found
@@ -174,6 +172,49 @@ pub(crate) fn list(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
         })
         .map(|(_, card)| card)
         .collect()
+}
+
+/// How many looks [`consistent`] takes before it takes one under the locks.
+const LOOKS: usize = 3;
+
+/// Every card `feed.list` lists with its thread, from one look at what herdr wrote: its cards,
+/// answers, receipts and timelines as they stood together. A look is taken as it is when every
+/// source's timelines' stamp ([`trace::lock_stamp`]) was even before it and the same after it, so
+/// nothing herdr changes was being changed while it looked; else it is taken again, and at
+/// last with every source's lock held ([`trace::holding`]). Only the first look records what
+/// the cards say a timeline has not got, so no look is spoiled by its own recording. What a
+/// publisher writes meanwhile is newer cards, which their timelines record next.
+fn consistent(dir: &Path, now: OffsetDateTime) -> Vec<(SystemTime, FeedCardInfo)> {
+    let sources: Vec<String> = names(dir)
+        .into_iter()
+        .filter(|source| dir.join(source).is_dir())
+        .collect();
+    let stamps = || -> Option<Vec<(&String, Option<u64>)>> {
+        sources
+            .iter()
+            .map(|source| {
+                let stamp = trace::lock_stamp(&dir.join(source)).ok()?;
+                stamp
+                    .is_none_or(|stamp| stamp % 2 == 0)
+                    .then_some((source, stamp))
+            })
+            .collect()
+    };
+    for look in 0..LOOKS {
+        let Some(before) = stamps() else {
+            continue;
+        };
+        let (mut found, sequences) = collect(dir, now, None);
+        thread::annotate(dir, &mut found, &sequences, now, look == 0);
+        if stamps().is_some_and(|after| after == before) {
+            return found;
+        }
+    }
+    trace::holding(dir, &sources, || {
+        let (mut found, sequences) = collect(dir, now, None);
+        thread::annotate(dir, &mut found, &sequences, now, false);
+        found
+    })
 }
 
 /// `feed.thread`: the thread `id` of `source` (see [`thread`]), with every round
@@ -198,16 +239,15 @@ pub(crate) fn thread_of(
             format!("{source}/{id}: no card, answer or step is kept under this id"),
         )
     };
-    let source_dir = dir.join(source);
-    if !source_dir.is_dir() {
+    let Some(source_dir) = exact_source(dir, source)? else {
         return Err(not_found());
-    }
-    // One look under the thread's lock, once what its files say happened is recorded: the
-    // cards, then what the files say since, so its timeline has what the cards say; its head's
-    // summary and details come from that one look.
+    };
+    // One look under its source's timelines' lock, so nothing herdr writes there changes
+    // meanwhile, once what its files say happened is recorded: the cards, its timeline and
+    // its head's summary all come from it. A card a publisher writes after the record is
+    // newer than its timeline, as a listing can show, and is recorded next.
     thread::touch(&source_dir, id, now, |log, _| {
         let (mut found, sequences) = collect(dir, now, Some(source));
-        thread::refresh(log, &source_dir, id, now)?;
         Ok(thread::thread(
             dir,
             &mut found,
@@ -313,7 +353,8 @@ fn collect(
 fn scan_kept(source_dir: &Path, source: &str) -> Vec<(SystemTime, FeedCardInfo, String)> {
     let kept = source_dir.join(STATE_DIR);
     let mut found = Vec::new();
-    for file in names(&kept) {
+    let listed: std::collections::HashSet<String> = names(&kept).into_iter().collect();
+    for file in &listed {
         let Some(name) = file.strip_suffix(".json") else {
             continue;
         };
@@ -323,10 +364,10 @@ fn scan_kept(source_dir: &Path, source: &str) -> Vec<(SystemTime, FeedCardInfo, 
         let Some((answer, id)) = name.split_once('@') else {
             continue;
         };
-        let Some(archive) = load_kept(&kept, answer, id) else {
+        let Ok(Some(archive)) = try_load_listed(&kept, answer, id, Some(&listed)) else {
             continue;
         };
-        let path = kept.join(&file);
+        let path = kept.join(file);
         let modified = std::fs::metadata(&path)
             .and_then(|meta| meta.modified())
             .unwrap_or(SystemTime::UNIX_EPOCH);
@@ -367,10 +408,32 @@ pub(super) fn try_load_kept(
     answer: &str,
     id: &str,
 ) -> std::io::Result<Option<KeptArchive>> {
+    try_load_listed(state, answer, id, None)
+}
+
+/// [`try_load_kept`], its names checked against `listed` (the names of `state` as listed,
+/// so a listing of them is not read again for each) when given.
+pub(super) fn try_load_listed(
+    state: &Path,
+    answer: &str,
+    id: &str,
+    listed: Option<&std::collections::HashSet<String>>,
+) -> std::io::Result<Option<KeptArchive>> {
     if !kept_name(answer, id) {
         return Ok(None);
     }
-    let card_path = state.join(format!("{answer}@{id}.json"));
+    let card_name = format!("{answer}@{id}.json");
+    let reply_name = format!("{answer}@{id}{REPLY_SUFFIX}");
+    let card_path = state.join(&card_name);
+    let reply_path = state.join(&reply_name);
+    // Under exactly its names: another spelling is another card's answer.
+    let exact = match listed {
+        Some(listed) => listed.contains(&card_name) && listed.contains(&reply_name),
+        None => named_exactly(&card_path)? && named_exactly(&reply_path)?,
+    };
+    if !exact {
+        return Ok(None);
+    }
     match std::fs::metadata(&card_path) {
         Ok(meta) if !meta.is_file() || meta.len() > CARD_MAX_BYTES => return Ok(None),
         Ok(_) => {}
@@ -388,8 +451,9 @@ pub(super) fn try_load_kept(
     }) else {
         return Ok(None);
     };
-    // Read whole, as before: an answer's text was never capped as a card is.
-    let Some(reply) = try_read(&state.join(format!("{answer}@{id}{REPLY_SUFFIX}")))? else {
+    // Read within what herdr's own files are read within, not capped as a card is: an
+    // answer's text is longer than a card may be.
+    let Some(reply) = try_read(&reply_path)? else {
         return Ok(None);
     };
     let Ok(reply) = String::from_utf8(reply) else {
@@ -560,10 +624,13 @@ fn answered_at(reply: &str) -> Option<i64> {
 /// The read marks of the cards in `source_dir`: both files' ([`Mark`]).
 fn read_marks(source_dir: &Path) -> Vec<Mark> {
     let state = source_dir.join(STATE_DIR);
-    [READ_FILE, ROUNDS_READ_FILE]
+    // This herdr's own first, then the bare ones that mirror them ([`edit_marks`]).
+    [ROUNDS_READ_FILE, READ_FILE]
         .iter()
         .flat_map(|file| {
-            std::fs::read_to_string(state.join(file))
+            try_read_text(&state.join(file), STATE_MAX_BYTES)
+                .ok()
+                .flatten()
                 .map(|text| text.lines().filter_map(mark_of).collect::<Vec<Mark>>())
                 .unwrap_or_default()
         })
@@ -654,11 +721,9 @@ fn edit_marks(source_dir: &Path, edit: impl FnOnce(&mut Vec<Mark>)) -> std::io::
     private_dir(&state)?;
     with_lock(&state.join(".lock"), || {
         let mut marks: Vec<Mark> = Vec::new();
-        for file in [READ_FILE, ROUNDS_READ_FILE] {
-            match std::fs::read_to_string(state.join(file)) {
-                Ok(text) => marks.extend(text.lines().filter_map(mark_of)),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err),
+        for file in [ROUNDS_READ_FILE, READ_FILE] {
+            if let Some(text) = try_read_text(&state.join(file), STATE_MAX_BYTES)? {
+                marks.extend(text.lines().filter_map(mark_of));
             }
         }
         let of_kind = |marks: &[Mark], bare: bool| -> Vec<Mark> {
@@ -685,10 +750,29 @@ fn edit_marks(source_dir: &Path, edit: impl FnOnce(&mut Vec<Mark>)) -> std::io::
             .filter(|mark| !gone.contains(mark.id.as_str()))
             .collect();
         bare.drain(..bare.len().saturating_sub(READ_MARKS_MAX));
-        for (file, kept, was) in [
-            (READ_FILE, &bare, &before.0),
-            (ROUNDS_READ_FILE, &own, &before.1),
+        // The bare file mirrors this herdr's marks for an older herdr: what it loses goes
+        // first and what it gains last, so when one write stands without the next (a crash,
+        // a failed write) no bare mark this herdr wrote stands without its own mark. Readers
+        // read the own marks first ([`read_marks`]), so one between the writes of a mark
+        // taken back reads it whole; one between the writes of a mark made may see the bare
+        // mark alone, which marks read only the question live now.
+        let losing: Vec<Mark> = before
+            .0
+            .iter()
+            .filter(|mark| bare.contains(mark))
+            .cloned()
+            .collect();
+        let mut written = before.0.clone();
+        for (file, kept) in [
+            (READ_FILE, &losing),
+            (ROUNDS_READ_FILE, &own),
+            (READ_FILE, &bare),
         ] {
+            let was = if file == READ_FILE {
+                &written
+            } else {
+                &before.1
+            };
             if kept == was {
                 continue;
             }
@@ -698,6 +782,9 @@ fn edit_marks(source_dir: &Path, edit: impl FnOnce(&mut Vec<Mark>)) -> std::io::
                 text.push('\n');
             }
             write_private(&state.join(file), text.as_bytes())?;
+            if file == READ_FILE {
+                written.clone_from(kept);
+            }
         }
         Ok(())
     })
@@ -761,7 +848,7 @@ pub(crate) fn mark(dir: &Path, params: &FeedMarkParams) -> Result<(), ErrorBody>
             .filter(|card| card.source == source && !card.id.contains('/'))
             .map(|card| (card.id.as_str(), card.generation.as_deref()))
             .collect();
-        if !ids.is_empty() && dir.join(&source).is_dir() {
+        if !ids.is_empty() && exact_source(dir, &source)?.is_some() {
             by_source.insert(source, ids);
         }
     }
@@ -772,16 +859,19 @@ pub(crate) fn mark(dir: &Path, params: &FeedMarkParams) -> Result<(), ErrorBody>
         let rounds: Vec<(String, Option<String>, bool)> = ids
             .iter()
             .map(|(id, generation)| {
-                let live = is_card_name(id)
-                    .then(|| receipts::live_round(&source_dir, id))
-                    .flatten();
+                let live = if is_card_name(id) {
+                    receipts::live_round(&source_dir, id)
+                        .map_err(|err| error("feed_read_failed", err.to_string()))?
+                } else {
+                    None
+                };
                 let generation = generation
                     .map(str::to_owned)
                     .or_else(|| live.clone().flatten());
                 let is_live = live.is_some_and(|live| live == generation);
-                ((*id).to_owned(), generation, is_live)
+                Ok(((*id).to_owned(), generation, is_live))
             })
-            .collect();
+            .collect::<Result<_, ErrorBody>>()?;
         edit_marks(&source_dir, |marks| {
             for (id, generation, is_live) in &rounds {
                 let own = Mark::own(id, generation.as_deref());
@@ -851,9 +941,16 @@ impl Kept {
                 if !is_card_name(&id) {
                     continue;
                 }
-                let _ = thread::touch(&source_dir, &id, now, |_, _| {
+                let _ = thread::touch(&source_dir, &id, now, |_, live| {
                     if !thread::keeps(&source_dir, &id, oldest, now) {
-                        for file in &files {
+                        // Not the copy of the card a reply still beside it answered: it
+                        // stays the question that reply answers while the reply does.
+                        let beside = live.beside().map(|answer| format!("{answer}@"));
+                        for file in files.iter().filter(|file| {
+                            !beside
+                                .as_deref()
+                                .is_some_and(|prefix| file.starts_with(prefix))
+                        }) {
                             let _ = std::fs::remove_file(state.join(file));
                         }
                     }
@@ -982,11 +1079,7 @@ pub(crate) struct NewCard {
 // are a few MB. Drop ids gone from `dir` for a month if it ever matters.
 pub(crate) fn new_cards(dir: &Path, seen: &Path, now: OffsetDateTime) -> Vec<NewCard> {
     let claimed = with_lock(&seen.with_file_name(".feeds-pushed.lock"), || {
-        let known = match std::fs::read_to_string(seen) {
-            Ok(text) => Some(text),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
-            Err(err) => return Err(err),
-        };
+        let known = try_read_text(seen, STATE_MAX_BYTES)?;
         let cards = scan(dir, now);
         // Each question asked and not answered beside it: what its timeline records.
         let questions: Vec<(String, String, String)> = cards
@@ -1122,11 +1215,7 @@ fn with_lock<T>(path: &Path, operation: impl FnOnce() -> std::io::Result<T>) -> 
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)?;
+    let lock = open_lock(path, true)?;
     lock.lock()?;
     operation()
 }
@@ -1220,17 +1309,21 @@ pub(crate) fn claim_images(
 pub(crate) const MAX_CARD_IMAGES: usize = images::MAX_IMAGES;
 
 pub(crate) fn reply_response(request_id: String, params: &FeedReplyParams) -> String {
-    serde_json::to_string(&SuccessResponse {
-        id: request_id,
-        result: ResponseResult::FeedReply {
-            reply: receipts::lookup(
-                &feeds_dir(),
-                &params.source,
-                &params.id,
-                params.generation.as_deref(),
-            ),
-        },
-    })
+    match receipts::lookup(
+        &feeds_dir(),
+        &params.source,
+        &params.id,
+        params.generation.as_deref(),
+    ) {
+        Ok(reply) => serde_json::to_string(&SuccessResponse {
+            id: request_id,
+            result: ResponseResult::FeedReply { reply },
+        }),
+        Err(error) => serde_json::to_string(&ErrorResponse {
+            id: request_id,
+            error,
+        }),
+    }
     .expect("feed.reply response serializes")
 }
 
@@ -1478,6 +1571,14 @@ fn ask_inner(
         return Err(error("invalid_params", "card is larger than 256 KiB"));
     }
     let source_dir = dir.join(source);
+    // On a file system that takes a name in any case, the folder of another spelling is not
+    // this source's: its answers are read under exactly this one ([`exact_source`]).
+    if source_dir.exists() && exact_source(dir, source)?.is_none() {
+        return Err(error(
+            "invalid_params",
+            "a source of that name is there under another spelling",
+        ));
+    }
     std::fs::create_dir_all(&source_dir)
         .map_err(|create| error("feed_write_failed", create.to_string()))?;
     let questions = if wait {
@@ -1586,9 +1687,12 @@ impl Card {
     }
 
     fn expired(&self, now: OffsetDateTime) -> bool {
-        self.expires.as_deref().is_some_and(|expires| {
-            OffsetDateTime::parse(expires, &Rfc3339).is_ok_and(|expires| now >= expires)
-        })
+        self.expires_at().is_some_and(|expires| now >= expires)
+    }
+
+    /// When it expires, when it says so.
+    fn expires_at(&self) -> Option<OffsetDateTime> {
+        OffsetDateTime::parse(self.expires.as_deref()?, &Rfc3339).ok()
     }
 }
 
@@ -1637,7 +1741,12 @@ fn act(
             "source and id must be plain file names",
         ));
     }
-    let source_dir = dir.join(&params.source);
+    let Some(source_dir) = exact_source(dir, &params.source)? else {
+        return Err(error(
+            "feed_card_not_found",
+            format!("{}/{}: no such source", params.source, params.id),
+        ));
+    };
     let blocking_path = receipts::waiting_dir(&source_dir).join(format!("{}.json", params.id));
     let blocking = blocking_path.is_file();
     let card_path = if blocking {
@@ -1792,7 +1901,7 @@ fn act(
         beside: true,
         started,
     };
-    let logged = receipts::answering(&source_dir, &question, false, now, |log, _| {
+    let logged = receipts::answering(&source_dir, &question, false, now, |log, _, deadline| {
         let text = thread::answer_text(value.as_ref(), &String::from_utf8_lossy(&reply));
         // A question with no generation is asked, as the owner saw it, with its answer, and
         // the answer goes on that round.
@@ -1826,7 +1935,11 @@ fn act(
                 }
             }
         }
-        if let Err(refused) = write_once(&reply_path, &reply) {
+        // Unexpired as it is published ([`receipts::Deadline`]).
+        if let Err(refused) = deadline
+            .check()
+            .and_then(|()| write_once(&reply_path, &reply))
+        {
             for step in prepared {
                 log.abort(step);
             }
@@ -1997,7 +2110,9 @@ fn deliver(asker: &Asker, prompt: &str, timeout: Duration) -> Result<(), String>
 
 /// Records `outcome` in the card herdr wrote (`feed.ask`), atomically.
 fn set_outcome(card_path: &Path, outcome: &str) -> std::io::Result<()> {
-    let mut card: serde_json::Value = serde_json::from_slice(&std::fs::read(card_path)?)?;
+    let bytes = try_read_capped(card_path, CARD_MAX_BYTES)?
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+    let mut card: serde_json::Value = serde_json::from_slice(&bytes)?;
     if let Some(object) = card.as_object_mut() {
         object.insert("outcome".into(), serde_json::json!(outcome));
     }
@@ -2195,11 +2310,37 @@ fn try_names(dir: &Path) -> std::io::Result<Vec<String>> {
 /// Reads the file at `path` whole: none when it is not there, an error when it can't be
 /// told.
 fn try_read(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err),
+    try_read_capped(path, STATE_MAX_BYTES)
+}
+
+/// [`try_read_capped`] as text: one that is not UTF-8 is not one.
+fn try_read_text(path: &Path, max: u64) -> std::io::Result<Option<String>> {
+    try_read_capped(path, max)?
+        .map(|bytes| {
+            String::from_utf8(bytes)
+                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+        })
+        .transpose()
+}
+
+/// Opens the lock file at `path` (made when `create`) to write, as [`read_regular`] reads:
+/// never waiting to open it, and only when it is a regular file.
+fn open_lock(path: &Path, create: bool) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(create).truncate(false).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600).custom_flags(libc::O_NONBLOCK);
     }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
 }
 
 /// Reads the regular file at `path`, at most `max` bytes of it, with what the file it read
@@ -2253,6 +2394,21 @@ fn not_one(err: &std::io::Error) -> bool {
     err.kind() == std::io::ErrorKind::InvalidData
 }
 
+/// The folder of `source` under `dir` when it is there under exactly that name: on a file
+/// system that takes a name in any case, another spelling of it is not it. An error when
+/// that can't be told, never taken for its absence.
+fn exact_source(dir: &Path, source: &str) -> Result<Option<PathBuf>, ErrorBody> {
+    if !is_source_name(source) {
+        return Ok(None);
+    }
+    let source_dir = dir.join(source);
+    match named_exactly(&source_dir) {
+        Ok(true) if source_dir.is_dir() => Ok(Some(source_dir)),
+        Ok(_) => Ok(None),
+        Err(err) => Err(error("feed_read_failed", err.to_string())),
+    }
+}
+
 /// Whether the file at `path` is there under exactly that name, not another spelling of it
 /// that a case-insensitive file system (on any platform) would open instead: by its
 /// folder's entries, as `feed.list` finds cards. An error when the folder can't be listed.
@@ -2279,7 +2435,11 @@ fn read_capped(path: &Path) -> Result<String, String> {
         Ok(meta) if meta.len() > CARD_MAX_BYTES => {
             Err(format!("larger than {} KiB", CARD_MAX_BYTES / 1024))
         }
-        Ok(_) => std::fs::read_to_string(path).map_err(|read| read.to_string()),
+        Ok(_) => match try_read_text(path, CARD_MAX_BYTES) {
+            Ok(Some(text)) => Ok(text),
+            Ok(None) => Err("gone".to_owned()),
+            Err(read) => Err(read.to_string()),
+        },
         Err(missing) => Err(missing.to_string()),
     }
 }

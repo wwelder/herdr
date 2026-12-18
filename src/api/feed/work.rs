@@ -36,16 +36,15 @@ pub(crate) fn trace(
             return Err(error("invalid_params", "generation must be a plain name"));
         }
     }
-    let source_dir = dir.join(source);
     let not_found = || {
         error(
             "feed_card_not_found",
             format!("{source}/{id}: no card, answer or step is kept under this id"),
         )
     };
-    if !source_dir.is_dir() {
+    let Some(source_dir) = exact_source(dir, source)? else {
         return Err(not_found());
-    }
+    };
     // Under the timeline lock, after what the files say happened is recorded: the round is
     // bound and the step recorded with nothing in between.
     // What the round is bound by is what history was just recorded from.
@@ -90,13 +89,12 @@ pub(crate) fn order(
             format!("order takes at most {MARK_MAX_CARDS} plain card ids"),
         ));
     }
-    let source_dir = dir.join(source);
-    if !source_dir.is_dir() {
+    let Some(source_dir) = exact_source(dir, source)? else {
         return Err(error(
             "feed_card_not_found",
             format!("{source}: no such source"),
         ));
-    }
+    };
     let mut seen = std::collections::HashSet::new();
     let ids: Vec<String> = ids
         .iter()

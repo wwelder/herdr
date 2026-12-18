@@ -243,18 +243,10 @@ fn path(source: &Path, id: &str, answer: &str, suffix: &str) -> PathBuf {
     store(source).join(format!("{answer}@{id}{suffix}"))
 }
 
-/// Whether the record of `answer` to `id` is stored under exactly that name (none when that
-/// can't be told).
-fn exact_record(source: &Path, id: &str, answer: &str) -> bool {
-    named_exactly(&path(source, id, answer, ".json")).unwrap_or(false)
-}
-
-/// [`generation_at`] of the card at `path` when it is there under exactly that name.
-fn exact_generation_at(path: &Path) -> Option<String> {
-    named_exactly(path)
-        .unwrap_or(false)
-        .then(|| generation_at(path))
-        .flatten()
+/// Whether the record of `answer` to `id` is stored under exactly that name; an error when
+/// that can't be told.
+fn exact_record(source: &Path, id: &str, answer: &str) -> std::io::Result<bool> {
+    named_exactly(&path(source, id, answer, ".json"))
 }
 
 fn with_store_lock<T>(source: &Path, f: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
@@ -450,8 +442,8 @@ pub(super) fn has_unresolved(source: &Path, id: &str) -> bool {
 /// How every reader (listing, admission, history, binding, retention) takes a reply file
 /// `raw` beside a card whose question is `card_generation`: the generation it answers and
 /// whether that is the card's question now. Which question it answers is the one it names,
-/// else the one herdr's kept copy of the card it answered asked (`kept`, by its answer id:
-/// [`kept_generation`]), else (it says nothing of it) the card's. None when it is no owner's
+/// else the one recorded for its answer id (`kept`: [`answered_generation`]), else (nothing
+/// says) the card's. None when it is no owner's
 /// answer: the question it answers has a managed answer (`answered`), or a managed record of
 /// the id can't be read (`damaged`), so that can't be told.
 ///
@@ -483,11 +475,27 @@ pub(super) fn reply_reading(
     Some((generation, applies))
 }
 
-/// The generation of the question herdr's kept copy of the answer `token` to `id` asked,
-/// when herdr kept one it can read ([`super::load_kept`]).
-pub(super) fn kept_generation(source: &Path, id: &str, token: &str) -> Option<Option<String>> {
-    super::load_kept(&source.join(STATE_DIR), token, id)
-        .map(|archive| value_generation(&archive.card))
+/// The generation of the question the answer `token` to `id` answered, as recorded: on its
+/// timeline (the order of record), else in herdr's kept copy of the card it answered
+/// ([`super::load_kept`]). None when neither has it.
+pub(super) fn answered_generation(source: &Path, id: &str, token: &str) -> Option<Option<String>> {
+    recorded_generation(source, id, token).or_else(|| {
+        super::load_kept(&source.join(STATE_DIR), token, id)
+            .map(|archive| value_generation(&archive.card))
+    })
+}
+
+/// The generation the timeline of `id` recorded the answer `token` under, when it has it.
+pub(super) fn recorded_generation(source: &Path, id: &str, token: &str) -> Option<Option<String>> {
+    super::trace::read(source, id)
+        .steps
+        .iter()
+        .find(|step| {
+            step.stands()
+                && step.event.kind == "answered"
+                && step.event.answer.as_deref() == Some(token)
+        })
+        .map(|step| step.event.generation.clone())
 }
 
 /// Whether any managed record of `id` is stored, readable by this herdr or not; also when
@@ -509,13 +517,16 @@ pub(super) fn has_records(source: &Path, id: &str) -> bool {
 }
 
 /// The round live under `id`: a `feed ask --wait` question's generation, else the
-/// publisher's card's (none when it names none). None when no card is live.
-pub(super) fn live_round(source: &Path, id: &str) -> Option<Option<String>> {
+/// publisher's card's (none when it names none). None when no card is live under exactly its
+/// name; an error when that can't be told.
+pub(super) fn live_round(source: &Path, id: &str) -> std::io::Result<Option<Option<String>>> {
     let [card, question] = live_paths(source, id);
-    if let Some(generation) = exact_generation_at(&question) {
-        return Some(Some(generation));
+    if named_exactly(&question)? {
+        if let Some(generation) = generation_at(&question) {
+            return Ok(Some(Some(generation)));
+        }
     }
-    (card.is_file() && named_exactly(&card).unwrap_or(false)).then(|| generation_at(&card))
+    Ok((card.is_file() && named_exactly(&card)?).then(|| generation_at(&card)))
 }
 
 /// Binds the live cards in `found` to managed answers by `(source, id, generation)`.
@@ -561,7 +572,7 @@ pub(super) fn reconcile(
             let reading = reply_reading(
                 generation.as_deref(),
                 &reply,
-                |token| kept_generation(&dir.join(&card.source), &card.id, token),
+                |token| answered_generation(&dir.join(&card.source), &card.id, token),
                 |answered| {
                     store.saved.iter().any(|saved| {
                         saved.source == card.source
@@ -613,22 +624,35 @@ pub(super) fn lookup(
     source: &str,
     id: &str,
     generation: Option<&str>,
-) -> Option<serde_json::Value> {
+) -> Result<Option<serde_json::Value>, ErrorBody> {
     if !is_name(source) || !is_name(id) {
-        return None;
+        return Ok(None);
     }
-    let source_dir = dir.join(source);
+    let Some(source_dir) = super::exact_source(dir, source)? else {
+        return Ok(None);
+    };
     let wanted = match generation {
         Some(generation) => Some(generation.to_owned()),
-        None => match live_paths(&source_dir, id)
-            .into_iter()
-            .find(|path| path.exists() && named_exactly(path).unwrap_or(false))
-        {
-            Some(path) => Some(generation_at(&path)?),
-            None => None,
-        },
+        // The live card's; the newest answer stands for the id only once no card is known
+        // to be live under it.
+        None => {
+            let mut live = None;
+            for path in live_paths(&source_dir, id) {
+                if named_exactly(&path).map_err(|err| error("feed_read_failed", err.to_string()))? {
+                    live = Some(path);
+                    break;
+                }
+            }
+            match live {
+                Some(path) => match generation_at(&path) {
+                    Some(generation) => Some(generation),
+                    None => return Ok(None),
+                },
+                None => None,
+            }
+        }
     };
-    saved_keys(&source_dir)
+    Ok(saved_keys(&source_dir)
         .filter(|(_, saved_id)| saved_id == id)
         .filter_map(|(answer, id)| read_saved(&source_dir, source, &id, &answer))
         .filter(|saved| {
@@ -637,7 +661,7 @@ pub(super) fn lookup(
                 .is_none_or(|wanted| *wanted == saved.generation)
         })
         .max_by_key(|saved| saved.sequence)
-        .and_then(|saved| serde_json::from_str(&saved.reply).ok())
+        .and_then(|saved| serde_json::from_str(&saved.reply).ok()))
 }
 
 /// The question an owner's answer is for, as `feed.act` checked it.
@@ -708,7 +732,7 @@ fn admit(
     };
     // As it is now: `now` and the time taken since the request came in.
     if card.expired(now + question.started.elapsed()) {
-        return Ok(Err(error("feed_expired", "the card has expired")));
+        return Ok(Err(expired()));
     }
     // A card beside its reply is answered as decided only while no `feed ask --wait`
     // question took its id and the source's receipt mode is as it was.
@@ -737,7 +761,7 @@ fn admit(
                 Some(Some(reply)) => match reply_reading(
                     question.generation,
                     &reply,
-                    |token| kept_generation(source, question.id, token),
+                    |token| answered_generation(source, question.id, token),
                     |generation| answered.iter().any(|answered| answered == generation),
                     false,
                 ) {
@@ -763,7 +787,7 @@ pub(super) fn answering<T>(
     question: &Question<'_>,
     managed: bool,
     now: OffsetDateTime,
-    f: impl FnOnce(&mut super::trace::Log<'_>, u64) -> std::io::Result<Result<T, ErrorBody>>,
+    f: impl FnOnce(&mut super::trace::Log<'_>, u64, &Deadline) -> std::io::Result<Result<T, ErrorBody>>,
 ) -> Result<T, ErrorBody> {
     let answer = || {
         super::thread::touch(source, question.id, now, |log, _| {
@@ -778,7 +802,14 @@ pub(super) fn answering<T>(
                     return Ok(Err(refused));
                 }
             }
-            f(log, sequence)
+            let deadline = Deadline {
+                expires: serde_json::from_str::<Card>(question.card)
+                    .ok()
+                    .and_then(|card| card.expires_at()),
+                now,
+                started: question.started,
+            };
+            f(log, sequence, &deadline)
         })
     };
     if !managed {
@@ -788,6 +819,29 @@ pub(super) fn answering<T>(
         .and_then(|()| private_dir(&store(source)))
         .map_err(write_failed)?;
     with_store_lock(source, answer).map_err(write_failed)?
+}
+
+/// When the question being answered stops being answerable: its card's expiry, against `now`
+/// and the time taken since the request came in ([`Question::started`]). [`admit`] checks it
+/// before anything is written; every writer checks it again right before it publishes the
+/// answer, and drops what it prepared when it has passed.
+pub(super) struct Deadline {
+    expires: Option<OffsetDateTime>,
+    now: OffsetDateTime,
+    started: std::time::Instant,
+}
+
+impl Deadline {
+    pub(super) fn check(&self) -> Result<(), ErrorBody> {
+        match self.expires {
+            Some(expires) if self.now + self.started.elapsed() >= expires => Err(expired()),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn expired() -> ErrorBody {
+    error("feed_expired", "the card has expired")
 }
 
 /// One answer to commit: what `feed.act` checked.
@@ -868,7 +922,7 @@ fn commit(source: &Path, new: NewAnswer<'_>, now: OffsetDateTime) -> Result<Save
     };
     // Written ahead, under the timeline lock, once the answer is admitted: the answer
     // pending; it stands once its record is saved, before anyone can act on it.
-    answering(source, &question, true, now, |log, sequence| {
+    answering(source, &question, true, now, |log, sequence, deadline| {
         let record = Saved {
             v: VERSION,
             source: source_name.to_owned(),
@@ -901,6 +955,11 @@ fn commit(source: &Path, new: NewAnswer<'_>, now: OffsetDateTime) -> Result<Save
             Ok(prepared) => prepared,
             Err(refused) => return Ok(Err(refused)),
         };
+        // Unexpired as it is published.
+        if let Err(refused) = deadline.check() {
+            log.abort(prepared);
+            return Ok(Err(refused));
+        }
         // The wake is due before the answer exists, so no answer is ever left unwoken.
         let written = (if new.wake {
             write_wake(source, &record, &first_wake(now))
@@ -931,8 +990,9 @@ fn first_wake(now: OffsetDateTime) -> FeedWake {
 /// holder of the answer's lock (or by the commit that creates the answer). One that can't
 /// be read is due now.
 fn read_wake(source: &Path, id: &str, answer: &str) -> FeedWake {
-    std::fs::read(path(source, id, answer, ".wake"))
+    try_read_capped(&path(source, id, answer, ".wake"), SMALL_MAX_BYTES)
         .ok()
+        .flatten()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or(FeedWake {
             status: FeedWakeStatus::Pending,
@@ -978,12 +1038,7 @@ fn wake(
     now: OffsetDateTime,
     forced: bool,
 ) -> Woke {
-    let lock = match std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path(source, &saved.id, &saved.answer, ".lock"))
-    {
+    let lock = match open_lock(&path(source, &saved.id, &saved.answer, ".lock"), true) {
         Ok(lock) => lock,
         Err(err) => return Woke::Ran(Err(err.to_string())),
     };
@@ -1089,17 +1144,19 @@ pub(crate) fn recover(
     if !is_token(answer) {
         return Err(error("invalid_params", "an exact answer token is required"));
     }
-    let source_dir = dir.join(source);
+    let absent = || {
+        error(
+            "feed_answer_not_found",
+            "no managed answer matches the card and token",
+        )
+    };
+    let source_dir = super::exact_source(dir, source)?.ok_or_else(absent)?;
     // Under exactly its names: another spelling is another card's thread.
     let saved = exact_record(&source_dir, id, answer)
+        .map_err(|err| error("feed_read_failed", err.to_string()))?
         .then(|| read_saved(&source_dir, source, id, answer))
         .flatten()
-        .ok_or_else(|| {
-            error(
-                "feed_answer_not_found",
-                "no managed answer matches the card and token",
-            )
-        })?;
+        .ok_or_else(absent)?;
     if !saved.wake {
         return Err(error(
             "feed_recovery_unavailable",
@@ -1346,20 +1403,20 @@ pub(crate) fn record(
             "answer, nonempty text (up to 8 KiB) and by (up to 256 bytes) are required",
         ));
     }
-    let source_dir = dir.join(source);
     let absent = || {
         error(
             "feed_answer_not_found",
             "no managed answer matches the card and token",
         )
     };
+    let source_dir = super::exact_source(dir, source)?.ok_or_else(absent)?;
     if !store(&source_dir).is_dir() {
         return Err(absent());
     }
     with_store_lock(&source_dir, || {
         // An answer this herdr can't read still takes its receipt; under exactly its names,
         // as another spelling is another card's thread.
-        if !exact_record(&source_dir, id, answer) {
+        if !exact_record(&source_dir, id, answer)? {
             return Ok(Err(absent()));
         }
         let Some(saved) = load(&source_dir, source, id, answer) else {
@@ -1437,9 +1494,9 @@ struct OverdueClaim {
 
 /// None when the claim can't be read: no alert then, rather than one on every tick.
 fn read_claim(marker: &Path) -> Option<OverdueClaim> {
-    match std::fs::read(marker) {
-        Ok(bytes) => serde_json::from_slice(&bytes).ok(),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(OverdueClaim::default()),
+    match try_read_capped(marker, SMALL_MAX_BYTES) {
+        Ok(Some(bytes)) => serde_json::from_slice(&bytes).ok(),
+        Ok(None) => Some(OverdueClaim::default()),
         Err(_) => None,
     }
 }
@@ -1641,7 +1698,9 @@ mod tests {
             .question
             .map(|question| question.generation);
         act_as(dir, source, id, generation.as_deref(), at).unwrap();
-        let reply = lookup(dir, source, id, generation.as_deref()).unwrap();
+        let reply = lookup(dir, source, id, generation.as_deref())
+            .unwrap()
+            .unwrap();
         assert_eq!(reply["receipt_required"], true);
         reply["answer"].as_str().unwrap().to_owned()
     }
@@ -1682,7 +1741,7 @@ mod tests {
         assert_eq!(overdue.state, FeedState::Overdue);
         assert!(overdue.read);
         assert_eq!(
-            lookup(dir, "morning-brief", "q", None).unwrap()["answer"],
+            lookup(dir, "morning-brief", "q", None).unwrap().unwrap()["answer"],
             token
         );
 
@@ -1739,14 +1798,17 @@ mod tests {
                 .replace("\"g1\"", "\"second\""),
         )
         .unwrap();
-        assert!(lookup(dir, "fleet", "q", None).is_none());
+        assert!(lookup(dir, "fleet", "q", None).unwrap().is_none());
         assert_eq!(
-            lookup(dir, "fleet", "q", Some("g1")).unwrap()["answer"],
+            lookup(dir, "fleet", "q", Some("g1")).unwrap().unwrap()["answer"],
             first
         );
         let second = answer(dir, "fleet", "q", now());
         assert_ne!(first, second);
-        assert_eq!(lookup(dir, "fleet", "q", None).unwrap()["answer"], second);
+        assert_eq!(
+            lookup(dir, "fleet", "q", None).unwrap().unwrap()["answer"],
+            second
+        );
         // A token with `@` could name another id's record.
         let (time, random) = first.split_once('-').unwrap();
         let aliased = format!("{time}-x@{random}");
@@ -1919,10 +1981,10 @@ mod tests {
                 .code,
             "feed_card_changed"
         );
-        assert!(lookup(dir, "fleet", "q", None).is_none());
+        assert!(lookup(dir, "fleet", "q", None).unwrap().is_none());
         act_as(dir, "fleet", "q", Some("g2"), now()).unwrap();
         assert_eq!(
-            lookup(dir, "fleet", "q", None).unwrap()["receipt_generation"],
+            lookup(dir, "fleet", "q", None).unwrap().unwrap()["receipt_generation"],
             "g2"
         );
         // A source not in receipt mode takes no generation, and checks one it is sent.
@@ -2002,7 +2064,7 @@ mod tests {
             json!({"action": "no", "answer": answer_id(now())}).to_string(),
         )
         .unwrap();
-        let answered = lookup(dir, "agents", "a", None).unwrap();
+        let answered = lookup(dir, "agents", "a", None).unwrap().unwrap();
         assert_eq!(answered["action"], "yes");
         assert_eq!(answered["receipt_generation"], "ga");
     }
@@ -2034,9 +2096,12 @@ mod tests {
         assert!(!source.join(format!("{id}{REPLY_SUFFIX}")).exists());
         assert!(!question.exists());
         assert_eq!(pending_count(dir, now()), 0);
-        assert_eq!(lookup(dir, "source", &id, None).unwrap()["answer"], token);
         assert_eq!(
-            lookup(dir, "source", &id, Some(&id)).unwrap()["answer"],
+            lookup(dir, "source", &id, None).unwrap().unwrap()["answer"],
+            token
+        );
+        assert_eq!(
+            lookup(dir, "source", &id, Some(&id)).unwrap().unwrap()["answer"],
             token
         );
         // One left behind by a server that died after the answer is retired on the tick.
@@ -2109,7 +2174,7 @@ mod tests {
         );
         assert_eq!(pending_count(dir, now()), 0);
         assert!(new_cards(dir, &dir.join("seen-unnamed"), now()).is_empty());
-        assert!(lookup(dir, "fleet", "q", None).is_none());
+        assert!(lookup(dir, "fleet", "q", None).unwrap().is_none());
         assert_eq!(
             act_as(dir, "fleet", "q", None, now()).unwrap_err().code,
             "feed_card_invalid"
@@ -2121,10 +2186,13 @@ mod tests {
         assert_eq!(fresh.state, FeedState::Unanswered);
         assert_eq!(fresh.question.unwrap().generation, "g2");
         assert_eq!(pending_count(dir, now()), 1);
-        assert!(lookup(dir, "fleet", "q", None).is_none());
+        assert!(lookup(dir, "fleet", "q", None).unwrap().is_none());
         let second = answer(dir, "fleet", "q", now());
         assert_ne!(first, second);
-        assert_eq!(lookup(dir, "fleet", "q", None).unwrap()["answer"], second);
+        assert_eq!(
+            lookup(dir, "fleet", "q", None).unwrap().unwrap()["answer"],
+            second
+        );
 
         // An edit that keeps the generation is the same question: it stays answered.
         std::fs::write(
@@ -2185,7 +2253,7 @@ mod tests {
         .unwrap();
         assert_eq!(written["receipt_generation"], blocking.as_str());
         let token = answer(dir, "agents", &blocking, now());
-        let reply = lookup(dir, "agents", &blocking, None).unwrap();
+        let reply = lookup(dir, "agents", &blocking, None).unwrap().unwrap();
         assert_eq!(reply["answer"], token);
         assert_eq!(reply["receipt_generation"], blocking.as_str());
         assert_eq!(reply["source"], "agents");
@@ -2252,7 +2320,7 @@ mod tests {
         std::fs::write(source.join("r.json"), CARD).unwrap();
         act_as(dir, "seeding", "r", Some("g1"), now()).unwrap();
         assert_eq!(runs(), 3);
-        let reported = lookup(dir, "seeding", "r", None).unwrap()["answer"]
+        let reported = lookup(dir, "seeding", "r", None).unwrap().unwrap()["answer"]
             .as_str()
             .unwrap()
             .to_owned();
@@ -2273,7 +2341,7 @@ mod tests {
         std::fs::write(source.join("s.json"), CARD).unwrap();
         act_as(dir, "seeding", "s", Some("g1"), now()).unwrap();
         assert_eq!(runs(), 4);
-        let stuck = lookup(dir, "seeding", "s", None).unwrap()["answer"]
+        let stuck = lookup(dir, "seeding", "s", None).unwrap().unwrap()["answer"]
             .as_str()
             .unwrap()
             .to_owned();

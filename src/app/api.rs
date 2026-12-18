@@ -1977,7 +1977,9 @@ impl App {
             | Method::FeedImage(_)
             | Method::FeedAskImages(_)
             | Method::FeedReceipt(_)
-            | Method::FeedRecover(_) => {
+            | Method::FeedRecover(_)
+            | Method::FeedTrace(_)
+            | Method::FeedThread(_) => {
                 return responses::encode_error(
                     request.id,
                     "invalid_request",

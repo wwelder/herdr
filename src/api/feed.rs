@@ -25,6 +25,8 @@
 
 mod images;
 mod receipts;
+mod thread;
+mod timeline;
 
 pub(crate) use images::PendingImages;
 
@@ -42,8 +44,8 @@ use time::OffsetDateTime;
 
 use crate::api::schema::{
     ErrorBody, ErrorResponse, FeedActParams, FeedAskWaitParams, FeedCardInfo, FeedImageParams,
-    FeedMarkParams, FeedReceiptParams, FeedRecoverParams, FeedReplyParams, FeedWake,
-    ResponseResult, SuccessResponse,
+    FeedMarkParams, FeedReceiptParams, FeedRecoverParams, FeedReplyParams, FeedThread,
+    FeedThreadParams, FeedTraceEvent, FeedTraceParams, FeedWake, ResponseResult, SuccessResponse,
 };
 
 /// A card is served whole, up to this size; a larger one is listed with an error.
@@ -87,6 +89,7 @@ pub(crate) fn start_ticker() {
     let spawned = crate::thread_spawn::spawn_named("herdr-feed", || loop {
         receipts::tick(&feeds_dir(), OffsetDateTime::now_utc());
         images::prune_now_and_then(&feeds_dir());
+        timeline::prune_now_and_then(&feeds_dir());
         std::thread::sleep(TICK);
     });
     if let Err(err) = spawned {
@@ -105,7 +108,60 @@ pub(crate) fn start_ticker() {
 /// file names the same id): then the card is the one served.
 /// Active answers do not age out. Done receipts and legacy answers are listed for
 /// [`ANSWERED_KEEP`]. The cap on ordinary timeline cards does not hide unresolved answers.
+///
+/// Each card comes with its thread's summary ([`thread::summaries`]), from the cards listed
+/// and the last step of its timeline: it changes nothing else listed.
 pub(crate) fn list(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
+    let (found, marks) = gather(dir, now);
+    let mut ordinary = 0;
+    let listed: Vec<(SystemTime, FeedCardInfo)> = found
+        .into_iter()
+        .filter(|(_, card)| {
+            if receipts::active(card.state) {
+                true
+            } else {
+                ordinary += 1;
+                ordinary <= MAX_CARDS
+            }
+        })
+        .collect();
+    // Of what is listed, so a thread's head is always among its listed cards.
+    let threads = thread::summaries(dir, &listed);
+    listed
+        .into_iter()
+        .map(|(_, card)| {
+            let thread = threads
+                .get(&(card.source.clone(), card.id.clone()))
+                .cloned();
+            FeedCardInfo {
+                thread,
+                ..decorate(dir, card, &marks)
+            }
+        })
+        .collect()
+}
+
+/// A gathered card as `feed.list` serves it: whether the owner read it, and its images.
+fn decorate(
+    dir: &Path,
+    mut card: FeedCardInfo,
+    marks: &std::collections::HashSet<(String, String)>,
+) -> FeedCardInfo {
+    card.read = card.reply.is_some() || marks.contains(&(card.source.clone(), card.id.clone()));
+    card.images = images::held(dir, &card);
+    card
+}
+
+/// Every card `feed.list` lists, newest written first, before its cap, and the owner's read
+/// marks by source and id.
+#[allow(clippy::type_complexity)] // ponytail: the two halves of `feed.list`, used twice.
+fn gather(
+    dir: &Path,
+    now: OffsetDateTime,
+) -> (
+    Vec<(SystemTime, FeedCardInfo)>,
+    std::collections::HashSet<(String, String)>,
+) {
     let oldest = now.unix_timestamp() - ANSWERED_KEEP.as_secs() as i64;
     let mut found = scan_dated(dir);
     let managed = receipts::all(dir);
@@ -154,24 +210,125 @@ pub(crate) fn list(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
         }
     }
     found.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
-    let mut ordinary = 0;
-    found
+    (found, marks)
+}
+
+/// `feed.thread`: the thread of card `id` of `source` ([`thread::thread`]), from what
+/// `feed.list` gathers and the card's timeline. Reads only.
+pub(crate) fn thread_of(
+    dir: &Path,
+    source: &str,
+    id: &str,
+    now: OffsetDateTime,
+) -> Result<FeedThread, ErrorBody> {
+    let (found, marks) = gather(dir, now);
+    let bare = id.split_once('/').map_or(id, |(id, _)| id);
+    let members: Vec<(SystemTime, FeedCardInfo)> = found
         .into_iter()
-        .filter(|(_, card)| {
-            if receipts::active(card.state) {
-                true
-            } else {
-                ordinary += 1;
-                ordinary <= MAX_CARDS
-            }
+        .filter(|(_, card)| card.source == source && thread::thread_id(card) == bare)
+        .collect();
+    let summaries = thread::summaries(dir, &members);
+    thread::thread(dir, source, id, &members, |head| FeedCardInfo {
+        thread: summaries
+            .get(&(head.source.clone(), head.id.clone()))
+            .cloned(),
+        ..decorate(dir, head.clone(), &marks)
+    })
+}
+
+pub(crate) fn thread_response(request_id: String, params: &FeedThreadParams) -> String {
+    match thread_of(
+        &feeds_dir(),
+        &params.source,
+        &params.id,
+        OffsetDateTime::now_utc(),
+    ) {
+        Ok(thread) => serde_json::to_string(&SuccessResponse {
+            id: request_id,
+            result: ResponseResult::FeedThread {
+                thread: Box::new(thread),
+            },
+        }),
+        Err(error) => serde_json::to_string(&ErrorResponse {
+            id: request_id,
+            error,
+        }),
+    }
+    .expect("feed.thread response serializes")
+}
+
+/// `feed.trace`: records a publisher's step on card `SOURCE/ID`, as long as anything of the
+/// card is kept ([`timeline::trace`]). Without `answer` or `generation`, the step is about
+/// the question the card asks now, when it has a generation. History only.
+pub(crate) fn trace_step(
+    dir: &Path,
+    params: &FeedTraceParams,
+    now: OffsetDateTime,
+) -> Result<(FeedTraceEvent, bool), ErrorBody> {
+    let (source, id) = params
+        .card
+        .split_once('/')
+        .filter(|(source, id)| is_name(source) && is_name(id) && !id.ends_with(".reply"))
+        .ok_or_else(|| error("invalid_params", "card must be SOURCE/ID"))?;
+    let not_found = || {
+        error(
+            "feed_card_not_found",
+            format!("{source}/{id}: no card, answer or timeline is kept under that id"),
+        )
+    };
+    // Under exactly its name, as `feed.list` finds sources.
+    if !names(dir).iter().any(|name| name == source) {
+        return Err(not_found());
+    }
+    let source_dir = dir.join(source);
+    match timeline::kept(&source_dir, id) {
+        Ok(true) => {}
+        Ok(false) => return Err(not_found()),
+        Err(err) => return Err(error("feed_read_failed", err.to_string())),
+    }
+    let live = (params.answer.is_none() && params.generation.is_none())
+        .then(|| {
+            [
+                source_dir.join(format!("{id}.json")),
+                receipts::waiting_dir(&source_dir).join(format!("{id}.json")),
+            ]
+            .iter()
+            .find_map(|path| {
+                serde_json::from_str::<Card>(&read_capped(path).ok()?)
+                    .ok()?
+                    .generation()
+                    .map(str::to_owned)
+            })
         })
-        .map(|(_, mut card)| {
-            card.read =
-                card.reply.is_some() || marks.contains(&(card.source.clone(), card.id.clone()));
-            card.images = images::held(dir, &card);
-            card
-        })
-        .collect()
+        .flatten();
+    let (line, duplicate) = timeline::trace(
+        &source_dir,
+        id,
+        &params.kind,
+        &params.text,
+        &params.by,
+        params.at.as_deref(),
+        params.generation.as_deref().or(live.as_deref()),
+        params.answer.as_deref(),
+        &params.meta,
+        params.key.as_deref(),
+        now,
+    )?;
+    Ok((line.event(None), duplicate))
+}
+
+pub(crate) fn trace_response(request_id: String, params: &FeedTraceParams) -> String {
+    match trace_step(&feeds_dir(), params, OffsetDateTime::now_utc()) {
+        Ok((event, duplicate)) => serde_json::to_string(&SuccessResponse {
+            id: request_id,
+            result: ResponseResult::FeedTraced { event, duplicate },
+        }),
+        Err(error) => serde_json::to_string(&ErrorResponse {
+            id: request_id,
+            error,
+        }),
+    }
+    .expect("feed.trace response serializes")
 }
 
 /// The answered cards herdr kept for the source in `source_dir`, each with when its card was
@@ -596,6 +753,36 @@ pub(crate) fn new_cards(dir: &Path, seen: &Path, now: OffsetDateTime) -> Vec<New
         .iter()
         .filter_map(|info| {
             let card = waiting(info, now)?;
+            // History only: the question was asked by now.
+            let generation = info
+                .question
+                .as_ref()
+                .map(|question| question.generation.as_str());
+            let by = card.asker.as_ref().map_or_else(
+                || {
+                    serde_json::from_str::<serde_json::Value>(info.card.as_deref().unwrap_or(""))
+                        .ok()
+                        .and_then(|card| card["by"].as_str().map(str::to_owned))
+                        .filter(|by| !by.trim().is_empty())
+                        .unwrap_or_else(|| info.source.clone())
+                },
+                |asker| asker.name().to_owned(),
+            );
+            timeline::record(
+                &dir.join(&info.source),
+                &timeline::Step {
+                    id: &info.id,
+                    at: now,
+                    kind: "asked",
+                    by: timeline::clipped(&by),
+                    text: timeline::clipped(&card.title),
+                    generation,
+                    answer: None,
+                    meta: Default::default(),
+                    key: Some(format!("herdr:asked:{}", push_key(info))),
+                },
+                now,
+            );
             let text = |value: &Option<serde_json::Value>| {
                 value
                     .as_ref()
@@ -1165,7 +1352,7 @@ fn act(
         if reply.len() as u64 > CARD_MAX_BYTES {
             return Err(error("invalid_params", "the reply is larger than 256 KiB"));
         }
-        return receipts::answer(
+        let output = receipts::answer(
             &source_dir,
             receipts::NewAnswer {
                 card_path: &card_path,
@@ -1180,7 +1367,18 @@ fn act(
             },
             now,
             timeout,
+        )?;
+        record_answer(
+            &source_dir,
+            &params.id,
+            &card_text,
+            &reply,
+            Some(generation),
+            &answer,
+            "managed",
+            now,
         );
+        return Ok(output);
     }
 
     let reply = serde_json::to_vec(&serde_json::json!({
@@ -1211,15 +1409,37 @@ fn act(
     }
 
     if is_executable(&handler) {
-        return run_handler(&handler, &card_path, &reply, timeout).map_err(|why| {
+        let output = run_handler(&handler, &card_path, &reply, timeout).map_err(|why| {
             // What was kept goes first, so it is never listed beside a card open again.
             if let Some(kept) = &kept {
                 kept.discard();
             }
             let _ = std::fs::remove_file(&reply_path);
             error("feed_handler_failed", why)
-        });
+        })?;
+        record_answer(
+            &source_dir,
+            &params.id,
+            &card_text,
+            &reply,
+            card.generation(),
+            &answer,
+            "legacy",
+            now,
+        );
+        return Ok(output);
     }
+    // The answer stands from here, delivered to its asking pane or not.
+    record_answer(
+        &source_dir,
+        &params.id,
+        &card_text,
+        &reply,
+        card.generation(),
+        &answer,
+        "legacy",
+        now,
+    );
     let Some(asker) = &card.asker else {
         return Ok(None);
     };
@@ -1239,6 +1459,38 @@ fn act(
             Ok(Some(outcome))
         }
     }
+}
+
+/// Records on the card's timeline that the owner answered it, once the answer stands:
+/// history only ([`timeline::record`]).
+#[allow(clippy::too_many_arguments)] // ponytail: what `act` knows of the answer, as it has it.
+fn record_answer(
+    source_dir: &Path,
+    id: &str,
+    card: &str,
+    reply: &[u8],
+    generation: Option<&str>,
+    answer: &str,
+    mode: &str,
+    now: OffsetDateTime,
+) {
+    let card = serde_json::from_str::<serde_json::Value>(card).ok();
+    let reply = serde_json::from_slice::<serde_json::Value>(reply).unwrap_or_default();
+    timeline::record(
+        source_dir,
+        &timeline::Step {
+            id,
+            at: now,
+            kind: "answered",
+            by: "owner",
+            text: &thread::answer_text(card.as_ref(), &reply),
+            generation,
+            answer: Some(answer),
+            meta: [("mode".to_owned(), mode.to_owned())].into(),
+            key: Some(format!("herdr:answered:{answer}")),
+        },
+        now,
+    );
 }
 
 /// The prompt an asking pane gets for the owner's answer to `card`: the label of the
@@ -1821,7 +2073,14 @@ mod tests {
             at(NOW),
         );
         assert_eq!(again.unwrap_err().code, "feed_already_answered");
-        assert_eq!(std::fs::read_dir(kg.join(".herdr")).unwrap().count(), 2);
+        // The answer's two copies, beside the card's timeline.
+        assert_eq!(
+            names(&kg.join(".herdr"))
+                .iter()
+                .filter(|name| *name != "timeline")
+                .count(),
+            2
+        );
 
         // The script reads the answer, removes the reply and writes its next question over
         // the same file. The first answer keeps the question it was given to, and the same
@@ -1895,7 +2154,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ids(later), vec!["r"]);
-        let kept = names(&kg.join(".herdr"));
+        // The cards' timelines go by their own retention ([`timeline::prune`]).
+        let kept: Vec<String> = names(&kg.join(".herdr"))
+            .into_iter()
+            .filter(|name| name != "timeline")
+            .collect();
         assert_eq!(kept.len(), 2, "{kept:?}");
         let stamp = format!("{}-", at(later).unix_timestamp());
         assert!(kept
@@ -1938,11 +2201,20 @@ mod tests {
         let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&state), 0o700);
         // The card's copy, the reply's copy and the read marks, each the owner's alone
-        // though the script's own files are not.
-        let kept = names(&state);
+        // though the script's own files are not; so are the cards' timelines.
+        let kept: Vec<String> = names(&state)
+            .into_iter()
+            .filter(|name| name != "timeline")
+            .collect();
         assert_eq!(kept.len(), 3, "{kept:?}");
         for file in &kept {
             assert_eq!(mode(&state.join(file)), 0o600, "{file}");
+        }
+        let timelines = state.join("timeline");
+        assert_eq!(mode(&timelines), 0o700);
+        assert!(!names(&timelines).is_empty());
+        for file in names(&timelines) {
+            assert_eq!(mode(&timelines.join(&file)), 0o600, "{file}");
         }
         assert_eq!(mode(&kg.join("q.json")) & 0o044, 0o044);
         let _ = std::fs::remove_dir_all(&dir);

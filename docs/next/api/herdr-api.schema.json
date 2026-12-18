@@ -3639,6 +3639,78 @@
           ],
           "type": "object"
         },
+        "FeedThreadParams": {
+          "description": "Parameters for `feed.thread`: card `id` of `source` (a kept answer's `<id>/<answer>` is\ntaken as its question's id).",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "source": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "source",
+            "id"
+          ],
+          "type": "object"
+        },
+        "FeedTraceParams": {
+          "description": "Parameters for `feed.trace`: record a step on card `card` (`SOURCE/ID`), asked,\nanswered, done or with its card file gone, as long as anything of it is kept. `kind` is\na short lowercase word (`progress`, `merged`, `deployed`, `validated`, `failed`,\n`blocked`, `note`, `closed`, ...); `asked`, `answered` and `receipt` are herdr's own and\nrefused. `answer` or `generation` names the round the step is about; without either it\nis about the round its card asks now, when it has a generation. The step is history\nonly: it changes no card's state. A timeline takes at most 1 MiB of steps from\npublishers. A `key` makes the call idempotent; keys starting with `herdr:` are herdr's\nown and refused.",
+          "properties": {
+            "answer": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "at": {
+              "description": "When it happened (RFC 3339), at most 5 minutes from now; now by default.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "by": {
+              "type": "string"
+            },
+            "card": {
+              "type": "string"
+            },
+            "generation": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "key": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": "string"
+            },
+            "meta": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "description": "At most 16 entries: lowercase keys (`a-z`, `_`) of at most 32 bytes, values of at\nmost 512 bytes. `pr`, `issue`, `commit`, `run_id`, `url` and `card` show as links.",
+              "type": "object"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "card",
+            "kind",
+            "text",
+            "by"
+          ],
+          "type": "object"
+        },
         "FenceExplainParams": {
           "description": "`fence.explain`: how the pane fence treats a pane, and optionally one path in it.",
           "properties": {
@@ -9445,6 +9517,40 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/FeedRecoverParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A step on a card's timeline.",
+          "properties": {
+            "method": {
+              "const": "feed.trace",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/FeedTraceParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A card's rounds and steps.",
+          "properties": {
+            "method": {
+              "const": "feed.thread",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/FeedThreadParams"
             }
           },
           "required": [
@@ -15969,6 +16075,16 @@
           ],
           "type": "string"
         },
+        "FeedBucket": {
+          "description": "Where a card's thread sorts in the owner's Feed, first match wins: an open question (or\nwork blocked on the owner), then an answer whose asker owes or failed its receipt, work\nblocked on anyone else, or a card in error, then an answer being acted on or work\nmoving, then everything settled.",
+          "enum": [
+            "needs_you",
+            "blocked",
+            "moving",
+            "settled"
+          ],
+          "type": "string"
+        },
         "FeedCardImage": {
           "description": "One image of a card's question, as `feed.list` lists it ([`FeedCardInfo::images`]).",
           "properties": {
@@ -16067,6 +16183,17 @@
               "$ref": "#/schemas/success_response/$defs/FeedState",
               "default": "informational"
             },
+            "thread": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/FeedThreadSummary"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The card's thread: the rounds asked under its id, the step its timeline recorded\nlast and the bucket it sorts into. Always sent by a server that keeps timelines, so\na client can tell it from an older one, which leaves the field out."
+            },
             "wake": {
               "anyOf": [
                 {
@@ -16136,6 +16263,57 @@
           ],
           "type": "string"
         },
+        "FeedRound": {
+          "description": "One round of a thread: a card `feed.list` lists under the thread's id, and what became\nof its question.",
+          "properties": {
+            "answer": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "answered_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "card_id": {
+              "description": "The card's id as `feed.list` lists it (`<id>` or `<id>/<answer>`).",
+              "type": "string"
+            },
+            "generation": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "receipt": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/FeedReceipt"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "round": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "state": {
+              "$ref": "#/schemas/success_response/$defs/FeedState"
+            }
+          },
+          "required": [
+            "round",
+            "card_id",
+            "state"
+          ],
+          "type": "object"
+        },
         "FeedState": {
           "description": "Lifecycle independent of the owner's read mark. Only Unanswered counts as pending.",
           "enum": [
@@ -16149,6 +16327,236 @@
             "informational"
           ],
           "type": "string"
+        },
+        "FeedThread": {
+          "description": "A card's whole thread, for `feed.thread`.",
+          "properties": {
+            "bucket": {
+              "$ref": "#/schemas/success_response/$defs/FeedBucket"
+            },
+            "events": {
+              "description": "Every step, by when it happened; steps at the same time in the order they were\nrecorded.",
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/FeedTraceEvent"
+              },
+              "type": "array"
+            },
+            "head": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/FeedCardInfo"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The card that stands for the thread now, as `feed.list` lists it; none when only\nits timeline is left."
+            },
+            "id": {
+              "type": "string"
+            },
+            "rounds": {
+              "description": "The cards `feed.list` lists under the thread's id, oldest answer first.",
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/FeedRound"
+              },
+              "type": "array"
+            },
+            "source": {
+              "type": "string"
+            },
+            "timeline_error": {
+              "description": "Why the timeline could not be read at all; the steps derived from the cards and\nanswers are still listed.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "truncated": {
+              "default": false,
+              "description": "The timeline was larger than herdr reads; its later steps were left out.",
+              "type": "boolean"
+            },
+            "unreadable": {
+              "default": 0,
+              "description": "Lines of the timeline this herdr could not read (another format, or damaged).",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "source",
+            "id",
+            "bucket",
+            "rounds",
+            "events"
+          ],
+          "type": "object"
+        },
+        "FeedThreadSummary": {
+          "description": "What `feed.list` says of a card's thread.",
+          "properties": {
+            "bucket": {
+              "$ref": "#/schemas/success_response/$defs/FeedBucket",
+              "description": "The bucket of the whole thread, the same on each of its cards."
+            },
+            "head": {
+              "description": "Whether this card stands for the thread now: its live card, or with none, its\nnewest answer. A client shows heads and folds the thread's other cards into them.",
+              "type": "boolean"
+            },
+            "id": {
+              "description": "The question id the thread is kept under (a kept answer's `id` without `/<answer>`).",
+              "type": "string"
+            },
+            "last": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/FeedTraceEvent"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The step the card's timeline recorded last."
+            },
+            "priority": {
+              "description": "The order inside a bucket, 1 first: the head's `work.priority`.",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "round": {
+              "description": "This card's round among the thread's listed cards, 1 first.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "rounds": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "since": {
+              "description": "Since when the thread is in its bucket: asked, blocked, last progress or answer, or\nlast activity.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "updated_at": {
+              "description": "The newest activity of the thread.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "work": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/FeedWork"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The head card's `work` block."
+            },
+            "work_error": {
+              "description": "Why (part of) the head card's `work` block was not taken.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "head",
+            "round",
+            "rounds",
+            "bucket"
+          ],
+          "type": "object"
+        },
+        "FeedTraceEvent": {
+          "description": "One step of a card's history. Recorded on its timeline by a publisher (`feed.trace`)\nor by herdr once it answered the card (`answered`), took an asker's receipt (`receipt`,\n`meta.status` `done` or `failed`) or pushed its question (`asked`); or, `derived`, read\nfrom the cards and answers herdr keeps when the timeline has no step for it (an answer\nfrom before timelines, or one a crash left unrecorded).",
+          "properties": {
+            "answer": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "at": {
+              "description": "When it happened (RFC 3339).",
+              "type": "string"
+            },
+            "by": {
+              "type": "string"
+            },
+            "derived": {
+              "default": false,
+              "type": "boolean"
+            },
+            "generation": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "key": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "type": "string"
+            },
+            "meta": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "recorded_at": {
+              "description": "When the timeline recorded it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "round": {
+              "description": "The round it belongs to, 1 first, when herdr can tell.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "seq": {
+              "description": "Its place among the steps the timeline recorded for the card, 1 first; none for a\nderived step.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "at",
+            "kind",
+            "by",
+            "text"
+          ],
+          "type": "object"
         },
         "FeedWake": {
           "properties": {
@@ -16208,6 +16616,102 @@
               "type": "string"
             }
           ]
+        },
+        "FeedWork": {
+          "description": "A card's `work` block as herdr read it: the fields of the right type, the others left\nout. Times are RFC 3339; `eta` is display text.",
+          "properties": {
+            "agent": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "blocked_on": {
+              "description": "Who or what the work waits on; `you:` (or `你:`, `owner:`) first means the owner.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "blocked_since": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "delivered_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "ended_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "eta": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "next": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "priority": {
+              "description": "The order inside a bucket, 1 first.",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "progress": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "progress_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "state": {
+              "$ref": "#/schemas/success_response/$defs/FeedWorkState"
+            },
+            "until": {
+              "description": "A scheduled wait: blocked until then.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "verified_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "type": "object"
+        },
+        "FeedWorkState": {
+          "description": "The publisher's claim about the work a card stands for.",
+          "enum": [
+            "moving",
+            "blocked",
+            "done"
+          ],
+          "type": "string"
         },
         "FenceAccess": {
           "oneOf": [
@@ -20175,6 +20679,43 @@
                 "card",
                 "answer",
                 "wake"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "duplicate": {
+                  "description": "A step with the same `key` was there already: it is the one returned.",
+                  "type": "boolean"
+                },
+                "event": {
+                  "$ref": "#/schemas/success_response/$defs/FeedTraceEvent"
+                },
+                "type": {
+                  "const": "feed_traced",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "event",
+                "duplicate"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "thread": {
+                  "$ref": "#/schemas/success_response/$defs/FeedThread"
+                },
+                "type": {
+                  "const": "feed_thread",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "thread"
               ],
               "type": "object"
             },

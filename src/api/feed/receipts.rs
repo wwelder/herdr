@@ -887,11 +887,13 @@ pub(crate) fn record(
     if !store(&source_dir).is_dir() {
         return Err(absent());
     }
-    with_store_lock(&source_dir, || {
+    let (receipt, generation) = with_store_lock(&source_dir, || {
         // An answer this herdr can't read still takes its receipt.
-        if load(&source_dir, source, id, answer).is_none() {
-            return Ok(Err(absent()));
-        }
+        let generation = match load(&source_dir, source, id, answer) {
+            None => return Ok(Err(absent())),
+            Some(Ok(saved)) => Some(saved.generation),
+            Some(Err(_)) => None,
+        };
         let receipt = FeedReceipt {
             status,
             text: text.trim().to_owned(),
@@ -903,7 +905,7 @@ pub(crate) fn record(
                 && previous.text == receipt.text
                 && previous.by == receipt.by
             {
-                return Ok(Ok(previous));
+                return Ok(Ok((previous, generation)));
             }
             if previous.status == FeedReceiptStatus::Done {
                 return Ok(Err(error(
@@ -916,9 +918,46 @@ pub(crate) fn record(
             &path(&source_dir, id, answer, ".receipt"),
             &serde_json::to_vec(&receipt)?,
         )?;
-        Ok(Ok(receipt))
+        Ok(Ok((receipt, generation)))
     })
-    .map_err(write_failed)?
+    .map_err(write_failed)??;
+    // History only, once the receipt stands; the same receipt again is recorded once.
+    let status_name = match receipt.status {
+        FeedReceiptStatus::Done => "done",
+        FeedReceiptStatus::Failed => "failed",
+    };
+    super::timeline::record(
+        &source_dir,
+        &super::timeline::Step {
+            id,
+            at: OffsetDateTime::parse(&receipt.at, &Rfc3339).unwrap_or(now),
+            kind: "receipt",
+            by: &receipt.by,
+            text: super::timeline::clipped(&receipt.text),
+            generation: generation.as_deref(),
+            answer: Some(answer),
+            meta: [("status".to_owned(), status_name.to_owned())].into(),
+            // The same receipt taken again is the same step; another with the same words in
+            // the same second is too.
+            key: Some(format!(
+                "herdr:receipt:{answer}:{status_name}:{}:{}",
+                receipt.at,
+                receipt_digest(&receipt)
+            )),
+        },
+        now,
+    );
+    Ok(receipt)
+}
+
+/// A short digest of what a receipt says, for its step's key.
+fn receipt_digest(receipt: &FeedReceipt) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("{}\n{}", receipt.by, receipt.text).as_bytes());
+    digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// Each overdue alert's claim: how often it was claimed, when last, and whether a device

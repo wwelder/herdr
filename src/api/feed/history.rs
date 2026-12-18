@@ -10,7 +10,7 @@
 //!
 //! A step is `{"at": RFC 3339, "kind": short lowercase word, "text"?: ..., "by"?: ...,
 //! "generation"?: the receipt_generation of the question it is about}`. Unknown fields are
-//! ignored. A publisher keeps its list short: the card stays within
+//! skipped unread. A publisher keeps its list short: the card stays within
 //! `CARD_MAX_BYTES` or it isn't served at all, and only the last [`MAX_STEPS`] steps are
 //! served.
 //!
@@ -35,26 +35,127 @@ const MAX_KIND_BYTES: usize = 32;
 const MAX_TEXT_CHARS: usize = 2000;
 /// The longest `by`, in characters.
 const MAX_BY_CHARS: usize = 64;
+/// What JSON takes as space between its tokens.
+const SPACE: [char; 4] = [' ', '\t', '\n', '\r'];
+/// What a card that is no JSON object says.
+const NO_OBJECT: &str = "the card can't be read as a JSON object";
 
-/// What of a card herdr reads for its history. Everything else is skipped unread, whatever
-/// it holds, so the rest of the card, the publisher's own, never keeps its history from
-/// being read.
-#[derive(Deserialize)]
-struct Card {
-    #[serde(default)]
-    history: Option<History>,
+/// The steps of the history in the card text `card` that herdr serves, in the publisher's
+/// order, and why it left any out. A card without `history` has none and nothing to say.
+///
+/// herdr reads nothing of the card but its `history`, and each step on its own: the rest of
+/// the card, and of a step, is skipped unread whatever it holds, and a step that can't be
+/// read leaves out only itself.
+pub(super) fn of(card: &str) -> (Vec<FeedHistoryStep>, Option<String>) {
+    let list = match history_of(card) {
+        Ok(None) => return (Vec::new(), None),
+        Ok(Some(list)) => list,
+        Err(why) => return (Vec::new(), Some(why.to_owned())),
+    };
+    if list == "null" {
+        return (Vec::new(), None);
+    }
+    let Some(items) = items_of(list) else {
+        return (Vec::new(), Some("history is not a list".to_owned()));
+    };
+    let mut steps = Vec::new();
+    let mut skipped = 0usize;
+    let mut first_skipped = None;
+    for (index, item) in items.iter().enumerate() {
+        match step(item) {
+            Ok(step) => steps.push(step),
+            Err(why) => {
+                skipped += 1;
+                first_skipped.get_or_insert_with(|| format!("step {}: {why}", index + 1));
+            }
+        }
+    }
+    let mut notes = Vec::new();
+    if let Some(first) = first_skipped {
+        notes.push(format!(
+            "{skipped} of {} steps can't be shown (the first, {first})",
+            items.len()
+        ));
+    }
+    if steps.len() > MAX_STEPS {
+        notes.push(format!(
+            "only the last {MAX_STEPS} of {} steps are shown",
+            steps.len()
+        ));
+        steps.drain(..steps.len() - MAX_STEPS);
+    }
+    let error = (!notes.is_empty()).then(|| notes.join("; "));
+    (steps, error)
 }
 
-/// A card's `history`: its steps, or something that is no list.
-enum History {
-    Steps(Vec<Slot>),
-    NotList,
+/// The text of the card's `history` value, none when it has none, or why it can't be told.
+fn history_of(card: &str) -> Result<Option<&str>, &'static str> {
+    let mut rest = token(card, '{').ok_or(NO_OBJECT)?;
+    let mut history = None;
+    if let Some(after) = token(rest, '}') {
+        rest = after;
+    } else {
+        loop {
+            let (key, after) = value(rest)
+                .filter(|(key, _)| key.starts_with('"'))
+                .ok_or(NO_OBJECT)?;
+            let (found, after) = value(token(after, ':').ok_or(NO_OBJECT)?).ok_or(NO_OBJECT)?;
+            // A key that can't be decoded is no `history`.
+            if serde_json::from_str::<String>(key).is_ok_and(|key| key == "history")
+                && history.replace(found).is_some()
+            {
+                return Err("history is given more than once");
+            }
+            if let Some(next) = token(after, ',') {
+                rest = next;
+            } else {
+                rest = token(after, '}').ok_or(NO_OBJECT)?;
+                break;
+            }
+        }
+    }
+    if rest.trim_start_matches(SPACE).is_empty() {
+        Ok(history)
+    } else {
+        Err(NO_OBJECT)
+    }
 }
 
-/// One item of a card's `history`.
-enum Slot {
-    Step(Step),
-    NotObject,
+/// The texts of the items of the JSON list `list`; none when it is no list.
+fn items_of(list: &str) -> Option<Vec<&str>> {
+    let mut rest = token(list, '[')?;
+    let mut items = Vec::new();
+    if let Some(after) = token(rest, ']') {
+        rest = after;
+    } else {
+        loop {
+            let (item, after) = value(rest)?;
+            items.push(item);
+            if let Some(next) = token(after, ',') {
+                rest = next;
+            } else {
+                rest = token(after, ']')?;
+                break;
+            }
+        }
+    }
+    rest.trim_start_matches(SPACE).is_empty().then_some(items)
+}
+
+/// The text of the JSON value that `text` starts with, after any space, and what follows it.
+/// serde_json skips it unread, so whatever it holds (a number past a float, deep nesting, a
+/// lone UTF-16 surrogate) it is one whole value; none when `text` starts with none.
+fn value(text: &str) -> Option<(&str, &str)> {
+    let text = text.trim_start_matches(SPACE);
+    let mut values = serde_json::Deserializer::from_str(text).into_iter::<IgnoredAny>();
+    values.next()?.ok()?;
+    let end = values.byte_offset();
+    Some((text.get(..end)?, text.get(end..)?))
+}
+
+/// What follows the token `token` that `text` starts with, after any space.
+fn token(text: &str, token: char) -> Option<&str> {
+    text.trim_start_matches(SPACE).strip_prefix(token)
 }
 
 /// The fields of a step herdr reads; others are skipped unread.
@@ -90,73 +191,14 @@ enum Key {
     Other,
 }
 
-/// The steps of the history in the card text `card` that herdr serves, in the publisher's
-/// order, and why it left any out. A card without `history` has none and nothing to say.
-///
-/// Only what can't be decoded where herdr reads it keeps the whole history from being read
-/// (a number past what a float holds in a step's own field, a lone UTF-16 surrogate there or
-/// in a key of the card or of a step); `history_error` then says why.
-pub(super) fn of(card: &str) -> (Vec<FeedHistoryStep>, Option<String>) {
-    // Only an object: serde would read a list's items as the fields, in order.
-    if !card
-        .trim_start_matches([' ', '\t', '\n', '\r'])
-        .starts_with('{')
-    {
-        return (
-            Vec::new(),
-            Some("the card can't be read as a JSON object".to_owned()),
-        );
-    }
-    let list = match serde_json::from_str::<Card>(card) {
-        Ok(Card { history: None }) => return (Vec::new(), None),
-        Ok(Card {
-            history: Some(History::NotList),
-        }) => return (Vec::new(), Some("history is not a list".to_owned())),
-        Ok(Card {
-            history: Some(History::Steps(list)),
-        }) => list,
-        Err(err) => {
-            return (
-                Vec::new(),
-                Some(format!("the card's history can't be read ({err})")),
-            )
-        }
-    };
-    let mut steps = Vec::new();
-    let mut skipped = 0usize;
-    let mut first_skipped = None;
-    let total = list.len();
-    for (index, slot) in list.into_iter().enumerate() {
-        match step(slot) {
-            Ok(step) => steps.push(step),
-            Err(why) => {
-                skipped += 1;
-                first_skipped.get_or_insert_with(|| format!("step {}: {why}", index + 1));
-            }
-        }
-    }
-    let mut notes = Vec::new();
-    if let Some(first) = first_skipped {
-        notes.push(format!(
-            "{skipped} of {total} steps can't be shown (the first, {first})"
-        ));
-    }
-    if steps.len() > MAX_STEPS {
-        notes.push(format!(
-            "only the last {MAX_STEPS} of {} steps are shown",
-            steps.len()
-        ));
-        steps.drain(..steps.len() - MAX_STEPS);
-    }
-    let error = (!notes.is_empty()).then(|| notes.join("; "));
-    (steps, error)
-}
-
-/// One step, checked, or why it can't be shown.
-fn step(slot: Slot) -> Result<FeedHistoryStep, String> {
-    let Slot::Step(step) = slot else {
+/// One step, the text of one item of the list, checked, or why it can't be shown.
+fn step(item: &str) -> Result<FeedHistoryStep, String> {
+    // A list's items would be read as the fields, in order.
+    if !item.starts_with('{') {
         return Err("not an object".to_owned());
-    };
+    }
+    let step =
+        serde_json::from_str::<Step>(item).map_err(|err| format!("it can't be read ({err})"))?;
     if let Some(twice) = step.twice {
         return Err(format!("`{twice}` is given more than once"));
     }
@@ -224,100 +266,39 @@ fn text(field: Field, key: &str) -> Result<Option<String>, String> {
     }
 }
 
-impl<'de> Deserialize<'de> for History {
+impl<'de> Deserialize<'de> for Step {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct HistoryVisitor;
-        impl<'de> Visitor<'de> for HistoryVisitor {
-            type Value = History;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("a list of steps")
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<History, A::Error> {
-                let mut slots = Vec::new();
-                while let Some(slot) = seq.next_element::<Slot>()? {
-                    slots.push(slot);
-                }
-                Ok(History::Steps(slots))
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<History, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(History::NotList)
-            }
-            fn visit_bool<E>(self, _: bool) -> Result<History, E> {
-                Ok(History::NotList)
-            }
-            fn visit_i64<E>(self, _: i64) -> Result<History, E> {
-                Ok(History::NotList)
-            }
-            fn visit_u64<E>(self, _: u64) -> Result<History, E> {
-                Ok(History::NotList)
-            }
-            fn visit_f64<E>(self, _: f64) -> Result<History, E> {
-                Ok(History::NotList)
-            }
-            fn visit_str<E>(self, _: &str) -> Result<History, E> {
-                Ok(History::NotList)
-            }
-        }
-        deserializer.deserialize_any(HistoryVisitor)
-    }
-}
-
-impl<'de> Deserialize<'de> for Slot {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct SlotVisitor;
-        impl<'de> Visitor<'de> for SlotVisitor {
-            type Value = Slot;
+        struct StepVisitor;
+        impl<'de> Visitor<'de> for StepVisitor {
+            type Value = Step;
             fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
                 f.write_str("a step")
             }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Slot, A::Error> {
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Step, A::Error> {
                 let mut step = Step::default();
-                let mut given = Vec::new();
+                // Which of `at`, `kind`, `text`, `by` and `generation` came already.
+                let mut given = [false; 5];
                 while let Some(key) = map.next_key::<Key>()? {
-                    let (field, name) = match key {
-                        Key::At => (&mut step.at, "at"),
-                        Key::Kind => (&mut step.kind, "kind"),
-                        Key::Text => (&mut step.text, "text"),
-                        Key::By => (&mut step.by, "by"),
-                        Key::Generation => (&mut step.generation, "generation"),
+                    let (field, name, index) = match key {
+                        Key::At => (&mut step.at, "at", 0),
+                        Key::Kind => (&mut step.kind, "kind", 1),
+                        Key::Text => (&mut step.text, "text", 2),
+                        Key::By => (&mut step.by, "by", 3),
+                        Key::Generation => (&mut step.generation, "generation", 4),
                         Key::Other => {
                             map.next_value::<IgnoredAny>()?;
                             continue;
                         }
                     };
                     *field = map.next_value::<Field>()?;
-                    if given.contains(&name) {
+                    if std::mem::replace(&mut given[index], true) {
                         step.twice.get_or_insert(name);
                     }
-                    given.push(name);
                 }
-                Ok(Slot::Step(step))
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Slot, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(Slot::NotObject)
-            }
-            fn visit_unit<E>(self) -> Result<Slot, E> {
-                Ok(Slot::NotObject)
-            }
-            fn visit_bool<E>(self, _: bool) -> Result<Slot, E> {
-                Ok(Slot::NotObject)
-            }
-            fn visit_i64<E>(self, _: i64) -> Result<Slot, E> {
-                Ok(Slot::NotObject)
-            }
-            fn visit_u64<E>(self, _: u64) -> Result<Slot, E> {
-                Ok(Slot::NotObject)
-            }
-            fn visit_f64<E>(self, _: f64) -> Result<Slot, E> {
-                Ok(Slot::NotObject)
-            }
-            fn visit_str<E>(self, _: &str) -> Result<Slot, E> {
-                Ok(Slot::NotObject)
+                Ok(step)
             }
         }
-        deserializer.deserialize_any(SlotVisitor)
+        deserializer.deserialize_map(StepVisitor)
     }
 }
 

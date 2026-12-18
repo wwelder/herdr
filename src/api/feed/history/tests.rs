@@ -53,23 +53,39 @@ fn a_card_without_history_has_none_and_nothing_to_say() {
         (Vec::new(), None)
     );
     assert_eq!(of(r#"{"title":"Ship?","history":[]}"#), (Vec::new(), None));
-    // A card that is no JSON object has no history to show, and says so; nor does one cut
-    // short.
-    let (steps, error) = of(r#"{"history":[{"at":"2026-12-18T08:00:00Z","kind":"note"}]"#);
-    assert!(steps.is_empty());
-    assert!(error.is_some_and(|error| error.starts_with("the card's history can't be read (")));
+    // A card that is no JSON object, whole, has no history to show, and says so.
     for card in [
         "not json",
+        "",
         r#"[{"at":"2026-12-18T08:00:00Z","kind":"note"}]"#,
         r#"[[{"at":"2026-12-18T08:00:00Z","kind":"note"}]]"#,
+        r#"{"history":[{"at":"2026-12-18T08:00:00Z","kind":"note"}]"#,
+        r#"{"history":[{"at":"2026-12-18T08:00:00Z","kind":"note"}]} x"#,
+        r#"{"history":[{"at":"2026-12-18T08:00:00Z","kind":"note"},]}"#,
+        r#"{"history":[{"at":"2026-12-18T08:00:00Z","kind":"note"}],}"#,
+        r#"{"history" [{"at":"2026-12-18T08:00:00Z","kind":"note"}]}"#,
+        r#"{history:[{"at":"2026-12-18T08:00:00Z","kind":"note"}]}"#,
+        r#"{1:2,"history":[{"at":"2026-12-18T08:00:00Z","kind":"note"}]}"#,
+        r#"{"history":[{"at":"2026-12-18T08:00:00Z","kind":"note"}] "title":"x"}"#,
+        r#"{"history":[{"at":"2026-12-18T08:00:00Z","kind":"note"}truex]}"#,
     ] {
         let (steps, error) = of(card);
-        assert!(steps.is_empty());
-        assert!(
-            error.is_some_and(|error| error.starts_with("the card can't be read as a JSON object")),
-            "{card}"
-        );
+        assert!(steps.is_empty(), "{card}");
+        assert_eq!(error.as_deref(), Some(NO_OBJECT), "{card}");
     }
+    // Which `history` to show is not guessed.
+    assert_eq!(
+        of(r#"{"history":[],"history":[{"at":"2026-12-18T08:00:00Z","kind":"note"}]}"#),
+        (
+            Vec::new(),
+            Some("history is given more than once".to_owned())
+        )
+    );
+    // Nor is a key that can't be decoded taken for it, or for anything.
+    assert_eq!(
+        of(r#"{"\ud800":1,"history":[{"at":"2026-12-18T08:00:00Z","kind":"note"}],"\ud800":2}"#),
+        (vec![step_at("2026-12-18T08:00:00Z", "note")], None)
+    );
 }
 
 #[test]
@@ -421,19 +437,65 @@ fn nothing_else_in_the_card_keeps_its_history_from_being_read() {
 }
 
 #[test]
-fn only_what_json_cant_hold_where_a_step_is_read_keeps_a_history_from_being_read() {
-    for field in [r#""text":1e400"#, r#""by":"\ud800""#, r#""\ud800":1"#] {
+fn a_step_that_cant_be_decoded_leaves_out_only_itself() {
+    for (item, why) in [
+        (
+            r#"{"at":"2026-12-18T09:00:00Z","kind":"note","text":1e400}"#,
+            "it can't be read (",
+        ),
+        (
+            r#"{"at":"2026-12-18T09:00:00Z","kind":"note","by":"\ud800"}"#,
+            "it can't be read (",
+        ),
+        (
+            r#"{"at":"2026-12-18T09:00:00Z","kind":"note","\ud800":1}"#,
+            "it can't be read (",
+        ),
+        (
+            r#"{"at":"2026-12-18T09:00:00Z","kind":"note","text":{"\ud800":1}}"#,
+            "it can't be read (",
+        ),
+        ("1e400", "not an object"),
+        (r#""\ud800""#, "not an object"),
+    ] {
         let card = format!(
-            r#"{{"history":[{{"at":"2026-12-18T08:00:00Z","kind":"note"}},{{"at":"2026-12-18T09:00:00Z","kind":"note",{field}}}]}}"#
+            r#"{{"history":[{{"at":"2026-12-18T08:00:00Z","kind":"note"}},{item},{{"at":"2026-12-18T10:00:00Z","kind":"note"}}]}}"#
         );
         let (steps, error) = of(&card);
-        assert!(steps.is_empty(), "{field}");
+        assert_eq!(
+            steps,
+            vec![
+                step_at("2026-12-18T08:00:00Z", "note"),
+                step_at("2026-12-18T10:00:00Z", "note"),
+            ],
+            "{item}"
+        );
         let error = error.unwrap();
         assert!(
-            error.starts_with("the card's history can't be read ("),
-            "{field}: {error}"
+            error.starts_with(&format!(
+                "1 of 3 steps can't be shown (the first, step 2: {why}"
+            )),
+            "{item}: {error}"
         );
     }
+}
+
+#[test]
+fn a_step_repeating_its_fields_is_refused_at_once() {
+    let mut item = String::from(r#"{"kind":"note""#);
+    for _ in 0..5000 {
+        item.push_str(r#","at":"2026-12-18T08:00:00Z""#);
+    }
+    for _ in 0..5000 {
+        item.push_str(r#","by":"x""#);
+    }
+    item.push('}');
+    let (steps, error) = of(&format!(r#"{{"history":[{item}]}}"#));
+    assert!(steps.is_empty());
+    assert_eq!(
+        error.as_deref(),
+        Some("1 of 1 steps can't be shown (the first, step 1: `at` is given more than once)")
+    );
 }
 
 #[test]

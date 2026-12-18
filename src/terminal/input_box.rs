@@ -247,7 +247,7 @@ fn is_tray_row(line: &[InputBoxCell]) -> bool {
 
 /// agy's live voice status: `Live <mm:ss> · <state> · … · esc hang up`. The
 /// timer may grow to `h:mm:ss`; the rest varies (mute, a caption).
-fn is_live_voice_row(item: &str) -> bool {
+pub(crate) fn is_live_voice_row(item: &str) -> bool {
     let Some((timer, tail)) = item
         .strip_prefix("Live ")
         .and_then(|rest| rest.split_once(" · "))
@@ -568,6 +568,8 @@ mod tests {
             "  ● Live 00:01 · listening · f6 mute · esc hang up",
             "  ● Live 00:06 · listening · You: I see your note in the chat and will gladly say · f6 mute · esc hang up",
             "  ● Live 01:02:03 · speaking · f6 mute · esc hang up",
+            "  ● Live 00:35 · muted · f6 unmute · esc hang up",
+            "  ● Live 00:06 · listening · f6 mute · f7 hang up",
         ] {
             for (glyph_line, expected) in [
                 (">", InputBoxReading::Empty),

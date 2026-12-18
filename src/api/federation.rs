@@ -283,7 +283,12 @@ mod tests {
 
     #[test]
     fn voice_calls_are_local_only_at_every_tier() {
-        for method in ["voice.call.start", "voice.call.stop", "voice.call.status"] {
+        for method in [
+            "voice.call.start",
+            "voice.call.stop",
+            "voice.call.status",
+            "voice.call.pane",
+        ] {
             let policy = federation_method_policy(method);
             assert_eq!(policy.access, FederationAccess::Denied, "{method}");
             assert!(!policy.outbound_routable, "{method}");

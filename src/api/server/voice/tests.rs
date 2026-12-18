@@ -119,9 +119,13 @@ impl CallHost for FakeHost {
         Ok(self.app.dir.0.clone())
     }
 
-    fn microphone(&self, _: Option<u32>) -> Result<Option<Option<String>>, Failure> {
+    fn foreground(&self, _: Option<u32>) -> Result<Foreground, Failure> {
         self.lookups.set(self.lookups.get() + 1);
-        Ok(self.mic.clone())
+        Ok(Foreground {
+            pid: 42,
+            start: 123456,
+            microphone: self.mic.clone(),
+        })
     }
 
     fn spawn(&self, command: Command) -> io::Result<u32> {
@@ -134,6 +138,10 @@ impl CallHost for FakeHost {
             .get_args()
             .map(|arg| arg.to_str().unwrap())
             .collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.app
+            .with_granted_terminal(move |terminal| tx.send(terminal.id.to_string()).unwrap());
+        let terminal_id = rx.recv().unwrap();
         let id = args[2];
         assert_eq!(id.len(), 32);
         assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
@@ -147,6 +155,12 @@ impl CallHost for FakeHost {
                 &self.app.pane_ids[0],
                 "--agent-label",
                 "llm-opt",
+                "--terminal-id",
+                &terminal_id,
+                "--agent-pid",
+                "42",
+                "--agent-start",
+                "123456",
                 "--port",
                 &voice::voice_port().to_string(),
                 "--dir",

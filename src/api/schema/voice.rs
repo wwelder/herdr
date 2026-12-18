@@ -57,3 +57,31 @@ pub struct VoiceCallInfo {
     pub ended_unix_ms: Option<u64>,
     pub reason: Option<String>,
 }
+
+/// Same-install call host requests. Public pane ids change across workspace
+/// moves, and a restarted agy can have the same name (or even the same pid).
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoiceTarget {
+    pub terminal_id: String,
+    pub agent_pid: u32,
+    pub agent_start: u64,
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceAction {
+    Snapshot,
+    Start,
+    Stop,
+    Mute,
+    Unmute,
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VoicePaneParams {
+    pub target: VoiceTarget,
+    pub action: VoiceAction,
+}

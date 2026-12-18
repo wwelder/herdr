@@ -99,7 +99,7 @@ impl Mic {
         self.0.lock().expect("mic queue poisoned").clear();
     }
 
-    fn next(&self) -> [u8; CHUNK] {
+    pub(super) fn next(&self) -> [u8; CHUNK] {
         let mut chunk = [0; CHUNK];
         let mut queue = self.0.lock().expect("mic queue poisoned");
         let count = queue.len().min(CHUNK);

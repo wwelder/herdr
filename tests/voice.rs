@@ -54,30 +54,21 @@ async fn voice_commands(root: &Path) {
             let mut line = String::new();
             stream.read_line(&mut line).await.unwrap();
             let request: Value = serde_json::from_str(&line).unwrap();
-            let result = match request["method"].as_str().unwrap() {
-                "pane.process_info" => json!({"process_info": {}}),
-                "agent.prompt_into_empty_box" => {
-                    assert_eq!(request["params"]["target"], "w1:p1");
-                    requests
-                        .send(request["params"]["text"].clone())
-                        .await
-                        .unwrap();
+            assert_eq!(request["method"], "voice.call.pane");
+            assert_eq!(
+                request["params"]["target"],
+                json!({
+                    "terminal_id":"t-stable", "agent_pid":42, "agent_start":123456
+                })
+            );
+            let result = match request["params"]["action"].as_str().unwrap() {
+                "snapshot" => {
+                    json!({"pane_id":"w2:p3","text":"● Live 00:01 · listening · You: welcome · f6 mute · f7 hang up","working":true})
+                }
+                action => {
+                    requests.send(json!(action)).await.unwrap();
                     json!({})
                 }
-                "agent.read" => {
-                    assert_eq!(request["params"]["source"], "detection");
-                    json!({"read":{"text":"● Live 00:01 · listening · You: welcome · f6 mute"}})
-                }
-                "agent.get" => json!({"agent":{"agent_status":"working"}}),
-                "pane.send_keys" => {
-                    assert_eq!(request["params"]["pane_id"], "w1:p1");
-                    requests
-                        .send(request["params"]["keys"].clone())
-                        .await
-                        .unwrap();
-                    json!({})
-                }
-                other => panic!("unexpected method {other}"),
             };
             let reply = json!({"id": request["id"], "result": result});
             stream
@@ -94,6 +85,12 @@ async fn voice_commands(root: &Path) {
             &call_id,
             "--pane",
             "w1:p1",
+            "--terminal-id",
+            "t-stable",
+            "--agent-pid",
+            "42",
+            "--agent-start",
+            "123456",
             "--agent-label",
             "fleet",
             "--port",
@@ -105,7 +102,7 @@ async fn voice_commands(root: &Path) {
         .arg(&socket)
         .spawn()
         .unwrap();
-    assert_eq!(seen.recv().await.unwrap(), "/voice live");
+    assert_eq!(seen.recv().await.unwrap(), "start");
     let mut phone = command(root)
         .args(["voice-attach", "--call", &call_id])
         .stdin(Stdio::piped())
@@ -121,16 +118,20 @@ async fn voice_commands(root: &Path) {
         initial = response(&mut stdout, b'S').await;
     }
     assert_eq!(initial["user_caption"], "welcome");
+    assert_eq!(initial["pane_id"], "w2:p3");
+    let status: Value =
+        serde_json::from_slice(&fs::read(dir.join(format!("{call_id}.json"))).unwrap()).unwrap();
+    assert_eq!(status["pane_id"], "w2:p3");
     stdin
         .write_all(b"C\x0d\0\0\0{\"op\":\"mute\"}")
         .await
         .unwrap();
-    assert_eq!(seen.recv().await.unwrap(), json!(["F6"]));
+    assert_eq!(seen.recv().await.unwrap(), "mute");
     stdin
         .write_all(b"C\x0f\0\0\0{\"op\":\"hangup\"}")
         .await
         .unwrap();
-    assert_eq!(seen.recv().await.unwrap(), "/voice stop");
+    assert_eq!(seen.recv().await.unwrap(), "stop");
     loop {
         let state = response(&mut stdout, b'S').await;
         if state["state"] == "ended" {

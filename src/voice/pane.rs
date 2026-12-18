@@ -4,42 +4,50 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::api::client::{ApiClient, ConnectionTarget};
-use crate::api::schema::{
-    AgentPromptParams, AgentReadParams, AgentTarget, Method, PaneProcessInfoParams,
-    PaneSendKeysParams, ReadFormat, ReadSource, Request,
-};
+use crate::api::schema::{Method, Request, VoiceAction, VoicePaneParams, VoiceTarget};
 use serde_json::Value;
+use std::net::SocketAddr;
 
 pub(super) trait Pane: Send + Sync + 'static {
-    fn shell_pid(&self) -> Option<u32>;
-    fn prompt(&self, text: &str) -> io::Result<()>;
-    fn toggle_mute(&self) -> io::Result<()>;
+    fn verify_peer(&self, peer: SocketAddr, local: SocketAddr) -> bool;
+    fn command(&self, action: VoiceAction) -> io::Result<()>;
     fn snapshot(&self) -> io::Result<Snapshot>;
 }
 
 pub(super) struct LocalPane {
     client: ApiClient,
-    id: String,
+    target: VoiceTarget,
 }
 
 impl LocalPane {
-    pub fn new(id: String, socket: Option<PathBuf>) -> Self {
+    pub fn new(target: VoiceTarget, socket: Option<PathBuf>) -> Self {
         let client = socket.map_or_else(ApiClient::local, |path| {
             ApiClient::for_target(ConnectionTarget::SocketPath(path))
         });
-        Self { client, id }
+        Self { client, target }
     }
 
-    fn request(&self, method: Method, timeout: Duration) -> io::Result<Value> {
+    fn request(&self, action: VoiceAction) -> io::Result<Value> {
+        let timeout = match action {
+            VoiceAction::Start => Duration::from_secs(2),
+            VoiceAction::Stop => Duration::from_millis(750),
+            _ => Duration::from_millis(400),
+        };
         let request = Request {
             id: "voice-call-host".into(),
-            method,
+            method: Method::VoiceCallPane(VoicePaneParams {
+                target: self.target.clone(),
+                action,
+            }),
         };
         let mut response = self
             .client
             .request_value_bounded(&request, 1024 * 1024, timeout, None)
             .map_err(io::Error::other)?;
         if let Some(error) = response.get("error") {
+            if error["code"] == "agent_changed" {
+                return Err(io::Error::new(io::ErrorKind::NotFound, "agent_changed"));
+            }
             return Err(io::Error::other(
                 error["code"].as_str().unwrap_or("api_error").to_owned(),
             ));
@@ -52,87 +60,39 @@ impl LocalPane {
 }
 
 impl Pane for LocalPane {
-    fn shell_pid(&self) -> Option<u32> {
-        let result = self
-            .request(
-                Method::PaneProcessInfo(PaneProcessInfoParams {
-                    pane_id: Some(self.id.clone()),
-                }),
-                Duration::from_millis(500),
-            )
-            .ok()?;
-        u32::try_from(result["process_info"]["shell_pid"].as_u64()?)
-            .ok()
-            .filter(|id| *id > 1)
+    fn verify_peer(&self, peer: SocketAddr, local: SocketAddr) -> bool {
+        // Reconfirm occupancy after OS lookup. Only the pinned agy (or its
+        // descendant), still in front of the original terminal, may stream.
+        crate::platform::voice_peer_in_pane(peer, local, self.target.agent_pid) == Some(true)
+            && self.snapshot().is_ok()
     }
 
-    fn prompt(&self, text: &str) -> io::Result<()> {
-        // This method submits Enter itself and fails closed for an unread box
-        // or a draft. Never retry a refusal through the unconditional method.
-        self.request(
-            Method::AgentPromptIntoEmptyBox(AgentPromptParams {
-                target: self.id.clone(),
-                text: text.to_owned(),
-                wait: None,
-                input_source: None,
-                guest_prompt: None,
-                resize_settling: None,
-            }),
-            // Startup can span a resize retry and delayed Enter. Leave the
-            // server's four-second stop budget room for the leg drain.
-            if text == "/voice live" {
-                Duration::from_secs(2)
-            } else {
-                Duration::from_millis(750)
-            },
-        )?;
-        Ok(())
-    }
-
-    fn toggle_mute(&self) -> io::Result<()> {
-        self.request(
-            Method::PaneSendKeys(PaneSendKeysParams {
-                pane_id: self.id.clone(),
-                keys: vec!["F6".into()],
-                input_source: None,
-            }),
-            Duration::from_millis(400),
-        )?;
-        Ok(())
+    fn command(&self, action: VoiceAction) -> io::Result<()> {
+        self.request(action).map(|_| ())
     }
 
     fn snapshot(&self) -> io::Result<Snapshot> {
-        let screen = self.request(
-            Method::AgentRead(AgentReadParams {
-                target: self.id.clone(),
-                source: ReadSource::Detection,
-                lines: Some(32),
-                // Styles tell the talker's words (unstyled) from the user's
-                // turn (blue) and agy's own notices (grey).
-                format: ReadFormat::Ansi,
-                strip_ansi: false,
-            }),
-            Duration::from_millis(220),
-        )?;
+        let screen = self.request(VoiceAction::Snapshot)?;
         let mut snapshot = Snapshot::parse(
-            screen["read"]["text"]
+            screen["text"]
                 .as_str()
                 .ok_or_else(|| io::Error::other("missing pane read"))?,
         );
-        snapshot.working = self
-            .request(
-                Method::AgentGet(AgentTarget {
-                    target: self.id.clone(),
-                }),
-                Duration::from_millis(220),
-            )
-            .is_ok_and(|result| result["agent"]["agent_status"] == "working");
+        snapshot.pane_id = Some(
+            screen["pane_id"]
+                .as_str()
+                .ok_or_else(|| io::Error::other("missing voice pane id"))?
+                .to_owned(),
+        );
+        snapshot.working = screen["working"] == true;
         Ok(snapshot)
     }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct Snapshot {
+pub(crate) struct Snapshot {
+    pub pane_id: Option<String>,
+    pub muted: Option<bool>,
     pub live: bool,
     pub stopped: bool,
     pub working: bool,
@@ -142,26 +102,42 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
-    fn parse(text: &str) -> Self {
+    pub(crate) fn parse(text: &str) -> Self {
         let mut snapshot = Self::default();
         let styled: Vec<StyledLine> = text.lines().map(StyledLine::parse).collect();
         let lines: Vec<&str> = styled.iter().map(|line| line.plain.trim()).collect();
         // Newest first. A previous call's stop notice stays on screen above a
         // new `/voice` and its "Started voice chat", which supersede it.
         for line in lines.iter().rev().filter(|line| !line.is_empty()).take(12) {
-            if line.starts_with("● Live ") {
+            if line
+                .strip_prefix("● ")
+                .is_some_and(crate::terminal::is_live_voice_row)
+            {
                 snapshot.live = true;
-                for part in line.split('·').map(str::trim) {
-                    if part == "speaking" {
-                        snapshot.speaking = true;
-                    } else if let Some(caption) = part
-                        .strip_prefix("You:")
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        snapshot.user_caption = Some(caption.to_owned());
-                    }
+                let mut fields = line.split(" · ").skip(1);
+                let state = fields.next();
+                snapshot.speaking = state == Some("speaking");
+                let mut tail = line.rsplit(" · ");
+                let hangup = tail.next();
+                let control = tail.next();
+                if matches!(hangup, Some("esc hang up" | "f7 hang up")) {
+                    snapshot.muted = match (state, control) {
+                        (Some("muted"), Some("f6 unmute")) => Some(true),
+                        (Some("listening" | "speaking" | "thinking"), Some("f6 mute")) => {
+                            Some(false)
+                        }
+                        _ => None,
+                    };
                 }
+                snapshot.user_caption = line
+                    .split_once(" · You:")
+                    .map(|(_, text)| {
+                        text.rsplit_once(" · f6 ")
+                            .map_or(text, |(caption, _)| caption)
+                            .trim()
+                    })
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
                 break;
             }
             if line

@@ -53,9 +53,15 @@ impl Failure {
     }
 }
 
+struct Foreground {
+    pid: u32,
+    start: u64,
+    microphone: Option<Option<String>>,
+}
+
 trait CallHost {
     fn dir(&self) -> io::Result<PathBuf>;
-    fn microphone(&self, shell_pid: Option<u32>) -> Result<Option<Option<String>>, Failure>;
+    fn foreground(&self, shell_pid: Option<u32>) -> Result<Foreground, Failure>;
     fn spawn(&self, command: Command) -> io::Result<u32>;
     fn hangup(&self, dir: &Path, call_id: &str) -> io::Result<()>;
     fn terminate(&self, pid: u32, call_id: &str) -> io::Result<()>;
@@ -68,17 +74,23 @@ impl CallHost for LocalHost {
         voice::voice_dir()
     }
 
-    fn microphone(&self, shell_pid: Option<u32>) -> Result<Option<Option<String>>, Failure> {
-        match shell_pid.and_then(crate::pane::identified_foreground_agent) {
-            Some((Agent::Antigravity, pid)) => {
-                Ok(crate::platform::process_env_var(pid, "ANTIGRAVITY_MIC"))
-            }
-            Some(_) => Err(Failure::Error(
+    fn foreground(&self, shell_pid: Option<u32>) -> Result<Foreground, Failure> {
+        let unavailable = || {
+            Failure::Error(
                 "voice_not_agy",
-                "the foreground agent is not agy".into(),
-            )),
-            None => Ok(None),
-        }
+                "cannot verify the foreground agy process".into(),
+            )
+        };
+        let Some((Agent::Antigravity, pid)) =
+            shell_pid.and_then(crate::pane::identified_foreground_agent)
+        else {
+            return Err(unavailable());
+        };
+        Ok(Foreground {
+            pid,
+            start: crate::platform::process_start_token(pid).ok_or_else(unavailable)?,
+            microphone: crate::platform::process_env_var(pid, "ANTIGRAVITY_MIC"),
+        })
     }
 
     fn spawn(&self, mut command: Command) -> io::Result<u32> {
@@ -156,6 +168,7 @@ fn start(
     let Ok(SuccessResponse {
         result:
             ResponseResult::VoiceCallProbed {
+                terminal_id,
                 pane_id,
                 agent,
                 shell_pid,
@@ -168,7 +181,8 @@ fn start(
 
     let port = voice::voice_port();
     let expected = format!("127.0.0.1:{port}");
-    match host.microphone(shell_pid)? {
+    let foreground = host.foreground(shell_pid)?;
+    match foreground.microphone {
         Some(value) if value.as_deref() != Some(&expected) => {
             return Err(Failure::Error("voice_needs_restart", format!(
                 "{agent}'s agy must be restarted from a pane exporting ANTIGRAVITY_MIC={expected}, e.g. agy --conversation <id>"
@@ -194,6 +208,12 @@ fn start(
         .arg(&pane_id)
         .arg("--agent-label")
         .arg(&agent)
+        .arg("--terminal-id")
+        .arg(&terminal_id)
+        .arg("--agent-pid")
+        .arg(foreground.pid.to_string())
+        .arg("--agent-start")
+        .arg(foreground.start.to_string())
         .arg("--port")
         .arg(port.to_string())
         .arg("--dir")

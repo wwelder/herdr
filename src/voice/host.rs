@@ -17,6 +17,7 @@ use super::legs::Legs;
 use super::pane::{LocalPane, Pane};
 use super::state::State;
 use super::{ensure_dir, validate_id, voice_port};
+use crate::api::schema::{VoiceAction, VoiceTarget};
 
 struct Timing {
     connect: Duration,
@@ -36,8 +37,16 @@ pub(crate) fn run(args: &[String]) -> io::Result<i32> {
     let mut args = clap::Command::new("voice-call-host")
         .no_binary_name(true)
         .args(
-            ["call-id", "pane", "agent-label", "dir"]
-                .map(|key| clap::Arg::new(key).long(key).required(true)),
+            [
+                "call-id",
+                "pane",
+                "agent-label",
+                "dir",
+                "terminal-id",
+                "agent-pid",
+                "agent-start",
+            ]
+            .map(|key| clap::Arg::new(key).long(key).required(true)),
         )
         .arg(clap::Arg::new("api-socket").long("api-socket"))
         .arg(
@@ -56,6 +65,12 @@ pub(crate) fn run(args: &[String]) -> io::Result<i32> {
     let pane = required("pane")?;
     let agent = required("agent-label")?;
     let dir = PathBuf::from(required("dir")?);
+    let bad_number = |err| io::Error::new(io::ErrorKind::InvalidInput, err);
+    let target = VoiceTarget {
+        terminal_id: required("terminal-id")?,
+        agent_pid: required("agent-pid")?.parse().map_err(bad_number)?,
+        agent_start: required("agent-start")?.parse().map_err(bad_number)?,
+    };
     let port = args.remove_one::<u16>("port").unwrap_or_else(voice_port);
     let socket = args.remove_one::<String>("api-socket").map(PathBuf::from);
     ensure_dir(&dir)?;
@@ -68,7 +83,7 @@ pub(crate) fn run(args: &[String]) -> io::Result<i32> {
         .with_writer(log)
         .try_init()
         .map_err(|e| io::Error::other(e.to_string()))?;
-    let api = Arc::new(LocalPane::new(pane.clone(), socket));
+    let api = Arc::new(LocalPane::new(target, socket));
     let state = State::new(id, pane, agent, port);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -164,6 +179,7 @@ async fn serve(
     .await;
     let (reason, exit) = match result {
         Ok(reason) => (reason.to_owned(), 0),
+        Err(err) if agent_changed(&err) => ("agent_changed".into(), 0),
         Err(err) => (format!("error:{err}"), 1),
     };
     tracing::info!(%reason, "voice call ended");
@@ -210,13 +226,11 @@ impl Call<'_> {
     ) -> io::Result<&'static str> {
         let mut terminate = crate::platform::voice_termination_signal()?;
         let api = self.api.clone();
-        let shell_pid = spawn_blocking(move || api.shell_pid()).await?;
-        let api = self.api.clone();
-        let mut start = spawn_blocking(move || api.prompt("/voice live"));
+        let mut start = spawn_blocking(move || api.command(VoiceAction::Start));
         let mut started = false;
         let mut connect_by = Instant::now() + self.timing.connect;
-        let mut muted = false;
-        let mut pane_muted = false;
+        let mut mute = Mute::default();
+        let mut missed_polls = 0;
         let mut hangups = JoinSet::new();
         let mut mute_keys = JoinSet::new();
         let mut polls = JoinSet::new();
@@ -237,12 +251,12 @@ impl Call<'_> {
                 }
                 _ = terminate.recv() => break "hangup",
                 result = tcp.accept(), if self.legs.pending.len() < 8 => {
-                    self.legs.accept(result?.0, shell_pid);
+                    self.legs.accept(result?.0, self.api.clone(), &self.state);
                 }
                 Some(result) = self.legs.pending.join_next() => {
                     match result? {
-                        Ok((stream, leg)) => {
-                            if let Err(err) = self.legs.start(&mut self.state, stream, leg).await {
+                        Ok(leg) => {
+                            if let Err(err) = self.legs.start(&mut self.state, leg).await {
                                 tracing::warn!(%err, "voice handshake failed");
                             }
                             announce = true;
@@ -280,7 +294,7 @@ impl Call<'_> {
                     match input {
                         None => self.detach(),
                         Some(Input::Mic(bytes)) => {
-                            if !muted {
+                            if !mute.desired {
                                 self.legs.mic.push(&bytes);
                             }
                         }
@@ -291,8 +305,8 @@ impl Call<'_> {
                         Some(Input::Control(Control::Hangup)) => break "hangup",
                         Some(Input::Control(op @ (Control::Mute | Control::Unmute))) => {
                             let value = op == Control::Mute;
-                            if value != muted {
-                                muted = value;
+                            if value != mute.desired {
+                                mute = Mute { desired: value, ..Mute::default() };
                                 self.legs.mic.clear();
                             }
                         }
@@ -300,10 +314,11 @@ impl Call<'_> {
                 }
                 Some(result) = mute_keys.join_next() => {
                     if let Err(err) = result? {
+                        if agent_changed(&err) { return Ok("agent_changed"); }
                         tracing::warn!(%err, "could not toggle agy mute");
                     }
                 }
-                _ = poll.tick(), if started && polls.is_empty() => {
+                _ = poll.tick(), if started && polls.is_empty() && mute_keys.is_empty() => {
                     let api = self.api.clone();
                     polls.spawn_blocking(move || api.snapshot());
                 }
@@ -314,11 +329,21 @@ impl Call<'_> {
                             if screen.stopped && (saw_live || self.state.connected()) {
                                 return Ok("agy_ended");
                             }
+                            missed_polls = 0;
                             saw_live |= screen.live;
+                            if let Some(action) = mute.observe(screen.muted) {
+                                let api = self.api.clone();
+                                mute_keys.spawn_blocking(move || api.command(action));
+                            }
                             announce = self.state.screen != screen;
                             self.state.screen = screen;
                         }
-                        Err(err) => tracing::debug!(%err, "voice pane temporarily unavailable"),
+                        Err(err) if agent_changed(&err) => return Ok("agent_changed"),
+                        Err(err) => {
+                            missed_polls += 1;
+                            if missed_polls >= 3 { return Err(err); }
+                            tracing::debug!(%err, "voice pane temporarily unavailable");
+                        }
                     }
                 }
                 _ = clock.tick() => {
@@ -331,14 +356,9 @@ impl Call<'_> {
                 }
                 _ = heartbeat.tick() => announce = true,
             }
-            // Keep just one F6 in flight and coalesce redundant changes while
-            // the API is slow. The local mic gate always changes immediately.
-            if started && mute_keys.is_empty() && muted != pane_muted {
-                pane_muted = muted;
-                let api = self.api.clone();
-                mute_keys.spawn_blocking(move || api.toggle_mute());
-            }
-            let changed = self.state.update(self.dir, self.phone.is_some(), muted)?;
+            let changed = self
+                .state
+                .update(self.dir, self.phone.is_some(), mute.desired)?;
             if self.phone.is_some() && (changed || announce) {
                 self.send(self.state.frame()?);
             }
@@ -346,14 +366,17 @@ impl Call<'_> {
         if !started {
             start.await??;
         }
-        self.hangup().await;
+        self.hangup().await?;
         Ok(reason)
     }
 
-    async fn hangup(&mut self) {
+    async fn hangup(&mut self) -> io::Result<()> {
         self.legs.mic.clear();
         let api = self.api.clone();
-        if let Ok(Err(err)) = spawn_blocking(move || api.prompt("/voice stop")).await {
+        if let Ok(Err(err)) = spawn_blocking(move || api.command(VoiceAction::Stop)).await {
+            if agent_changed(&err) {
+                return Err(err);
+            }
             tracing::warn!(%err, "agy stop refused, closing audio after grace");
         }
         let _ = timeout(self.timing.stop, async {
@@ -371,6 +394,40 @@ impl Call<'_> {
             }
         })
         .await;
+        Ok(())
+    }
+}
+
+fn agent_changed(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::NotFound && err.to_string() == "agent_changed"
+}
+
+/// The local microphone gate follows the phone immediately. F6 is a toggle,
+/// so give agy a redraw poll after each attempt and require fresh evidence.
+#[derive(Default)]
+struct Mute {
+    desired: bool,
+    attempts: u8,
+    settling: bool,
+}
+
+impl Mute {
+    fn observe(&mut self, actual: Option<bool>) -> Option<VoiceAction> {
+        if actual? == self.desired {
+            self.attempts = 0;
+            self.settling = false;
+            return None;
+        }
+        if std::mem::take(&mut self.settling) || self.attempts >= 3 {
+            return None;
+        }
+        self.attempts += 1;
+        self.settling = true;
+        Some(if self.desired {
+            VoiceAction::Mute
+        } else {
+            VoiceAction::Unmute
+        })
     }
 }
 

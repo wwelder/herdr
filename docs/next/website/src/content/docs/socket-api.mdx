@@ -499,18 +499,20 @@ See [Voice calls](/docs/voice-calls/) for setup and troubleshooting.
 `voice.call.start` checks the target and starts a detached call host. It waits
 up to 2 seconds for `starting` or an immediate failure. Attach as soon as it
 returns. The host starts `/voice live` only with an empty input box and allows
-10 seconds for both agy audio connections.
+10 seconds for both agy audio connections. Audio flows only after Herdr verifies
+each peer belongs to the foreground agy process tree. The call follows its
+terminal across pane moves and ends with `agent_changed` if that process leaves.
 
 | Start error | Meaning |
 | --- | --- |
 | `agent_not_found` | The target did not resolve to a pane. |
-| `voice_not_agy` | The identified agent is not `agy`. |
+| `voice_not_agy` | Herdr cannot verify the foreground `agy` process. |
 | `voice_needs_restart` | The running agent's `ANTIGRAVITY_MIC` is missing or differs from `127.0.0.1:<port>`. If Herdr cannot read the environment, it allows the attempt. |
 | `voice_busy` | Another call holds the host. The error data includes `active_call_id` and `active_pane_id`. A startup race with reason `busy` also returns this code. |
 | `voice_port_in_use` | The host could not bind the loopback port (`port_in_use`). |
 
 `voice.call.stop` requests hangup and waits up to 4 seconds for `ended`.
-Stopping an ended call is safe to repeat. `voice.call.status` lists the active
+If termination is unconfirmed, it returns `timeout`. Stopping an ended call is safe to repeat. `voice.call.status` lists the active
 call and calls that ended in the past 24 hours, newest first. A live record
 whose host process disappeared is reported as `ended` with `reason: "host_died"`.
 Each item in `calls` has this shape.
@@ -528,7 +530,7 @@ Each item in `calls` has this shape.
 
 Run the returned `attach` command (`herdr voice-attach --call <call_id>`)
 on the same host over an SSH exec channel without a PTY. `--active` selects
-the current call. Write frames to stdin and read frames from stdout. Each
+the active call in the current state directory. The returned `--call` command also works when SSH inherits a different state directory. Write frames to stdin and read frames from stdout. Each
 frame is `[type: u8][length: u32 little-endian][payload]`. The type is one
 ASCII byte and the length counts payload bytes. A length over 1 MiB closes
 the connection. All JSON is UTF-8. All PCM is signed 16-bit little-endian mono.
@@ -554,7 +556,7 @@ A typical `S` frame contains the following fields.
 
 `state` is `starting`, `listening`, `speaking`, `thinking`, `muted`,
 `reconnecting` or `ended`. Captions are strings when available, otherwise
-`null`. `reason` is `null`, `hangup`, `agy_ended`, `connection_lost`,
+`null`. `reason` is `null`, `hangup`, `agy_ended`, `agent_changed`, `connection_lost`,
 `agy_did_not_connect`, `port_in_use` or `error:<text>`. Attaching to an
 unknown or ended call writes a single `S` frame
 `{"v":1,"call_id":"c1","state":"ended","reason":"no_such_call"}` and exits 2.
@@ -562,7 +564,7 @@ unknown or ended call writes a single `S` frame
 The host reports `speaking` for 400 ms after a speaker frame. Otherwise it
 checks agy's live status twice a second and reports `thinking` while the
 agent is working. The user caption comes from the live status row. The agent
-caption is the last nonempty transcript line above the input box when available.
+caption comes from the latest unstyled reply above the input box, when available.
 
 The newest attachment replaces the previous one. While detached, status
 shows `reconnecting`. Reattach with the same call ID within 20 seconds or

@@ -337,17 +337,17 @@ Worktree 命令也发出生命周期事件。`worktree.create` 发出 `workspace
 
 `voice.call.start` 检查目标并启动独立的通话进程，最多等待 2 秒，直到进程进入
 `starting` 状态或启动失败。成功返回后请立即连接。通话进程只在输入框为空时
-提交 `/voice live`，并等待最多 10 秒，让 agy 建立两条音频连接。
+提交 `/voice live`，并等待最多 10 秒，让 agy 建立两条音频连接。只有确认连接来自前台 agy 进程或其子孙进程后，才会转发音频。移动窗格后通话仍跟随原终端。原 agy 离开前台时，通话以 `agent_changed` 结束。
 
 | 启动错误 | 含义 |
 | --- | --- |
 | `agent_not_found` | 找不到与目标匹配的窗格。 |
-| `voice_not_agy` | 识别到的智能体不是 `agy`。 |
+| `voice_not_agy` | 无法确认前台进程是 `agy`。 |
 | `voice_needs_restart` | 运行中的智能体缺少 `ANTIGRAVITY_MIC`，或其值与 `127.0.0.1:<port>` 不符。如果 Herdr 无法读取环境，则允许尝试启动。 |
 | `voice_busy` | 主机已有通话。错误数据中包含 `active_call_id` 和 `active_pane_id`。并发启动导致的 `busy` 也返回此错误码。 |
 | `voice_port_in_use` | 通话进程无法绑定回环端口（`port_in_use`）。 |
 
-`voice.call.stop` 请求挂断，最多等待 4 秒让通话进入 `ended` 状态。对已结束的
+`voice.call.stop` 请求挂断，最多等待 4 秒让通话进入 `ended` 状态。若无法确认通话已结束，则返回 `timeout`。对已结束的
 通话可重复调用。`voice.call.status` 按从新到旧的顺序列出当前通话和过去 24 小时
 内结束的通话。如果记录显示通话仍在进行，但通话进程已消失，则返回 `ended` 和
 `reason: "host_died"`。`calls` 中每条记录的结构如下。
@@ -364,7 +364,7 @@ Worktree 命令也发出生命周期事件。`worktree.create` 发出 `workspace
 ### 音频帧与控制帧
 
 在同一主机上，通过不分配 PTY 的 SSH exec 通道执行返回的 `attach` 命令
-（`herdr voice-attach --call <call_id>`）。`--active` 可选择当前通话。
+（`herdr voice-attach --call <call_id>`）。`--active` 选择当前状态目录中的通话。即使 SSH 使用不同的状态目录，返回的 `--call` 命令也能连接。
 将帧写入 stdin，从 stdout 读取帧。格式为 `[type: u8][length: u32 little-endian][payload]`。
 类型是一个 ASCII 字节，长度按载荷字节数计算。长度超过 1 MiB 会关闭连接。
 JSON 使用 UTF-8，PCM 使用有符号 16 位小端单声道格式。
@@ -390,14 +390,14 @@ JSON 使用 UTF-8，PCM 使用有符号 16 位小端单声道格式。
 
 `state` 的取值为 `starting`、`listening`、`speaking`、`thinking`、`muted`、
 `reconnecting` 或 `ended`。字幕可用时为字符串，否则为 `null`。
-`reason` 为 `null`、`hangup`、`agy_ended`、`connection_lost`、
+`reason` 为 `null`、`hangup`、`agy_ended`、`agent_changed`、`connection_lost`、
 `agy_did_not_connect`、`port_in_use` 或 `error:<text>`。连接未知或已结束的
 通话时，命令只写入一帧 `S`，内容为
 `{"v":1,"call_id":"c1","state":"ended","reason":"no_such_call"}`，随后以退出码 2 结束。
 
 主机收到扬声器音频帧后的 400 毫秒内报告 `speaking`。其他时间每秒检查两次
 agy 的实时状态，智能体工作时报告 `thinking`。用户字幕来自实时状态行。
-智能体字幕取自输入框上方对话记录中最后一个可读取的非空行。
+智能体字幕取自输入框上方最近的无样式回复。
 
 新连接会替换旧连接。断开时，状态显示 `reconnecting`。
 请在 20 秒内使用同一通话 ID 重新连接，否则通话会以 `connection_lost` 结束。

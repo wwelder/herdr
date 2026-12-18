@@ -125,6 +125,7 @@ impl App {
         encode_success(
             id,
             ResponseResult::VoiceCallProbed {
+                terminal_id: terminal.id.to_string(),
                 pane_id,
                 agent,
                 shell_pid,
@@ -505,7 +506,18 @@ impl App {
             crate::api::schema::Method::AgentPromptIntoEmptyBox(params) => (params, true),
             _ => return false,
         };
-        let validated = match self.validate_agent_prompt(request.id, &params, into_empty_box) {
+        self.handle_guarded_agent_prompt(request.id, params, into_empty_box, None, respond_to)
+    }
+
+    pub(super) fn handle_guarded_agent_prompt(
+        &mut self,
+        id: String,
+        params: AgentPromptParams,
+        into_empty_box: bool,
+        pin: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+        respond_to: std::sync::mpsc::Sender<String>,
+    ) -> bool {
+        let validated = match self.validate_agent_prompt(id, &params, into_empty_box) {
             Ok(validated) => validated,
             Err(response) => {
                 let _ = respond_to.send(response);
@@ -564,7 +576,7 @@ impl App {
             ));
             return true;
         }
-        match self.submit_agent_prompt(validated, &params) {
+        match self.submit_agent_prompt(validated, &params, pin) {
             Ok(submission) => {
                 if let Err(std::sync::mpsc::SendError(submission)) = handoff_tx.send(submission) {
                     // The waiter is gone: nobody will report this submission.
@@ -1467,6 +1479,7 @@ impl App {
         &mut self,
         validated: ValidatedAgentPrompt,
         params: &AgentPromptParams,
+        pin: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     ) -> Result<PromptSubmission, String> {
         let ValidatedAgentPrompt {
             id,
@@ -1530,12 +1543,19 @@ impl App {
         };
         let composer_baseline = runtime.detection_content_seq();
         let submit_watch = std::sync::Arc::new(crate::terminal::PromptSubmitWatch::default());
+        let occupant =
+            super::super::agents::runtime_agent_guard(runtime, expected_agent, expected_group);
+        if pin.as_ref().is_some_and(|current| !current()) {
+            return Err(encode_error(
+                id,
+                "agent_changed",
+                "the original agent left before submission",
+            ));
+        }
         let guard = crate::pty::actor::SubmissionGuard {
-            occupant_unchanged: std::sync::Arc::new(super::super::agents::runtime_agent_guard(
-                runtime,
-                expected_agent,
-                expected_group,
-            )),
+            occupant_unchanged: std::sync::Arc::new(move || {
+                occupant() && pin.as_ref().is_none_or(|current| current())
+            }),
             watch: Some(std::sync::Arc::clone(&submit_watch)),
         };
         let completion = runtime

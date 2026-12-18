@@ -3,7 +3,7 @@ use crate::voice::pane::Snapshot;
 use crate::voice::{list_statuses, read_status, send_hangup, CallStatus};
 use serde_json::{json, Value};
 use std::os::unix::fs::PermissionsExt;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixStream};
@@ -30,31 +30,42 @@ fn timing() -> Timing {
 
 #[derive(Default)]
 struct FakePane {
-    prompts: Mutex<Vec<String>>,
+    prompts: Mutex<Vec<VoiceAction>>,
+    changed: AtomicBool,
+    deny_peer: AtomicBool,
+    lookup_delay: Duration,
+    ignore_toggles: AtomicBool,
     toggles: AtomicUsize,
     screen: Mutex<Snapshot>,
     refused: bool,
 }
 
 impl Pane for FakePane {
-    fn shell_pid(&self) -> Option<u32> {
-        None
+    fn verify_peer(&self, peer: std::net::SocketAddr, local: std::net::SocketAddr) -> bool {
+        std::thread::sleep(self.lookup_delay);
+        !self.deny_peer.load(Ordering::Relaxed)
+            && crate::platform::voice_peer_in_pane(peer, local, std::process::id()) == Some(true)
     }
 
-    fn prompt(&self, text: &str) -> io::Result<()> {
-        self.prompts.lock().unwrap().push(text.to_owned());
+    fn command(&self, action: VoiceAction) -> io::Result<()> {
+        if matches!(action, VoiceAction::Mute | VoiceAction::Unmute) {
+            self.toggles.fetch_add(1, Ordering::Relaxed);
+            if !self.ignore_toggles.load(Ordering::Relaxed) {
+                self.screen.lock().unwrap().muted = Some(action == VoiceAction::Mute);
+            }
+            return Ok(());
+        }
+        self.prompts.lock().unwrap().push(action);
         if self.refused {
             return Err(io::Error::other("input_box_not_empty"));
         }
         Ok(())
     }
 
-    fn toggle_mute(&self) -> io::Result<()> {
-        self.toggles.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    }
-
     fn snapshot(&self) -> io::Result<Snapshot> {
+        if self.changed.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "agent_changed"));
+        }
         Ok(self.screen.lock().unwrap().clone())
     }
 }
@@ -178,9 +189,9 @@ impl Host {
             .unwrap()
             .try_lock()
             .unwrap();
-        let mut expected = vec!["/voice live"];
+        let mut expected = vec![VoiceAction::Start];
         if stop {
-            expected.push("/voice stop");
+            expected.push(VoiceAction::Stop);
         }
         assert_eq!(*self.api.prompts.lock().unwrap(), expected);
     }
@@ -303,6 +314,7 @@ async fn newest_attach_mute_caption_and_phone_hangup() {
         .unwrap()
         .unwrap();
 
+    host.api.screen.lock().unwrap().muted = Some(false);
     for _ in 0..2 {
         control(&mut phone, json!({"op":"mute"})).await;
     }
@@ -317,6 +329,13 @@ async fn newest_attach_mute_caption_and_phone_hangup() {
     assert_eq!(host.api.toggles.load(Ordering::Relaxed), 1);
     control(&mut phone, json!({"op":"unmute"})).await;
     phone_state(&mut phone, "listening").await;
+    timeout(WAIT, async {
+        while host.api.toggles.load(Ordering::Relaxed) < 2 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
     *host.api.screen.lock().unwrap() = Snapshot {
         working: true,
         live: true,
@@ -469,5 +488,121 @@ async fn reconnect_cannot_displace_a_pending_control_hangup() {
     phone_state(&mut phone, "listening").await;
     stop.write_all(b"\0\0\0{\"op\":\"hangup\"}").await.unwrap();
     assert_eq!(phone_state(&mut phone, "ended").await["reason"], "hangup");
+    host.ended("hangup", true).await;
+}
+
+#[tokio::test]
+async fn agent_change_ends_without_prompting_the_new_occupant() {
+    let host = Host::start().await;
+    let mut phone = host.attach().await;
+    let (_mic, _speaker) = host.agy().await;
+    phone_state(&mut phone, "listening").await;
+    host.api.changed.store(true, Ordering::Relaxed);
+    assert_eq!(
+        phone_state(&mut phone, "ended").await["reason"],
+        "agent_changed"
+    );
+    host.ended("agent_changed", false).await;
+}
+
+#[tokio::test]
+async fn unverified_and_timed_out_legs_never_exchange_audio() {
+    for (delay, deny) in [(350, true), (1150, false)] {
+        let pane = Arc::new(FakePane {
+            deny_peer: AtomicBool::new(deny),
+            lookup_delay: Duration::from_millis(delay),
+            ..FakePane::default()
+        });
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut legs = Legs::new();
+        let call = state("test", 0);
+        legs.mic.push(&[42; 640]);
+        let mut mic = TcpStream::connect(addr).await.unwrap();
+        legs.accept(listener.accept().await.unwrap().0, pane.clone(), &call);
+        let mut speaker = TcpStream::connect(addr).await.unwrap();
+        legs.accept(listener.accept().await.unwrap().0, pane, &call);
+        speaker
+            .write_all(b"JETSKI-AUDIO/1 speaker rate=24000\nA\x02\0\0\0xx")
+            .await
+            .unwrap();
+        assert_eq!(chunk(&mut mic).await, [0; 640]);
+        for _ in 0..2 {
+            let result = timeout(WAIT, legs.pending.join_next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(matches!(result, Err(err) if err.kind() == io::ErrorKind::PermissionDenied));
+        }
+        let mut bytes = Vec::new();
+        mic.read_to_end(&mut bytes).await.unwrap();
+        let prefix = bytes
+            .strip_suffix(b"\nJETSKI-AUDIO/1 ERR unverified\n")
+            .unwrap();
+        assert!(prefix.iter().all(|b| *b == 0));
+        assert_eq!(legs.mic.next(), [42; 640]);
+        assert!(legs.running.is_empty());
+        assert!(legs.audio.try_recv().is_err());
+    }
+}
+
+#[test]
+fn mute_waits_for_consistent_live_evidence_and_bounds_retries() {
+    let mut gate = Mute {
+        desired: true,
+        ..Mute::default()
+    };
+    for row in [
+        "starting",
+        "● Live 00:01 · listening",
+        "● Live 00:01 · muted · f6 mute · esc hang up",
+        "● Live 00:01 · listening · f6 unmute · f7 hang up",
+    ] {
+        assert_eq!(gate.observe(Snapshot::parse(row).muted), None);
+    }
+    let live = Snapshot::parse("● Live 00:06 · listening · You: hello · f6 mute · f7 hang up");
+    let muted = Snapshot::parse("● Live 00:35 · muted · f6 unmute · esc hang up");
+    for _ in 0..3 {
+        assert_eq!(gate.observe(live.muted), Some(VoiceAction::Mute));
+        assert_eq!(gate.observe(live.muted), None);
+    }
+    assert_eq!(gate.observe(live.muted), None);
+    assert_eq!(gate.observe(muted.muted), None);
+    assert_eq!(gate.observe(live.muted), Some(VoiceAction::Mute));
+
+    let mut unmute = Mute::default();
+    assert_eq!(unmute.observe(live.muted), None);
+    assert_eq!(unmute.observe(muted.muted), Some(VoiceAction::Unmute));
+}
+
+#[tokio::test]
+async fn ignored_mute_then_unmute_does_not_toggle_an_unmuted_agent() {
+    let host = Host::start().await;
+    let mut phone = host.attach().await;
+    let (mut mic, _speaker) = host.agy().await;
+    phone_state(&mut phone, "listening").await;
+    host.api.ignore_toggles.store(true, Ordering::Relaxed);
+    control(&mut phone, json!({"op":"mute"})).await;
+    phone_state(&mut phone, "muted").await;
+    phone
+        .write_all(&frames::encode(b'M', &[7; 640]).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(chunk(&mut mic).await, [0; 640]);
+    assert_eq!(host.api.toggles.load(Ordering::Relaxed), 0);
+    host.api.screen.lock().unwrap().muted = Some(false);
+    timeout(WAIT, async {
+        while host.api.toggles.load(Ordering::Relaxed) < 3 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    control(&mut phone, json!({"op":"unmute"})).await;
+    phone_state(&mut phone, "listening").await;
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(host.api.toggles.load(Ordering::Relaxed), 3);
+    control(&mut phone, json!({"op":"hangup"})).await;
     host.ended("hangup", true).await;
 }

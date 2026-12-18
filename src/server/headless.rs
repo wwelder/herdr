@@ -3374,6 +3374,13 @@ impl HeadlessServer {
             return changed;
         }
         let alt_screen_read_spec = self.alt_screen_read_spec(&msg.request);
+        #[cfg(unix)]
+        if let api::schema::Method::VoiceCallPane(params) = msg.request.method {
+            return changed
+                | self
+                    .app
+                    .handle_voice_pane(msg.request.id, params, msg.respond_to);
+        }
         if msg.request.method.as_agent_prompt().is_some() {
             let deferred_changed = self
                 .app

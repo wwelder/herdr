@@ -2,7 +2,11 @@ use std::net::SocketAddr;
 
 /// Look up the client socket, not the accepted socket owned by this host.
 /// agy may use an IPv4-mapped IPv6 socket to dial our IPv4 listener.
-pub(in crate::platform) fn peer_pid(peer: SocketAddr, local: SocketAddr) -> Option<u32> {
+pub(in crate::platform) fn peer_pid(
+    peer: SocketAddr,
+    local: SocketAddr,
+    agent_pid: u32,
+) -> Option<u32> {
     let (SocketAddr::V4(peer), SocketAddr::V4(local)) = (peer, local) else {
         return None;
     };
@@ -37,6 +41,11 @@ pub(in crate::platform) fn peer_pid(peer: SocketAddr, local: SocketAddr) -> Opti
                 .any(|entry| std::fs::read_link(entry.path()).is_ok_and(|link| link == target))
         })
     };
+    // agy normally opens both sockets itself. Avoid a full procfs walk
+    // on the latency-sensitive path, retaining the lookup for helpers.
+    if owns_socket(agent_pid) {
+        return Some(agent_pid);
+    }
     if owns_socket(std::process::id()) {
         return Some(std::process::id());
     }
@@ -57,7 +66,10 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let _client = std::net::TcpStream::connect(addr).unwrap();
         let (_host, peer) = listener.accept().unwrap();
-        assert_eq!(peer_pid(peer, addr), Some(std::process::id()));
+        assert_eq!(
+            peer_pid(peer, addr, std::process::id()),
+            Some(std::process::id())
+        );
         assert_eq!(
             crate::platform::voice_peer_in_pane(peer, addr, std::process::id()),
             Some(true)

@@ -199,6 +199,7 @@ mod tests {
             "voice.call.start",
             "voice.call.stop",
             "voice.call.status",
+            "voice.call.pane",
             "workspace.close",
             "tab.close",
         ] {

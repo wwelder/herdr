@@ -815,9 +815,17 @@ pub enum ResponseResult {
     #[cfg(unix)]
     #[schemars(skip)]
     VoiceCallProbed {
+        terminal_id: String,
         pane_id: String,
         agent: String,
         shell_pid: Option<u32>,
+    },
+    #[cfg(unix)]
+    #[schemars(skip)]
+    VoiceCallSnapshot {
+        pane_id: String,
+        text: String,
+        working: bool,
     },
 }
 

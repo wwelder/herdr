@@ -23,6 +23,8 @@ mod tabs;
 mod topics;
 pub(crate) mod transcript;
 pub(crate) mod usage_fetch;
+#[cfg(unix)]
+mod voice;
 mod workspaces;
 mod worktrees;
 

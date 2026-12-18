@@ -2359,6 +2359,7 @@ pub(super) mod tests {
             json!({"id":"1","method":"voice.call.start","params":{"target":"llm-opt"}}),
             json!({"id":"2","method":"voice.call.stop","params":{"call_id":"abc"}}),
             json!({"id":"3","method":"voice.call.status","params":{}}),
+            json!({"id":"4","method":"voice.call.pane","params":{"action":"snapshot","target":{"terminal_id":"t","agent_pid":1,"agent_start":1}}}),
         ] {
             let lines = harness.call(&guest, request.clone());
             assert_eq!(code(&lines), "guest_forbidden", "{request} -> {lines:?}");

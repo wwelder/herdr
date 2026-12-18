@@ -15,6 +15,7 @@ mod state;
 
 pub(crate) use attach::run as run_attach;
 pub(crate) use host::run as run_host;
+pub(crate) use pane::Snapshot;
 
 pub(crate) fn voice_dir() -> io::Result<PathBuf> {
     let dir = crate::config::state_dir().join("voice");

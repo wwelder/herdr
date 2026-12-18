@@ -80,9 +80,19 @@ impl State {
         } else if self.status.attached || self.connected() {
             self.detached.get_or_insert_with(Instant::now);
         }
+        let moved = self
+            .screen
+            .pane_id
+            .as_ref()
+            .is_some_and(|id| *id != self.status.pane_id);
+        if let Some(id) = self.screen.pane_id.as_ref().filter(|_| moved) {
+            self.status.pane_id.clone_from(id);
+        }
+        let mute_changed = self.status.muted != muted;
         self.status.muted = muted;
         let name = self.name();
-        if name == self.status.state && self.status.attached == attached {
+        if !moved && !mute_changed && name == self.status.state && self.status.attached == attached
+        {
             return Ok(false);
         }
         self.status.attached = attached;

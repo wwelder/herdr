@@ -461,21 +461,21 @@ pub(crate) fn unix_stream_peer_pid(stream: &std::os::unix::net::UnixStream) -> O
     socket_peer_pid(stream.as_raw_fd())
 }
 
-/// Only a complete lookup can establish that a voice client is foreign.
+/// Admission requires a positive match against the pinned agy process tree.
 #[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn voice_peer_in_pane(
     peer: std::net::SocketAddr,
     local: std::net::SocketAddr,
-    shell_pid: u32,
+    agent_pid: u32,
 ) -> Option<bool> {
-    unix_common::process_descends_from(voice_peer_pid(peer, local)?, shell_pid, None)
+    unix_common::process_descends_from(voice_peer_pid(peer, local, agent_pid)?, agent_pid, None)
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 pub(crate) fn voice_peer_in_pane(
     _peer: std::net::SocketAddr,
     _local: std::net::SocketAddr,
-    _shell_pid: u32,
+    _agent_pid: u32,
 ) -> Option<bool> {
     None
 }

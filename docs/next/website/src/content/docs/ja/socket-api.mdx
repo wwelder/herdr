@@ -339,17 +339,19 @@ worktree コマンドはライフサイクルイベントも発行します。`w
 `voice.call.start` は対象を確認し、独立した通話プロセスを起動します。`starting` に
 なるか起動に失敗するまで、最大 2 秒待ちます。成功したらすぐに接続してください。
 通話プロセスは入力欄が空のときだけ `/voice live` を送信し、agy の音声接続が
-2 本そろうまで最大 10 秒待ちます。
+2 本そろうまで最大 10 秒待ちます。音声の転送前に各接続元がフォアグラウンドの
+agy のプロセスツリーに属することを確認します。通話はペイン移動後も同じ端末を
+追跡し、元の agy が離れると `agent_changed` で終了します。
 
 | 開始時のエラー | 意味 |
 | --- | --- |
 | `agent_not_found` | 指定した対象に一致するペインが見つかりません。 |
-| `voice_not_agy` | 検出したエージェントが `agy` ではありません。 |
+| `voice_not_agy` | フォアグラウンドの `agy` プロセスを確認できません。 |
 | `voice_needs_restart` | 実行中のエージェントで `ANTIGRAVITY_MIC` が未設定か `127.0.0.1:<port>` と異なります。Herdr が環境を読み取れない場合は開始を試みます。 |
 | `voice_busy` | ホストで別の通話が進行中です。エラーデータには `active_call_id` と `active_pane_id` が含まれます。同時起動による `busy` もこのコードになります。 |
 | `voice_port_in_use` | 通話プロセスがループバックポートにバインドできませんでした（`port_in_use`）。 |
 
-`voice.call.stop` は切断を要求し、`ended` になるまで最大 4 秒待ちます。終了済みの
+`voice.call.stop` は切断を要求し、`ended` になるまで最大 4 秒待ちます。終了を確認できなければ `timeout` を返します。終了済みの
 通話にも繰り返し呼び出せます。`voice.call.status` は進行中の通話と過去 24 時間に
 終了した通話を新しい順に返します。記録が通話中のままプロセスが消えた場合は
 `ended` と `reason: "host_died"` を返します。`calls` の各項目は次の形式です。
@@ -366,8 +368,7 @@ worktree コマンドはライフサイクルイベントも発行します。`w
 ### 音声と制御フレーム
 
 返された `attach` コマンド（`herdr voice-attach --call <call_id>`）を同じホストで
-PTY なしの SSH exec チャンネル経由で実行します。`--active` で現在の通話を選択
-できます。フレームを stdin に書き込み、stdout から読み取ります。形式は
+PTY なしの SSH exec チャンネル経由で実行します。`--active` は現在の状態ディレクトリの通話を選択します。返された `--call` コマンドは SSH の状態ディレクトリが異なる場合も使えます。フレームを stdin に書き込み、stdout から読み取ります。形式は
 `[type: u8][length: u32 little-endian][payload]` です。型は ASCII 1 バイトで、
 長さはペイロードのバイト数です。長さが 1 MiB を超えると接続を閉じます。
 JSON は UTF-8、PCM は符号付き 16 ビットのリトルエンディアン、モノラルです。
@@ -393,7 +394,7 @@ JSON は UTF-8、PCM は符号付き 16 ビットのリトルエンディアン�
 
 `state` は `starting`、`listening`、`speaking`、`thinking`、`muted`、
 `reconnecting`、`ended` のいずれかです。字幕は取得できれば文字列、なければ
-`null` です。`reason` は `null`、`hangup`、`agy_ended`、`connection_lost`、
+`null` です。`reason` は `null`、`hangup`、`agy_ended`、`agent_changed`、`connection_lost`、
 `agy_did_not_connect`、`port_in_use` または `error:<text>` です。不明な通話や
 終了済みの通話に接続すると、`S` フレーム
 `{"v":1,"call_id":"c1","state":"ended","reason":"no_such_call"}` を 1 件だけ書き込み、
@@ -402,7 +403,7 @@ JSON は UTF-8、PCM は符号付き 16 ビットのリトルエンディアン�
 ホストはスピーカーの音声フレームを受信してから 400 ミリ秒間は `speaking` を
 返します。それ以外は毎秒 2 回 agy の状態を確認し、エージェントが作業中なら
 `thinking` を返します。ユーザーの字幕はライブ状態行から取得します。エージェント
-の字幕には、取得できれば入力欄の上の会話履歴で最後の空でない行を使います。
+の字幕には、取得できれば入力欄の上の最新の装飾なしの応答を使います。
 
 新しい接続が既存の接続を置き換えます。切断中は状態が `reconnecting` になります。
 20 秒以内に同じ通話 ID で再接続しないと、`connection_lost` で通話が終了します。

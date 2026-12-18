@@ -286,9 +286,19 @@ impl TerminalRuntime {
         self.0.pty_screen_output_seq()
     }
 
+    pub(crate) fn last_redraw_nudge(&self) -> Option<std::time::Instant> {
+        self.0.last_redraw_nudge()
+    }
+
+    /// No redraw nudge within `INPUT_BOX_REDRAW_NUDGE_COOLDOWN` before `now`.
+    pub(crate) fn redraw_nudge_cooled_down(&self, now: std::time::Instant) -> bool {
+        self.last_redraw_nudge()
+            .is_none_or(|at| now >= at + super::INPUT_BOX_REDRAW_NUDGE_COOLDOWN)
+    }
+
     #[cfg(unix)]
-    pub fn nudge_child_redraw_after_handoff(&self) {
-        self.0.nudge_child_redraw_after_handoff();
+    pub fn nudge_child_redraw(&self) {
+        self.0.nudge_child_redraw();
     }
 
     pub fn scroll_up(&self, lines: usize) {
@@ -371,6 +381,10 @@ impl TerminalRuntime {
     /// Reads only whether the alternate screen is active.
     pub fn alternate_screen_active(&self) -> bool {
         self.0.alternate_screen_active()
+    }
+
+    pub(crate) fn shrink_reflows(&self) -> bool {
+        self.0.shrink_reflows()
     }
 
     pub fn active_screen(&self) -> Option<crate::ghostty::ActiveScreen> {

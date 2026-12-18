@@ -188,6 +188,8 @@ pub const MOUSE_FORMAT_SGR_PIXELS: ffi::GhosttyMouseFormat =
     ffi::GhosttyMouseFormat_GHOSTTY_MOUSE_FORMAT_SGR_PIXELS;
 
 pub const MODE_APPLICATION_CURSOR_KEYS: u16 = 1;
+/// DECAWM: the primary screen reflows its lines on a resize only while set.
+pub const MODE_WRAPAROUND: u16 = 7;
 pub const MODE_FOCUS_EVENT: u16 = 1004;
 pub const MODE_MOUSE_UTF8: u16 = 1005;
 pub const MODE_MOUSE_SGR: u16 = 1006;

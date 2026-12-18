@@ -24,11 +24,42 @@ use crate::detect::Agent;
 
 /// Kinds whose input box herdr reads. Any other kind is refused unread.
 pub(crate) const INPUT_BOX_AGENTS: [Agent; 3] = [Agent::Claude, Agent::Codex, Agent::Antigravity];
-/// How long `agent.prompt_into_empty_box` may wait for a pane to redraw its
-/// input box after an actual PTY resize or handoff redraw nudge. agy 1.5.32
-/// clears its input box and hides the cursor for ~150-200ms on `SIGWINCH`
-/// before redrawing the full frame.
-pub(crate) const INPUT_BOX_RESIZE_SETTLE: Duration = Duration::from_millis(500);
+/// The longest `agent.prompt_into_empty_box` may wait for a pane to redraw
+/// its input box after an actual PTY resize or redraw nudge: agy's wait. On
+/// `SIGWINCH` agy wipes its live region at once, clears the screen ~150ms
+/// later and only then redraws its whole conversation: up to 1.9s on agy
+/// 1.6.0 (390 full redraws in fleet logs, p99 1.75s).
+pub(crate) const INPUT_BOX_RESIZE_SETTLE: Duration = Duration::from_secs(3);
+/// The wait for kinds that redraw at once on `SIGWINCH` (Claude, Codex), and
+/// for any kind on a screen a shrink cuts lines off. Waiting longer would only
+/// let unrelated output pass for their redraw.
+pub(crate) const INPUT_BOX_FAST_REDRAW_SETTLE: Duration = Duration::from_millis(500);
+
+/// How long `agent.prompt_into_empty_box` may wait for `agent` to redraw its
+/// input box after an actual PTY resize or redraw nudge. agy's long wait is for
+/// a redraw it has begun, and only on a screen a shrink rewraps: where a shrink
+/// cuts lines off, unrelated output during it could pass for that redraw.
+pub(crate) fn input_box_resize_settle(agent: Agent, shrink_reflows: bool) -> Duration {
+    if agent == Agent::Antigravity && shrink_reflows {
+        INPUT_BOX_RESIZE_SETTLE
+    } else {
+        INPUT_BOX_FAST_REDRAW_SETTLE
+    }
+}
+/// Polling cadence while `agent.prompt_into_empty_box` waits for a recently
+/// resized pane to finish redrawing its input box.
+pub(crate) const INPUT_BOX_RESIZE_POLL: Duration = Duration::from_millis(40);
+/// A child that has drawn nothing this long after a resize did not see it (a
+/// size change that cancelled out before reaching the PTY): agy answers
+/// `SIGWINCH` within milliseconds.
+pub(crate) const INPUT_BOX_RESIZE_OUTPUT_GRACE: Duration = Duration::from_millis(500);
+/// Kinds that redraw their whole screen, input box included, when herdr nudges
+/// the PTY size, so a box herdr cannot find may be stale rather than gone:
+/// left blank or offset by a live handoff, or by a resize the child never saw.
+pub(crate) const INPUT_BOX_REDRAW_NUDGE_AGENTS: [Agent; 1] = [Agent::Antigravity];
+/// The least time between two redraw nudges of one pane: a box still missing
+/// after one is a real dialog, and agy's full redraw costs it up to ~2s.
+pub(crate) const INPUT_BOX_REDRAW_NUDGE_COOLDOWN: Duration = Duration::from_secs(30);
 
 /// A pure rule shorter than this is not taken for the box's edge.
 const MIN_RULE_CELLS: usize = 4;

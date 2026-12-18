@@ -481,6 +481,12 @@ pub struct AgentSessionTransferInfo {
 pub(crate) struct SettlingOccupant {
     pub(crate) terminal_id: String,
     pub(crate) agent: Option<crate::detect::Agent>,
+    /// How long the app waits for this agent to redraw this screen after a
+    /// resize: the retries stop where the app would stop waiting.
+    pub(crate) settle: std::time::Duration,
+    /// When the app asked the agent to redraw a stale screen, whose redraw the
+    /// retries may wait for past the request's first settle deadline.
+    pub(crate) redraw_nudged_at: Option<std::time::Instant>,
 }
 
 /// Server-only state carried across `agent.prompt_into_empty_box` post-resize
@@ -500,6 +506,9 @@ pub(crate) struct EmptyBoxRetryState {
     /// When `Some`, `validate_agent_prompt` refuses any retry that reaches the
     /// app thread at or after this deadline, before queueing any PTY write.
     pub(crate) admission_deadline: Option<std::time::Instant>,
+    /// When `Some`, the request retries no later than this: a redraw nudge
+    /// that no retry could read before it is not asked for.
+    pub(crate) retry_until: Option<std::time::Instant>,
 }
 
 impl EmptyBoxRetryState {
@@ -513,15 +522,52 @@ impl EmptyBoxRetryState {
             pinned_terminal_id,
             pinned_agent,
             admission_deadline,
+            retry_until: None,
         }
     }
 
-    pub(crate) fn mark_settling(&self, terminal_id: String, agent: Option<crate::detect::Agent>) {
+    pub(crate) fn retrying_until(mut self, retry_until: std::time::Instant) -> Self {
+        self.retry_until = Some(retry_until);
+        self
+    }
+
+    pub(crate) fn mark_settling(
+        &self,
+        terminal_id: String,
+        agent: Option<crate::detect::Agent>,
+        settle: std::time::Duration,
+    ) {
+        self.mark(SettlingOccupant {
+            terminal_id,
+            agent,
+            settle,
+            redraw_nudged_at: None,
+        });
+    }
+
+    /// Marked by `validate_agent_prompt` when it asked the agent to redraw a
+    /// stale screen at `at`, so retries wait for that redraw.
+    pub(crate) fn mark_redraw_nudged(
+        &self,
+        terminal_id: String,
+        agent: Option<crate::detect::Agent>,
+        settle: std::time::Duration,
+        at: std::time::Instant,
+    ) {
+        self.mark(SettlingOccupant {
+            terminal_id,
+            agent,
+            settle,
+            redraw_nudged_at: Some(at),
+        });
+    }
+
+    fn mark(&self, occupant: SettlingOccupant) {
         let mut guard = self
             .settling_occupant
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = Some(SettlingOccupant { terminal_id, agent });
+        *guard = Some(occupant);
     }
 
     pub(crate) fn settling_occupant(&self) -> Option<SettlingOccupant> {

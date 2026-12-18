@@ -63,7 +63,7 @@ impl TerminalRuntimeRegistry {
     #[cfg(unix)]
     pub(crate) fn nudge_child_redraw_after_handoff(&self) {
         for runtime in self.runtimes.values() {
-            runtime.nudge_child_redraw_after_handoff();
+            runtime.nudge_child_redraw();
         }
     }
 

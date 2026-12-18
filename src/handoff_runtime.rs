@@ -33,6 +33,11 @@ pub(crate) struct HandoffRuntimeState {
     /// shows it as `done` again rather than `idle`. Older servers omit it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unseen: bool,
+    /// A width shrink once cut lines off the pane's primary screen, so it may
+    /// hide text for good (`PaneRuntime::shrink_reflows`). Older servers omit
+    /// it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub primary_clipped: bool,
 }
 
 #[cfg(unix)]

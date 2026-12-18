@@ -2572,6 +2572,8 @@ mod tests {
             // The unseen (`done`) marker crosses as sent; one pass each way.
             let unseen = state_before_handoff == AgentState::Blocked;
             state.unseen = unseen;
+            // So does a record that a shrink cut the primary screen's lines off.
+            state.primary_clipped = unseen;
             let state = serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
             let mut imports = HashMap::from([(
                 pane_id.raw(),
@@ -2591,6 +2593,16 @@ mod tests {
                 Arc::new(RenderSignal::new()),
             )
             .unwrap();
+            assert_eq!(
+                restored_runtimes
+                    .values()
+                    .next()
+                    .unwrap()
+                    .handoff_runtime_state(pane_id.raw())
+                    .primary_clipped,
+                unseen,
+                "the primary screen's clip record crosses the handoff"
+            );
             drop(restored_runtimes);
             let restored_pane = restored_workspaces[0].tabs[0]
                 .panes

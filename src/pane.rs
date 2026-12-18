@@ -1674,53 +1674,167 @@ async fn run_terminal_compression_task(
     }
 }
 
-/// Monotonic observation recorded after an actual PTY resize or handoff redraw
+/// Monotonic observation recorded after an actual PTY resize or a redraw
 /// nudge. Lets `agent.prompt_into_empty_box` wait briefly for a child redraw
 /// and avoid trusting a Ghostty-truncated pre-redraw screen as empty.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ResizeObservation {
     pub(crate) at: std::time::Instant,
-    /// `pty_screen_output_seq` right after Ghostty resized and `io.resize`
-    /// queued the PTY resize under `content_write_lock`.
+    /// `pty_screen_output_seq` (child output that printed on the screen) right
+    /// after Ghostty resized and `io.resize` queued the PTY resize under
+    /// `content_write_lock`.
     pub(crate) pty_screen_output_seq: u64,
-    /// True when the terminal width shrank and no screen-modifying child PTY
-    /// output has arrived yet since the shrink (so Ghostty may have truncated
+    /// True when the terminal width shrank and no child PTY output has printed
+    /// on the screen yet since the shrink (so Ghostty may have truncated
     /// draft text off the right edge of a line).
     pub(crate) unredrawn_shrink: bool,
+    /// True when herdr nudged the child to redraw (a screen it may have found
+    /// stale) and no child PTY output has printed since.
+    pub(crate) redraw_nudged: bool,
 }
 
-/// Returns `false` when `bytes` consists solely of non-visual OSC control
-/// sequences (such as window-title `\x1b]0;...\x07`, CWD `\x1b]7;...`, or
-/// progress reports) and bells, which cannot redraw a resized screen.
-fn pty_bytes_may_modify_screen(bytes: &[u8]) -> bool {
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            0x07 => i += 1,
-            0x1b if bytes.get(i + 1) == Some(&b']') => {
-                i += 2;
-                let mut terminated = false;
-                while i < bytes.len() {
-                    if bytes[i] == 0x07 {
-                        i += 1;
-                        terminated = true;
-                        break;
-                    }
-                    if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'\\') {
-                        i += 2;
-                        terminated = true;
-                        break;
-                    }
-                    i += 1;
-                }
-                if !terminated {
+/// Tells child output that prints a character on the screen from output that
+/// only erases, styles, moves or shows the cursor, sets modes, reports (OSC,
+/// DCS, APC, PM, SOS) or rings the bell. Only printing redraws a resized
+/// screen: an agent that redraws prints its box again, while a lone cursor
+/// show or style reset must not pass for the redraw that would bring back a
+/// draft a width shrink cut off. Anything this does not read as printing
+/// (a malformed or unusual sequence) counts as not printing, which keeps that
+/// guard. Keeps parser state across PTY reads, so a sequence or character
+/// split between two reads is read whole.
+#[derive(Debug, Default)]
+struct ScreenDrawScanner {
+    state: DrawScanState,
+    /// The code point of a UTF-8 character still being read, and how many
+    /// continuation bytes it still needs.
+    utf8: Option<(u32, u8)>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum DrawScanState {
+    #[default]
+    Ground,
+    Escape,
+    EscapeIntermediate,
+    /// Any CSI state: entry, parameters, intermediates or ignore all end at a
+    /// final byte.
+    Csi,
+    /// OSC: a string ended by BEL or ST; high bytes are payload.
+    Osc,
+    /// A DCS header before its parameters.
+    DcsEntry,
+    DcsParam,
+    DcsIntermediate,
+    /// A DCS string (passthrough, or one Ghostty ignores), ended by ST only;
+    /// high bytes are payload.
+    DcsString,
+    /// An SOS, PM or APC string, ended by ST, where a raw C1 byte still takes
+    /// its own transition (0x9C ends the string).
+    SosPmApc,
+}
+
+impl ScreenDrawScanner {
+    /// Whether `bytes` print a character on the screen.
+    fn draws(&mut self, bytes: &[u8]) -> bool {
+        let mut draws = false;
+        for &byte in bytes {
+            draws |= self.advance(byte);
+        }
+        draws
+    }
+
+    /// Reads `byte`; true when it completes a printed character. Transcribes
+    /// Ghostty's parser table (`vendor/libghostty-vt/src/terminal/
+    /// parse_table.zig`, where a byte a state does not list keeps the state);
+    /// `the_redraw_scanner_agrees_with_ghostty` checks it against Ghostty.
+    fn advance(&mut self, byte: u8) -> bool {
+        use DrawScanState::{
+            Csi, DcsEntry, DcsIntermediate, DcsParam, DcsString, Escape, EscapeIntermediate,
+            Ground, Osc, SosPmApc,
+        };
+        // Ground decodes UTF-8 first.
+        let mut prints = false;
+        if let Some((code_point, needed)) = self.utf8.take() {
+            if (0x80..=0xbf).contains(&byte) {
+                let code_point = (code_point << 6) | u32::from(byte & 0x3f);
+                if needed > 1 {
+                    self.utf8 = Some((code_point, needed - 1));
                     return false;
                 }
+                // A C1 control encoded in UTF-8 prints nothing.
+                return !(0x80..=0x9f).contains(&code_point);
             }
-            _ => return true,
+            // A broken character prints U+FFFD; then this byte is read afresh.
+            prints = true;
         }
+        // "Anywhere" transitions.
+        match byte {
+            0x18 | 0x1a => {
+                self.state = Ground;
+                return prints;
+            }
+            0x1b => {
+                self.state = Escape;
+                return prints;
+            }
+            // Ground decodes UTF-8, and OSC and DCS strings keep high bytes
+            // as payload; elsewhere a raw C1 byte takes its transition.
+            0x80..=0x9f if !matches!(self.state, Ground | Osc | DcsString) => {
+                self.state = match byte {
+                    0x9b => Csi,
+                    0x9d => Osc,
+                    0x90 => DcsEntry,
+                    0x98 | 0x9e | 0x9f => SosPmApc,
+                    _ => Ground,
+                };
+                return prints;
+            }
+            _ => {}
+        }
+        self.state = match (self.state, byte) {
+            // Ghostty prints DEL as well.
+            (Ground, 0x20..=0x7f) => {
+                prints = true;
+                Ground
+            }
+            (Ground, 0xc2..=0xdf) => {
+                self.utf8 = Some((u32::from(byte & 0x1f), 1));
+                Ground
+            }
+            (Ground, 0xe0..=0xef) => {
+                self.utf8 = Some((u32::from(byte & 0x0f), 2));
+                Ground
+            }
+            (Ground, 0xf0..=0xf4) => {
+                self.utf8 = Some((u32::from(byte & 0x07), 3));
+                Ground
+            }
+            // Any other high byte is broken UTF-8: U+FFFD.
+            (Ground, 0x80..=0xff) => {
+                prints = true;
+                Ground
+            }
+            (Osc, 0x07) => Ground,
+            (Escape, b'[') => Csi,
+            (Escape, b']') => Osc,
+            (Escape, b'P') => DcsEntry,
+            (Escape, b'X' | b'^' | b'_') => SosPmApc,
+            (Escape | EscapeIntermediate, 0x20..=0x2f) => EscapeIntermediate,
+            (Escape | EscapeIntermediate, 0x30..=0x7e) => Ground,
+            (Csi, 0x40..=0x7e) => Ground,
+            (DcsEntry | DcsParam, 0x30..=0x39 | b';') => DcsParam,
+            (DcsEntry, 0x3c..=0x3f) => DcsParam,
+            (DcsEntry | DcsParam, 0x20..=0x2f) | (DcsIntermediate, 0x20..=0x2f) => DcsIntermediate,
+            // A colon, a late private marker or a parameter after an
+            // intermediate makes Ghostty ignore the string; either way it is
+            // payload up to ST.
+            (DcsEntry | DcsParam, b':') | (DcsParam, 0x3c..=0x3f) => DcsString,
+            (DcsIntermediate, 0x30..=0x3f) => DcsString,
+            (DcsEntry | DcsParam | DcsIntermediate, 0x40..=0x7e) => DcsString,
+            (state, _) => state,
+        };
+        prints
     }
-    false
 }
 
 /// PTY runtime for a pane. Owns the terminal, I/O channels, and background tasks.
@@ -1732,6 +1846,16 @@ pub struct PaneRuntime {
     io: PaneRuntimeIo,
     current_size: Cell<(u16, u16, u32, u32)>,
     last_resize: Cell<Option<ResizeObservation>>,
+    /// A width shrink cut lines off the primary screen (wraparound was off),
+    /// so text the child showed there may be gone from it for good: no later
+    /// output proves it back. Carried across a live handoff.
+    primary_clipped: Cell<bool>,
+    /// When herdr last nudged the child to redraw (`nudge_child_redraw`).
+    last_redraw_nudge: Cell<Option<std::time::Instant>>,
+    /// `test_process_pty_bytes`'s reader state, kept across calls as a PTY
+    /// reader keeps its own.
+    #[cfg(test)]
+    test_screen_draws: Mutex<ScreenDrawScanner>,
     child_pid: Arc<AtomicU32>,
     reported_cwd: Arc<Mutex<Option<std::path::PathBuf>>>,
     persistence_cwd: Mutex<Option<std::path::PathBuf>>,
@@ -2660,6 +2784,7 @@ impl PaneRuntime {
             initial_history_ansi: None,
             agent_state: None,
             unseen: false,
+            primary_clipped: self.primary_clipped.get(),
         }
     }
 
@@ -2883,6 +3008,7 @@ impl PaneRuntime {
             initial_history_ansi,
             agent_state: _,
             unseen: _,
+            primary_clipped,
         } = state;
         let pane_id = PaneId::from_raw(pane_id);
         use std::os::fd::FromRawFd;
@@ -2945,6 +3071,7 @@ impl PaneRuntime {
             let compression_wake = compression.notifier();
             let rt = tokio::runtime::Handle::current();
             let delay_rt = rt.clone();
+            let mut screen_draws = ScreenDrawScanner::default();
             let on_read = Box::new(move |bytes: &[u8]| {
                 let _content_write_guard = match content_write_lock.lock() {
                     Ok(guard) => guard,
@@ -2954,7 +3081,7 @@ impl PaneRuntime {
                 let shell_pid = child_pid.load(Ordering::Acquire);
                 let result =
                     terminal.process_pty_bytes(pane_id, shell_pid, bytes, &response_writer);
-                if pty_bytes_may_modify_screen(bytes) {
+                if screen_draws.draws(bytes) {
                     pty_screen_output_seq.fetch_add(1, Ordering::Release);
                 }
                 content_seq.fetch_add(1, Ordering::Release);
@@ -3036,6 +3163,10 @@ impl PaneRuntime {
             io,
             current_size: Cell::new((rows, cols, cell_width_px, cell_height_px)),
             last_resize: Cell::new(None),
+            primary_clipped: Cell::new(primary_clipped),
+            last_redraw_nudge: Cell::new(None),
+            #[cfg(test)]
+            test_screen_draws: Mutex::new(ScreenDrawScanner::default()),
             child_pid,
             reported_cwd,
             persistence_cwd: Mutex::new(None),
@@ -3172,6 +3303,7 @@ impl PaneRuntime {
             let reported_cwd = reported_cwd.clone();
             let compression_wake = compression.notifier();
             let rt = tokio::runtime::Handle::current();
+            let mut screen_draws = ScreenDrawScanner::default();
             let on_read = Box::new(move |bytes: &[u8]| {
                 let _content_write_guard = match content_write_lock.lock() {
                     Ok(guard) => guard,
@@ -3181,7 +3313,7 @@ impl PaneRuntime {
                 let shell_pid = child_pid.load(Ordering::Acquire);
                 let result =
                     terminal.process_pty_bytes(pane_id, shell_pid, bytes, &response_writer);
-                if pty_bytes_may_modify_screen(bytes) {
+                if screen_draws.draws(bytes) {
                     pty_screen_output_seq.fetch_add(1, Ordering::Release);
                 }
                 content_seq.fetch_add(1, Ordering::Release);
@@ -3728,6 +3860,10 @@ impl PaneRuntime {
             io,
             current_size: Cell::new((rows, cols, 0, 0)),
             last_resize: Cell::new(None),
+            primary_clipped: Cell::new(false),
+            last_redraw_nudge: Cell::new(None),
+            #[cfg(test)]
+            test_screen_draws: Mutex::new(ScreenDrawScanner::default()),
             child_pid,
             reported_cwd,
             persistence_cwd: Mutex::new(None),
@@ -3832,10 +3968,18 @@ impl PaneRuntime {
             Err(poisoned) => poisoned.into_inner(),
         };
         let post_resize_seq = self.pty_screen_output_seq.load(Ordering::Acquire);
-        let prev_unredrawn_shrink = self.last_resize.get().is_some_and(|prev| {
-            prev.unredrawn_shrink && post_resize_seq == prev.pty_screen_output_seq
-        });
-        let unredrawn_shrink = cols < prev_size.1 || prev_unredrawn_shrink;
+        let prev_unredrawn = |flag: fn(&ResizeObservation) -> bool| {
+            self.last_resize
+                .get()
+                .is_some_and(|prev| flag(&prev) && post_resize_seq == prev.pty_screen_output_seq)
+        };
+        let unredrawn_shrink = cols < prev_size.1 || prev_unredrawn(|prev| prev.unredrawn_shrink);
+        let redraw_nudged = prev_unredrawn(|prev| prev.redraw_nudged);
+        if cols < prev_size.1 && !self.terminal.wraparound_enabled() {
+            // With wraparound off, the shrink cuts the primary screen's lines
+            // off; nothing printed later brings back what it cut.
+            self.primary_clipped.set(true);
+        }
         self.content_seq.fetch_add(1, Ordering::AcqRel);
         let terminal_responses = self
             .terminal
@@ -3855,14 +3999,18 @@ impl PaneRuntime {
             at: std::time::Instant::now(),
             pty_screen_output_seq: post_resize_seq,
             unredrawn_shrink,
+            redraw_nudged,
         }));
         drop(_content_write_guard);
         self.compression.wake();
         mark_detection_content_changed(&self.detection_content_seq);
     }
 
+    /// Asks the child to redraw its screen by briefly changing the PTY size,
+    /// recorded like a resize so `agent.prompt_into_empty_box` waits for it
+    /// and trusts no box on the screen until the child prints.
     #[cfg(unix)]
-    pub fn nudge_child_redraw_after_handoff(&self) {
+    pub fn nudge_child_redraw(&self) {
         let (rows, cols, cell_width_px, cell_height_px) = self.current_size.get();
         let _content_write_guard = match self.content_write_lock.lock() {
             Ok(guard) => guard,
@@ -3875,15 +4023,22 @@ impl PaneRuntime {
             .is_some_and(|prev| prev.unredrawn_shrink && seq == prev.pty_screen_output_seq);
         self.io
             .nudge_child_redraw_after_handoff(rows, cols, cell_width_px, cell_height_px);
+        let at = std::time::Instant::now();
         self.last_resize.set(Some(ResizeObservation {
-            at: std::time::Instant::now(),
+            at,
             pty_screen_output_seq: seq,
             unredrawn_shrink,
+            redraw_nudged: true,
         }));
+        self.last_redraw_nudge.set(Some(at));
     }
 
     pub(crate) fn last_resize(&self) -> Option<ResizeObservation> {
         self.last_resize.get()
+    }
+
+    pub(crate) fn last_redraw_nudge(&self) -> Option<std::time::Instant> {
+        self.last_redraw_nudge.get()
     }
 
     pub(crate) fn pty_screen_output_seq(&self) -> u64 {
@@ -4008,6 +4163,16 @@ impl PaneRuntime {
 
     pub fn alternate_screen_active(&self) -> bool {
         self.terminal.alternate_screen_active()
+    }
+
+    /// Whether no draft can hide on this screen behind a width shrink: shrinks
+    /// rewrap it (Ghostty reflows the primary screen while wraparound is set,
+    /// and never the alternate screen), and none ever cut lines off it. Only a
+    /// shrink that cuts lines off can hide a draft.
+    pub(crate) fn shrink_reflows(&self) -> bool {
+        !self.primary_clipped.get()
+            && !self.alternate_screen_active()
+            && self.terminal.wraparound_enabled()
     }
 
     pub fn active_screen(&self) -> Option<crate::ghostty::ActiveScreen> {
@@ -4606,7 +4771,12 @@ impl PaneRuntime {
         self.content_seq.fetch_add(1, Ordering::AcqRel);
         let (tx, _rx) = mpsc::channel(1);
         let result = self.terminal.process_pty_bytes(self.pane_id, 0, bytes, &tx);
-        if pty_bytes_may_modify_screen(bytes) {
+        let draws = self
+            .test_screen_draws
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .draws(bytes);
+        if draws {
             self.pty_screen_output_seq.fetch_add(1, Ordering::Release);
         }
         self.content_seq.fetch_add(1, Ordering::Release);
@@ -4654,6 +4824,10 @@ impl PaneRuntime {
                 },
                 current_size: Cell::new((rows, cols, 0, 0)),
                 last_resize: Cell::new(None),
+                primary_clipped: Cell::new(false),
+                last_redraw_nudge: Cell::new(None),
+                #[cfg(test)]
+                test_screen_draws: Mutex::new(ScreenDrawScanner::default()),
                 child_pid: Arc::new(AtomicU32::new(0)),
                 reported_cwd: Arc::new(Mutex::new(None)),
                 persistence_cwd: Mutex::new(None),
@@ -4683,6 +4857,162 @@ impl PaneRuntime {
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+
+    /// Only printing counts as a child redraw after a resize. A cursor show, a
+    /// style reset, a cursor move, an erase, a title, a mode switch, a string
+    /// a BEL does not end, a UTF-8 encoded C1 control or half a character does
+    /// not, even when a read splits it.
+    #[test]
+    fn only_printing_counts_as_a_redraw() {
+        let draws = |chunks: &[&[u8]]| {
+            let mut scanner = ScreenDrawScanner::default();
+            chunks
+                .iter()
+                .map(|chunk| scanner.draws(chunk))
+                .collect::<Vec<_>>()
+        };
+        for quiet in [
+            &b"\x1b[?25h"[..],
+            b"\x1b[?25l",
+            b"\x1b[0m",
+            b"\x1b[38;5;42m",
+            b"\x1b[3;3H",
+            b"\x1b[2A\x1b[5C",
+            b"\r\n\x08\t\x07",
+            b"\x1b[J\x1b[2J\x1b[3J\x1b[2K\x1b[5X\x1b[P\x1b[@\x1b[L\x1b[M\x1b[S\x1b[T",
+            b"\x1b[?1;1;0S",
+            b"\x1bc",
+            b"\x1b]0;working\x07",
+            b"\x1b]8;;https://example.com\x1b\\",
+            b"\x1b[?2026h\x1b[?2004h\x1b[>4;2m\x1b[=5;1u\x1b[?u",
+            b"\x1b(B\x1b7\x1b8\x1b=",
+            b"\x1b_Gf=100;AAAA\x1b\\",
+            b"\x1bPq\x07abc\x1b\\",
+            b"\x1b_foo\x07abc\x1b\\",
+            b"\x1b\x07[0m",
+            b"\x1b[3\x08;3H",
+            b"\x1b]0;title\x1b\x7f[?25h\x07",
+            b"\x1b]0;title\x1b\xc2\xa0[?25h\x07",
+            b"\x1b\x9b?25h",
+            b"\x1b[\xff?25h",
+            b"\x1b(\x9d0;t\x07",
+            b"\x1b\x7f[0m",
+            b"\xc2\x9b",
+            b"\xe2",
+            // APC, PM and SOS strings end at a raw ST (0x9C) and take other
+            // raw C1 transitions; a DCS string keeps high bytes as data.
+            b"\x1b_Gf=1\x9c",
+            b"\x1b^pm\x9c\x1b[0m",
+            b"\x1b_x\x9b?25h",
+            b"\x1bPq#0\x9cok\x9bok\x1b\\",
+            // A colon in a DCS header makes the string one Ghostty ignores.
+            b"\x1bP:\xc3\x9cx\x1b\\",
+        ] {
+            assert_eq!(draws(&[quiet]), [false], "{quiet:?}");
+        }
+        for printed in [
+            &b"x"[..],
+            b" ",
+            "─".as_bytes(),
+            "😀".as_bytes(),
+            b"\x1b[?25l\x1b[8A\x1b[J> draft",
+            b"\x1b]0;t\x1b[1mx",
+            b"\x1bPq\x18x",
+            b"\x1b_Gf=1\x9cok",
+            b"\x1bX\x9cok",
+            b"\x1b_x\x9b31mok",
+            b"\x1bP1\x9cok",
+            // Broken UTF-8 prints U+FFFD, as DEL prints in Ghostty.
+            b"\x9b\x80\xff",
+            b"\xff",
+            b"\x7f",
+        ] {
+            assert_eq!(draws(&[printed]), [true], "{printed:?}");
+        }
+        // A sequence or character split across reads is read whole.
+        assert_eq!(draws(&[b"\x1b[", b"?25h"]), [false, false]);
+        assert_eq!(draws(&[b"\x1b]0;wor", b"king\x07ok"]), [false, true]);
+        assert_eq!(draws(&[b"\x1b]0;t\x1b", b"\\"]), [false, false]);
+        assert_eq!(draws(&[b"\xe2\x94", b"\x80"]), [false, true]);
+        assert_eq!(draws(&[b"\xc2", b"\x9b"]), [false, false]);
+        assert_eq!(
+            draws(&[b"\x1b", b"\xc2\xa0", b"[?25h"]),
+            [false, false, false]
+        );
+        assert_eq!(draws(&[b"\x1b\x9c", b"ok"]), [false, true]);
+    }
+
+    /// The scanner follows Ghostty's parser, fast paths included: over random
+    /// strings of sequence introducers and terminators, DCS header bytes, raw
+    /// C1 and UTF-8 bytes and a printable letter (no control that moves the
+    /// cursor without printing), it reports a print exactly when Ghostty
+    /// makes one (broken UTF-8 prints U+FFFD).
+    #[test]
+    fn the_redraw_scanner_agrees_with_ghostty() {
+        const ALPHABET: &[u8] =
+            b"\x1b[]PX^_\\:;01<? xmJ\x07\x18\x1a\x7f\x9c\x9b\x9d\x90\x98\x80\xc2\xc3\xa0\xe2\x94";
+        let mut terminal = crate::ghostty::Terminal::new(80, 5, 0).unwrap();
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        // Random strings, and structured ones: an introducer, header bytes,
+        // body bytes, then a print or a terminator.
+        const INTRODUCERS: &[&[u8]] = &[
+            b"\x1b[", b"\x1b]", b"\x1bP", b"\x1bX", b"\x1b^", b"\x1b_", b"\x1b ", b"\x1b", b"\x90",
+            b"\x98", b"\x9b", b"\x9d", b"\x9e", b"\x9f",
+        ];
+        const HEADER: &[u8] = b" !0;:<?";
+        const BODY: &[u8] = b"\x9c\x9b\x90\x80\xa0\x07\x7fx\x1b\xc3";
+        const TAIL: &[&[u8]] = &[b"x", b"\x1b\\", b"\x1b\\x", b""];
+        for case in 0..400_000 {
+            let mut pick = |len: usize| (next() % len as u64) as usize;
+            let bytes: Vec<u8> = if case % 2 == 0 {
+                let len = 1 + pick(16);
+                (0..len).map(|_| ALPHABET[pick(ALPHABET.len())]).collect()
+            } else {
+                let mut bytes = INTRODUCERS[pick(INTRODUCERS.len())].to_vec();
+                for _ in 0..pick(4) {
+                    bytes.push(HEADER[pick(HEADER.len())]);
+                }
+                for _ in 0..pick(4) {
+                    bytes.push(BODY[pick(BODY.len())]);
+                }
+                bytes.extend_from_slice(TAIL[pick(TAIL.len())]);
+                bytes
+            };
+            terminal.write(b"\x18\x1bc");
+            terminal.write(&bytes);
+            let ghostty_printed = terminal.cursor_x().unwrap() != 0
+                || terminal.cursor_y().unwrap() != 0
+                || terminal.screen_text_rows().unwrap().iter().any(|row| {
+                    row.cells
+                        .iter()
+                        .any(|cell| cell.graphemes.iter().any(|&cp| cp != u32::from(b' ')))
+                });
+            let scanner_printed = ScreenDrawScanner::default().draws(&bytes);
+            assert_eq!(scanner_printed, ghostty_printed, "{bytes:x?}");
+        }
+        for bytes in [
+            &b"\xff"[..],
+            b"\xf5x",
+            b"\xc0\x80",
+            b"\x1bP:\xc3\x9cx\x1b\\",
+        ] {
+            terminal.write(b"\x18\x1bc");
+            terminal.write(bytes);
+            let ghostty_printed =
+                terminal.cursor_x().unwrap() != 0 || terminal.cursor_y().unwrap() != 0;
+            assert_eq!(
+                ScreenDrawScanner::default().draws(bytes),
+                ghostty_printed,
+                "{bytes:x?}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn unidentified_text_cache_tracks_runtime_mutations_not_viewport_scroll() {
@@ -6205,6 +6535,10 @@ mod tests {
             },
             current_size: Cell::new((80, 24, 0, 0)),
             last_resize: Cell::new(None),
+            primary_clipped: Cell::new(false),
+            last_redraw_nudge: Cell::new(None),
+            #[cfg(test)]
+            test_screen_draws: Mutex::new(ScreenDrawScanner::default()),
             child_pid: Arc::new(AtomicU32::new(0)),
             reported_cwd: Arc::new(Mutex::new(None)),
             child_wait_completed: None,
@@ -6250,6 +6584,10 @@ mod tests {
             },
             current_size: Cell::new((80, 24, 0, 0)),
             last_resize: Cell::new(None),
+            primary_clipped: Cell::new(false),
+            last_redraw_nudge: Cell::new(None),
+            #[cfg(test)]
+            test_screen_draws: Mutex::new(ScreenDrawScanner::default()),
             child_pid: Arc::new(AtomicU32::new(0)),
             reported_cwd: Arc::new(Mutex::new(None)),
             child_wait_completed: None,

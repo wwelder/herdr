@@ -112,7 +112,11 @@ pub(crate) fn start_ticker() {
 /// Each card comes with its thread's summary ([`thread::summaries`]), from the cards listed
 /// and the last step of its timeline: it changes nothing else listed.
 pub(crate) fn list(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
-    let (found, marks) = gather(dir, now);
+    let Gathered {
+        found,
+        marks,
+        sequences,
+    } = gather(dir, now);
     let mut ordinary = 0;
     let listed: Vec<(SystemTime, FeedCardInfo)> = found
         .into_iter()
@@ -126,19 +130,25 @@ pub(crate) fn list(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
         })
         .collect();
     // Of what is listed, so a thread's head is always among its listed cards.
-    let threads = thread::summaries(dir, &listed);
+    let threads = thread::summaries(dir, &listed, &sequences);
     listed
         .into_iter()
-        .map(|(_, card)| {
-            let thread = threads
-                .get(&(card.source.clone(), card.id.clone()))
-                .cloned();
-            FeedCardInfo {
-                thread,
-                ..decorate(dir, card, &marks)
-            }
+        .zip(threads)
+        .map(|((_, card), thread)| FeedCardInfo {
+            thread,
+            ..decorate(dir, card, &marks)
         })
         .collect()
+}
+
+/// What `feed.list` gathers before its cap.
+struct Gathered {
+    /// Every card it lists, newest written first.
+    found: Vec<(SystemTime, FeedCardInfo)>,
+    /// The owner's read marks, by source and id.
+    marks: std::collections::HashSet<(String, String)>,
+    /// The managed answers' sequences, by source and listed id.
+    sequences: thread::Sequences,
 }
 
 /// A gathered card as `feed.list` serves it: whether the owner read it, and its images.
@@ -152,16 +162,8 @@ fn decorate(
     card
 }
 
-/// Every card `feed.list` lists, newest written first, before its cap, and the owner's read
-/// marks by source and id.
-#[allow(clippy::type_complexity)] // ponytail: the two halves of `feed.list`, used twice.
-fn gather(
-    dir: &Path,
-    now: OffsetDateTime,
-) -> (
-    Vec<(SystemTime, FeedCardInfo)>,
-    std::collections::HashSet<(String, String)>,
-) {
+/// Every card `feed.list` lists, before its cap ([`Gathered`]).
+fn gather(dir: &Path, now: OffsetDateTime) -> Gathered {
     let oldest = now.unix_timestamp() - ANSWERED_KEEP.as_secs() as i64;
     let mut found = scan_dated(dir);
     let managed = receipts::all(dir);
@@ -210,7 +212,16 @@ fn gather(
         }
     }
     found.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
-    (found, marks)
+    let sequences = managed
+        .saved
+        .iter()
+        .map(|saved| ((saved.source.clone(), saved.listed_id()), saved.sequence()))
+        .collect();
+    Gathered {
+        found,
+        marks,
+        sequences,
+    }
 }
 
 /// `feed.thread`: the thread of card `id` of `source` ([`thread::thread`]), from what
@@ -221,18 +232,22 @@ pub(crate) fn thread_of(
     id: &str,
     now: OffsetDateTime,
 ) -> Result<FeedThread, ErrorBody> {
-    let (found, marks) = gather(dir, now);
+    let Gathered {
+        found,
+        marks,
+        sequences,
+    } = gather(dir, now);
     let bare = id.split_once('/').map_or(id, |(id, _)| id);
     let members: Vec<(SystemTime, FeedCardInfo)> = found
         .into_iter()
         .filter(|(_, card)| card.source == source && thread::thread_id(card) == bare)
         .collect();
-    let summaries = thread::summaries(dir, &members);
-    thread::thread(dir, source, id, &members, |head| FeedCardInfo {
-        thread: summaries
-            .get(&(head.source.clone(), head.id.clone()))
-            .cloned(),
-        ..decorate(dir, head.clone(), &marks)
+    let mut summaries = thread::summaries(dir, &members, &sequences);
+    thread::thread(dir, source, id, &members, &sequences, |index, head| {
+        FeedCardInfo {
+            thread: summaries.get_mut(index).and_then(Option::take),
+            ..decorate(dir, head.clone(), &marks)
+        }
     })
 }
 
@@ -268,7 +283,9 @@ pub(crate) fn trace_step(
     let (source, id) = params
         .card
         .split_once('/')
-        .filter(|(source, id)| is_name(source) && is_name(id) && !id.ends_with(".reply"))
+        .filter(|(source, id)| {
+            thread::is_card_name(source) && thread::is_card_name(id) && !id.ends_with(".reply")
+        })
         .ok_or_else(|| error("invalid_params", "card must be SOURCE/ID"))?;
     let not_found = || {
         error(
@@ -288,9 +305,10 @@ pub(crate) fn trace_step(
     }
     let live = (params.answer.is_none() && params.generation.is_none())
         .then(|| {
+            // The question `feed.act` answers under the id: a waiting one first.
             [
-                source_dir.join(format!("{id}.json")),
                 receipts::waiting_dir(&source_dir).join(format!("{id}.json")),
+                source_dir.join(format!("{id}.json")),
             ]
             .iter()
             .find_map(|path| {
@@ -1368,16 +1386,6 @@ fn act(
             now,
             timeout,
         )?;
-        record_answer(
-            &source_dir,
-            &params.id,
-            &card_text,
-            &reply,
-            Some(generation),
-            &answer,
-            "managed",
-            now,
-        );
         return Ok(output);
     }
 
@@ -1464,7 +1472,7 @@ fn act(
 /// Records on the card's timeline that the owner answered it, once the answer stands:
 /// history only ([`timeline::record`]).
 #[allow(clippy::too_many_arguments)] // ponytail: what `act` knows of the answer, as it has it.
-fn record_answer(
+pub(super) fn record_answer(
     source_dir: &Path,
     id: &str,
     card: &str,

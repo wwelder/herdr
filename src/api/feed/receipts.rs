@@ -75,6 +75,16 @@ pub(super) struct Store {
 }
 
 impl Saved {
+    /// Where this answer stands among the answers to its id: later answers are higher.
+    pub(super) fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
+    /// Its id as `feed.list` lists it.
+    pub(super) fn listed_id(&self) -> String {
+        format!("{}/{}", self.id, self.answer)
+    }
+
     pub(super) fn info(
         &self,
         dir: &Path,
@@ -447,7 +457,21 @@ pub(super) fn answer(
         .and_then(|()| private_dir(&store(source)))
         .map_err(write_failed)?;
     let (question, card_path) = (new.question, new.card_path);
+    let (id, card, reply, generation, answer) =
+        (new.id, new.card, new.reply, new.generation, new.answer);
     let saved = commit(source, new, now)?;
+    // History only, as soon as the answer stands: before `on-reply` is woken, so whatever
+    // it records of the answer comes after it.
+    super::record_answer(
+        source,
+        id,
+        card,
+        reply,
+        Some(generation),
+        answer,
+        "managed",
+        now,
+    );
     if question {
         // The record stands for it now; one left behind is removed on the next tick.
         let _ = std::fs::remove_file(card_path);
@@ -921,33 +945,42 @@ pub(crate) fn record(
         Ok(Ok((receipt, generation)))
     })
     .map_err(write_failed)??;
-    // History only, once the receipt stands; the same receipt again is recorded once.
-    let status_name = match receipt.status {
-        FeedReceiptStatus::Done => "done",
-        FeedReceiptStatus::Failed => "failed",
-    };
+    // History only, once the receipt stands, to the moment; the same receipt taken again is
+    // recorded once.
     super::timeline::record(
         &source_dir,
         &super::timeline::Step {
             id,
-            at: OffsetDateTime::parse(&receipt.at, &Rfc3339).unwrap_or(now),
+            at: now,
             kind: "receipt",
             by: &receipt.by,
             text: super::timeline::clipped(&receipt.text),
             generation: generation.as_deref(),
             answer: Some(answer),
-            meta: [("status".to_owned(), status_name.to_owned())].into(),
-            // The same receipt taken again is the same step; another with the same words in
-            // the same second is too.
-            key: Some(format!(
-                "herdr:receipt:{answer}:{status_name}:{}:{}",
-                receipt.at,
-                receipt_digest(&receipt)
-            )),
+            meta: [("status".to_owned(), status_name(receipt.status).to_owned())].into(),
+            key: Some(receipt_key(answer, &receipt)),
         },
         now,
     );
     Ok(receipt)
+}
+
+pub(super) fn status_name(status: FeedReceiptStatus) -> &'static str {
+    match status {
+        FeedReceiptStatus::Done => "done",
+        FeedReceiptStatus::Failed => "failed",
+    }
+}
+
+/// What tells one receipt of `answer` from any other, for its step on the timeline: its
+/// status, when it was stored, and a digest of who wrote it and its words.
+pub(super) fn receipt_key(answer: &str, receipt: &FeedReceipt) -> String {
+    format!(
+        "herdr:receipt:{answer}:{}:{}:{}",
+        status_name(receipt.status),
+        receipt.at,
+        receipt_digest(receipt)
+    )
 }
 
 /// A short digest of what a receipt says, for its step's key.

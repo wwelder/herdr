@@ -142,6 +142,36 @@ fn folder(source: &Path) -> PathBuf {
     source.join(STATE_DIR).join(DIR)
 }
 
+/// Whether the timelines' folder of `source` is there and herdr's own: it and herdr's
+/// folder each a real folder, not a link to somewhere else (another source's timelines).
+/// An error when one is there and is not.
+fn own_folder(source: &Path) -> std::io::Result<bool> {
+    for path in [source.join(STATE_DIR), folder(source)] {
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "herdr's timelines' folder is not a folder of its own",
+                ))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(true)
+}
+
+/// Whether `name` is one herdr gives a timeline ([`file_name`]).
+fn is_timeline_name(name: &str) -> bool {
+    name.strip_suffix(".jsonl").is_some_and(|hex| {
+        hex.len() == 32
+            && hex
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
 /// The timeline's file name: a hash of the exact id, so ids that differ only in case get
 /// different files on any file system, and every id fits a file name.
 fn file_name(id: &str) -> String {
@@ -222,15 +252,24 @@ fn read_from(file: &mut std::fs::File, from: u64, max: u64) -> std::io::Result<(
     Ok((bytes, more))
 }
 
-/// The lines of `bytes` for `id`, and how many this herdr can't read. What follows the
-/// last line end is being written, was cut short (the next writer ends it), or is where a
-/// read stopped: not yet a line.
+/// The lines of `bytes`: each ended one, and what follows the last line end when it is a
+/// whole step (one whose writer died before its line end: the next writer ends it). Anything
+/// else there is being written, was cut short, or is where a read stopped: not yet a line.
+fn lines_of(bytes: &[u8]) -> Vec<&[u8]> {
+    let mut pieces: Vec<&[u8]> = bytes.split(|byte| *byte == b'\n').collect();
+    if let Some(rest) = pieces.pop() {
+        if serde_json::from_slice::<Line>(rest).is_ok_and(|line| line.v == VERSION) {
+            pieces.push(rest);
+        }
+    }
+    pieces
+}
+
+/// The lines of `bytes` for `id` ([`lines_of`]), and how many this herdr can't read.
 fn parse(bytes: &[u8], id: &str) -> (Vec<Line>, u32) {
     let mut lines = Vec::new();
     let mut unreadable = 0;
-    let mut pieces: Vec<&[u8]> = bytes.split(|byte| *byte == b'\n').collect();
-    pieces.pop();
-    for piece in pieces {
+    for piece in lines_of(bytes) {
         if piece.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
@@ -248,6 +287,16 @@ fn parse(bytes: &[u8], id: &str) -> (Vec<Line>, u32) {
 
 /// What the timeline of `id` in `source` says, as far as herdr reads.
 pub(super) fn read(source: &Path, id: &str) -> Recorded {
+    match own_folder(source) {
+        Ok(true) => {}
+        Ok(false) => return Recorded::default(),
+        Err(err) => {
+            return Recorded {
+                failed: Some(err.to_string()),
+                ..Recorded::default()
+            }
+        }
+    }
     let mut file = match open(&path(source, id), false) {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Recorded::default(),
@@ -278,14 +327,15 @@ pub(super) fn read(source: &Path, id: &str) -> Recorded {
 /// The step the timeline of `id` recorded last, read from its end: for `feed.list`, which
 /// reads one for each card. None when there is none, or it can't be read.
 pub(super) fn last(source: &Path, id: &str) -> Option<Line> {
+    if !own_folder(source).ok()? {
+        return None;
+    }
     let mut file = open(&path(source, id), false).ok()?;
     let len = file.metadata().ok()?.len();
     let from = len.saturating_sub(TAIL_MAX);
     let (bytes, _) = read_from(&mut file, from, TAIL_MAX).ok()?;
-    let mut pieces: Vec<&[u8]> = bytes.split(|byte| *byte == b'\n').collect();
-    // What follows the last line end is not yet a line; from the middle of the file, what
-    // comes before the first is part of one.
-    pieces.pop();
+    let mut pieces = lines_of(&bytes);
+    // From the middle of the file, what comes before the first line end is part of a line.
     if from > 0 && !pieces.is_empty() {
         pieces.remove(0);
     }
@@ -318,6 +368,9 @@ fn lock(file: &std::fs::File) -> std::io::Result<()> {
 
 /// The names of the timelines of `source` that are there, to look only at those.
 pub(super) fn present(source: &Path) -> std::collections::HashSet<String> {
+    if !own_folder(source).unwrap_or(false) {
+        return std::collections::HashSet::new();
+    }
     names(&folder(source)).into_iter().collect()
 }
 
@@ -359,6 +412,7 @@ fn append(
     }
     private_dir(&source.join(STATE_DIR))?;
     private_dir(&folder(source))?;
+    own_folder(source)?;
     let path = path(source, step.id);
     // Retention may remove the file between opening and locking it: then it is opened anew.
     for _ in 0..3 {
@@ -378,9 +432,7 @@ fn append(
                 return Ok(Appended::Duplicate(found));
             }
         }
-        if meta.len() + bytes.len() as u64 > max {
-            return Ok(Appended::Full);
-        }
+        // A line a writer that died left without its end is ended first.
         let mut out = Vec::with_capacity(bytes.len() + 1);
         if meta.len() > 0 {
             let (end, _) = read_from(&mut file, meta.len() - 1, 1)?;
@@ -389,6 +441,9 @@ fn append(
             }
         }
         out.extend_from_slice(&bytes);
+        if meta.len() + out.len() as u64 > max {
+            return Ok(Appended::Full);
+        }
         file.write_all(&out)?;
         return Ok(Appended::New(line));
     }
@@ -573,10 +628,10 @@ pub(crate) fn prune(feeds: &Path, now: SystemTime) {
     for source_name in names(feeds) {
         let source = feeds.join(&source_name);
         let timelines = folder(&source);
-        if !timelines.is_dir() {
+        if !own_folder(&source).unwrap_or(false) {
             continue;
         }
-        let Some(kept) = kept_names(&source) else {
+        let Ok(kept) = kept_ids(&source) else {
             continue;
         };
         let Ok(entries) = std::fs::read_dir(&timelines) else {
@@ -586,7 +641,7 @@ pub(crate) fn prune(feeds: &Path, now: SystemTime) {
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            if !name.ends_with(".jsonl") {
+            if !is_timeline_name(&name) {
                 continue;
             }
             let path = timelines.join(&name);
@@ -608,7 +663,7 @@ pub(crate) fn prune(feeds: &Path, now: SystemTime) {
                 let Some(id) = first_id(&bytes) else {
                     continue;
                 };
-                if file_name(&id) != name || mentions(&kept, &id) {
+                if file_name(&id) != name || kept.contains(&id) {
                     continue;
                 }
             }
@@ -646,9 +701,7 @@ pub(super) fn remove_quiet(
 /// The id the first whole line herdr can read in `bytes` (a timeline's start) names: one a
 /// writer that died left cut short is passed over.
 fn first_id(bytes: &[u8]) -> Option<String> {
-    let mut pieces: Vec<&[u8]> = bytes.split(|byte| *byte == b'\n').collect();
-    pieces.pop();
-    pieces.into_iter().find_map(|piece| {
+    lines_of(bytes).into_iter().find_map(|piece| {
         serde_json::from_slice::<Line>(piece)
             .ok()
             .filter(|line| line.v == VERSION)
@@ -656,54 +709,72 @@ fn first_id(bytes: &[u8]) -> Option<String> {
     })
 }
 
-/// Every name in the folders where anything of a source's cards is kept; None when one of
-/// them can't be listed.
-fn kept_names(source: &Path) -> Option<Vec<String>> {
-    let state = source.join(STATE_DIR);
-    let mut all = Vec::new();
-    for folder in [
-        source.to_path_buf(),
-        super::receipts::waiting_dir(source),
-        state.clone(),
-        super::receipts::store(source),
-    ] {
-        match std::fs::read_dir(&folder) {
-            Ok(entries) => {
-                for entry in entries {
-                    all.push(entry.ok()?.file_name().to_string_lossy().into_owned());
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return None,
+/// The ids of the cards anything is kept of in `source`, each read from the names of the
+/// folder it is kept in: its card or a reply in the source's folder (`<id>.json`,
+/// `<id>.reply.json`), a question waiting in herdr's questions' folder (`<id>.json`), and
+/// the answers herdr keeps (`<answer>@<id>.json`, `<answer>@<id>.reply.json`) and stores
+/// (`<answer>@<id>` and a suffix, and the answered card, `cards/<answer>@<id>`). An error
+/// when one of the folders can't be listed.
+pub(super) fn kept_ids(source: &Path) -> std::io::Result<std::collections::HashSet<String>> {
+    let listed = |folder: &Path| -> std::io::Result<Vec<String>> {
+        match std::fs::read_dir(folder) {
+            Ok(entries) => entries
+                .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+                .collect(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(err) => Err(err),
+        }
+    };
+    let answered = |name: &str, suffixes: &[&str]| -> Option<String> {
+        let (answer, rest) = name.split_once('@')?;
+        super::answer_time(answer)?;
+        suffixes
+            .iter()
+            .find_map(|suffix| rest.strip_suffix(suffix))
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+    };
+    let mut ids = std::collections::HashSet::new();
+    for name in listed(source)? {
+        if name.starts_with('.') {
+            continue;
+        }
+        if let Some(id) = name
+            .strip_suffix(super::REPLY_SUFFIX)
+            .or_else(|| name.strip_suffix(".json"))
+        {
+            ids.insert(id.to_owned());
         }
     }
-    Some(all)
+    for name in listed(&super::receipts::waiting_dir(source))? {
+        if let Some(id) = name
+            .strip_suffix(".json")
+            .filter(|_| !name.starts_with('.'))
+        {
+            ids.insert(id.to_owned());
+        }
+    }
+    for name in listed(&source.join(STATE_DIR))? {
+        ids.extend(answered(&name, &[super::REPLY_SUFFIX, ".json"]));
+    }
+    let store = super::receipts::store(source);
+    for name in listed(&store)? {
+        ids.extend(answered(
+            &name,
+            &[".json", ".receipt", ".wake", ".overdue", ".lock"],
+        ));
+    }
+    for name in listed(&store.join(super::receipts::CARDS))? {
+        ids.extend(answered(&name, &[""]));
+    }
+    Ok(ids)
 }
 
-/// Whether anything of card `id` is kept in `source`: its card, a question or reply under
-/// its id, an answer to it, or its timeline. An error when a folder can't be listed.
+/// Whether anything of card `id` is kept in `source` ([`kept_ids`]), its timeline
+/// included. An error when that can't be told.
 pub(super) fn kept(source: &Path, id: &str) -> std::io::Result<bool> {
-    if path(source, id).exists() {
+    if own_folder(source)? && path(source, id).exists() {
         return Ok(true);
     }
-    let names = kept_names(source)
-        .ok_or_else(|| std::io::Error::other("a folder of the source can't be listed"))?;
-    let own = [format!("{id}.json"), format!("{id}{}", super::REPLY_SUFFIX)];
-    Ok(names.iter().any(|name| {
-        own.contains(name)
-            || name
-                .split_once('@')
-                .is_some_and(|(_, rest)| own.iter().any(|own| own == rest))
-    }))
-}
-
-/// Whether any of `kept` names card `id`: its card or reply (`<id>.…`), or an answer to it
-/// (`<answer>@<id>.…`).
-fn mentions(kept: &[String], id: &str) -> bool {
-    let names_it = |name: &str| {
-        name.strip_prefix(id)
-            .is_some_and(|rest| rest.starts_with('.'))
-    };
-    kept.iter()
-        .any(|name| names_it(name) || name.split_once('@').is_some_and(|(_, rest)| names_it(rest)))
+    Ok(kept_ids(source)?.contains(id))
 }

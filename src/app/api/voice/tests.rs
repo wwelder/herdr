@@ -166,6 +166,36 @@ async fn voice_snapshot_preserves_ansi_through_the_api_and_follows_a_moved_termi
 }
 
 #[tokio::test]
+async fn voice_caption_preserves_full_graphemes_from_the_current_tray() {
+    for caption in [
+        "cafe\u{301}",
+        "\u{1f469}\u{200d}\u{1f4bb}",
+        "\u{915}\u{93f}",
+    ] {
+        let row = LIVE.replace("hello", caption);
+        // Push the earlier tray into history so the physical row has a
+        // different index from its row in the terminal's full buffer.
+        let mut rows = vec![RULE, ">", RULE, LIVE, RULE, "? for shortcuts"];
+        rows.extend([""; 24]);
+        rows.extend([
+            RULE,
+            ">",
+            RULE,
+            "  ● Agent(Worker) running",
+            &row,
+            RULE,
+            "? for shortcuts",
+        ]);
+        let f = Fixture::new(&rows);
+        let snapshot = f.snapshot();
+        let result = &snapshot["result"];
+        let live = serde_json::from_value(result["agy_live"].clone()).unwrap();
+        let parsed = crate::voice::Snapshot::parse(result["text"].as_str().unwrap(), live);
+        assert_eq!(parsed.user_caption.as_deref(), Some(caption), "{snapshot}");
+    }
+}
+
+#[tokio::test]
 async fn voice_start_is_one_owner_prompt_and_refuses_drafts_and_unread_boxes() {
     let mut f = Fixture::new(&[RULE, "\x1b[94m>\x1b[39m ", RULE, "? for shortcuts\x1b[2;3H"]);
     let response = f.start();

@@ -67,6 +67,8 @@ pub(crate) struct InputBoxCursor {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct InputBoxFrame {
     pub(crate) lines: Vec<Vec<InputBoxCell>>,
+    #[cfg(herdr_voice)]
+    pub(crate) live_tray: AgyLive,
     pub(crate) cursor: Option<InputBoxCursor>,
     /// False while the agent was mid-redraw (synchronized output) or new
     /// output arrived during the read.
@@ -88,6 +90,17 @@ pub enum AgyLive {
 #[cfg(herdr_voice)]
 impl InputBoxFrame {
     pub(crate) fn agy_live(&self) -> AgyLive {
+        // The caller may have detected a resize or racing output since capture.
+        if self.frame_stable {
+            self.live_tray.clone()
+        } else {
+            AgyLive::Unknown
+        }
+    }
+
+    /// Called under the terminal lock. Only read full graphemes for the
+    /// physical live row selected by the same frame's box and tray bounds.
+    pub(crate) fn read_agy_live(&self, full_row: impl FnOnce(usize) -> Option<String>) -> AgyLive {
         if !self.frame_stable {
             return AgyLive::Unknown;
         }
@@ -108,14 +121,19 @@ impl InputBoxFrame {
         {
             return AgyLive::Unknown;
         }
-        for line in &self.lines[bounds.bottom + 1..bounds.footer] {
-            let row = text(line);
-            if let Some(item) = row
+        for index in bounds.bottom + 1..bounds.footer {
+            if text(&self.lines[index])
                 .trim()
                 .strip_prefix("● ")
-                .filter(|item| is_live_voice_row(item))
+                .is_some_and(is_live_voice_row)
             {
-                return AgyLive::Live(item.to_owned());
+                let Some(row) = full_row(index) else {
+                    return AgyLive::Unknown;
+                };
+                return match row.trim().strip_prefix("● ") {
+                    Some(item) if is_live_voice_row(item) => AgyLive::Live(item.to_owned()),
+                    _ => AgyLive::Unknown,
+                };
             }
         }
         AgyLive::Inactive
@@ -622,22 +640,32 @@ mod tests {
     #[cfg(herdr_voice)]
     #[test]
     fn voice_state_requires_the_current_complete_stable_box_and_tray() {
+        let observe = |frame: &InputBoxFrame| {
+            frame.read_agy_live(|index| {
+                Some(frame.lines[index].iter().map(|cell| cell.ch).collect())
+            })
+        };
         let live = "  ● Live 00:03 · speaking · esc hang up";
         let task = "  ● Agent(Worker) running";
         let mut frame = InputBoxFrame::default();
-        assert_eq!(frame.agy_live(), AgyLive::Unknown);
+        assert_eq!(observe(&frame), AgyLive::Unknown);
         frame.lines =
             screen(&[RULE, "> draft", RULE, task, live, RULE, "esc to cancel"].join("\n"));
-        assert_eq!(frame.agy_live(), AgyLive::Unknown);
+        assert_eq!(observe(&frame), AgyLive::Unknown);
         frame.frame_stable = true;
         assert_eq!(
-            frame.agy_live(),
+            observe(&frame),
             AgyLive::Live("Live 00:03 · speaking · esc hang up".into())
         );
-        frame.lines = screen(&[live, RULE, "> ", RULE, task, RULE, "? for shortcuts"].join("\n"));
-        assert_eq!(frame.agy_live(), AgyLive::Inactive);
+        assert_eq!(frame.read_agy_live(|_| None), AgyLive::Unknown);
+        frame.live_tray = observe(&frame);
         frame.frame_stable = false;
         assert_eq!(frame.agy_live(), AgyLive::Unknown);
+        frame.frame_stable = true;
+        frame.lines = screen(&[live, RULE, "> ", RULE, task, RULE, "? for shortcuts"].join("\n"));
+        assert_eq!(observe(&frame), AgyLive::Inactive);
+        frame.frame_stable = false;
+        assert_eq!(observe(&frame), AgyLive::Unknown);
         frame.frame_stable = true;
         for rows in [
             vec![""],
@@ -657,7 +685,7 @@ mod tests {
             vec![RULE, "> ", RULE, task, "────", "? for shortcuts"],
         ] {
             frame.lines = screen(&rows.join("\n"));
-            assert_eq!(frame.agy_live(), AgyLive::Unknown, "{rows:?}");
+            assert_eq!(observe(&frame), AgyLive::Unknown, "{rows:?}");
         }
     }
 

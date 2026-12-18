@@ -257,6 +257,7 @@ fn apply_pane_launch_env(cmd: &mut CommandBuilder, launch_env: &PaneLaunchEnv) {
     crate::integration::apply_pane_base_env(cmd);
     crate::platform::apply_pane_runtime_marker(cmd);
     // The builder already holds both the inherited environment and launch overrides.
+    #[cfg(unix)]
     if cmd.get_env(crate::voice_env::MIC_ENV).is_none() {
         cmd.env(crate::voice_env::MIC_ENV, crate::voice_env::mic_address());
     }
@@ -5177,6 +5178,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn pane_launch_env_defaults_the_mic_only_when_absent() {
         let mut cmd = CommandBuilder::new("shell");

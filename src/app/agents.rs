@@ -1674,14 +1674,26 @@ fn agent_launch_argv(
     executable: &str,
     args: Vec<String>,
 ) -> Vec<String> {
+    #[cfg(unix)]
+    let mic = (executable == "agy").then(crate::voice_env::mic_address);
+    #[cfg(not(unix))]
+    let mic = None;
+    launch_argv_with_mic(account_env, executable, args, mic)
+}
+
+fn launch_argv_with_mic(
+    account_env: Option<&crate::config::AccountLaunchEnv>,
+    executable: &str,
+    args: Vec<String>,
+    mut mic: Option<String>,
+) -> Vec<String> {
     let mut argv = Vec::new();
     // Only a launch with NOTHING to set and NOTHING to clear is byte-identical to no
     // account. A primary account on the harness default config-home sets no override
     // (issue #94) but still has a token to clear, and treating that as "nothing to do"
     // let a machine-global token silently outrank an explicit account selection.
     let account_env = account_env.filter(|env| !env.is_empty());
-    let mut add_mic = executable == "agy";
-    if add_mic || account_env.is_some() {
+    if mic.is_some() || account_env.is_some() {
         argv.push("env".to_string());
     }
     if let Some(env) = account_env {
@@ -1694,18 +1706,14 @@ fn agent_launch_argv(
             argv.push(var.clone());
         }
         for (key, value) in &env.vars {
-            if key == crate::voice_env::MIC_ENV {
-                add_mic = false;
+            if key == "ANTIGRAVITY_MIC" {
+                mic = None;
             }
             argv.push(format!("{key}={value}"));
         }
     }
-    if add_mic {
-        argv.push(format!(
-            "{}={}",
-            crate::voice_env::MIC_ENV,
-            crate::voice_env::mic_address()
-        ));
+    if let Some(mic) = mic {
+        argv.push(format!("ANTIGRAVITY_MIC={mic}"));
     }
     argv.push(executable.to_string());
     argv.extend(args);
@@ -2043,6 +2051,19 @@ mod tests {
     }
     use super::{agent_launch_argv, valid_agent_name};
 
+    #[test]
+    fn agy_without_voice_launches_the_executable_directly() {
+        let args = vec!["--conversation".into(), "abc".into()];
+        let expected = ["agy", "--conversation", "abc"];
+        assert_eq!(
+            super::launch_argv_with_mic(None, "agy", args.clone(), None),
+            expected
+        );
+        #[cfg(not(unix))]
+        assert_eq!(agent_launch_argv(None, "agy", args), expected);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn agent_launch_argv_adds_a_mic_only_for_agy() {
         let mic = format!("ANTIGRAVITY_MIC={}", crate::voice_env::mic_address());

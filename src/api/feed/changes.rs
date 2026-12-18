@@ -7,11 +7,14 @@
 //! ([`start`]) that looks every [`WATCH`] at what each source's folder holds: the name, size,
 //! time and version ([`crate::platform::file_version`]) of every card file there (one look
 //! at each, far less than `feed.list` reads of them each time it lists), of its receipt-mode
-//! marker, of herdr's folders in it and of its messages, and of the request store. A
+//! marker, of herdr's folders in it (its answers, receipts, read marks and question images,
+//! each folder whose entries herdr creates, renames or removes) and of its messages, and of
+//! the request store. A
 //! publisher's write, fleet's rsync say, is announced within a look; so is what another
 //! server sharing the Feed or herdr's own upkeep wrote. Nothing is read but names and times,
-//! and nothing is written. Before its first look, the watcher says the whole Feed may have
-//! changed (`all`), so nothing that changed before it is lost to a client that already listed.
+//! and nothing is written. Once its first look is taken, and only then, the watcher says the
+//! whole Feed may have changed (`all`): a client that listed before then refreshes, and what
+//! changes after that look differs from it, so it is announced in turn.
 //!
 //! An event is a hint, never a count: one change may be announced twice (by herdr as it
 //! writes, then by the watcher), and changes close together as one. A look says at most
@@ -20,13 +23,16 @@
 //!
 //! What is not announced, so a client still refreshes now and then while it shows the Feed:
 //! what time alone changes (a question past its `expires`, an answer overdue for its receipt,
-//! a card aging out), and a file of herdr's own folders rewritten in place by someone else (a
-//! restore, say), since herdr itself only creates, renames and removes them.
+//! a card aging out), a file of herdr's own folders rewritten in place by someone else (a
+//! restore, say), since herdr itself only creates, renames and removes them, and a folder's
+//! change in the same tick of the file system's clock as the look before it, which is seen
+//! only with the folder's next change.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
+use super::images::IMAGES_DIR;
 use super::receipts::{CARDS, MODE_MARKER, QUESTIONS, STORE as RECEIPTS};
 use super::{messages, names, STATE_DIR};
 use crate::api::schema::{EventData, EventEnvelope, EventKind, FeedChangeKind};
@@ -78,8 +84,8 @@ fn stamp(path: &Path) -> Stamp {
 struct Source {
     /// Its card files (`<id>.json`, `<id>.reply.json`).
     files: HashMap<String, Stamp>,
-    /// Its receipt-mode marker and herdr's folders in it: its answers, receipts and read
-    /// marks.
+    /// Its receipt-mode marker and herdr's folders in it: its answers, receipts, read marks
+    /// and question images.
     own: Vec<Stamp>,
     /// Its folder of the owner's messages.
     messages: Stamp,
@@ -125,6 +131,7 @@ pub(super) fn look(feeds: &Path, messages_store: &Path, requests: &Path) -> Look
             stamp(&receipts),
             stamp(&receipts.join(QUESTIONS)),
             stamp(&receipts.join(CARDS)),
+            stamp(&state.join(IMAGES_DIR)),
         ];
         let messages = stamp(&messages_store.join(messages::key(&name)));
         sources.insert(

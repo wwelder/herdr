@@ -1186,7 +1186,7 @@
             },
             {
               "const": "state",
-              "description": "What herdr keeps in the source's folder changed on disk: its answers, receipts or read\nmarks, whether this server, another sharing the Feed, or herdr's upkeep wrote them.",
+              "description": "What herdr keeps in the source's folder changed on disk: its answers, receipts, read\nmarks or question images, or the source's receipt-mode marker, whether this server,\nanother sharing the Feed, or herdr's upkeep wrote them.",
               "type": "string"
             },
             {
@@ -12865,7 +12865,7 @@
             },
             {
               "const": "state",
-              "description": "What herdr keeps in the source's folder changed on disk: its answers, receipts or read\nmarks, whether this server, another sharing the Feed, or herdr's upkeep wrote them.",
+              "description": "What herdr keeps in the source's folder changed on disk: its answers, receipts, read\nmarks or question images, or the source's receipt-mode marker, whether this server,\nanother sharing the Feed, or herdr's upkeep wrote them.",
               "type": "string"
             },
             {
@@ -16597,7 +16597,7 @@
             },
             {
               "const": "state",
-              "description": "What herdr keeps in the source's folder changed on disk: its answers, receipts or read\nmarks, whether this server, another sharing the Feed, or herdr's upkeep wrote them.",
+              "description": "What herdr keeps in the source's folder changed on disk: its answers, receipts, read\nmarks or question images, or the source's receipt-mode marker, whether this server,\nanother sharing the Feed, or herdr's upkeep wrote them.",
               "type": "string"
             },
             {

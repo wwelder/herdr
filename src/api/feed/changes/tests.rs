@@ -34,9 +34,11 @@ impl Feed {
         self.feeds.join(name)
     }
 
-    /// What changed while `change` ran.
+    /// What changed while `change` ran. It runs a little after the look before it, past a
+    /// tick of the file system's clock, which can be several milliseconds long.
     fn changes(&self, change: impl FnOnce()) -> Vec<(String, Option<String>, FeedChangeKind)> {
         let was = self.look();
+        std::thread::sleep(std::time::Duration::from_millis(25));
         change();
         changes(&was, &self.look())
     }
@@ -171,6 +173,17 @@ fn what_herdr_keeps_for_a_source_and_the_requests_are_seen_by_their_folders() {
     );
     assert_eq!(
         feed.changes(|| std::fs::create_dir_all(state.join(RECEIPTS).join(CARDS)).unwrap()),
+        [whole("fleet", FeedChangeKind::State)]
+    );
+    // A question's images come and go as a folder of their own.
+    std::fs::create_dir(state.join(super::IMAGES_DIR)).unwrap();
+    let images = state.join(super::IMAGES_DIR).join("q");
+    assert_eq!(
+        feed.changes(|| std::fs::create_dir(&images).unwrap()),
+        [whole("fleet", FeedChangeKind::State)]
+    );
+    assert_eq!(
+        feed.changes(|| std::fs::remove_dir(&images).unwrap()),
         [whole("fleet", FeedChangeKind::State)]
     );
     assert_eq!(

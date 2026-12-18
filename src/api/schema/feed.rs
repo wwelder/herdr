@@ -202,8 +202,9 @@ pub enum FeedChangeKind {
     /// `from` names it (`owner/<request>`); without `id`, the requests changed on disk. Its
     /// `source` is always `owner`, which here names the owner's requests, never a source.
     Request,
-    /// What herdr keeps in the source's folder changed on disk: its answers, receipts or read
-    /// marks, whether this server, another sharing the Feed, or herdr's upkeep wrote them.
+    /// What herdr keeps in the source's folder changed on disk: its answers, receipts, read
+    /// marks or question images, or the source's receipt-mode marker, whether this server,
+    /// another sharing the Feed, or herdr's upkeep wrote them.
     State,
     /// Anything in the Feed may have changed: refresh all of it. `source` is `*` and there is
     /// no `id`. Said once a server starts watching the Feed, and in place of more changes

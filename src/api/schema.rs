@@ -326,11 +326,11 @@ operations::define_operations! {
     VoiceCallStatus(VoiceCallStatusParams) => "voice.call.status", false, false;
     /// Read-only styled snapshot for the same-install voice host.
     #[schemars(skip)]
-    VoiceCallSnapshot(VoiceTarget) => "voice.call.snapshot", false, false, cfg(unix);
+    VoiceCallSnapshot(VoiceTarget) => "voice.call.snapshot", false, false, cfg(herdr_voice);
     /// Internal lookup only. Never accept a client-supplied process id.
     #[serde(skip)]
     #[schemars(skip)]
-    VoiceCallProbe(VoiceCallStartParams) => "voice.call.probe", false, false, cfg(unix);
+    VoiceCallProbe(VoiceCallStartParams) => "voice.call.probe", false, false, cfg(herdr_voice);
 }
 
 impl Method {

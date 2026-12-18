@@ -15,7 +15,6 @@ use crate::terminal::TerminalRuntime;
 impl App {
     /// Resolve one local pane and its current agent atomically. The connection
     /// thread does the process inspection and waits for the host off the app loop.
-    #[cfg(unix)]
     pub(super) fn handle_voice_call_probe(&self, id: String, target: &str) -> String {
         let (ws_idx, pane) = match self.parse_current_public_pane_id(target) {
             Some(pane) => pane,

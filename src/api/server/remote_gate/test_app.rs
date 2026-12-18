@@ -132,6 +132,7 @@ pub(in crate::api::server) fn start(tag: &str) -> Harness {
                 }
             }
             match api_rx.try_recv() {
+                #[cfg(herdr_voice)]
                 Ok(ApiRequestMessage {
                     request:
                         crate::api::schema::Request {

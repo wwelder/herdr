@@ -257,7 +257,7 @@ fn apply_pane_launch_env(cmd: &mut CommandBuilder, launch_env: &PaneLaunchEnv) {
     crate::integration::apply_pane_base_env(cmd);
     crate::platform::apply_pane_runtime_marker(cmd);
     // The builder already holds both the inherited environment and launch overrides.
-    #[cfg(unix)]
+    #[cfg(herdr_voice)]
     if cmd.get_env(crate::voice_env::MIC_ENV).is_none() {
         cmd.env(crate::voice_env::MIC_ENV, crate::voice_env::mic_address());
     }
@@ -5178,16 +5178,18 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn pane_launch_env_defaults_the_mic_only_when_absent() {
         let mut cmd = CommandBuilder::new("shell");
         cmd.env_remove("ANTIGRAVITY_MIC");
         apply_pane_launch_env(&mut cmd, &PaneLaunchEnv::default());
+        #[cfg(herdr_voice)]
         assert_eq!(
             cmd.get_env("ANTIGRAVITY_MIC"),
             Some(OsStr::new(&crate::voice_env::mic_address()))
         );
+        #[cfg(not(herdr_voice))]
+        assert_eq!(cmd.get_env("ANTIGRAVITY_MIC"), None);
 
         cmd.env("ANTIGRAVITY_MIC", "inherited:4713");
         apply_pane_launch_env(&mut cmd, &PaneLaunchEnv::default());

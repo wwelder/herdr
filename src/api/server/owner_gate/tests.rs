@@ -55,7 +55,9 @@ const TABLE: &[(&str, &str)] = &[
     ("voice.call.start", "terminal"),
     ("voice.call.stop", "terminal"),
     ("voice.call.status", "terminal"),
+    #[cfg(herdr_voice)]
     ("voice.call.probe", "-"),
+    #[cfg(herdr_voice)]
     ("voice.call.snapshot", "-"),
     ("guest.invite.create", "terminal"),
     ("guest.list", "terminal"),
@@ -331,12 +333,21 @@ fn voice_calls_require_terminal_scope_and_a_local_target() {
     );
     assert_eq!(
         codes(&harness, OwnerScope::Terminal, &requests),
-        [
-            "voice_not_agy",
-            "owner_forbidden",
-            "invalid_params",
-            "invalid_params"
-        ]
+        if cfg!(herdr_voice) {
+            [
+                "voice_not_agy",
+                "owner_forbidden",
+                "invalid_params",
+                "invalid_params",
+            ]
+        } else {
+            [
+                "unsupported",
+                "owner_forbidden",
+                "unsupported",
+                "unsupported",
+            ]
+        }
     );
 }
 
@@ -1143,7 +1154,7 @@ fn ping_advertises_the_menu_flags_the_scope_allows_and_the_host_has() {
         "{terminal}"
     );
     assert_eq!(terminal["agent_session_transfer"], true, "{terminal}");
-    assert_eq!(terminal["voice_call"], true, "{terminal}");
+    assert_eq!(terminal["voice_call"], cfg!(herdr_voice), "{terminal}");
     assert_eq!(terminal["guest_relabel"], true, "{terminal}");
     assert_eq!(terminal["guest_relabel_rev"], true, "{terminal}");
     assert!(terminal.get("pair_add_key").is_none(), "{terminal}");

@@ -2364,6 +2364,7 @@ pub(super) mod tests {
             json!({"id":"1","method":"voice.call.start","params":{"target":"llm-opt"}}),
             json!({"id":"2","method":"voice.call.stop","params":{"call_id":"abc"}}),
             json!({"id":"3","method":"voice.call.status","params":{}}),
+            #[cfg(herdr_voice)]
             json!({"id":"4","method":"voice.call.snapshot","params":{"terminal_id":"t","pin":{"pid":1,"start":1,"executable":"/test/agy"}}}),
         ] {
             let lines = harness.call(&guest, request.clone());

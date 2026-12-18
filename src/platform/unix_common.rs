@@ -463,10 +463,12 @@ pub(crate) fn current_process_descends_from(ancestor_pid: u32) -> Option<bool> {
     Some(false)
 }
 
+#[cfg(herdr_voice)]
 pub(crate) fn voice_termination_signal() -> std::io::Result<tokio::signal::unix::Signal> {
     tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
 }
 
+#[cfg(herdr_voice)]
 pub(crate) fn protect_voice_socket(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
@@ -646,6 +648,7 @@ pub(crate) fn status_commands_supported() -> bool {
 }
 
 /// Start a child in a new session, independent of the server's process group.
+#[cfg(herdr_voice)]
 pub(crate) fn detach_command(command: &mut std::process::Command) {
     use std::os::unix::process::CommandExt;
 
@@ -854,6 +857,7 @@ fn short_socket_dir(prefix: &str) -> std::io::Result<PathBuf> {
 
 /// SSH exec often inherits different XDG and TMPDIR values than the daemon.
 /// The random call id is unique across all sessions of this user.
+#[cfg(herdr_voice)]
 pub(crate) fn voice_socket_path(id: &str, control: bool) -> std::io::Result<PathBuf> {
     let extension = if control { "ctl" } else { "sock" };
     let path = short_socket_dir("hvoice")?.join(format!("{id}.{extension}"));
@@ -868,6 +872,7 @@ pub(crate) fn voice_socket_path(id: &str, control: bool) -> std::io::Result<Path
 
 /// A detached host doesn't inherit the daemon's in-memory fence policy.
 /// Always classify the kernel peer, including on the control listener.
+#[cfg(herdr_voice)]
 pub(crate) fn voice_owner(stream: &tokio::net::UnixStream) -> bool {
     use std::os::fd::AsRawFd;
     let uid = stream.peer_cred().ok().map(|cred| cred.uid());
@@ -877,11 +882,12 @@ pub(crate) fn voice_owner(stream: &tokio::net::UnixStream) -> bool {
     is_voice_owner(uid, peer)
 }
 
+#[cfg(herdr_voice)]
 fn is_voice_owner(uid: Option<u32>, peer: super::FencePeer) -> bool {
     uid == Some(unsafe { libc::geteuid() }) && peer == super::FencePeer::Unfenced
 }
 
-#[cfg(test)]
+#[cfg(all(test, herdr_voice))]
 #[test]
 fn voice_owner_requires_both_uid_and_unfenced_identity() {
     use super::FencePeer;

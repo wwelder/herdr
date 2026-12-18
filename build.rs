@@ -54,6 +54,16 @@ fn git_output(args: &[&str]) -> Option<String> {
 }
 
 fn main() {
+    // A live call needs both a verifiable foreground process and TCP peer
+    // ownership. Use the target OS, including when cross-compiling tests.
+    println!("cargo:rustc-check-cfg=cfg(herdr_voice)");
+    if matches!(
+        env::var("CARGO_CFG_TARGET_OS").as_deref(),
+        Ok("linux" | "macos")
+    ) {
+        println!("cargo:rustc-cfg=herdr_voice");
+    }
+
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=HERDR_BUILD_CHANNEL");
     println!("cargo:rerun-if-env-changed=HERDR_BUILD_ID");

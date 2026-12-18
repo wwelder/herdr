@@ -71,7 +71,7 @@ mod stream_read;
 #[cfg(test)]
 mod subscription_socket_tests;
 mod transcript;
-#[cfg(unix)]
+#[cfg(herdr_voice)]
 mod voice;
 
 /// The single-writer claim on a gram `upload_id`, held by every writer:
@@ -294,7 +294,7 @@ pub(crate) fn default_capabilities() -> Option<ServerCapabilities> {
             .iter()
             .map(|&agent| crate::detect::agent_label(agent).to_string())
             .collect(),
-        voice_call: cfg!(unix),
+        voice_call: cfg!(herdr_voice),
     })
 }
 
@@ -3064,13 +3064,13 @@ fn handle_request(
         request.method,
         Method::VoiceCallStart(_) | Method::VoiceCallStop(_) | Method::VoiceCallStatus(_)
     ) {
-        #[cfg(unix)]
+        #[cfg(herdr_voice)]
         return voice::handle(request, api_tx);
-        #[cfg(not(unix))]
+        #[cfg(not(herdr_voice))]
         return error_response_json(
             request.id,
             "unsupported",
-            "voice calls require a Unix host".into(),
+            "voice calls require Linux or macOS".into(),
         );
     }
 
@@ -5085,6 +5085,10 @@ mod tests {
         );
         let value: serde_json::Value = serde_json::from_str(&response).unwrap();
         assert_eq!(value["result"]["capabilities"]["events_v2"], true);
+        assert_eq!(
+            value["result"]["capabilities"]["voice_call"],
+            cfg!(herdr_voice)
+        );
     }
 
     #[test]
@@ -5815,9 +5819,9 @@ mod federation_tests {
             ("voice.call.start", Denied),
             ("voice.call.stop", Denied),
             ("voice.call.status", Denied),
-            #[cfg(unix)]
+            #[cfg(herdr_voice)]
             ("voice.call.probe", Denied),
-            #[cfg(unix)]
+            #[cfg(herdr_voice)]
             ("voice.call.snapshot", Denied),
             ("guest.invite.create", Denied),
             ("guest.list", Denied),

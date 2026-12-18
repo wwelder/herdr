@@ -3374,7 +3374,7 @@ impl HeadlessServer {
             return changed;
         }
         let alt_screen_read_spec = self.alt_screen_read_spec(&msg.request);
-        #[cfg(unix)]
+        #[cfg(herdr_voice)]
         if let api::schema::Method::VoiceCallStart(params) = msg.request.method {
             return changed
                 | self

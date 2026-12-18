@@ -816,7 +816,7 @@ pub enum ResponseResult {
     VoiceCallStarted(super::voice::VoiceCallStartResult),
     VoiceCallStopped(super::voice::VoiceCallStopResult),
     VoiceCallStatus(super::voice::VoiceCallStatusResult),
-    #[cfg(unix)]
+    #[cfg(herdr_voice)]
     #[schemars(skip)]
     VoiceCallProbed {
         terminal_id: String,
@@ -824,7 +824,7 @@ pub enum ResponseResult {
         agent: String,
         shell_pid: Option<u32>,
     },
-    #[cfg(unix)]
+    #[cfg(herdr_voice)]
     #[schemars(skip)]
     VoiceCallSnapshot {
         pane_id: String,

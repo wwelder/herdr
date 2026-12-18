@@ -71,9 +71,9 @@ mod terminal_theme;
 mod thread_spawn;
 mod ui;
 mod update;
-#[cfg(unix)]
+#[cfg(herdr_voice)]
 mod voice;
-#[cfg(unix)]
+#[cfg(herdr_voice)]
 mod voice_env;
 mod workspace;
 mod worktree;
@@ -608,11 +608,11 @@ fn main() -> io::Result<()> {
     }
 
     match args.get(1).map(String::as_str) {
-        #[cfg(unix)]
+        #[cfg(herdr_voice)]
         Some("voice-call-host") => std::process::exit(voice::run_host(&args[2..])?),
-        #[cfg(unix)]
+        #[cfg(herdr_voice)]
         Some("voice-attach") => std::process::exit(voice::run_attach(&args[2..])?),
-        #[cfg(not(unix))]
+        #[cfg(not(herdr_voice))]
         Some("voice-call-host" | "voice-attach") => {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,

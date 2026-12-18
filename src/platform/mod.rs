@@ -260,8 +260,7 @@ impl ChildExitReason {
 
 #[cfg(unix)]
 pub(crate) use unix_common::{
-    classify_child_exit, detach_command, poll_fd_readable, process_alive, read_fd,
-    shared_ssh_control_path,
+    classify_child_exit, poll_fd_readable, process_alive, read_fd, shared_ssh_control_path,
 };
 
 // Tests inject their own probe because the recorded hangup is process-global.
@@ -462,22 +461,13 @@ pub(crate) fn unix_stream_peer_pid(stream: &std::os::unix::net::UnixStream) -> O
 }
 
 /// Admission requires a positive match against the pinned agy pid itself.
-#[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
+#[cfg(herdr_voice)]
 pub(crate) fn voice_peer_matches(
     peer: std::net::SocketAddr,
     local: std::net::SocketAddr,
     agent_pid: u32,
 ) -> bool {
     voice_peer_pid(peer, local, agent_pid) == Some(agent_pid)
-}
-
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-pub(crate) fn voice_peer_matches(
-    _peer: std::net::SocketAddr,
-    _local: std::net::SocketAddr,
-    _agent_pid: u32,
-) -> bool {
-    false
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -669,8 +659,12 @@ pub(crate) mod unix_image_files;
 pub(crate) use unix_common::{
     begin_cli_output, current_process_descends_from, end_cli_output, forward_remote_bridge_stdio,
     ignore_server_hangup, local_stream_peer_description, local_stream_peer_lineage,
-    protect_voice_socket, spawn_server_signal_monitor, voice_owner, voice_socket_path,
-    voice_termination_signal, ChildPipe, RemoteBridgeWake,
+    spawn_server_signal_monitor, ChildPipe, RemoteBridgeWake,
+};
+
+#[cfg(herdr_voice)]
+pub(crate) use unix_common::{
+    detach_command, protect_voice_socket, voice_owner, voice_socket_path, voice_termination_signal,
 };
 
 mod client_state;
@@ -1012,18 +1006,7 @@ pub fn process_agent_hint(_pid: u32) -> Option<crate::detect::Agent> {
     None
 }
 
-/// The outer option distinguishes an unreadable environment from a missing key.
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-pub(crate) fn process_env_var(_pid: u32, _name: &str) -> Option<Option<String>> {
-    None
-}
-
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-pub(crate) fn process_argv(_pid: u32) -> Option<Vec<String>> {
-    None
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(herdr_voice)]
 fn env_value(environ: &[u8], name: &str) -> Option<String> {
     environ.split(|&byte| byte == 0).find_map(|entry| {
         let value = entry.strip_prefix(name.as_bytes())?.strip_prefix(b"=")?;
@@ -1256,7 +1239,7 @@ mod tests {
         );
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(herdr_voice)]
     #[test]
     fn voice_env_reads_only_the_named_key_and_distinguishes_missing_from_unreadable() {
         let env =

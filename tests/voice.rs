@@ -1,4 +1,4 @@
-#![cfg(any(target_os = "linux", target_os = "macos"))]
+#![cfg(herdr_voice)]
 
 //! Exercise the hidden SSH and host entry points with an isolated JSON API.
 use std::fs;

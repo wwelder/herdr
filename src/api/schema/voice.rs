@@ -6,7 +6,7 @@ pub struct VoiceCallStartParams {
     /// A local pane id or agent name. The foreground agy must have an empty, readable input box.
     pub target: String,
     // Set only by the server after the host has bound its sockets.
-    #[cfg(unix)]
+    #[cfg(herdr_voice)]
     #[serde(skip)]
     #[schemars(skip)]
     pub(crate) ready: Option<(VoiceTarget, u32)>,
@@ -66,14 +66,14 @@ pub struct VoiceCallInfo {
 
 /// Same-install call host requests. Public pane ids change across workspace
 /// moves, and a restarted agy can have the same name (or even the same pid).
-#[cfg(unix)]
+#[cfg(herdr_voice)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoiceTarget {
     pub terminal_id: String,
     pub pin: AgyPin,
 }
 
-#[cfg(unix)]
+#[cfg(herdr_voice)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgyPin {
     pub pid: u32,

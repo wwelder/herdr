@@ -549,9 +549,23 @@ pub(crate) fn create_remote_ssh_config_file(path: &Path) -> std::io::Result<std:
         .open(path)
 }
 
+/// `InvalidData` unless what `metadata` describes is this user's.
+pub(crate) fn check_own(metadata: &std::fs::Metadata) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    // SAFETY: geteuid takes no pointers and has no preconditions.
+    if metadata.uid() == unsafe { libc::geteuid() } {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "another user's",
+        ))
+    }
+}
+
 /// See [`super::open_own_file`].
 pub(crate) fn open_own_file(path: &Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use std::os::unix::fs::OpenOptionsExt as _;
     let foreign =
         |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, what.to_owned());
     let file = std::fs::OpenOptions::new()
@@ -563,14 +577,10 @@ pub(crate) fn open_own_file(path: &Path) -> std::io::Result<std::fs::File> {
             _ => err,
         })?;
     let metadata = file.metadata()?;
-    // SAFETY: geteuid takes no pointers and has no preconditions.
-    let owner = unsafe { libc::geteuid() };
     if !metadata.is_file() {
         return Err(foreign("not a regular file"));
     }
-    if metadata.uid() != owner {
-        return Err(foreign("another user's file"));
-    }
+    check_own(&metadata)?;
     Ok(file)
 }
 

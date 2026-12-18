@@ -6,7 +6,10 @@
 //! wrote it. `feed.list` serves the steps it can show in [`FeedCardInfo::history`], in that
 //! order, and says what it left out in [`FeedCardInfo::history_error`]. What herdr knows
 //! itself, each answer and its receipt, is already listed beside the card, and a kept answer
-//! carries the card as the owner answered it, with the history it had then.
+//! carries the card as the owner answered it, with the history it had then. An answer in
+//! receipt mode whose card its publisher still keeps under the generation answered has that
+//! card's history instead, as current as the publisher wrote it: a step written after the
+//! answer, such as one that answers the owner's message (`re`), shows on the answer.
 //!
 //! A step is `{"at": RFC 3339, "kind": short lowercase word, "text"?: ..., "by"?: ...,
 //! "generation"?: the receipt_generation of the question it is about, "re"?: the token of

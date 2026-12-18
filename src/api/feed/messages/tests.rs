@@ -4,7 +4,7 @@ use time::OffsetDateTime;
 
 use super::*;
 use crate::api::feed::{act, list, pending_count, HANDLER_TIMEOUT};
-use crate::api::schema::{FeedActParams, FeedState};
+use crate::api::schema::{FeedActParams, FeedReceiptStatus, FeedState};
 
 /// The Feed's folder and herdr's message store, in a temp folder removed when dropped.
 struct Feed {
@@ -604,13 +604,17 @@ fn a_store_another_holds_is_left_for_the_next_tick() {
     drop(held);
     feed.tick(later(KEEP_SECS));
     assert!(feed.all().is_empty());
-    // The tick only removes: it makes no store, and nothing in one.
+    // The tick makes no store, and in a source's folder no more than its lock.
     let fresh = Feed::new();
     fresh.tick(now());
     assert!(!fresh.store.exists());
     std::fs::create_dir_all(fresh.folder("kg")).unwrap();
     fresh.tick(now());
-    assert_eq!(std::fs::read_dir(fresh.folder("kg")).unwrap().count(), 0);
+    let made: Vec<_> = std::fs::read_dir(fresh.folder("kg"))
+        .unwrap()
+        .map(|item| item.unwrap().file_name())
+        .collect();
+    assert_eq!(made, [LOCK]);
 }
 
 #[test]
@@ -1078,4 +1082,148 @@ fn a_request_waits_only_so_long_for_sources_held_by_another_all_together() {
     }
     drop(held);
     assert_eq!(feed.listing(now()).0.unwrap().len(), 4);
+}
+
+#[test]
+fn a_publishers_reply_shows_on_the_answer_while_it_keeps_the_card() {
+    let feed = Feed::new();
+    let fleet = managed(&feed, "fleet");
+    answer(&feed, "fleet", Some("g1"), now());
+    let message = feed.say("fleet", "q", "Why staging first?", later(1));
+    let card = |generation: &str| {
+        serde_json::json!({
+            "title": "Ship?",
+            "receipt_generation": generation,
+            "actions": [{"id": "yes", "label": "Yes"}],
+            "history": [{
+                "at": "2027-01-15T08:00:05Z",
+                "kind": "reply",
+                "text": "Staging catches the migration.",
+                "re": message.message,
+            }],
+        })
+        .to_string()
+    };
+    // The publisher answers the message on the card it keeps under the generation answered.
+    std::fs::write(fleet.join("q.json"), card("g1")).unwrap();
+    let answered = |at| {
+        list(&feed.feeds, at)
+            .into_iter()
+            .find(|card| card.source == "fleet" && card.id.starts_with("q/"))
+            .unwrap()
+    };
+    let shown = answered(later(2));
+    assert_eq!(shown.history.len(), 1);
+    assert_eq!(
+        shown.history[0].re.as_deref(),
+        Some(message.message.as_str())
+    );
+    // The card is still the one the owner answered.
+    assert_eq!(shown.card.as_deref(), Some(CARD));
+    // So it stays once the asker says it is done.
+    let token = shown.answer.clone().unwrap();
+    crate::api::feed::record_receipt(
+        &feed.feeds,
+        "fleet/q",
+        &token,
+        FeedReceiptStatus::Done,
+        "shipped",
+        "fleet",
+        later(3),
+    )
+    .unwrap();
+    assert_eq!(answered(later(4)).history, shown.history);
+    // Asked again under another generation: the answer has the history it had when answered,
+    // and the new question the publisher's.
+    std::fs::write(fleet.join("q.json"), card("g2")).unwrap();
+    assert!(answered(later(5)).history.is_empty());
+    let asked = list(&feed.feeds, later(5))
+        .into_iter()
+        .find(|card| card.source == "fleet" && card.id == "q")
+        .unwrap();
+    assert_eq!(asked.history, shown.history);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_store_or_source_folder_that_is_no_folder_of_the_owners_is_never_followed() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let set = |path: &Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let feed = Feed::new();
+    legacy(&feed, "kg");
+    std::fs::create_dir_all(feed.store.parent().unwrap()).unwrap();
+    // A file where the store goes: refused, and left as it was.
+    std::fs::write(&feed.store, "mine").unwrap();
+    set(&feed.store, 0o644);
+    assert_eq!(feed.refused(&params("kg", "q", "hi")), "feed_write_failed");
+    assert_eq!(mode(&feed.store), 0o644);
+    assert_eq!(
+        feed.about("kg", "q", now()).unwrap_err().code,
+        "feed_read_failed"
+    );
+    std::fs::remove_file(&feed.store).unwrap();
+    // A link to a folder elsewhere: neither followed nor changed.
+    let elsewhere = feed.root.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    set(&elsewhere, 0o755);
+    std::os::unix::fs::symlink(&elsewhere, &feed.store).unwrap();
+    assert_eq!(feed.refused(&params("kg", "q", "hi")), "feed_write_failed");
+    let (messages, error) = feed.listing(now());
+    assert!(messages.unwrap().is_empty());
+    assert!(error.is_some_and(|error| error.contains("kg")));
+    feed.tick(now());
+    assert_eq!(mode(&elsewhere), 0o755);
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+    std::fs::remove_file(&feed.store).unwrap();
+    // A source's folder that is a link: the same, and the tick leaves what it reaches alone.
+    let message = feed.say("kg", "q", "kept", now());
+    let moved = feed.root.join("moved");
+    std::fs::rename(feed.folder("kg"), &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, feed.folder("kg")).unwrap();
+    assert_eq!(feed.refused(&params("kg", "q", "hi")), "feed_write_failed");
+    assert_eq!(
+        feed.about("kg", "q", now()).unwrap_err().code,
+        "feed_read_failed"
+    );
+    feed.tick(later(KEEP_SECS));
+    assert!(moved.join(named(&message.message, "q")).exists());
+}
+
+#[test]
+fn a_missing_lock_is_made_again_and_one_that_is_no_file_is_said() {
+    let feed = Feed::new();
+    legacy(&feed, "kg");
+    let message = feed.say("kg", "q", "kept", now());
+    // Restored without its lock: still read, and still tidied.
+    std::fs::remove_file(feed.kept("kg", LOCK)).unwrap();
+    assert_eq!(texts(&feed.about("kg", "q", now()).unwrap()), ["kept"]);
+    std::fs::remove_file(feed.kept("kg", LOCK)).unwrap();
+    assert_eq!(texts(&feed.listing(now()).0.unwrap()), ["kept"]);
+    std::fs::remove_file(feed.kept("kg", LOCK)).unwrap();
+    feed.tick(later(KEEP_SECS));
+    assert!(!feed.kept("kg", &named(&message.message, "q")).exists());
+    #[cfg(unix)]
+    {
+        // A FIFO in its place is neither waited on nor taken for a lock.
+        feed.say("kg", "q", "again", now());
+        std::fs::remove_file(feed.kept("kg", LOCK)).unwrap();
+        assert!(std::process::Command::new("mkfifo")
+            .arg(feed.kept("kg", LOCK))
+            .status()
+            .unwrap()
+            .success());
+        let started = Instant::now();
+        assert_eq!(
+            feed.about("kg", "q", now()).unwrap_err().code,
+            "feed_read_failed"
+        );
+        assert_eq!(feed.refused(&params("kg", "q", "hi")), "feed_write_failed");
+        let (_, error) = feed.listing(now());
+        assert!(error.is_some_and(|error| error.contains("lock")));
+        feed.tick(now());
+        assert!(started.elapsed() < LOCK_WAIT);
+    }
 }

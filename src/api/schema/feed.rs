@@ -57,7 +57,8 @@ pub struct FeedCardInfo {
     /// publisher's account, served as written: herdr keeps no history of its own and
     /// decides nothing from it. The card a thread asks now carries the newest history its
     /// publisher wrote; a kept answer carries the history its card had when the owner
-    /// answered it. Always sent, empty when there is none, so a client can tell a server
+    /// answered it, except an answer in receipt mode whose card its publisher still keeps
+    /// under the generation answered, which carries that card's newest history. Always sent, empty when there is none, so a client can tell a server
     /// that lists it from an older one, which leaves the field out.
     #[serde(default)]
     pub history: Vec<FeedHistoryStep>,

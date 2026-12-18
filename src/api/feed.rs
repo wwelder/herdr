@@ -127,7 +127,7 @@ pub(crate) fn list(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
     let oldest = now.unix_timestamp() - ANSWERED_KEEP.as_secs() as i64;
     let mut found = scan_dated(dir);
     let managed = receipts::all(dir);
-    receipts::reconcile(dir, &managed, &mut found, now);
+    let answered = receipts::reconcile(dir, &managed, &mut found, now);
     // The answers the scripts' own cards carry now, by source, card and answer id.
     let live: std::collections::HashSet<(String, String, String)> = found
         .iter()
@@ -161,8 +161,14 @@ pub(crate) fn list(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
     for (_, card) in &mut found {
         receipts::decorate_legacy(card, now);
     }
+    // The text each managed answer's history is read from, by source and listed id.
+    let mut history_text = std::collections::HashMap::new();
     for saved in &managed.saved {
         if let Some(card) = saved.info(dir, now, oldest) {
+            history_text.insert(
+                (card.source.clone(), card.id.clone()),
+                saved.history_text(&answered),
+            );
             found.push((saved.modified, card));
         }
     }
@@ -187,7 +193,11 @@ pub(crate) fn list(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
             card.read =
                 card.reply.is_some() || marks.contains(&(card.source.clone(), card.id.clone()));
             card.images = images::held(dir, &card);
-            if let Some(text) = card.card.as_deref() {
+            let text = history_text
+                .get(&(card.source.clone(), card.id.clone()))
+                .copied()
+                .or(card.card.as_deref());
+            if let Some(text) = text {
                 (card.history, card.history_error) = history::of(text);
             }
             card
@@ -273,7 +283,7 @@ fn answer_of(reply: &str) -> Option<String> {
 fn scan(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
     let mut found = scan_dated(dir);
     let managed = receipts::all(dir);
-    receipts::reconcile(dir, &managed, &mut found, now);
+    let _ = receipts::reconcile(dir, &managed, &mut found, now);
     found.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
     found.into_iter().map(|(_, card)| card).collect()
 }

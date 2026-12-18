@@ -16225,7 +16225,7 @@
             },
             "history": {
               "default": [],
-              "description": "The steps of the card's own `history` field that can be shown, in the order its\npublisher listed them (at most its last 100); see [`FeedHistoryStep`]. It is the\npublisher's account, served as written: herdr keeps no history of its own and\ndecides nothing from it. The card a thread asks now carries the newest history its\npublisher wrote; a kept answer carries the history its card had when the owner\nanswered it. Always sent, empty when there is none, so a client can tell a server\nthat lists it from an older one, which leaves the field out.",
+              "description": "The steps of the card's own `history` field that can be shown, in the order its\npublisher listed them (at most its last 100); see [`FeedHistoryStep`]. It is the\npublisher's account, served as written: herdr keeps no history of its own and\ndecides nothing from it. The card a thread asks now carries the newest history its\npublisher wrote; a kept answer carries the history its card had when the owner\nanswered it, except an answer in receipt mode whose card its publisher still keeps\nunder the generation answered, which carries that card's newest history. Always sent, empty when there is none, so a client can tell a server\nthat lists it from an older one, which leaves the field out.",
               "items": {
                 "$ref": "#/schemas/success_response/$defs/FeedHistoryStep"
               },

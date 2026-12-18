@@ -266,12 +266,32 @@ pub(crate) use unix_common::{
 /// Opens `path` to read when it is a regular file of this user's: a link is not followed and a
 /// FIFO is not waited on, and on unix a file another user owns is refused. Anything else is
 /// `InvalidData`.
+///
+/// Windows checks no owner: an elevated process's files are owned by Administrators, not the
+/// account, so the owner can't tell this user's files from others'. Keep such files in a
+/// folder only this user can change ([`create_remote_private_dir`]).
 pub(crate) fn open_own_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     {
         unix_common::open_own_file(path)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let kind = file.metadata()?.file_type();
+        if kind.is_symlink() || !kind.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "not a regular file",
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let file = std::fs::File::open(path)?;
         if !file.metadata()?.is_file() {
@@ -282,6 +302,27 @@ pub(crate) fn open_own_file(path: &std::path::Path) -> std::io::Result<std::fs::
         }
         Ok(file)
     }
+}
+
+/// Whether `path` is a folder of this user's: `false` when nothing is there, `InvalidData` when
+/// something else is, such as a file, a link (or junction) to a folder, or on unix a folder
+/// another user owns. Windows checks no owner, as [`open_own_file`] says.
+pub(crate) fn own_folder(path: &std::path::Path) -> std::io::Result<bool> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let kind = metadata.file_type();
+    if kind.is_symlink() || !kind.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "not a folder, or a link to one",
+        ));
+    }
+    #[cfg(unix)]
+    unix_common::check_own(&metadata)?;
+    Ok(true)
 }
 
 // Tests inject their own probe because the recorded hangup is process-global.

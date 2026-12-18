@@ -1267,6 +1267,11 @@ impl App {
             Ok(card_id) => card_id,
             Err(error) => return super::responses::encode_error_body(id, error),
         };
+        self.emit_event(crate::api::feed::changed_event(
+            &source,
+            Some(&card_id),
+            crate::api::schema::FeedChangeKind::Card,
+        ));
         encode_success(
             id,
             ResponseResult::FeedAsked {

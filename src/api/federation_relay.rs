@@ -772,8 +772,9 @@ pub(crate) fn qualify_remote_event(
             qualify_optional_id(alias, closed_tab_id)?;
         }
         EventData::LayoutUpdated { layout } => qualify_layout(alias, layout)?,
-        // Prompt log events are owner-only and machine-local; never relayed from peers.
-        EventData::PromptLogChanged { .. } => return None,
+        // Prompt log and Feed events are owner-only and machine-local; never relayed from
+        // peers.
+        EventData::PromptLogChanged { .. } | EventData::FeedChanged { .. } => return None,
     }
     Some(envelope)
 }
@@ -912,6 +913,9 @@ mod tests {
             EventKind::PromptLogChanged => json!({
                 "type": "prompt_log_changed", "revision": 1,
             }),
+            EventKind::FeedChanged => json!({
+                "type": "feed_changed", "source": "fleet", "id": "q", "kind": "card",
+            }),
         };
         EventEnvelope {
             event: kind,
@@ -980,10 +984,10 @@ mod tests {
         };
         for kind in KNOWN_EVENT_KINDS {
             let peer = peer_event(*kind);
-            if *kind == EventKind::PromptLogChanged {
+            if matches!(kind, EventKind::PromptLogChanged | EventKind::FeedChanged) {
                 assert!(
                     qualify_remote_event("box", &presentation, peer).is_none(),
-                    "PromptLogChanged is owner-only and must not be relayed from peers"
+                    "{kind:?} is owner-only and must not be relayed from peers"
                 );
                 continue;
             }

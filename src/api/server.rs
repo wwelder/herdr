@@ -1720,8 +1720,8 @@ fn handle_principal_connection(
     // or that requires a higher tier than this peer holds, is refused before any
     // dispatch or stream is set up.
     if let Some(peer) = &federation {
-        // `prompt_log.changed` is owner-only at every tier, like the
-        // `prompt_log.*` methods it announces.
+        // `prompt_log.changed` and `feed.changed` are owner-only at every tier,
+        // like the `prompt_log.*` and `feed.*` methods they announce.
         let permitted = !crate::api::subscriptions::owner_only_subscription(&request.method)
             && matches!(
                 federation_access(method),
@@ -2043,11 +2043,11 @@ fn handle_principal_connection(
             finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
         }
         Method::FeedAct(params) => {
-            let response = crate::api::feed::act_response(request_id.clone(), &params);
+            let response = crate::api::feed::act_response(request_id.clone(), &params, event_hub);
             finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
         }
         Method::FeedMark(params) => {
-            let response = crate::api::feed::mark_response(request_id.clone(), &params);
+            let response = crate::api::feed::mark_response(request_id.clone(), &params, event_hub);
             finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
         }
         Method::FeedPending(_) => {
@@ -2055,7 +2055,8 @@ fn handle_principal_connection(
             finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
         }
         Method::FeedAskWait(params) => {
-            let response = crate::api::feed::ask_wait_response(request_id.clone(), params);
+            let response =
+                crate::api::feed::ask_wait_response(request_id.clone(), params, event_hub);
             finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
         }
         // The images are checked and taken here, off the app loop; the ask goes on as
@@ -2075,6 +2076,7 @@ fn handle_principal_connection(
                         source: params.source,
                         pending_images: Some(pending),
                     },
+                    event_hub,
                 ),
                 Ok(pending) => handle_request(
                     Request {
@@ -2110,11 +2112,13 @@ fn handle_principal_connection(
             finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
         }
         Method::FeedReceipt(params) => {
-            let response = crate::api::feed::receipt_response(request_id.clone(), &params);
+            let response =
+                crate::api::feed::receipt_response(request_id.clone(), &params, event_hub);
             finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
         }
         Method::FeedRecover(params) => {
-            let response = crate::api::feed::recover_response(request_id.clone(), &params);
+            let response =
+                crate::api::feed::recover_response(request_id.clone(), &params, event_hub);
             finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
         }
         Method::FeedList(_) => {
@@ -2122,11 +2126,21 @@ fn handle_principal_connection(
             finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
         }
         Method::FeedDiscuss(params) => {
-            let response = crate::api::feed::discuss_response(request_id.clone(), &params);
+            let response =
+                crate::api::feed::discuss_response(request_id.clone(), &params, event_hub);
             finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
         }
         Method::FeedMessages(params) => {
             let response = crate::api::feed::messages_response(request_id.clone(), &params);
+            finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
+        }
+        Method::FeedCreate(params) => {
+            let response =
+                crate::api::feed::create_response(request_id.clone(), &params, event_hub);
+            finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
+        }
+        Method::FeedRequests(_) => {
+            let response = crate::api::feed::requests_response(request_id.clone());
             finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
         }
         Method::AgentAnswerForm(params) => {
@@ -5969,6 +5983,8 @@ mod federation_tests {
             ("feed.recover", Denied),
             ("feed.discuss", Denied),
             ("feed.messages", Denied),
+            ("feed.create", Denied),
+            ("feed.requests", Denied),
             ("agent.prompt", AllowedAt(Interact)),
             ("agent.prompt_into_empty_box", AllowedAt(Interact)),
             ("agent.wait", AllowedAt(Observe)),
@@ -6218,12 +6234,20 @@ mod federation_tests {
     }
 
     #[test]
-    fn prompt_log_changed_subscription_is_forbidden_at_every_tier() {
-        for tier in [
+    fn owner_only_subscriptions_are_forbidden_at_every_tier() {
+        for (tier, owner_only) in [
             CapabilityTier::Observe,
             CapabilityTier::Interact,
             CapabilityTier::Admin,
-        ] {
+        ]
+        .into_iter()
+        .flat_map(|tier| {
+            [
+                crate::api::schema::Subscription::PromptLogChanged {},
+                crate::api::schema::Subscription::FeedChanged {},
+            ]
+            .map(|owner_only| (tier, owner_only))
+        }) {
             let mut fed = start_federation(one_peer("peer", tier));
             let mut stream = raw_hello(fed.addr, "peer");
             send_request(
@@ -6232,18 +6256,21 @@ mod federation_tests {
                 Method::EventsSubscribe(crate::api::schema::EventsSubscribeParams {
                     subscriptions: vec![
                         crate::api::schema::Subscription::PaneClosed {},
-                        crate::api::schema::Subscription::PromptLogChanged {},
+                        owner_only.clone(),
                     ],
                     events_v2: false,
                     local_only: false,
                 }),
             );
             let resp = read_json_line(&stream);
-            assert_eq!(resp["error"]["code"], "forbidden", "{tier:?}: {resp}");
+            assert_eq!(
+                resp["error"]["code"], "forbidden",
+                "{tier:?} {owner_only:?}: {resp}"
+            );
             assert_eq!(resp["id"], "sub");
             assert!(
                 fed.api_rx.try_recv().is_err(),
-                "{tier:?}: a forbidden subscription reached the dispatch path"
+                "{tier:?} {owner_only:?}: a forbidden subscription reached the dispatch path"
             );
         }
     }

@@ -1,0 +1,411 @@
+use std::path::PathBuf;
+
+use super::*;
+
+/// The Feed's folder with source `fleet` holding card `q`, and herdr's stores, in a temp
+/// folder removed when dropped.
+struct Feed {
+    root: PathBuf,
+    feeds: PathBuf,
+    messages: PathBuf,
+    requests: PathBuf,
+}
+
+impl Feed {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(crate::persist::gram::new_id());
+        let feeds = root.join("feeds");
+        std::fs::create_dir_all(feeds.join("fleet")).unwrap();
+        std::fs::write(feeds.join("fleet").join("q.json"), "{}").unwrap();
+        let state = root.join("state");
+        Self {
+            messages: state.join("feed-messages"),
+            requests: state.join("feed-requests"),
+            root,
+            feeds,
+        }
+    }
+
+    fn look(&self) -> Look {
+        look(&self.feeds, &self.messages, &self.requests)
+    }
+
+    fn source(&self, name: &str) -> PathBuf {
+        self.feeds.join(name)
+    }
+
+    /// What changed while `change` ran.
+    fn changes(&self, change: impl FnOnce()) -> Vec<(String, Option<String>, FeedChangeKind)> {
+        let was = self.look();
+        change();
+        changes(&was, &self.look())
+    }
+}
+
+impl Drop for Feed {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn card(source: &str, id: &str) -> (String, Option<String>, FeedChangeKind) {
+    (source.to_owned(), Some(id.to_owned()), FeedChangeKind::Card)
+}
+
+fn whole(source: &str, kind: FeedChangeKind) -> (String, Option<String>, FeedChangeKind) {
+    (source.to_owned(), None, kind)
+}
+
+#[test]
+fn an_event_names_its_source_card_and_kind() {
+    let hub = EventHub::default();
+    announce(&hub, "fleet", Some("q"), FeedChangeKind::Answer);
+    announce(&hub, OWNER, None, FeedChangeKind::Request);
+    let sent: Vec<serde_json::Value> = hub
+        .events_after(0)
+        .into_iter()
+        .map(|(_, event)| serde_json::to_value(event).unwrap())
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            serde_json::json!({"event": "feed_changed", "data": {
+                "type": "feed_changed", "source": "fleet", "id": "q", "kind": "answer"}}),
+            serde_json::json!({"event": "feed_changed", "data": {
+                "type": "feed_changed", "source": "owner", "kind": "request"}}),
+        ]
+    );
+    assert_eq!(EventKind::FeedChanged.dot_name(), "feed.changed");
+}
+
+#[test]
+fn a_look_names_each_card_whose_file_was_written_or_removed() {
+    let feed = Feed::new();
+    let fleet = feed.source("fleet");
+    assert_eq!(feed.changes(|| {}), []);
+    assert_eq!(
+        feed.changes(|| {
+            std::fs::write(fleet.join("q.json"), r#"{"title":"again"}"#).unwrap();
+            std::fs::write(fleet.join("r.json"), "{}").unwrap();
+        }),
+        [card("fleet", "q"), card("fleet", "r")]
+    );
+    assert_eq!(
+        feed.changes(|| std::fs::remove_file(fleet.join("r.json")).unwrap()),
+        [card("fleet", "r")]
+    );
+    // A reply written beside a card is the card's.
+    assert_eq!(
+        feed.changes(|| std::fs::write(fleet.join("q.reply.json"), "{}").unwrap()),
+        [card("fleet", "q")]
+    );
+    // What is no card file is not looked at: a hidden temp file, a handler, a note.
+    assert_eq!(
+        feed.changes(|| {
+            std::fs::write(fleet.join(".s.json.tmp"), "{").unwrap();
+            std::fs::write(fleet.join("on-reply"), "#!/bin/sh").unwrap();
+            std::fs::write(fleet.join("notes.txt"), "").unwrap();
+        }),
+        []
+    );
+}
+
+#[test]
+fn many_cards_at_once_are_one_change_of_their_source() {
+    let feed = Feed::new();
+    let fleet = feed.source("fleet");
+    assert_eq!(
+        feed.changes(|| {
+            for n in 0..=CARDS_MAX {
+                std::fs::write(fleet.join(format!("c{n}.json")), "{}").unwrap();
+            }
+        }),
+        [whole("fleet", FeedChangeKind::Card)]
+    );
+    assert_eq!(
+        feed.changes(|| {
+            for n in 0..CARDS_MAX {
+                std::fs::remove_file(fleet.join(format!("c{n}.json"))).unwrap();
+            }
+        }),
+        (0..CARDS_MAX)
+            .map(|n| format!("c{n}"))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .map(|id| card("fleet", &id))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn a_source_that_comes_or_goes_is_a_change_and_a_file_beside_them_is_none() {
+    let feed = Feed::new();
+    assert_eq!(
+        feed.changes(|| std::fs::create_dir(feed.source("sre")).unwrap()),
+        [whole("sre", FeedChangeKind::Card)]
+    );
+    assert_eq!(
+        feed.changes(|| std::fs::remove_dir(feed.source("sre")).unwrap()),
+        [whole("sre", FeedChangeKind::Card)]
+    );
+    assert_eq!(
+        feed.changes(|| {
+            std::fs::write(feed.source("notes"), "").unwrap();
+            std::fs::create_dir(feed.source(".hidden")).unwrap();
+        }),
+        []
+    );
+    // No Feed at all is nothing to say.
+    let gone = Feed::new();
+    std::fs::remove_dir_all(&gone.feeds).unwrap();
+    assert_eq!(gone.changes(|| {}), []);
+}
+
+#[test]
+fn what_herdr_keeps_for_a_source_and_the_requests_are_seen_by_their_folders() {
+    let feed = Feed::new();
+    let state = feed.source("fleet").join(super::STATE_DIR);
+    assert_eq!(
+        feed.changes(|| std::fs::create_dir(&state).unwrap()),
+        [whole("fleet", FeedChangeKind::State)]
+    );
+    assert_eq!(
+        feed.changes(|| std::fs::create_dir_all(state.join(RECEIPTS).join(CARDS)).unwrap()),
+        [whole("fleet", FeedChangeKind::State)]
+    );
+    assert_eq!(
+        feed.changes(|| {
+            std::fs::create_dir_all(feed.messages.join(messages::key("fleet"))).unwrap()
+        }),
+        [whole("fleet", FeedChangeKind::Message)]
+    );
+    assert_eq!(
+        feed.changes(|| std::fs::create_dir_all(&feed.requests).unwrap()),
+        [whole(OWNER, FeedChangeKind::Request)]
+    );
+    // Another source's messages are not this one's.
+    assert_eq!(
+        feed.changes(|| std::fs::create_dir_all(feed.messages.join(messages::key("sre"))).unwrap()),
+        []
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn past_the_files_compared_the_folders_own_time_says_the_source_changed() {
+    let feed = Feed::new();
+    let fleet = feed.source("fleet");
+    for n in 0..FILES_MAX {
+        std::fs::write(fleet.join(format!("a{n:05}.json")), "{}").unwrap();
+    }
+    // A folder's time, set an hour back, so that a change is seen whatever the clock's grain.
+    let back = || {
+        std::fs::File::open(&fleet)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+    };
+    back();
+    // The last by name, past those compared: only the folder's time can say it came.
+    assert_eq!(
+        feed.changes(|| {
+            std::fs::write(fleet.join("z.json"), "{}").unwrap();
+        }),
+        [whole("fleet", FeedChangeKind::Card)]
+    );
+    back();
+    assert_eq!(feed.changes(|| {}), []);
+    // One of those compared is still named.
+    assert_eq!(
+        feed.changes(|| std::fs::write(fleet.join("a00000.json"), "{\n}").unwrap()),
+        [card("fleet", "a00000")]
+    );
+}
+
+#[test]
+fn past_so_many_changes_a_look_says_only_which_sources_changed() {
+    let feed = Feed::new();
+    let sources = ["a", "b", "c", "d"];
+    for source in sources {
+        std::fs::create_dir(feed.source(source)).unwrap();
+    }
+    // Each source's cards are few enough to be named, but all of them are too many.
+    let changed = feed.changes(|| {
+        for source in sources {
+            for n in 0..CARDS_MAX {
+                std::fs::write(feed.source(source).join(format!("c{n}.json")), "{}").unwrap();
+            }
+        }
+        std::fs::create_dir_all(&feed.requests).unwrap();
+    });
+    assert!(sources.len() * CARDS_MAX > LOOK_MAX);
+    let mut expected: Vec<_> = sources
+        .iter()
+        .map(|source| whole(source, FeedChangeKind::Card))
+        .collect();
+    expected.push(whole(OWNER, FeedChangeKind::Request));
+    assert_eq!(changed, expected);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_card_replaced_by_one_of_the_same_size_and_time_is_still_seen() {
+    let feed = Feed::new();
+    let fleet = feed.source("fleet");
+    let modified = std::fs::metadata(fleet.join("q.json"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    let temp = fleet.join(".q.json.tmp");
+    // As long as the card it replaces, `{}`.
+    std::fs::write(&temp, b"[]").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&temp)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert_eq!(
+        feed.changes(|| std::fs::rename(&temp, fleet.join("q.json")).unwrap()),
+        [card("fleet", "q")]
+    );
+}
+
+#[test]
+fn herdrs_own_feed_writes_are_announced_when_they_succeed_and_only_then() {
+    use crate::api::schema::{
+        FeedActParams, FeedCardRef, FeedCreateParams, FeedDiscussParams, FeedMarkParams,
+        FeedReceiptParams, FeedReceiptStatus,
+    };
+    let _guard = crate::config::test_config_env_lock().lock().unwrap();
+    let root = std::env::temp_dir().join(crate::persist::gram::new_id());
+    let previous = ["XDG_CONFIG_HOME", "XDG_STATE_HOME"].map(std::env::var_os);
+    std::env::set_var("XDG_CONFIG_HOME", root.join("config"));
+    std::env::set_var("XDG_STATE_HOME", root.join("state"));
+    let feeds = super::super::feeds_dir();
+    let kg = feeds.join("kg");
+    std::fs::create_dir_all(&kg).unwrap();
+    std::fs::write(kg.join(".receipt-mode"), b"").unwrap();
+    std::fs::write(
+        kg.join("q.json"),
+        r#"{"title":"Ship?","receipt_generation":"g1","actions":[{"id":"yes","label":"Yes"}]}"#,
+    )
+    .unwrap();
+    let hub = EventHub::default();
+    let said = |hub: &EventHub| -> Vec<(String, Option<String>, FeedChangeKind)> {
+        hub.events_after(0)
+            .into_iter()
+            .filter_map(|(_, event)| match event.data {
+                EventData::FeedChanged { source, id, kind } => Some((source, id, kind)),
+                _ => None,
+            })
+            .collect()
+    };
+    let ok = |response: String| {
+        let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert!(response.get("result").is_some(), "{response}");
+        response
+    };
+    let refused = |response: String| {
+        let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert!(response.get("error").is_some(), "{response}");
+    };
+    let act = |id: &str| FeedActParams {
+        source: "kg".into(),
+        id: id.into(),
+        generation: Some("g1".into()),
+        action: Some("yes".into()),
+        text: None,
+    };
+    let discuss = |id: &str| FeedDiscussParams {
+        source: "kg".into(),
+        id: id.into(),
+        text: "why?".into(),
+        generation: None,
+    };
+    let create = |source: &str| FeedCreateParams {
+        source: source.into(),
+        title: "Look at it".into(),
+        body: String::new(),
+    };
+    let mark = FeedMarkParams {
+        cards: vec![FeedCardRef {
+            source: "kg".into(),
+            id: "other".into(),
+        }],
+        read: true,
+    };
+
+    // What fails announces nothing.
+    refused(super::super::act_response("1".into(), &act("gone"), &hub));
+    refused(super::super::discuss_response(
+        "2".into(),
+        &discuss("gone"),
+        &hub,
+    ));
+    refused(super::super::create_response(
+        "3".into(),
+        &create("sre"),
+        &hub,
+    ));
+    let receipt = |answer: &str| FeedReceiptParams {
+        card: "kg/q".into(),
+        answer: answer.into(),
+        status: FeedReceiptStatus::Done,
+        text: "shipped".into(),
+        by: "test".into(),
+    };
+    refused(super::super::receipt_response(
+        "4".into(),
+        &receipt("1800000000-00000000000000ab"),
+        &hub,
+    ));
+    assert_eq!(said(&hub), []);
+
+    ok(super::super::act_response("5".into(), &act("q"), &hub));
+    ok(super::super::discuss_response(
+        "6".into(),
+        &discuss("q"),
+        &hub,
+    ));
+    ok(super::super::mark_response("7".into(), &mark, &hub));
+    // Marking again what is marked changes nothing, so says nothing.
+    ok(super::super::mark_response("8".into(), &mark, &hub));
+    let created = ok(super::super::create_response(
+        "9".into(),
+        &create("kg"),
+        &hub,
+    ));
+    let request = created["result"]["request"]["request"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let answer = super::super::list(&feeds, time::OffsetDateTime::now_utc())
+        .into_iter()
+        .find_map(|card| card.answer)
+        .unwrap();
+    ok(super::super::receipt_response(
+        "10".into(),
+        &receipt(&answer),
+        &hub,
+    ));
+    let q = || Some("q".to_owned());
+    assert_eq!(
+        said(&hub),
+        [
+            ("kg".to_owned(), q(), FeedChangeKind::Answer),
+            ("kg".to_owned(), q(), FeedChangeKind::Message),
+            ("kg".to_owned(), None, FeedChangeKind::Read),
+            (OWNER.to_owned(), Some(request), FeedChangeKind::Request),
+            ("kg".to_owned(), q(), FeedChangeKind::Receipt),
+        ]
+    );
+
+    for (name, value) in ["XDG_CONFIG_HOME", "XDG_STATE_HOME"].iter().zip(previous) {
+        match value {
+            Some(value) => std::env::set_var(name, value),
+            None => std::env::remove_var(name),
+        }
+    }
+    let _ = std::fs::remove_dir_all(root);
+}

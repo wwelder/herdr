@@ -111,6 +111,10 @@ pub enum Subscription {
     /// The server's prompt log changed (servers advertising `prompt_log`).
     #[serde(rename = "prompt_log.changed")]
     PromptLogChanged {},
+    /// Something the Feed shows changed (servers listing `requests` in `feed.list`).
+    /// Owner-only, like `prompt_log.changed`.
+    #[serde(rename = "feed.changed")]
+    FeedChanged {},
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -250,6 +254,7 @@ pub enum EventKind {
     LayoutUpdated,
     AgentTopicsChanged,
     PromptLogChanged,
+    FeedChanged,
 }
 
 impl EventKind {
@@ -284,6 +289,7 @@ impl EventKind {
             EventKind::LayoutUpdated => "layout.updated",
             EventKind::AgentTopicsChanged => "agent.topics.changed",
             EventKind::PromptLogChanged => "prompt_log.changed",
+            EventKind::FeedChanged => "feed.changed",
         }
     }
 }
@@ -319,6 +325,7 @@ pub const KNOWN_EVENT_KINDS: &[EventKind] = &[
     EventKind::LayoutUpdated,
     EventKind::AgentTopicsChanged,
     EventKind::PromptLogChanged,
+    EventKind::FeedChanged,
 ];
 
 pub const PLUGIN_HOOK_EVENT_KINDS: &[EventKind] = &[
@@ -727,5 +734,16 @@ pub enum EventData {
     /// The server's prompt log changed (`prompt_log.changed`).
     PromptLogChanged {
         revision: u64,
+    },
+    /// Something the Feed shows changed (`feed.changed`): a hint to refresh, never a count.
+    /// One change may be announced more than once, and changes close together as one.
+    FeedChanged {
+        /// The source that changed; `owner` for a request.
+        source: String,
+        /// The card that changed, or the request's token; absent when it is not known, or
+        /// when many changed at once.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        kind: super::feed::FeedChangeKind,
     },
 }

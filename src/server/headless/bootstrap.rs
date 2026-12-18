@@ -75,6 +75,7 @@ pub fn run_server() -> io::Result<()> {
         Err(err) => return Err(err),
     };
 
+    let feed_hub = event_hub.clone();
     let result = rt.block_on(async {
         // Create the App (with AppState, event channels, etc.).
         let mut app = app::App::try_new(
@@ -128,7 +129,7 @@ pub fn run_server() -> io::Result<()> {
             !server.app.no_session && crate::push::may_deliver(&server.app.state.push_config),
         );
         crate::push::fleet::start(server.app.event_tx.clone());
-        crate::api::feed::start_ticker();
+        crate::api::feed::start_ticker(feed_hub);
 
         server.run().await
     });
@@ -202,6 +203,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
     let federation_store = Arc::new(std::sync::Mutex::new(
         crate::api::federation_store::FederationStore::default(),
     ));
+    let feed_hub = event_hub.clone();
     let result = rt.block_on(async {
         let mut app = app::App::new_from_handoff(
             &loaded_config.config,
@@ -295,7 +297,7 @@ fn run_handoff_import_server(socket_path: &Path, token: &str) -> io::Result<()> 
             !server.app.no_session && crate::push::may_deliver(&server.app.state.push_config),
         );
         crate::push::fleet::start(server.app.event_tx.clone());
-        crate::api::feed::start_ticker();
+        crate::api::feed::start_ticker(feed_hub);
         server.run().await
     });
 

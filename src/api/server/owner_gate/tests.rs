@@ -227,6 +227,8 @@ const TABLE: &[(&str, &str)] = &[
     ("feed.recover", "-"),
     ("feed.discuss", "-"),
     ("feed.messages", "-"),
+    ("feed.create", "-"),
+    ("feed.requests", "-"),
 ];
 
 #[test]
@@ -366,15 +368,17 @@ fn chat_scope_never_types_into_a_terminal_and_reaches_agents_only() {
         json!({"id": "5", "method": "pane.input.stream", "params": {"pane_id": pane}}),
         json!({"id": "6", "method": "agent.send_keys", "params": {"target": "llm-opt", "keys": ["a"]}}),
         json!({"id": "7", "method": "events.subscribe", "params": {"subscriptions": [{"type": "pane.created"}]}}),
+        // The Feed is not the chat's.
+        json!({"id": "7f", "method": "events.subscribe", "params": {"subscriptions": [{"type": "feed.changed"}]}}),
         // A focused pane may be a shell.
         json!({"id": "8", "method": "pane.set_pty_size", "params": {"cols": 80, "rows": 24}}),
         json!({"id": "8b", "method": "pane.send_bracketed_text", "params": {"pane_id": pane, "text": "rm -rf ~\n"}}),
         json!({"id": "9", "method": "agent.get", "params": {"target": "llm-opt"}}),
     ];
     let codes = codes(&harness, OwnerScope::Chat, &requests);
-    let refused = vec!["owner_forbidden".to_owned(); 9];
-    assert_eq!(codes[..9], refused[..], "{codes:?}");
-    assert_eq!(codes[9], "<success>", "a local agent is reachable");
+    let refused = vec!["owner_forbidden".to_owned(); 10];
+    assert_eq!(codes[..10], refused[..], "{codes:?}");
+    assert_eq!(codes[10], "<success>", "a local agent is reachable");
     assert!(harness.pty_text(0, Duration::from_millis(200)).is_empty());
 
     // Prompts arrive as the owner's own, unlabeled, and start the owner's

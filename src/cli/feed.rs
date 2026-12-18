@@ -2,9 +2,9 @@ use std::io::Read;
 use std::time::{Duration, Instant};
 
 use crate::api::schema::{
-    FeedAskImagesParams, FeedAskParams, FeedAskWaitParams, FeedDiscussParams, FeedImageUpload,
-    FeedMessagesParams, FeedReceiptParams, FeedReceiptStatus, FeedRecoverParams, FeedReplyParams,
-    Method, Request,
+    EmptyParams, FeedAskImagesParams, FeedAskParams, FeedAskWaitParams, FeedCreateParams,
+    FeedDiscussParams, FeedImageUpload, FeedMessagesParams, FeedReceiptParams, FeedReceiptStatus,
+    FeedRecoverParams, FeedReplyParams, Method, Request,
 };
 use serde_json::{json, Value};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
@@ -14,7 +14,9 @@ const USAGE: &str = "usage: herdr feed ask [--source NAME] [--image PATH]... [--
        herdr feed recover SOURCE/ID --answer TOKEN [--local]
        herdr feed reply SOURCE/ID [--generation GENERATION] | herdr feed pending
        herdr feed discuss SOURCE/ID --text TEXT [--generation GENERATION]
-       herdr feed messages SOURCE/ID";
+       herdr feed messages SOURCE/ID
+       herdr feed create SOURCE --title TITLE [--body BODY]
+       herdr feed requests";
 
 pub(super) fn run_feed_command(args: &[String]) -> std::io::Result<i32> {
     match args {
@@ -127,6 +129,19 @@ pub(super) fn run_feed_command(args: &[String]) -> std::io::Result<i32> {
                 generation: args.generation,
             }))?)
         }
+        [create, source, flags @ ..] if create == "create" => {
+            let Some(args) = create_args(flags).filter(|_| !source.is_empty()) else {
+                return Ok(usage());
+            };
+            super::print_response(&request(Method::FeedCreate(FeedCreateParams {
+                source: source.clone(),
+                title: args.title,
+                body: args.body,
+            }))?)
+        }
+        [requests] if requests == "requests" => {
+            super::print_response(&request(Method::FeedRequests(EmptyParams {}))?)
+        }
         [messages, reference] if messages == "messages" => {
             let Some((source, id)) = card_reference(reference) else {
                 return Ok(usage());
@@ -184,6 +199,35 @@ fn discuss_args(mut flags: &[String]) -> Option<DiscussArgs> {
     Some(DiscussArgs {
         text: text?,
         generation,
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CreateArgs {
+    title: String,
+    body: String,
+}
+
+/// `--title TITLE [--body BODY]`, each once.
+fn create_args(mut flags: &[String]) -> Option<CreateArgs> {
+    let (mut title, mut body) = (None, None);
+    loop {
+        match flags {
+            [] => break,
+            [flag, value, next @ ..] if flag == "--title" && title.is_none() => {
+                title = Some(value.clone());
+                flags = next;
+            }
+            [flag, value, next @ ..] if flag == "--body" && body.is_none() => {
+                body = Some(value.clone());
+                flags = next;
+            }
+            _ => return None,
+        }
+    }
+    Some(CreateArgs {
+        title: title?,
+        body: body.unwrap_or_default(),
     })
 }
 
@@ -656,6 +700,30 @@ mod tests {
             "h"
         ]))
         .is_none());
+    }
+
+    #[test]
+    fn feed_create_takes_its_title_once_and_a_body_at_most_once() {
+        assert_eq!(
+            create_args(&flags(&["--body", "why", "--title", "Look at it"])),
+            Some(CreateArgs {
+                title: "Look at it".into(),
+                body: "why".into(),
+            })
+        );
+        assert_eq!(
+            create_args(&flags(&["--title", "t"])),
+            Some(CreateArgs {
+                title: "t".into(),
+                body: String::new(),
+            })
+        );
+        assert!(create_args(&flags(&[])).is_none());
+        assert!(create_args(&flags(&["--body", "b"])).is_none());
+        assert!(create_args(&flags(&["--title", "a", "--title", "b"])).is_none());
+        assert!(create_args(&flags(&["--title", "a", "--body", "b", "--body", "c"])).is_none());
+        assert!(create_args(&flags(&["--title"])).is_none());
+        assert!(create_args(&flags(&["--title", "a", "--image", "a.png"])).is_none());
     }
 
     #[test]

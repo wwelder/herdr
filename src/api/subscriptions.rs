@@ -21,15 +21,18 @@ const ALL_PANES_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(1);
 
 /// True for an `events.subscribe` naming an owner-only event stream:
 /// `prompt_log.changed` follows the owner's prompt log, which only the owner
-/// may read (`prompt_log.list`), so fenced and federation callers are refused.
+/// may read (`prompt_log.list`), and `feed.changed` the Feed, which only the
+/// owner may read (`feed.list`), so fenced and federation callers are refused.
 pub(crate) fn owner_only_subscription(method: &Method) -> bool {
     let Method::EventsSubscribe(params) = method else {
         return false;
     };
-    params
-        .subscriptions
-        .iter()
-        .any(|subscription| matches!(subscription, Subscription::PromptLogChanged {}))
+    params.subscriptions.iter().any(|subscription| {
+        matches!(
+            subscription,
+            Subscription::PromptLogChanged {} | Subscription::FeedChanged {}
+        )
+    })
 }
 
 /// A line one subscription produced during a stream tick.
@@ -335,6 +338,7 @@ impl ActiveSubscription {
             Subscription::PromptLogChanged {} => {
                 Ok(event_subscription(EventKind::PromptLogChanged))
             }
+            Subscription::FeedChanged {} => Ok(event_subscription(EventKind::FeedChanged)),
             Subscription::PaneOutputMatched {
                 pane_id,
                 source,

@@ -67,7 +67,7 @@ pub struct FeedCardInfo {
 }
 
 /// One step of a card's history, as its publisher wrote it in the card's optional
-/// `history` list: `{"at", "kind", "text"?, "by"?, "generation"?}`; other fields are
+/// `history` list: `{"at", "kind", "text"?, "by"?, "generation"?, "re"?}`; other fields are
 /// ignored. A step that doesn't fit this is left out, and `history_error` says so. The
 /// publisher keeps its list short: a card larger than 256 KiB is not served at all.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -81,10 +81,56 @@ pub struct FeedHistoryStep {
     /// What happened, for the owner; at most 2000 characters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    /// Who did it, as the publisher names it; at most 64 characters.
+    /// Who did it, as the publisher names it; at most 64 characters, not only spaces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
     /// The `receipt_generation` of the question the step is about, when it says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<String>,
+    /// The owner's message (its `FeedMessage::message` token) this step answers, when it
+    /// says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub re: Option<String>,
+}
+
+/// Parameters for `feed.discuss`: the owner says something about card `id` of `source`
+/// without answering it, on a card still open (a discussion) or one answered or done (a
+/// follow-up). The card, its answer and its state stay as they are, and herdr runs nothing.
+/// `text` is at most 4000 characters; `generation` is the question the owner saw, when the
+/// card has one. A card keeps its newest 200 messages: the 201st takes the oldest's place.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedDiscussParams {
+    pub source: String,
+    pub id: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<String>,
+}
+
+/// Parameters for `feed.messages`: the owner's messages about card `id` of `source`,
+/// oldest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedMessagesParams {
+    pub source: String,
+    pub id: String,
+}
+
+/// One thing the owner said about a card with `feed.discuss`, as herdr keeps it: written
+/// once, never changed, and never an answer. herdr runs nothing for it; a publisher reads
+/// it with `feed.messages` (or `feed.list`) and replies with a step in its card's `history`
+/// whose `re` is `message`. herdr keeps a card's newest 200 messages, each for 90 days after
+/// it was sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedMessage {
+    pub source: String,
+    /// The card's own id (`id` in `feed.list`, up to any `/`).
+    pub id: String,
+    /// The message's token, unique to it.
+    pub message: String,
+    /// When the owner sent it (RFC 3339, UTC).
+    pub at: String,
+    pub text: String,
+    /// The question the owner saw, when the card had one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<String>,
 }

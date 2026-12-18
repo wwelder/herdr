@@ -2,8 +2,9 @@ use std::io::Read;
 use std::time::{Duration, Instant};
 
 use crate::api::schema::{
-    FeedAskImagesParams, FeedAskParams, FeedAskWaitParams, FeedImageUpload, FeedReceiptParams,
-    FeedReceiptStatus, FeedRecoverParams, FeedReplyParams, Method, Request,
+    FeedAskImagesParams, FeedAskParams, FeedAskWaitParams, FeedDiscussParams, FeedImageUpload,
+    FeedMessagesParams, FeedReceiptParams, FeedReceiptStatus, FeedRecoverParams, FeedReplyParams,
+    Method, Request,
 };
 use serde_json::{json, Value};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
@@ -11,7 +12,9 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 const USAGE: &str = "usage: herdr feed ask [--source NAME] [--image PATH]... [--wait [--timeout SECONDS]] < card.json
        herdr feed done SOURCE/ID --answer TOKEN --text RESULT [--failed] [--by NAME] [--local]
        herdr feed recover SOURCE/ID --answer TOKEN [--local]
-       herdr feed reply SOURCE/ID [--generation GENERATION] | herdr feed pending";
+       herdr feed reply SOURCE/ID [--generation GENERATION] | herdr feed pending
+       herdr feed discuss SOURCE/ID --text TEXT [--generation GENERATION]
+       herdr feed messages SOURCE/ID";
 
 pub(super) fn run_feed_command(args: &[String]) -> std::io::Result<i32> {
     match args {
@@ -112,6 +115,27 @@ pub(super) fn run_feed_command(args: &[String]) -> std::io::Result<i32> {
             }))?)
         }
         [ask, flags @ ..] if ask == "ask" => ask_command(flags),
+        [discuss, reference, flags @ ..] if discuss == "discuss" => {
+            let (Some((source, id)), Some(args)) = (reference.split_once('/'), discuss_args(flags))
+            else {
+                return Ok(usage());
+            };
+            super::print_response(&request(Method::FeedDiscuss(FeedDiscussParams {
+                source: source.into(),
+                id: id.into(),
+                text: args.text,
+                generation: args.generation,
+            }))?)
+        }
+        [messages, reference] if messages == "messages" => {
+            let Some((source, id)) = reference.split_once('/') else {
+                return Ok(usage());
+            };
+            super::print_response(&request(Method::FeedMessages(FeedMessagesParams {
+                source: source.into(),
+                id: id.into(),
+            }))?)
+        }
         _ => Ok(usage()),
     }
 }
@@ -119,6 +143,35 @@ pub(super) fn run_feed_command(args: &[String]) -> std::io::Result<i32> {
 fn usage() -> i32 {
     eprintln!("{USAGE}");
     2
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DiscussArgs {
+    text: String,
+    generation: Option<String>,
+}
+
+/// `--text TEXT [--generation GENERATION]`, each once.
+fn discuss_args(mut flags: &[String]) -> Option<DiscussArgs> {
+    let (mut text, mut generation) = (None, None);
+    loop {
+        match flags {
+            [] => break,
+            [flag, value, next @ ..] if flag == "--text" && text.is_none() => {
+                text = Some(value.clone());
+                flags = next;
+            }
+            [flag, value, next @ ..] if flag == "--generation" && generation.is_none() => {
+                generation = Some(value.clone());
+                flags = next;
+            }
+            _ => return None,
+        }
+    }
+    Some(DiscussArgs {
+        text: text?,
+        generation,
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -539,6 +592,38 @@ mod tests {
         assert!(recover_args(&flags(&["--confirm-not-executed", "--answer", "id"])).is_none());
         assert!(recover_args(&flags(&["--local"])).is_none());
         assert!(recover_args(&flags(&["--answer", "a", "--answer", "b"])).is_none());
+    }
+
+    #[test]
+    fn feed_discuss_takes_its_text_and_generation_once() {
+        assert_eq!(
+            discuss_args(&flags(&["--generation", "g1", "--text", "why?"])),
+            Some(DiscussArgs {
+                text: "why?".into(),
+                generation: Some("g1".into()),
+            })
+        );
+        assert_eq!(
+            discuss_args(&flags(&["--text", "ok"])),
+            Some(DiscussArgs {
+                text: "ok".into(),
+                generation: None,
+            })
+        );
+        assert!(discuss_args(&flags(&[])).is_none());
+        assert!(discuss_args(&flags(&["--generation", "g"])).is_none());
+        assert!(discuss_args(&flags(&["--text", "a", "--text", "b"])).is_none());
+        assert!(discuss_args(&flags(&["--text"])).is_none());
+        assert!(discuss_args(&flags(&["--text", "a", "--image", "a.png"])).is_none());
+        assert!(discuss_args(&flags(&[
+            "--text",
+            "a",
+            "--generation",
+            "g",
+            "--generation",
+            "h"
+        ]))
+        .is_none());
     }
 
     #[test]

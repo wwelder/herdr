@@ -23,7 +23,9 @@ use crate::api::schema::{
 };
 use serde::Serialize;
 
-const STORE: &str = "receipts";
+pub(super) const STORE: &str = "receipts";
+/// Under the store: the questions that wait for an answer, `<id>.json`.
+pub(super) const QUESTIONS: &str = "questions";
 /// Under the store: the answered card as `on-reply` gets it, `<answer>@<id>/<id>.json`.
 pub(super) const CARDS: &str = "cards";
 /// The format of a stored answer. One in another format is listed with an error, refuses
@@ -164,7 +166,7 @@ pub(super) fn mode_enabled(source: &Path) -> bool {
 }
 
 pub(super) fn waiting_dir(source: &Path) -> PathBuf {
-    store(source).join("questions")
+    store(source).join(QUESTIONS)
 }
 
 pub(super) fn create_waiting_dir(source: &Path) -> std::io::Result<PathBuf> {

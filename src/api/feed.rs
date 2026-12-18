@@ -28,8 +28,10 @@
 //! herdr keeps no history of its own: a card asked again under its id carries its history
 //! forward, and each answer keeps the card as the owner answered it.
 
+mod dir;
 mod history;
 mod images;
+mod messages;
 mod receipts;
 
 pub(crate) use images::PendingImages;
@@ -47,9 +49,9 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 use crate::api::schema::{
-    ErrorBody, ErrorResponse, FeedActParams, FeedAskWaitParams, FeedCardInfo, FeedImageParams,
-    FeedMarkParams, FeedReceiptParams, FeedRecoverParams, FeedReplyParams, FeedWake,
-    ResponseResult, SuccessResponse,
+    ErrorBody, ErrorResponse, FeedActParams, FeedAskWaitParams, FeedCardInfo, FeedDiscussParams,
+    FeedImageParams, FeedMarkParams, FeedMessagesParams, FeedReceiptParams, FeedRecoverParams,
+    FeedReplyParams, FeedWake, ResponseResult, SuccessResponse,
 };
 
 /// A card is served whole, up to this size; a larger one is listed with an error.
@@ -92,6 +94,7 @@ pub(crate) fn feeds_dir() -> PathBuf {
 pub(crate) fn start_ticker() {
     let spawned = crate::thread_spawn::spawn_named("herdr-feed", || loop {
         receipts::tick(&feeds_dir(), OffsetDateTime::now_utc());
+        messages::tick(&feeds_dir(), OffsetDateTime::now_utc());
         images::prune_now_and_then(&feeds_dir());
         std::thread::sleep(TICK);
     });
@@ -731,6 +734,54 @@ pub(crate) fn image_response(request_id: String, params: &FeedImageParams) -> St
         })
         .expect("feed.image error serializes"),
     }
+}
+
+/// `feed.discuss`, on the API connection thread like `feed.act`: keeps the message
+/// ([`messages`]).
+pub(crate) fn discuss_response(request_id: String, params: &FeedDiscussParams) -> String {
+    match messages::discuss(&feeds_dir(), params, OffsetDateTime::now_utc()) {
+        Ok(message) => serde_json::to_string(&SuccessResponse {
+            id: request_id,
+            result: ResponseResult::FeedDiscussed { message },
+        }),
+        Err(error) => serde_json::to_string(&ErrorResponse {
+            id: request_id,
+            error,
+        }),
+    }
+    .expect("feed.discuss response serializes")
+}
+
+/// `feed.messages`: what the owner said about one card ([`messages`]).
+pub(crate) fn messages_response(request_id: String, params: &FeedMessagesParams) -> String {
+    match messages::about(&feeds_dir(), &params.source, &params.id) {
+        Ok(messages) => serde_json::to_string(&SuccessResponse {
+            id: request_id,
+            result: ResponseResult::FeedMessages { messages },
+        }),
+        Err(error) => serde_json::to_string(&ErrorResponse {
+            id: request_id,
+            error,
+        }),
+    }
+    .expect("feed.messages response serializes")
+}
+
+/// `feed.list`, on the API connection thread like the other Feed requests, so reading the
+/// cards and the owner's messages about them ([`messages`]) never holds up the app loop.
+pub(crate) fn list_response(request_id: String) -> String {
+    let dir = feeds_dir();
+    let cards = list(&dir, OffsetDateTime::now_utc());
+    let (messages, messages_error) = messages::listed(&dir, &cards);
+    serde_json::to_string(&SuccessResponse {
+        id: request_id,
+        result: ResponseResult::FeedList {
+            cards,
+            messages,
+            messages_error,
+        },
+    })
+    .expect("feed.list response serializes")
 }
 
 /// Takes the staged uploads a `feed.ask_images` names ([`images::claim`]).

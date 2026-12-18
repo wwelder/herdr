@@ -738,7 +738,7 @@ pub enum EventData {
     /// Something the Feed shows changed (`feed.changed`): a hint to refresh, never a count.
     /// One change may be announced more than once, and changes close together as one.
     FeedChanged {
-        /// The source that changed; `owner` for a request.
+        /// The source that changed; `owner` for a request, `*` for the whole Feed (`all`).
         source: String,
         /// The card that changed, or the request's token; absent when it is not known, or
         /// when many changed at once.

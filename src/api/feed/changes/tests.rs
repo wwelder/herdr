@@ -219,51 +219,46 @@ fn a_source_put_in_receipt_mode_or_taken_out_is_a_change() {
 }
 
 #[test]
-fn the_first_look_is_one_from_nothing_so_what_came_before_it_is_said() {
+fn a_watchers_first_look_says_the_whole_feed_may_have_changed_then_what_did() {
     let feed = Feed::new();
-    std::fs::create_dir(feed.source("sre")).unwrap();
     let hub = EventHub::default();
-    let mut watcher = Watcher::new();
-    watcher.step(&hub, feed.look());
     let said = |hub: &EventHub| -> Vec<serde_json::Value> {
         hub.events_after(0)
             .into_iter()
             .map(|(_, event)| serde_json::to_value(event.data).unwrap())
             .collect()
     };
-    assert_eq!(
-        said(&hub),
-        [
-            serde_json::json!({"type": "feed_changed", "source": "fleet", "kind": "card"}),
-            serde_json::json!({"type": "feed_changed", "source": "sre", "kind": "card"}),
-        ]
-    );
+    let all = serde_json::json!({"type": "feed_changed", "source": "*", "kind": "all"});
+    // Even of an empty Feed: one listed before it may have held what has gone since.
+    let empty = Feed::new();
+    std::fs::remove_dir_all(&empty.feeds).unwrap();
+    let mut watcher = Watcher::new();
+    watcher.step(&hub, empty.look());
+    assert_eq!(said(&hub), std::slice::from_ref(&all));
+    let hub = EventHub::default();
+    let mut watcher = Watcher::new();
+    watcher.step(&hub, feed.look());
+    assert_eq!(said(&hub), [all]);
     // Then only what changes.
     watcher.step(&hub, feed.look());
-    assert_eq!(said(&hub).len(), 2);
+    assert_eq!(said(&hub).len(), 1);
+    std::fs::create_dir(feed.source("sre")).unwrap();
     std::fs::write(feed.source("sre").join("r.json"), "{}").unwrap();
     watcher.step(&hub, feed.look());
     assert_eq!(
-        said(&hub)[2],
-        serde_json::json!({"type": "feed_changed", "source": "sre", "id": "r", "kind": "card"})
+        said(&hub)[1],
+        serde_json::json!({"type": "feed_changed", "source": "sre", "kind": "card"})
     );
-    std::fs::create_dir_all(&feed.requests).unwrap();
+    std::fs::write(feed.source("sre").join("s.json"), "{}").unwrap();
+    watcher.step(&hub, feed.look());
     assert_eq!(
-        changes(&Look::default(), &feed.look()),
-        [
-            whole("fleet", FeedChangeKind::Card),
-            whole("sre", FeedChangeKind::Card),
-            whole(OWNER, FeedChangeKind::Request)
-        ]
+        said(&hub)[2],
+        serde_json::json!({"type": "feed_changed", "source": "sre", "id": "s", "kind": "card"})
     );
-    // An empty machine says nothing.
-    let empty = Feed::new();
-    std::fs::remove_dir_all(&empty.feeds).unwrap();
-    assert_eq!(changes(&Look::default(), &empty.look()), []);
 }
 
 #[test]
-fn past_so_many_changes_a_look_says_only_which_sources_changed() {
+fn past_so_many_changes_a_look_says_only_that_the_whole_feed_may_have() {
     let feed = Feed::new();
     let sources = ["a", "b", "c", "d"];
     for source in sources {
@@ -276,15 +271,16 @@ fn past_so_many_changes_a_look_says_only_which_sources_changed() {
                 std::fs::write(feed.source(source).join(format!("c{n}.json")), "{}").unwrap();
             }
         }
-        std::fs::create_dir_all(&feed.requests).unwrap();
     });
     assert!(sources.len() * CARDS_MAX > LOOK_MAX);
-    let mut expected: Vec<_> = sources
-        .iter()
-        .map(|source| whole(source, FeedChangeKind::Card))
-        .collect();
-    expected.push(whole(OWNER, FeedChangeKind::Request));
-    assert_eq!(changed, expected);
+    assert_eq!(changed, [whole(ALL, FeedChangeKind::All)]);
+    // So do more sources coming at once than one look names, however few their cards.
+    let changed = feed.changes(|| {
+        for n in 0..=LOOK_MAX {
+            std::fs::create_dir(feed.source(&format!("s{n}"))).unwrap();
+        }
+    });
+    assert_eq!(changed, [whole(ALL, FeedChangeKind::All)]);
 }
 
 #[cfg(unix)]

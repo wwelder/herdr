@@ -1099,7 +1099,7 @@
                   "$ref": "#/schemas/event/$defs/FeedChangeKind"
                 },
                 "source": {
-                  "description": "The source that changed; `owner` for a request.",
+                  "description": "The source that changed; `owner` for a request, `*` for the whole Feed (`all`).",
                   "type": "string"
                 },
                 "type": {
@@ -1152,7 +1152,7 @@
           "type": "string"
         },
         "FeedChangeKind": {
-          "description": "What a `feed.changed` event says changed. A client refreshes what it shows on any of them,\nand on a kind it does not know. What herdr writes itself is said as it writes it, with the\ncard's `id`; what its watcher sees on disk is said by the folder it changed, mostly\nwithout one.",
+          "description": "What a `feed.changed` event says changed. A client refreshes what it shows on any of them,\nand on a kind it does not know. What herdr writes itself is said as it writes it, with the\ncard's `id`; what its watcher sees on disk is said by the folder it changed, mostly\nwithout one. What time alone changes (a question expiring, an answer overdue, a card aging\nout) is not said, nor a file of herdr's own rewritten in place by someone else: a client\nstill refreshes now and then while it shows the Feed.",
           "oneOf": [
             {
               "const": "card",
@@ -1187,6 +1187,11 @@
             {
               "const": "state",
               "description": "What herdr keeps in the source's folder changed on disk: its answers, receipts or read\nmarks, whether this server, another sharing the Feed, or herdr's upkeep wrote them.",
+              "type": "string"
+            },
+            {
+              "const": "all",
+              "description": "Anything in the Feed may have changed: refresh all of it. `source` is `*` and there is\nno `id`. Said once a server starts watching the Feed, and in place of more changes\nthan one look names.",
               "type": "string"
             },
             {
@@ -12758,7 +12763,7 @@
                   "$ref": "#/schemas/subscription_stream_event/$defs/FeedChangeKind"
                 },
                 "source": {
-                  "description": "The source that changed; `owner` for a request.",
+                  "description": "The source that changed; `owner` for a request, `*` for the whole Feed (`all`).",
                   "type": "string"
                 },
                 "type": {
@@ -12826,7 +12831,7 @@
           "type": "string"
         },
         "FeedChangeKind": {
-          "description": "What a `feed.changed` event says changed. A client refreshes what it shows on any of them,\nand on a kind it does not know. What herdr writes itself is said as it writes it, with the\ncard's `id`; what its watcher sees on disk is said by the folder it changed, mostly\nwithout one.",
+          "description": "What a `feed.changed` event says changed. A client refreshes what it shows on any of them,\nand on a kind it does not know. What herdr writes itself is said as it writes it, with the\ncard's `id`; what its watcher sees on disk is said by the folder it changed, mostly\nwithout one. What time alone changes (a question expiring, an answer overdue, a card aging\nout) is not said, nor a file of herdr's own rewritten in place by someone else: a client\nstill refreshes now and then while it shows the Feed.",
           "oneOf": [
             {
               "const": "card",
@@ -12861,6 +12866,11 @@
             {
               "const": "state",
               "description": "What herdr keeps in the source's folder changed on disk: its answers, receipts or read\nmarks, whether this server, another sharing the Feed, or herdr's upkeep wrote them.",
+              "type": "string"
+            },
+            {
+              "const": "all",
+              "description": "Anything in the Feed may have changed: refresh all of it. `source` is `*` and there is\nno `id`. Said once a server starts watching the Feed, and in place of more changes\nthan one look names.",
               "type": "string"
             },
             {
@@ -16345,7 +16355,7 @@
                   "$ref": "#/schemas/success_response/$defs/FeedChangeKind"
                 },
                 "source": {
-                  "description": "The source that changed; `owner` for a request.",
+                  "description": "The source that changed; `owner` for a request, `*` for the whole Feed (`all`).",
                   "type": "string"
                 },
                 "type": {
@@ -16553,7 +16563,7 @@
           "type": "object"
         },
         "FeedChangeKind": {
-          "description": "What a `feed.changed` event says changed. A client refreshes what it shows on any of them,\nand on a kind it does not know. What herdr writes itself is said as it writes it, with the\ncard's `id`; what its watcher sees on disk is said by the folder it changed, mostly\nwithout one.",
+          "description": "What a `feed.changed` event says changed. A client refreshes what it shows on any of them,\nand on a kind it does not know. What herdr writes itself is said as it writes it, with the\ncard's `id`; what its watcher sees on disk is said by the folder it changed, mostly\nwithout one. What time alone changes (a question expiring, an answer overdue, a card aging\nout) is not said, nor a file of herdr's own rewritten in place by someone else: a client\nstill refreshes now and then while it shows the Feed.",
           "oneOf": [
             {
               "const": "card",
@@ -16588,6 +16598,11 @@
             {
               "const": "state",
               "description": "What herdr keeps in the source's folder changed on disk: its answers, receipts or read\nmarks, whether this server, another sharing the Feed, or herdr's upkeep wrote them.",
+              "type": "string"
+            },
+            {
+              "const": "all",
+              "description": "Anything in the Feed may have changed: refresh all of it. `source` is `*` and there is\nno `id`. Said once a server starts watching the Feed, and in place of more changes\nthan one look names.",
               "type": "string"
             },
             {

@@ -180,7 +180,9 @@ pub struct FeedRequest {
 /// What a `feed.changed` event says changed. A client refreshes what it shows on any of them,
 /// and on a kind it does not know. What herdr writes itself is said as it writes it, with the
 /// card's `id`; what its watcher sees on disk is said by the folder it changed, mostly
-/// without one.
+/// without one. What time alone changes (a question expiring, an answer overdue, a card aging
+/// out) is not said, nor a file of herdr's own rewritten in place by someone else: a client
+/// still refreshes now and then while it shows the Feed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FeedChangeKind {
@@ -203,6 +205,10 @@ pub enum FeedChangeKind {
     /// What herdr keeps in the source's folder changed on disk: its answers, receipts or read
     /// marks, whether this server, another sharing the Feed, or herdr's upkeep wrote them.
     State,
+    /// Anything in the Feed may have changed: refresh all of it. `source` is `*` and there is
+    /// no `id`. Said once a server starts watching the Feed, and in place of more changes
+    /// than one look names.
+    All,
     /// A kind this build does not know, from a newer server: refresh everything.
     #[serde(other)]
     Unknown,

@@ -10,13 +10,18 @@
 //! marker, of herdr's folders in it and of its messages, and of the request store. A
 //! publisher's write, fleet's rsync say, is announced within a look; so is what another
 //! server sharing the Feed or herdr's own upkeep wrote. Nothing is read but names and times,
-//! and nothing is written. The watcher's first look is announced as one from nothing, every
-//! source changed, so what changed before it is never lost to a client that already listed.
+//! and nothing is written. Before its first look, the watcher says the whole Feed may have
+//! changed (`all`), so nothing that changed before it is lost to a client that already listed.
 //!
 //! An event is a hint, never a count: one change may be announced twice (by herdr as it
 //! writes, then by the watcher), and changes close together as one. A look says at most
-//! [`CARDS_MAX`] cards of a source one by one, and past [`LOOK_MAX`] changes in all only which
-//! sources changed, so a burst can't crowd other events out of the server's ring.
+//! [`CARDS_MAX`] cards of a source one by one, and past [`LOOK_MAX`] changes in all one `all`,
+//! so a burst can't crowd other events out of the server's ring.
+//!
+//! What is not announced, so a client still refreshes now and then while it shows the Feed:
+//! what time alone changes (a question past its `expires`, an answer overdue for its receipt,
+//! a card aging out), and a file of herdr's own folders rewritten in place by someone else (a
+//! restore, say), since herdr itself only creates, renames and removes them.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -31,11 +36,12 @@ use crate::api::EventHub;
 pub(super) const WATCH: Duration = Duration::from_secs(2);
 /// The most cards of one source announced one by one for a look: past them, the source is.
 const CARDS_MAX: usize = 20;
-/// The most changes one look announces one by one: past them, each source that changed is
-/// announced once, as a whole.
+/// The most changes one look announces one by one: past them, one `all`.
 const LOOK_MAX: usize = 64;
 /// The source a request's event names: a card's `from` names a request `owner/<request>`.
 pub(crate) const OWNER: &str = "owner";
+/// The source an `all` event names: the whole Feed.
+pub(crate) const ALL: &str = "*";
 
 /// The `feed.changed` event for `kind` of `source` (and card or request `id`).
 pub(crate) fn event(source: &str, id: Option<&str>, kind: FeedChangeKind) -> EventEnvelope {
@@ -172,47 +178,36 @@ pub(super) fn changes(was: &Look, now: &Look) -> Vec<(String, Option<String>, Fe
         found.push((OWNER.to_owned(), None, FeedChangeKind::Request));
     }
     if found.len() > LOOK_MAX {
-        let mut sources = BTreeSet::new();
-        let mut requests = false;
-        for (source, _, kind) in found {
-            match kind {
-                FeedChangeKind::Request => requests = true,
-                _ => {
-                    sources.insert(source);
-                }
-            }
-        }
-        found = sources
-            .into_iter()
-            .map(|source| (source, None, FeedChangeKind::Card))
-            .collect();
-        if requests {
-            found.push((OWNER.to_owned(), None, FeedChangeKind::Request));
-        }
+        found = vec![(ALL.to_owned(), None, FeedChangeKind::All)];
     }
     found
 }
 
-/// The watcher's memory: what its last look saw.
+/// The watcher's memory: what its last look saw, once it has looked.
 #[derive(Default)]
 struct Watcher {
-    was: Look,
+    was: Option<Look>,
 }
 
 impl Watcher {
-    /// A watcher that has not looked yet: its first look is announced as one from nothing
-    /// ([`Look::default`]), since the server served before it and a client may have listed the
-    /// Feed since.
+    /// A watcher that has not looked yet.
     fn new() -> Self {
         Self::default()
     }
 
-    /// Announces on `hub` what changed from the last look to `now`, and keeps `now`.
+    /// Announces on `hub` what changed from the last look to `now`, and keeps `now`. Its
+    /// first look says only that the whole Feed may have changed (`all`): the server served
+    /// before it, and a client may have listed the Feed since.
     fn step(&mut self, hub: &EventHub, now: Look) {
-        for (source, id, kind) in changes(&self.was, &now) {
-            announce(hub, &source, id.as_deref(), kind);
+        match &self.was {
+            None => announce(hub, ALL, None, FeedChangeKind::All),
+            Some(was) => {
+                for (source, id, kind) in changes(was, &now) {
+                    announce(hub, &source, id.as_deref(), kind);
+                }
+            }
         }
-        self.was = now;
+        self.was = Some(now);
     }
 }
 

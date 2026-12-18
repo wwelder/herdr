@@ -71,6 +71,8 @@ mod terminal_theme;
 mod thread_spawn;
 mod ui;
 mod update;
+#[cfg(unix)]
+mod voice;
 mod workspace;
 mod worktree;
 
@@ -601,6 +603,21 @@ fn main() -> io::Result<()> {
 
     if args.get(1).map(String::as_str) == Some("remote-api-bridge") {
         return remote::run_remote_api_bridge(&args[2..]);
+    }
+
+    match args.get(1).map(String::as_str) {
+        #[cfg(unix)]
+        Some("voice-call-host") => std::process::exit(voice::run_host(&args[2..])?),
+        #[cfg(unix)]
+        Some("voice-attach") => std::process::exit(voice::run_attach(&args[2..])?),
+        #[cfg(not(unix))]
+        Some("voice-call-host" | "voice-attach") => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "voice calls are unsupported on this platform",
+            ));
+        }
+        _ => {}
     }
 
     // Subcommands and flags (no TUI, no logging needed)

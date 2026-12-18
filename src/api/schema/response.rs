@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use super::agents::{AgentAnswerStatus, AgentInfo, AgentPromptDelivery};
 use super::common::{ClientWindowTitleReason, NotificationShowReason, NotificationsStatusState};
 use super::events::EventEnvelope;
-use super::feed::{FeedCardInfo, FeedMessage, FeedReceipt, FeedRequest, FeedWake};
+use super::feed::{FeedCardInfo, FeedMessage, FeedOrder, FeedReceipt, FeedRequest, FeedWake};
 use super::gram::GramMessageInfo;
 use super::integrations::{
     IntegrationInstallResult, IntegrationTarget, IntegrationUninstallResult,
@@ -218,6 +218,16 @@ pub enum ResponseResult {
         /// few seconds of waiting; absent when they are listed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         requests_error: Option<String>,
+        /// The owner's orders of the sources' cards (`feed.order`), one per source that has
+        /// one, by source. Sent, empty or not, by a server that keeps them, which also serves
+        /// `feed.order` and `feed.orders`: a client offers reordering only then. Absent from an
+        /// older server.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        orders: Option<Vec<FeedOrder>>,
+        /// Why `orders` is empty, when they can't be read or are busy past the listing's few
+        /// seconds of waiting; absent when they are listed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        orders_error: Option<String>,
     },
     /// `feed.create`: the request as kept.
     FeedCreated {
@@ -226,6 +236,16 @@ pub enum ResponseResult {
     /// `feed.requests`: every request kept, newest first.
     FeedRequests {
         requests: Vec<FeedRequest>,
+    },
+    /// `feed.order`: the source's order as kept, with the `order_at` herdr set it at.
+    FeedOrdered {
+        source: String,
+        order: Vec<String>,
+        order_at: String,
+    },
+    /// `feed.orders`: every order kept, by source.
+    FeedOrders {
+        orders: Vec<FeedOrder>,
     },
     /// `feed.discuss`: the message as kept.
     FeedDiscussed {

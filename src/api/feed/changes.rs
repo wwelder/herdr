@@ -8,8 +8,8 @@
 //! time and version ([`crate::platform::file_version`]) of every card file there (one look
 //! at each, far less than `feed.list` reads of them each time it lists), of its receipt-mode
 //! marker, of herdr's folders in it (its answers, receipts, read marks and question images,
-//! each folder whose entries herdr creates, renames or removes) and of its messages, and of
-//! the request store. A
+//! each folder whose entries herdr creates, renames or removes), of its messages and of the
+//! owner's order of its cards, and of the request store. A
 //! publisher's write, fleet's rsync say, is announced within a look; so is what another
 //! server sharing the Feed or herdr's own upkeep wrote. Nothing is read but names and times,
 //! and nothing is written. Once its first look is taken, and only then, the watcher says the
@@ -89,6 +89,8 @@ struct Source {
     own: Vec<Stamp>,
     /// Its folder of the owner's messages.
     messages: Stamp,
+    /// The owner's order of its cards.
+    order: Stamp,
 }
 
 /// What one look saw of the Feed.
@@ -106,9 +108,9 @@ fn card_of(name: &str) -> Option<&str> {
         .filter(|id| !id.is_empty())
 }
 
-/// Looks at the Feed's folder `feeds`, the message store `messages` and the request store
-/// `requests`.
-pub(super) fn look(feeds: &Path, messages_store: &Path, requests: &Path) -> Look {
+/// Looks at the Feed's folder `feeds`, the message store `messages`, the request store
+/// `requests` and the order store `orders`.
+pub(super) fn look(feeds: &Path, messages_store: &Path, requests: &Path, orders: &Path) -> Look {
     let mut sources = HashMap::new();
     for name in names(feeds) {
         let folder = feeds.join(&name);
@@ -134,12 +136,14 @@ pub(super) fn look(feeds: &Path, messages_store: &Path, requests: &Path) -> Look
             stamp(&state.join(IMAGES_DIR)),
         ];
         let messages = stamp(&messages_store.join(messages::key(&name)));
+        let order = stamp(&orders.join(format!("{}.json", messages::key(&name))));
         sources.insert(
             name,
             Source {
                 files,
                 own,
                 messages,
+                order,
             },
         );
     }
@@ -179,6 +183,9 @@ pub(super) fn changes(was: &Look, now: &Look) -> Vec<(String, Option<String>, Fe
         }
         if before.messages != after.messages {
             found.push((name.clone(), None, FeedChangeKind::Message));
+        }
+        if before.order != after.order {
+            found.push((name.clone(), None, FeedChangeKind::Order));
         }
     }
     if was.requests != now.requests {
@@ -230,6 +237,7 @@ pub(super) fn start(hub: EventHub) {
                     &super::feeds_dir(),
                     &super::messages_dir(),
                     &super::requests_dir(),
+                    &super::orders_dir(),
                 ),
             );
             std::thread::sleep(WATCH);

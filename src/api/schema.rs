@@ -215,6 +215,9 @@ operations::define_operations! {
     /// The owner opens a request for a source to take on ("+ New Card").
     FeedCreate(FeedCreateParams) => "feed.create", false, false;
     FeedRequests(EmptyParams) => "feed.requests", false, false;
+    /// The owner sets the order of a source's cards (the Board's drag order).
+    FeedOrder(FeedOrderParams) => "feed.order", false, false;
+    FeedOrders(EmptyParams) => "feed.orders", false, false;
     PaneSplit(PaneSplitParams) => "pane.split", true, true;
     PaneSwap(PaneSwapParams) => "pane.swap", true, true;
     PaneMove(PaneMoveParams) => "pane.move", true, false;

@@ -1195,6 +1195,11 @@
               "type": "string"
             },
             {
+              "const": "order",
+              "description": "The owner's order of the source's cards changed (`feed.order`), on this server or, on\ndisk, another sharing the Feed.",
+              "type": "string"
+            },
+            {
               "const": "unknown",
               "description": "A kind this build does not know, from a newer server: refresh everything.",
               "type": "string"
@@ -3493,6 +3498,13 @@
             "id": {
               "type": "string"
             },
+            "revision": {
+              "description": "The card's `revision` the app showed. Refused with `feed_card_changed` when the card\nherdr reads to answer is no longer that one, so an answer never goes to a card its\npublisher rewrote after it was shown; in receipt mode herdr also checks, under its\nlock, that the card stayed as it read it until the answer was kept. Any card takes it,\nwith a question generation or without. Any rewrite counts, one that leaves the question\nas it was too (a priority renumbered, a history step added): a client that is refused\nlists the Feed again and shows the card as it is now, and may answer again with the new\nrevision when what it showed did not change. An older server ignores it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "source": {
               "type": "string"
             },
@@ -3725,6 +3737,31 @@
           "required": [
             "source",
             "id"
+          ],
+          "type": "object"
+        },
+        "FeedOrderParams": {
+          "description": "Parameters for `feed.order`: the owner's order of the cards of source `source`, top first,\nas they dragged them, which replaces the order the source had. A source reads it\n(`feed.orders`, `feed.list`) and applies it to what it publishes; herdr decides nothing\nfrom it. `order` lists at most 1000 card ids, each once, as `feed.list` lists the\nsource's own cards (an answer's `<id>/<answer>` is no card id); ids of cards not on disk are\nkept as listed. An order whose record would be larger than 256 KiB is refused\n(`invalid_params`). `source` must be a source this machine's Feed has, or it is\n`feed_source_not_found`. The same order as the one there keeps it as it is, `order_at` and\nall, whatever `base_order_at` says, so a request resent after its answer was lost succeeds.\nOtherwise, with `base_order_at`, the `order_at` of the order the owner was shown exactly as\nit was served, the order is set only over that one: an order set since (on another device,\nsay) is `feed_order_changed`, and so is any order at all when the source had none and this\nis given. Without it, the newest order sent wins. herdr keeps orders in its own state\nfolder, never a source's, until the owner sets another.",
+          "properties": {
+            "base_order_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "order": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "source": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "source",
+            "order"
           ],
           "type": "object"
         },
@@ -9739,6 +9776,39 @@
           "type": "object"
         },
         {
+          "description": "The owner sets the order of a source's cards (the Board's drag order).",
+          "properties": {
+            "method": {
+              "const": "feed.order",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/FeedOrderParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "feed.orders",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/EmptyParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
           "properties": {
             "method": {
               "const": "pane.split",
@@ -12871,6 +12941,11 @@
             {
               "const": "all",
               "description": "Anything in the Feed may have changed: refresh all of it. `source` is `*` and there is\nno `id`. Said once a server starts watching the Feed, and in place of more changes\nthan one look names.",
+              "type": "string"
+            },
+            {
+              "const": "order",
+              "description": "The owner's order of the source's cards changed (`feed.order`), on this server or, on\ndisk, another sharing the Feed.",
               "type": "string"
             },
             {
@@ -16537,6 +16612,13 @@
                 "null"
               ]
             },
+            "revision": {
+              "description": "The SHA-256 of `card`, as 64 lowercase hex digits, whenever `card` is sent: which\nversion of the card this is. `feed.act` takes it as `revision`, so the owner answers\nonly the card they were shown. Absent from an older server.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "source": {
               "type": "string"
             },
@@ -16603,6 +16685,11 @@
             {
               "const": "all",
               "description": "Anything in the Feed may have changed: refresh all of it. `source` is `*` and there is\nno `id`. Said once a server starts watching the Feed, and in place of more changes\nthan one look names.",
+              "type": "string"
+            },
+            {
+              "const": "order",
+              "description": "The owner's order of the source's cards changed (`feed.order`), on this server or, on\ndisk, another sharing the Feed.",
               "type": "string"
             },
             {
@@ -16693,6 +16780,31 @@
             "message",
             "at",
             "text"
+          ],
+          "type": "object"
+        },
+        "FeedOrder": {
+          "description": "A source's order as herdr keeps it (`feed.order`).",
+          "properties": {
+            "order": {
+              "description": "Card ids, top first.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "order_at": {
+              "description": "When herdr set it (RFC 3339, UTC, to the second), by herdr's clock, never a client's:\nlater than the order it replaced. A source compares it with the `order_at` it last\napplied to tell a newer order; a client sends it back, as served, as `base_order_at`.",
+              "type": "string"
+            },
+            "source": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "source",
+            "order",
+            "order_at"
           ],
           "type": "object"
         },
@@ -20653,6 +20765,23 @@
                     "null"
                   ]
                 },
+                "orders": {
+                  "description": "The owner's orders of the sources' cards (`feed.order`), one per source that has\none, by source. Sent, empty or not, by a server that keeps them, which also serves\n`feed.order` and `feed.orders`: a client offers reordering only then. Absent from an\nolder server.",
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/FeedOrder"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
+                "orders_error": {
+                  "description": "Why `orders` is empty, when they can't be read or are busy past the listing's few\nseconds of waiting; absent when they are listed.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "requests": {
                   "description": "The requests the owner opened (`feed.create`), the newest 50 kept, newest first;\n`feed.requests` serves all kept. Sent, empty or not, by a server that keeps them,\nwhich also serves `feed.create`, `feed.requests` and the `feed.changed`\nsubscription: a client offers them only then. Absent from an older server.",
                   "items": {
@@ -20715,6 +20844,54 @@
               "required": [
                 "type",
                 "requests"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`feed.order`: the source's order as kept, with the `order_at` herdr set it at.",
+              "properties": {
+                "order": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "order_at": {
+                  "type": "string"
+                },
+                "source": {
+                  "type": "string"
+                },
+                "type": {
+                  "const": "feed_ordered",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "source",
+                "order",
+                "order_at"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`feed.orders`: every order kept, by source.",
+              "properties": {
+                "orders": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/FeedOrder"
+                  },
+                  "type": "array"
+                },
+                "type": {
+                  "const": "feed_orders",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "orders"
               ],
               "type": "object"
             },

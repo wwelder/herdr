@@ -313,6 +313,7 @@ fn answer(dir: &Path, source: &str, id: &str, generation: &str) {
             source: source.to_owned(),
             id: id.to_owned(),
             generation: Some(generation.to_owned()),
+            revision: None,
             action: Some("yes".to_owned()),
             text: None,
         },
@@ -396,6 +397,8 @@ fn a_history_changes_nothing_herdr_decides() {
         card.card = None;
         card.history.clear();
         card.history_error = None;
+        // The revision says which bytes the card is, history and all.
+        card.revision = None;
         card
     };
     assert_eq!(shape(&cards[0]), shape(&cards[1]));
@@ -407,6 +410,7 @@ fn a_history_changes_nothing_herdr_decides() {
                 source: source.to_owned(),
                 id: "q".to_owned(),
                 generation: None,
+                revision: None,
                 action: Some("yes".to_owned()),
                 text: None,
             },

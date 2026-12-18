@@ -2143,6 +2143,14 @@ fn handle_principal_connection(
             let response = crate::api::feed::requests_response(request_id.clone());
             finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
         }
+        Method::FeedOrder(params) => {
+            let response = crate::api::feed::order_response(request_id.clone(), &params, event_hub);
+            finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
+        }
+        Method::FeedOrders(_) => {
+            let response = crate::api::feed::orders_response(request_id.clone());
+            finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
+        }
         Method::AgentAnswerForm(params) => {
             let response = answer_agent_form(request_id.clone(), params, api_tx);
             finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
@@ -5985,6 +5993,8 @@ mod federation_tests {
             ("feed.messages", Denied),
             ("feed.create", Denied),
             ("feed.requests", Denied),
+            ("feed.order", Denied),
+            ("feed.orders", Denied),
             ("agent.prompt", AllowedAt(Interact)),
             ("agent.prompt_into_empty_box", AllowedAt(Interact)),
             ("agent.wait", AllowedAt(Observe)),

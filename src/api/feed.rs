@@ -30,7 +30,11 @@
 //!
 //! What the owner says about a card without answering it (`feed.discuss`) is not the
 //! source's: herdr keeps it in its own state folder, never in a source's, see [`messages`].
-//! So is what the owner asks a source to take on (`feed.create`), see [`requests`].
+//! So is what the owner asks a source to take on (`feed.create`), see [`requests`], and the
+//! order the owner puts a source's cards in (`feed.order`), see [`orders`].
+//!
+//! Each card `feed.list` serves carries its `revision`, the SHA-256 of its bytes, and
+//! `feed.act` answers only the revision the owner was shown when it is sent.
 //!
 //! A `feed.changed` event tells the owner's devices when anything the Feed shows changed,
 //! see [`changes`].
@@ -39,6 +43,7 @@ mod changes;
 mod history;
 mod images;
 mod messages;
+mod orders;
 mod receipts;
 mod requests;
 
@@ -62,8 +67,8 @@ use time::OffsetDateTime;
 use crate::api::schema::{
     ErrorBody, ErrorResponse, FeedActParams, FeedAskWaitParams, FeedCardInfo, FeedChangeKind,
     FeedCreateParams, FeedDiscussParams, FeedImageParams, FeedMarkParams, FeedMessagesParams,
-    FeedReceiptParams, FeedRecoverParams, FeedReplyParams, FeedWake, ResponseResult,
-    SuccessResponse,
+    FeedOrderParams, FeedReceiptParams, FeedRecoverParams, FeedReplyParams, FeedWake,
+    ResponseResult, SuccessResponse,
 };
 use crate::api::EventHub;
 
@@ -113,6 +118,12 @@ pub(crate) fn requests_dir() -> PathBuf {
     crate::config::state_dir().join("feed-requests")
 }
 
+/// herdr's own folder for the owner's orders of the sources' cards ([`orders`]): in its state
+/// folder, never a source's.
+pub(crate) fn orders_dir() -> PathBuf {
+    crate::config::state_dir().join("feed-orders")
+}
+
 /// Starts the Feed host's background work on this server: every [`TICK`], retention and
 /// the `on-reply` wakes that are due ([`receipts::tick`]). Every server sharing the feeds
 /// folder runs it; each answer's lock keeps two from waking it at once. Its watcher
@@ -122,6 +133,7 @@ pub(crate) fn start_ticker(hub: EventHub) {
         receipts::tick(&feeds_dir(), OffsetDateTime::now_utc());
         messages::tick(&messages_dir(), OffsetDateTime::now_utc());
         requests::tick(&requests_dir(), OffsetDateTime::now_utc());
+        orders::tick(&orders_dir());
         images::prune_now_and_then(&feeds_dir());
         std::thread::sleep(TICK);
     });
@@ -212,6 +224,7 @@ pub(crate) fn list(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
             card.read =
                 card.reply.is_some() || marks.contains(&(card.source.clone(), card.id.clone()));
             card.images = images::held(dir, &card);
+            card.revision = card.card.as_deref().map(revision);
             let text = history_text
                 .get(&(card.source.clone(), card.id.clone()))
                 .copied()
@@ -283,6 +296,15 @@ fn answer_id(now: OffsetDateTime) -> String {
         now.unix_timestamp(),
         u64::from_le_bytes(random)
     )
+}
+
+/// A card's `revision`: the SHA-256 of its bytes, as 64 lowercase hex digits.
+fn revision(card: &str) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(card.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// When the answer with this id was given, in Unix seconds.
@@ -867,6 +889,7 @@ pub(crate) fn list_response(request_id: String) -> String {
     let deadline = Instant::now() + messages::LOCK_WAIT;
     let (messages, messages_error) = messages::listed(&messages_dir(), &cards, now, deadline);
     let (requests, requests_error) = requests::listed(&requests_dir(), now, deadline);
+    let (orders, orders_error) = orders::listed(&orders_dir(), deadline);
     serde_json::to_string(&SuccessResponse {
         id: request_id,
         result: ResponseResult::FeedList {
@@ -875,6 +898,8 @@ pub(crate) fn list_response(request_id: String) -> String {
             messages_error,
             requests,
             requests_error,
+            orders,
+            orders_error,
         },
     })
     .expect("feed.list response serializes")
@@ -911,6 +936,55 @@ pub(crate) fn create_response(
         }),
     }
     .expect("feed.create response serializes")
+}
+
+/// `feed.order`, on the API connection thread like `feed.create`: keeps the owner's order of a
+/// source's cards ([`orders`]), and announces it when it changed.
+pub(crate) fn order_response(
+    request_id: String,
+    params: &FeedOrderParams,
+    hub: &EventHub,
+) -> String {
+    match orders::set(
+        &feeds_dir(),
+        &orders_dir(),
+        params,
+        OffsetDateTime::now_utc(),
+    ) {
+        Ok((order, changed)) => {
+            if changed {
+                announce(hub, &order.source, None, FeedChangeKind::Order);
+            }
+            serde_json::to_string(&SuccessResponse {
+                id: request_id,
+                result: ResponseResult::FeedOrdered {
+                    source: order.source,
+                    order: order.order,
+                    order_at: order.order_at,
+                },
+            })
+        }
+        Err(error) => serde_json::to_string(&ErrorResponse {
+            id: request_id,
+            error,
+        }),
+    }
+    .expect("feed.order response serializes")
+}
+
+/// `feed.orders`: every order of the owner's that herdr keeps ([`orders`]).
+pub(crate) fn orders_response(request_id: String) -> String {
+    match orders::all(&orders_dir()) {
+        Ok(orders) => serde_json::to_string(&SuccessResponse {
+            id: request_id,
+            result: ResponseResult::FeedOrders { orders },
+        }),
+        Err(error) => serde_json::to_string(&ErrorResponse {
+            id: request_id,
+            error,
+        }),
+    }
+    .expect("feed.orders response serializes")
 }
 
 /// `feed.requests`: every request the owner opened that herdr keeps ([`requests`]).
@@ -1323,6 +1397,16 @@ fn act(
             format!("{}/{}: {message}", params.source, params.id),
         )
     })?;
+    if params
+        .revision
+        .as_deref()
+        .is_some_and(|shown| shown != revision(&text))
+    {
+        return Err(error(
+            "feed_card_changed",
+            "the card changed since it was shown; answer it as it is now",
+        ));
+    }
     let card: Card = serde_json::from_str(&text)
         .map_err(|parse| error("feed_card_invalid", parse.to_string()))?;
     if let Some(shown) = &params.generation {
@@ -1774,6 +1858,7 @@ mod tests {
             source: "kg".to_owned(),
             id: id.to_owned(),
             generation: None,
+            revision: None,
             action: action.map(str::to_owned),
             text: text.map(str::to_owned),
         }
@@ -2239,6 +2324,76 @@ mod tests {
         assert!(!kg.join("q.reply.json").exists());
         assert_eq!(pending_count(&dir, at(NOW)), 1);
         assert_eq!(list(&dir, at(NOW)).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_card_is_answered_only_at_the_revision_the_owner_was_shown() {
+        let dir = temp_dir("revision");
+        let kg = dir.join("kg");
+        std::fs::create_dir_all(&kg).unwrap();
+        std::fs::write(kg.join("a.json"), CARD).unwrap();
+        std::fs::write(kg.join("big.json"), " ".repeat(CARD_MAX_BYTES as usize + 1)).unwrap();
+        let listed = |id: &str| {
+            list(&dir, at(NOW))
+                .into_iter()
+                .find(|card| card.id == id)
+                .unwrap()
+        };
+        let shown = listed("a").revision.unwrap();
+        assert_eq!(shown.len(), 64);
+        assert!(shown
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')));
+        assert_eq!(shown, revision(CARD));
+        // No card served, no revision.
+        assert_eq!(listed("big").revision, None);
+        // The publisher rewrites the card after it was shown.
+        let rewritten = CARD.replace("Add?", "Add it?");
+        std::fs::write(kg.join("a.json"), &rewritten).unwrap();
+        let answer = |revision: &str| {
+            let params = FeedActParams {
+                revision: Some(revision.to_owned()),
+                ..params("a", Some("add"), None)
+            };
+            act(&dir, &params, HANDLER_TIMEOUT, at(NOW))
+        };
+        assert_eq!(answer(&shown).unwrap_err().code, "feed_card_changed");
+        assert!(!kg.join("a.reply.json").exists());
+        // The card as it is now is answered.
+        let now_shown = listed("a").revision.unwrap();
+        assert_eq!(now_shown, revision(&rewritten));
+        assert_eq!(answer(&now_shown).unwrap(), None);
+        assert!(kg.join("a.reply.json").exists());
+        // In receipt mode too, whether or not the question's generation changed.
+        let rm = dir.join("rm");
+        std::fs::create_dir_all(&rm).unwrap();
+        std::fs::write(rm.join(".receipt-mode"), b"").unwrap();
+        let card =
+            r#"{"title":"Ship?","receipt_generation":"g1","actions":[{"id":"yes","label":"Yes"}]}"#;
+        std::fs::write(rm.join("q.json"), card).unwrap();
+        let shown = list(&dir, at(NOW))
+            .into_iter()
+            .find(|card| card.source == "rm" && card.id == "q")
+            .and_then(|card| card.revision)
+            .unwrap();
+        assert_eq!(shown, revision(card));
+        let stepped = card.replace(
+            r#""actions""#,
+            r#""history":[{"at":"2026-11-05T11:00:00Z","kind":"asked"}],"actions""#,
+        );
+        std::fs::write(rm.join("q.json"), &stepped).unwrap();
+        let answer = |revision: &str| {
+            let params = FeedActParams {
+                source: "rm".to_owned(),
+                generation: Some("g1".to_owned()),
+                revision: Some(revision.to_owned()),
+                ..params("q", Some("yes"), None)
+            };
+            act(&dir, &params, HANDLER_TIMEOUT, at(NOW))
+        };
+        assert_eq!(answer(&shown).unwrap_err().code, "feed_card_changed");
+        assert!(answer(&revision(&stepped)).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1982,7 +1982,9 @@ impl App {
             | Method::FeedDiscuss(_)
             | Method::FeedMessages(_)
             | Method::FeedCreate(_)
-            | Method::FeedRequests(_) => {
+            | Method::FeedRequests(_)
+            | Method::FeedOrder(_)
+            | Method::FeedOrders(_) => {
                 return responses::encode_error(
                     request.id,
                     "invalid_request",

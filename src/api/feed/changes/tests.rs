@@ -9,6 +9,7 @@ struct Feed {
     feeds: PathBuf,
     messages: PathBuf,
     requests: PathBuf,
+    orders: PathBuf,
 }
 
 impl Feed {
@@ -21,13 +22,14 @@ impl Feed {
         Self {
             messages: state.join("feed-messages"),
             requests: state.join("feed-requests"),
+            orders: state.join("feed-orders"),
             root,
             feeds,
         }
     }
 
     fn look(&self) -> Look {
-        look(&self.feeds, &self.messages, &self.requests)
+        look(&self.feeds, &self.messages, &self.requests, &self.orders)
     }
 
     fn source(&self, name: &str) -> PathBuf {
@@ -196,6 +198,19 @@ fn what_herdr_keeps_for_a_source_and_the_requests_are_seen_by_their_folders() {
         feed.changes(|| std::fs::create_dir_all(&feed.requests).unwrap()),
         [whole(OWNER, FeedChangeKind::Request)]
     );
+    // The owner's order of the source's cards, set or set again.
+    std::fs::create_dir_all(&feed.orders).unwrap();
+    let order = feed.orders.join(format!("{}.json", messages::key("fleet")));
+    assert_eq!(
+        feed.changes(|| std::fs::write(&order, "1").unwrap()),
+        [whole("fleet", FeedChangeKind::Order)]
+    );
+    let next = feed.orders.join("next");
+    std::fs::write(&next, "2").unwrap();
+    assert_eq!(
+        feed.changes(|| std::fs::rename(&next, &order).unwrap()),
+        [whole("fleet", FeedChangeKind::Order)]
+    );
     // Another source's messages are not this one's.
     assert_eq!(
         feed.changes(|| std::fs::create_dir_all(feed.messages.join(messages::key("sre"))).unwrap()),
@@ -324,7 +339,7 @@ fn a_card_replaced_by_one_of_the_same_size_and_time_is_still_seen() {
 fn herdrs_own_feed_writes_are_announced_when_they_succeed_and_only_then() {
     use crate::api::schema::{
         FeedActParams, FeedCardRef, FeedCreateParams, FeedDiscussParams, FeedMarkParams,
-        FeedReceiptParams, FeedReceiptStatus,
+        FeedOrderParams, FeedReceiptParams, FeedReceiptStatus,
     };
     let _guard = crate::config::test_config_env_lock().lock().unwrap();
     let root = std::env::temp_dir().join(crate::persist::gram::new_id());
@@ -363,6 +378,7 @@ fn herdrs_own_feed_writes_are_announced_when_they_succeed_and_only_then() {
         source: "kg".into(),
         id: id.into(),
         generation: Some("g1".into()),
+        revision: None,
         action: Some("yes".into()),
         text: None,
     };
@@ -409,6 +425,21 @@ fn herdrs_own_feed_writes_are_announced_when_they_succeed_and_only_then() {
         &receipt("1800000000-00000000000000ab"),
         &hub,
     ));
+    let order = |source: &str, base: Option<&str>| FeedOrderParams {
+        source: source.into(),
+        order: vec!["q".into()],
+        base_order_at: base.map(str::to_owned),
+    };
+    refused(super::super::order_response(
+        "4a".into(),
+        &order("sre", None),
+        &hub,
+    ));
+    refused(super::super::order_response(
+        "4b".into(),
+        &order("kg", Some("2026-01-01T00:00:00Z")),
+        &hub,
+    ));
     assert_eq!(said(&hub), []);
 
     ok(super::super::act_response("5".into(), &act("q"), &hub));
@@ -444,6 +475,30 @@ fn herdrs_own_feed_writes_are_announced_when_they_succeed_and_only_then() {
         &receipt(&answer),
         &hub,
     ));
+    let ordered = ok(super::super::order_response(
+        "12".into(),
+        &order("kg", None),
+        &hub,
+    ));
+    assert_eq!(ordered["result"]["type"], "feed_ordered");
+    assert_eq!(ordered["result"]["order"], serde_json::json!(["q"]));
+    // The same order again is kept as it was, and so is said once.
+    let again = ok(super::super::order_response(
+        "13".into(),
+        &order("kg", ordered["result"]["order_at"].as_str()),
+        &hub,
+    ));
+    assert_eq!(again["result"]["order_at"], ordered["result"]["order_at"]);
+    // The listing carries it, as `feed.orders` serves it.
+    let listed: serde_json::Value =
+        serde_json::from_str(&super::super::list_response("14".into())).unwrap();
+    let kept = serde_json::json!([{
+        "source": "kg", "order": ["q"], "order_at": ordered["result"]["order_at"],
+    }]);
+    assert_eq!(listed["result"]["orders"], kept);
+    let served: serde_json::Value =
+        serde_json::from_str(&super::super::orders_response("15".into())).unwrap();
+    assert_eq!(served["result"]["orders"], kept);
     let q = || Some("q".to_owned());
     assert_eq!(
         said(&hub),
@@ -453,6 +508,7 @@ fn herdrs_own_feed_writes_are_announced_when_they_succeed_and_only_then() {
             ("kg".to_owned(), None, FeedChangeKind::Read),
             (OWNER.to_owned(), Some(request), FeedChangeKind::Request),
             ("kg".to_owned(), q(), FeedChangeKind::Receipt),
+            ("kg".to_owned(), None, FeedChangeKind::Order),
         ]
     );
 

@@ -1159,6 +1159,7 @@ mod tests {
                 source: source.into(),
                 id: id.into(),
                 generation: generation.map(str::to_owned),
+                revision: None,
                 action: Some("yes".into()),
                 text: None,
             },

@@ -127,7 +127,7 @@ pub(super) fn is_source(name: &str) -> bool {
 
 /// An id `feed.list` can list a card by: a visible file name less `.json`, not a card's reply
 /// (`<id>.reply.json`).
-fn is_card_id(id: &str) -> bool {
+pub(super) fn is_card_id(id: &str) -> bool {
     is_source(id) && !format!("{id}.json").ends_with(REPLY_SUFFIX)
 }
 
@@ -140,7 +140,7 @@ pub(super) fn key(name: &str) -> String {
         .collect()
 }
 
-fn is_key(key: &str) -> bool {
+pub(super) fn is_key(key: &str) -> bool {
     key.len() == 32
         && key
             .bytes()

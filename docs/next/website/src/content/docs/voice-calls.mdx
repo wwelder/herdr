@@ -15,12 +15,15 @@ conversation. Live captions are provisional. When `agy` saves a spoken
 exchange at a handoff or hangup, it appears as a **Voice call** note in the
 transcript.
 Clients recognize these notes by the optional `voice_lines` field. The source remains `other`.
-Only the owner sees these transcript notes. Mute silences the microphone
-immediately. Herdr checks the live status in `agy` and retries if the change
-has yet to take effect.
+Only the owner sees these notes.
+
+**Mute** works locally. The call host sends silence to the microphone
+connection, so the mute indicator in `agy` stays unchanged. **End** closes
+both audio connections. When `agy` reports “the microphone stopped,” the
+call has ended normally.
 
 Only one call can run per host. If your network changes, Herdr keeps the
-call open for 20 seconds while HerdrUp reconnects. The agent hears silence
+call open for 30 seconds while HerdrUp reconnects. The agent hears silence
 during the gap and missed audio is not replayed.
 
 Microphone frames contain at most 3200 bytes (100 ms). HerdrUp normally
@@ -41,19 +44,20 @@ the server's port.
 
 ## Resume an existing conversation
 
-`agy` reads `ANTIGRAVITY_MIC` at startup. If the agent predates the upgrade
-or the port changed, wait until the agent is idle, note its conversation
-ID, then exit `agy` and restart it once in the same pane. Replace `<id>`
-with that ID and adjust the port if needed.
+`agy` reads `ANTIGRAVITY_MIC` at startup. `agent.start` uses the pane’s
+existing environment. If the agent started in an older pane without the
+variable, or the port changed, wait for it to become idle and note its
+conversation ID. Exit `agy` and resume once in a new pane with
+`agy --conversation <id>`. To reuse the old pane, set the address yourself
+when resuming. Replace `<id>` with the conversation ID and adjust the port
+if needed.
 
 ```bash
 ANTIGRAVITY_MIC=127.0.0.1:47130 agy --conversation <id>
 ```
 
 This keeps the conversation history. Herdr never restarts the agent for
-you when you call. When `agent.start` detects an older shell without
-`ANTIGRAVITY_MIC`, it supplies the address for that launch. It preserves
-existing values. For a manual launch in csh or tcsh, prefix the example with `env`.
+you when you call. For a manual launch in csh or tcsh, prefix the example with `env`.
 
 ## Interrupt the talker
 

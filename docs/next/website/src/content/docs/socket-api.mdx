@@ -498,17 +498,24 @@ Owner browser grants need `terminal` scope to control calls.
 | `voice.call.stop` | `{"call_id":"c1"}` | `{"type":"voice_call_stopped","call_id":"c1","state":"ended"}` |
 | `voice.call.status` | `{}` or `{"call_id":"c1"}` to select one call. | `{"type":"voice_call_status","calls":[],"port":47130}` when there are no records. |
 
-`voice.call.start` checks the target and starts a detached call host. It waits
-up to 2 seconds for `starting` or an immediate failure. Attach as soon as it
-returns. The host starts `/voice live` only with an empty input box and allows
-10 seconds for both agy audio connections. Audio flows only after Herdr verifies
-each peer belongs to the foreground agy process tree. The call follows its
-terminal across pane moves and ends with `agent_changed` if that process leaves.
+`voice.call.start` identifies the single foreground Antigravity executable
+(`agy`, `antigravity` or `antigravity-cli`) in the target pane. It checks
+the environment and whether the host is busy, then starts a detached call
+host and waits up to 2 seconds for `starting`. The server rechecks the
+process and submits `/voice live` once through `agent.prompt_into_empty_box`.
+A refusal cancels the host and returns the original error. Attach as soon
+as the request succeeds.
+
+The host allows 10 seconds for both audio connections. Each TCP peer must
+match the original PID and process start time. The call follows the terminal
+across pane moves and ends with `agent_changed` if the process exits or changes.
 
 | Start error | Meaning |
 | --- | --- |
 | `agent_not_found` | The target did not resolve to a pane. |
-| `voice_not_agy` | Herdr cannot verify the foreground `agy` process. |
+| `voice_not_agy` | Herdr cannot verify a unique foreground `agy` process. |
+| `agent_changed` | The pinned agent changed before the prompt. |
+| `input_box_has_text` or `input_box_unread` | Clear the draft or make the empty input box visible, then retry. |
 | `voice_needs_restart` | The running agent's `ANTIGRAVITY_MIC` is missing or differs from `127.0.0.1:<port>`. If Herdr cannot read the environment, it allows the attempt. |
 | `voice_busy` | Another call holds the host. The error data includes `active_call_id` and `active_pane_id`. A startup race with reason `busy` also returns this code. |
 | `voice_port_in_use` | The host could not bind the loopback port (`port_in_use`). |
@@ -556,20 +563,20 @@ A typical `S` frame contains the following fields.
 ```json
 {
   "v": 1, "call_id": "c1", "pane_id": "w1:p2", "agent": "fleet",
-  "state": "listening", "muted": false, "agy_muted": false,
+  "state": "listening", "muted": false,
   "user_caption": null,
   "agent_caption": null, "elapsed_ms": 1234, "mic_rate": 16000,
   "speaker_rate": 24000, "reason": null
 }
 ```
 
-`muted` is the host's microphone gate. Mute clears buffered input and sends
-silence immediately. The optional `agy_muted` reports the last live row's
-mute state, or `null` when unconfirmed. Different boolean values mean the
-change is still pending. The host retries F6 with fresh live evidence at
-least 1.5 seconds apart. Repeating the command or reattaching requests an
-immediate check. On natural completion, the host allows up to 2 seconds
-to deliver queued speaker audio before the final `S`. Hangup skips this drain.
+`muted` reflects the local microphone setting. Mute clears queued input
+and sends zero samples. The mute indicator in `agy` stays unchanged.
+
+A phone hangup, `voice.call.stop` or an expired reconnect window closes
+both audio connections immediately. The message “the microphone stopped”
+in `agy` is expected. When `agy` ends the call, the host spends up to 2
+seconds forwarding speaker frames through EOF before the final `S`.
 
 `state` is `starting`, `listening`, `speaking`, `thinking`, `muted`,
 `reconnecting` or `ended`. Captions are strings when available, otherwise
@@ -584,7 +591,7 @@ agent is working. The user caption comes from the live status row. The agent
 caption comes from the latest unstyled reply above the input box, when available.
 
 The newest attachment replaces the previous one. While detached, status
-shows `reconnecting`. Reattach with the same call ID within 20 seconds or
+shows `reconnecting`. Reattach with the same call ID within 30 seconds or
 the call ends with `connection_lost`.
 
 When agy saves a spoken exchange, `agent.transcript` returns a `note` with
@@ -592,7 +599,9 @@ When agy saves a spoken exchange, `agent.transcript` returns a `note` with
 `voice_lines` field. It lists `{"role":"user","at":"2026-12-17T17:59:13-08:00","text":"Hello"}`
 objects in order. Roles are `user` and `talker`. The timestamp retains its
 original offset.
-Only the owner receives voice notes and their IDs in `resent`.
+For agy transcripts, guests, fenced readers and federation peers receive
+only user, assistant and tool turns. System notes (type 101) and their IDs
+in `resent` are owner-only. This also applies to proxied pages.
 
 ## Agent view queries
 

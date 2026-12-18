@@ -104,6 +104,10 @@ impl InputBoxFrame {
         if !footer.starts_with("? for shortcuts") && !footer.starts_with("esc to cancel") {
             return AgyLive::Unknown;
         }
+        if box_rule_len(&self.lines[bounds.footer - 1]) != box_rule_len(&self.lines[bounds.bottom])
+        {
+            return AgyLive::Unknown;
+        }
         for line in &self.lines[bounds.bottom + 1..bounds.footer] {
             let row = text(line);
             if let Some(item) = row
@@ -325,7 +329,7 @@ fn is_live_voice_row(item: &str) -> bool {
         }
         _ => false,
     };
-    clock && !tail.is_empty()
+    clock && !tail.trim().is_empty()
 }
 
 fn opens_box(line: &[InputBoxCell], agent: Agent, glyph: char) -> bool {
@@ -642,6 +646,15 @@ mod tests {
             vec![RULE, "> ", RULE],
             vec![RULE, "> ", RULE, live, "? for shortcuts"],
             vec![RULE, "> ", RULE, "  ● ???", RULE, "? for shortcuts"],
+            vec![
+                RULE,
+                "> ",
+                RULE,
+                "  ● Live 00:03 ·    ",
+                RULE,
+                "? for shortcuts",
+            ],
+            vec![RULE, "> ", RULE, task, "────", "? for shortcuts"],
         ] {
             frame.lines = screen(&rows.join("\n"));
             assert_eq!(frame.agy_live(), AgyLive::Unknown, "{rows:?}");

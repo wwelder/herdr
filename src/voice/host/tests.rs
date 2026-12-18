@@ -425,6 +425,22 @@ async fn voice_control_stop_closes_legs_but_holds_lock_until_agy_settles() {
 }
 
 #[tokio::test]
+async fn voice_leg_protocol_failure_is_a_host_stop_not_a_natural_end() {
+    let host = Host::start().await;
+    let mut phone = host.attach().await;
+    let (mut mic, _speaker) = host.agy().await;
+    phone_state(&mut phone, "listening").await;
+    // A mic is receive-only on the agy side. A protocol error makes the
+    // host close it without any evidence that agy has left live mode.
+    host.api.screen.lock().unwrap().live = true;
+    mic.write_all(b"X").await.unwrap();
+    let end = phone_state(&mut phone, "ended").await;
+    assert_eq!(end["reason"], "error:unexpected mic input");
+    assert_eq!(end["agy_stop_confirmed"], false);
+    assert_eq!(host.task.await.unwrap().unwrap(), 1);
+}
+
+#[tokio::test]
 async fn voice_stop_needs_a_positive_snapshot_or_lost_pin() {
     for changed in [true, false] {
         let host = Host::start().await;
@@ -854,7 +870,12 @@ fn voice_notices_only_end_the_call_after_its_own_start() {
     let live = "  ● Live 00:14 · listening · esc hang up";
     let old = format!("{start}\n{stop}");
     let mut progress = CallProgress::new(Snapshot::parse(&old));
-    for screen in [format!("{old}\n{live}"), old.clone(), stop.to_owned()] {
+    for screen in [
+        format!("{old}\n{live}"),
+        start.to_owned(),
+        old.clone(),
+        stop.to_owned(),
+    ] {
         assert_eq!(progress.observe(&Snapshot::parse(&screen)), None);
         assert!(!progress.started);
     }
@@ -862,7 +883,13 @@ fn voice_notices_only_end_the_call_after_its_own_start() {
     let current = format!("{stop}\n{start}\n{live}");
     assert_eq!(progress.observe(&Snapshot::parse(&current)), None);
     assert!(progress.started);
-    assert_eq!(progress.observe(&Snapshot::parse(stop)), Some("agy_ended"));
+    assert_eq!(progress.observe(&Snapshot::parse(&old)), None);
+    assert_eq!(progress.observe(&Snapshot::parse(stop)), None);
+    // Both starts have scrolled off by the time the new stop arrives.
+    assert_eq!(
+        progress.observe(&Snapshot::parse("Stopped voice chat · 00:27")),
+        Some("agy_ended")
+    );
 
     // A short call can start and stop between two snapshots.
     let mut quick = CallProgress::new(Snapshot::parse(&old));
@@ -880,6 +907,8 @@ fn voice_already_live_beats_the_previous_calls_stop_in_the_same_snapshot() {
     let mut progress = CallProgress::new(Snapshot::parse(start));
     let ended = Snapshot::parse(&format!("{start}\n{refused}\n{stop}"));
     assert_eq!(progress.observe(&ended), Some("agy_already_live"));
+    let mut blank = CallProgress::new(Snapshot::default());
+    assert_eq!(blank.observe(&ended), Some("agy_already_live"));
 
     // An old refusal must not poison the next redial.
     let mut redial = CallProgress::new(ended);

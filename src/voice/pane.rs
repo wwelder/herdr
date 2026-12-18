@@ -112,7 +112,7 @@ fn parse_check(response: Result<serde_json::Value, ApiClientError>) -> PaneCheck
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Notice {
     Started(String),
-    Stopped,
+    Stopped(String),
     AlreadyLive,
 }
 
@@ -121,8 +121,8 @@ impl Notice {
         let text = line.trim_start_matches(['⎿', '🎤', '●', ' ']);
         if let Some(time) = text.strip_prefix("Started voice chat") {
             Some(Self::Started(time.to_owned()))
-        } else if text.starts_with("Stopped voice chat") {
-            Some(Self::Stopped)
+        } else if let Some(duration) = text.strip_prefix("Stopped voice chat") {
+            Some(Self::Stopped(duration.to_owned()))
         } else if text.starts_with("Live mode is already on") {
             Some(Self::AlreadyLive)
         } else {
@@ -148,13 +148,22 @@ impl Snapshot {
         let mut snapshot = Self::default();
         let styled: Vec<StyledLine> = text.lines().map(StyledLine::parse).collect();
         let lines: Vec<&str> = styled.iter().map(|line| line.plain.trim()).collect();
-        snapshot.notices = lines
-            .iter()
-            .filter_map(|line| Notice::parse(line))
-            .collect();
+        let mut last_notice = None;
+        for (row, line) in lines.iter().enumerate() {
+            if let Some(notice) = Notice::parse(line) {
+                last_notice = Some(row);
+                snapshot.notices.push(notice);
+            }
+        }
         // Newest first. A previous call's stop notice stays on screen above a
         // new `/voice` and its "Started voice chat", which supersede it.
-        for line in lines.iter().rev().filter(|line| !line.is_empty()).take(12) {
+        for (row, line) in lines
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, line)| !line.is_empty())
+            .take(12)
+        {
             if line
                 .strip_prefix("● ")
                 .is_some_and(crate::terminal::is_live_voice_row)
@@ -172,11 +181,11 @@ impl Snapshot {
                     .map(str::to_owned);
                 break;
             }
-            if matches!(Notice::parse(line), Some(Notice::Stopped)) {
-                snapshot.stopped = true;
-                return snapshot;
+            if Some(row) == last_notice {
+                snapshot.stopped = matches!(snapshot.notices.last(), Some(Notice::Stopped(_)));
+                break;
             }
-            if line.starts_with("> /voice") || line.contains("Started voice chat") {
+            if line.starts_with("> /voice") {
                 break;
             }
         }

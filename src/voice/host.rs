@@ -286,21 +286,31 @@ impl CallProgress {
     }
 
     fn observe(&mut self, screen: &Snapshot) -> Option<&'static str> {
+        // A redraw can briefly expose just the older rows. A partial replay
+        // is neither a new start nor this call's stop.
+        if self.before.starts_with(&screen.notices) {
+            return None;
+        }
+        // The Recent window can lose rows from the top. Match the longest
+        // suffix still present, including repeated starts in the same minute.
+        let old = (0..=self.before.len().min(screen.notices.len()))
+            .rev()
+            .find(|&n| self.before.ends_with(&screen.notices[..n]))
+            .unwrap_or(0);
+        let fresh = &screen.notices[old..];
+        if fresh.is_empty() {
+            return None;
+        }
         if !self.started {
-            // The Recent window can lose rows from the top. Match the longest
-            // suffix still present, including repeated starts in the same minute.
-            let old = (0..=self.before.len().min(screen.notices.len()))
-                .rev()
-                .find(|&n| self.before.ends_with(&screen.notices[..n]))
-                .unwrap_or(0);
-            for notice in &screen.notices[old..] {
+            // A refusal can be followed by the old call's stop in one poll.
+            for notice in fresh.iter().rev() {
                 match notice {
                     Notice::Started(_) => {
                         self.started = true;
                         break;
                     }
                     Notice::AlreadyLive => return Some("agy_already_live"),
-                    Notice::Stopped => {}
+                    Notice::Stopped(_) => {}
                 }
             }
         }

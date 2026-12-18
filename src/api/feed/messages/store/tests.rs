@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 
 use time::OffsetDateTime;
 
-use super::super::{act, list, pending_count, HANDLER_TIMEOUT, REPLY_SUFFIX};
 use super::*;
+use crate::api::feed::{act, list, pending_count, HANDLER_TIMEOUT};
 use crate::api::schema::{FeedActParams, FeedState};
 
 struct TestDir(PathBuf);
@@ -64,6 +64,11 @@ fn kept(source: &Path, name: &str) -> PathBuf {
     store_of(source).join(name)
 }
 
+/// The name of message `token`'s record about card `id`.
+fn named(token: &str, id: &str) -> String {
+    record_name(token, &card_key(id))
+}
+
 fn params(source: &str, id: &str, text: &str) -> FeedDiscussParams {
     FeedDiscussParams {
         source: source.to_owned(),
@@ -100,13 +105,13 @@ fn answer(dir: &Path, source: &str, generation: Option<&str>, at: OffsetDateTime
 /// Every message kept in the source folders under `dir`, oldest first; none may fail to be
 /// read.
 fn all(dir: &Path) -> Vec<FeedMessage> {
-    let sources = super::super::names(dir);
+    let sources = crate::api::feed::names(dir);
     let sources: Vec<&str> = sources
         .iter()
         .map(String::as_str)
         .filter(|name| dir.join(name).is_dir())
         .collect();
-    let gathered = gather(dir, &sources, &|_, _| true);
+    let gathered = gather(dir, &sources, &|_, _| true, &|_, _| true);
     assert_eq!(gathered.errors, Vec::<String>::new());
     gathered.messages
 }
@@ -130,7 +135,7 @@ fn forged(source: &Path, token: &str, change: &dyn Fn(&mut serde_json::Value)) {
         "text": "forged",
     });
     change(&mut record);
-    std::fs::write(kept(source, &record_name(token, "q")), record.to_string()).unwrap();
+    std::fs::write(kept(source, &named(token, "q")), record.to_string()).unwrap();
 }
 
 #[test]
@@ -166,7 +171,7 @@ fn a_message_answers_nothing_and_changes_no_card() {
     assert_eq!(pending_count(dir, now()), 1);
     assert!(!fleet.join(format!("q{REPLY_SUFFIX}")).exists());
     tick(dir, later(3600));
-    assert!(super::super::receipts::lookup(dir, "fleet", "q", Some("g1")).is_none());
+    assert!(receipts::lookup(dir, "fleet", "q", Some("g1")).is_none());
     // It is kept and listed, and the card can still be answered.
     assert_eq!(all(dir), vec![message.clone()]);
     assert_eq!(about(dir, "fleet", "q").unwrap(), vec![message]);
@@ -311,7 +316,7 @@ fn a_card_keeps_its_newest_messages_and_only_its_own_count() {
     }
     // Named as records of `q` but not its messages: a folder, another source's record, a
     // record of another version. None is counted, and none goes.
-    std::fs::create_dir(kept(&kg, "1800000001-00000000000000a7@q.json")).unwrap();
+    std::fs::create_dir(kept(&kg, &named("1800000001-00000000000000a7", "q"))).unwrap();
     forged(&kg, "1700000000-00000000000000a8", &|record| {
         record["source"] = "fleet".into()
     });
@@ -335,11 +340,11 @@ fn a_card_keeps_its_newest_messages_and_only_its_own_count() {
         ["one more", "and another"]
     );
     for left in [
-        "1800000001-00000000000000a7@q.json",
-        "1700000000-00000000000000a8@q.json",
-        "1700000000-00000000000000a9@q.json",
+        "1800000001-00000000000000a7",
+        "1700000000-00000000000000a8",
+        "1700000000-00000000000000a9",
     ] {
-        assert!(kept(&kg, left).exists(), "{left}");
+        assert!(kept(&kg, &named(left, "q")).exists(), "{left}");
     }
     assert_eq!(
         texts(&about(dir, "kg", "other").unwrap()),
@@ -368,12 +373,9 @@ fn messages_go_by_age_alone() {
     std::fs::write(kg.join("q.json"), "{}").unwrap();
     tick(dir, later(KEEP_SECS));
     assert!(all(dir).is_empty());
-    assert!(!kept(&kg, &record_name(&message.message, "q")).exists());
-    for left in [
-        "1700000000-00000000000000a6@q.json",
-        "1700000000-00000000000000a1@q.json",
-    ] {
-        assert!(kept(&kg, left).exists(), "{left}");
+    assert!(!kept(&kg, &named(&message.message, "q")).exists());
+    for left in ["1700000000-00000000000000a6", "1700000000-00000000000000a1"] {
+        assert!(kept(&kg, &named(left, "q")).exists(), "{left}");
     }
 }
 
@@ -383,10 +385,10 @@ fn a_record_herdr_did_not_write_is_not_listed() {
     let dir = root.0.as_path();
     let kg = legacy(dir, "kg");
     let message = say(dir, "kg", "q", "mine", now());
-    let written = std::fs::read_to_string(kept(&kg, &record_name(&message.message, "q"))).unwrap();
+    let written = std::fs::read_to_string(kept(&kg, &named(&message.message, "q"))).unwrap();
     // Another card's name, another token, a bad version, too large, another source's: none
     // is a message of `q`.
-    std::fs::write(kept(&kg, &record_name(&message.message, "other")), &written).unwrap();
+    std::fs::write(kept(&kg, &named(&message.message, "other")), &written).unwrap();
     forged(&kg, "1800000001-00000000000000a1", &|record| {
         record["v"] = 2.into()
     });
@@ -396,14 +398,22 @@ fn a_record_herdr_did_not_write_is_not_listed() {
     forged(&kg, "1800000001-00000000000000a6", &|record| {
         record["source"] = "fleet".into()
     });
-    std::fs::create_dir(kept(&kg, "1800000001-00000000000000a7@q.json")).unwrap();
+    std::fs::create_dir(kept(&kg, &named("1800000001-00000000000000a7", "q"))).unwrap();
     forged(&kg, "1800000001-00000000000000a3", &|record| {
         record["text"] = "another token's".into()
     });
-    std::fs::write(kept(&kg, "1800000001-00000000000000a4@q.json"), &written).unwrap();
-    std::fs::write(kept(&kg, "not-a-token@q.json"), &written).unwrap();
+    std::fs::write(
+        kept(&kg, &named("1800000001-00000000000000a4", "q")),
+        &written,
+    )
+    .unwrap();
+    std::fs::write(
+        kept(&kg, &format!("not-a-token@{}.json", card_key("q"))),
+        &written,
+    )
+    .unwrap();
     assert_eq!(texts(&all(dir)), ["mine", "another token's"]);
-    std::fs::remove_file(kept(&kg, "1800000001-00000000000000a3@q.json")).unwrap();
+    std::fs::remove_file(kept(&kg, &named("1800000001-00000000000000a3", "q"))).unwrap();
     #[cfg(unix)]
     {
         // A link to a record is not one.
@@ -412,7 +422,7 @@ fn a_record_herdr_did_not_write_is_not_listed() {
         let mut record: serde_json::Value = serde_json::from_str(&written).unwrap();
         record["message"] = token.into();
         std::fs::write(&elsewhere, record.to_string()).unwrap();
-        std::os::unix::fs::symlink(&elsewhere, kept(&kg, &record_name(token, "q"))).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, kept(&kg, &named(token, "q"))).unwrap();
     }
     assert_eq!(texts(&all(dir)), ["mine"]);
 }
@@ -448,18 +458,25 @@ fn what_a_write_cut_short_left_is_removed() {
     let kg = legacy(dir, "kg");
     let message = say(dir, "kg", "q", "kept", now());
     let temps = [
-        ".1800000001-00000000000000cd@q.json.4242.tmp".to_owned(),
-        format!(".{}@q.json.4242.tmp", message.message),
+        format!(".{}.4242.tmp", named("1800000001-00000000000000cd", "q")),
+        format!(".{}.4242.tmp", named(&message.message, "q")),
     ];
     for temp in &temps {
         std::fs::write(kept(&kg, temp), "{").unwrap();
     }
     // Not herdr's: left alone, folders named like its entries too.
-    let files = ["notes.txt", ".notes.4242.tmp", ".1-@q.json.1.tmp"];
+    let files = [
+        "notes.txt",
+        ".notes.4242.tmp",
+        ".1-@q.json.1.tmp",
+        // Named by the card's id, not its key: not herdr's.
+        ".1800000001-00000000000000cd@q.json.4242.tmp",
+    ];
+    let temp_folder = format!(".{}.1.tmp", named("1800000001-00000000000000ce", "q"));
     let folders = [
         "x@q",
         "2026-12@notes",
-        ".1800000001-00000000000000ce@q.json.1.tmp",
+        temp_folder.as_str(),
         "1800000001-00000000000000cf@q",
     ];
     for name in files {
@@ -525,7 +542,7 @@ fn a_source_or_card_is_found_by_its_exact_name_and_a_lookup_that_fails_is_said()
         "feed_card_not_found"
     );
     // A receipt's snapshot of it is.
-    let snapshots = super::super::receipts::store(&kg).join(super::super::receipts::CARDS);
+    let snapshots = receipts::store(&kg).join(receipts::CARDS);
     std::fs::create_dir_all(snapshots.join("1800000000-00000000000000ab@q")).unwrap();
     say(dir, "kg", "q", "found by its snapshot", now());
     std::fs::remove_dir_all(snapshots).unwrap();
@@ -560,7 +577,7 @@ fn a_source_or_card_is_found_by_its_exact_name_and_a_lookup_that_fails_is_said()
 
 #[test]
 fn a_token_is_exactly_what_herdr_mints() {
-    assert!(is_token(&super::super::answer_id(now())));
+    assert!(is_token(&answer_id(now())));
     assert!(is_token("1800000000-00000000000000ab"));
     assert!(is_token("0-0123456789abcdef"));
     for bad in [
@@ -604,7 +621,7 @@ fn a_linked_herdr_store_or_lock_is_neither_written_read_nor_tidied() {
     assert_eq!(refused(dir, &params("kg", "q", "hi")), "feed_write_failed");
     tick(dir, later(KEEP_SECS));
     assert!(!target.exists());
-    assert!(kept(&kg, &record_name(&message.message, "q")).exists());
+    assert!(kept(&kg, &named(&message.message, "q")).exists());
     std::fs::remove_file(kept(&kg, STORE_LOCK)).unwrap();
     // The store moved elsewhere and linked back: not used, and said.
     let moved = root.0.join("moved");
@@ -616,7 +633,7 @@ fn a_linked_herdr_store_or_lock_is_neither_written_read_nor_tidied() {
     assert!(messages.is_empty());
     assert!(error.is_some_and(|error| error.contains("kg")));
     tick(dir, later(KEEP_SECS));
-    assert!(moved.join(record_name(&message.message, "q")).exists());
+    assert!(moved.join(named(&message.message, "q")).exists());
 }
 
 /// Sets a folder's or file's mode while it lives, then makes it the owner's again.
@@ -666,7 +683,7 @@ fn a_record_that_cant_be_read_is_said_and_nothing_is_written_past_it() {
     let dir = root.0.as_path();
     let kg = legacy(dir, "kg");
     let message = say(dir, "kg", "q", "kept", now());
-    let record = kept(&kg, &record_name(&message.message, "q"));
+    let record = kept(&kg, &named(&message.message, "q"));
     let _mode = Mode::set(&record, 0o000, 0o600);
     if std::fs::read(&record).is_ok() {
         return; // Root reads it anyway.
@@ -676,10 +693,10 @@ fn a_record_that_cant_be_read_is_said_and_nothing_is_written_past_it() {
     // It stays, and holds up no other: an old message listed after it still goes.
     std::fs::write(kg.join("r.json"), "{}").unwrap();
     let after = say(dir, "kg", "r", "listed after it", later(1));
-    assert!(record_name(&after.message, "r") > record_name(&message.message, "q"));
+    assert!(named(&after.message, "r") > named(&message.message, "q"));
     tick(dir, later(KEEP_SECS + 1));
     assert!(record.exists());
-    assert!(!kept(&kg, &record_name(&after.message, "r")).exists());
+    assert!(!kept(&kg, &named(&after.message, "r")).exists());
 }
 
 #[cfg(unix)]
@@ -696,4 +713,153 @@ fn a_store_name_herdr_would_never_write_blocks_nothing() {
     tick(dir, later(KEEP_SECS + 1));
     assert!(all(dir).is_empty());
     assert!(kept(&kg, "odd\\name").exists());
+}
+
+#[test]
+fn any_card_feed_list_lists_takes_messages_however_long_its_id() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    // 240 bytes: longer than any record name could carry with a token beside it.
+    let long = "名".repeat(80);
+    let kg = legacy(dir, "kg");
+    std::fs::write(kg.join(format!("{long}.json")), r#"{"title":"long"}"#).unwrap();
+    let odd = legacy(dir, "a\\b");
+    std::fs::write(odd.join("c\\d.json"), r#"{"title":"odd"}"#).unwrap();
+    let cards = list(dir, now());
+    for (source, id) in [("kg", long.as_str()), ("a\\b", "c\\d")] {
+        assert!(
+            cards
+                .iter()
+                .any(|card| card.source == source && card.id == id),
+            "{source}/{id} is listed"
+        );
+        let message = say(dir, source, id, "about it", now());
+        assert_eq!((message.source.as_str(), message.id.as_str()), (source, id));
+        assert_eq!(texts(&about(dir, source, id).unwrap()), ["about it"]);
+    }
+    let (messages, error) = listed(dir, &cards);
+    assert_eq!(error, None);
+    assert_eq!(messages.len(), 2);
+    // Each record's name is short whatever the id.
+    for entry in std::fs::read_dir(store_of(&kg)).unwrap() {
+        assert!(entry.unwrap().file_name().len() <= 80);
+    }
+    let too_long = "x".repeat(NAME_MAX_BYTES + 1);
+    assert_eq!(
+        refused(dir, &params("kg", &too_long, "hi")),
+        "invalid_params"
+    );
+}
+
+/// A record of message `token` about `q`, sent at `sent` nanoseconds, as herdr writes it.
+fn sent_at(source: &Path, token: &str, sent: i64) {
+    forged(source, token, &|record| {
+        record["text"] = token.into();
+        record["sent"] = sent.into();
+    });
+}
+
+#[test]
+fn a_card_shows_only_its_newest_messages_wherever_they_are_read() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let kg = legacy(dir, "kg");
+    let base = 1_800_000_000_000_000_000_i64;
+    std::fs::create_dir_all(store_of(&kg)).unwrap();
+    // One more than a card keeps, as a write whose trimming failed leaves them.
+    let tokens: Vec<String> = (0..=MAX_PER_CARD)
+        .map(|n| format!("1800000000-{n:016x}"))
+        .collect();
+    for (n, token) in tokens.iter().enumerate() {
+        sent_at(&kg, token, base + n as i64);
+    }
+    let shown = about(dir, "kg", "q").unwrap();
+    assert_eq!(shown.len(), MAX_PER_CARD);
+    assert_eq!(shown[0].message, tokens[1], "the oldest is not shown");
+    let (messages, _) = listed(dir, &list(dir, now()));
+    assert_eq!(messages, shown);
+    // The tick removes it, though none is old.
+    tick(dir, now());
+    assert!(!kept(&kg, &named(&tokens[0], "q")).exists());
+    assert!(kept(&kg, &named(&tokens[1], "q")).exists());
+    assert_eq!(about(dir, "kg", "q").unwrap(), shown);
+    // A message sent with the clock behind all of them is refused, and nothing goes.
+    assert_eq!(
+        discuss(dir, &params("kg", "q", "late"), later(-60))
+            .unwrap_err()
+            .code,
+        "feed_write_failed"
+    );
+    assert_eq!(about(dir, "kg", "q").unwrap(), shown);
+    // One sent now takes the oldest's place.
+    say(dir, "kg", "q", "now", later(1));
+    let shown = about(dir, "kg", "q").unwrap();
+    assert_eq!(shown.len(), MAX_PER_CARD);
+    assert_eq!(shown[0].message, tokens[2]);
+    assert!(!kept(&kg, &named(&tokens[1], "q")).exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn nothing_in_the_store_inherits_access_from_above_it() {
+    use std::process::Command;
+    let acl = |path: &Path| {
+        let output = Command::new("ls").arg("-led").arg(path).output().unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .skip(1)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let allow = |path: &Path| {
+        assert!(Command::new("chmod")
+            .args([
+                "+a",
+                "everyone allow read,write,file_inherit,directory_inherit"
+            ])
+            .arg(path)
+            .status()
+            .unwrap()
+            .success());
+    };
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    // A `.herdr` that passes access on, and a store herdr makes in it.
+    let kg = legacy(dir, "kg");
+    allow(&kg);
+    std::fs::create_dir(kg.join(STATE_DIR)).unwrap();
+    assert!(!acl(&kg.join(STATE_DIR)).is_empty());
+    let message = say(dir, "kg", "q", "private", now());
+    // A store made before that inherited access: made private before anything is written.
+    let fleet = legacy(dir, "fleet");
+    allow(&fleet);
+    std::fs::create_dir_all(store_of(&fleet)).unwrap();
+    assert!(!acl(&store_of(&fleet)).is_empty());
+    let other = say(dir, "fleet", "q", "private too", now());
+    for (source, token) in [(&kg, &message.message), (&fleet, &other.message)] {
+        for path in [
+            store_of(source),
+            kept(source, &named(token, "q")),
+            kept(source, STORE_LOCK),
+        ] {
+            assert!(acl(&path).is_empty(), "{} inherited access", path.display());
+        }
+    }
+}
+
+#[test]
+fn a_store_is_owner_only_however_it_was_made() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let kg = legacy(dir, "kg");
+    std::fs::create_dir_all(store_of(&kg)).unwrap();
+    std::fs::set_permissions(store_of(&kg), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let message = say(dir, "kg", "q", "private", now());
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&store_of(&kg)), 0o700);
+    assert_eq!(mode(&kept(&kg, &named(&message.message, "q"))), 0o600);
+    assert_eq!(mode(&kept(&kg, STORE_LOCK)), 0o600);
 }

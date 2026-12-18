@@ -146,6 +146,48 @@ pub(crate) fn create_config_temporary(
     result
 }
 
+/// Replaces the access list of the folder open at `folder` with an empty one that inherits
+/// nothing, so what is made in it afterwards inherits no allow entry from above it (see
+/// [`create_config_temporary`]).
+pub(crate) fn clear_inherited_acl(folder: std::os::fd::BorrowedFd<'_>) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    // Darwin's ACL APIs (<sys/acl.h>) are not exposed by libc.
+    unsafe extern "C" {
+        fn acl_init(count: libc::c_int) -> *mut libc::c_void;
+        fn acl_free(acl: *mut libc::c_void) -> libc::c_int;
+        fn acl_get_flagset_np(acl: *mut libc::c_void, flags: *mut *mut libc::c_void)
+            -> libc::c_int;
+        fn acl_add_flag_np(flags: *mut libc::c_void, flag: libc::c_uint) -> libc::c_int;
+        fn acl_set_fd_np(fd: libc::c_int, acl: *mut libc::c_void, kind: libc::c_int)
+            -> libc::c_int;
+    }
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
+    const ACL_FLAG_NO_INHERIT: libc::c_uint = 1 << 17;
+    // SAFETY: allocates an empty ACL, freed below.
+    let acl = unsafe { acl_init(0) };
+    if acl.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut flags = std::ptr::null_mut();
+    // SAFETY: `acl` is live until freed below, `flags` points into it, and the descriptor
+    // is borrowed live for the call.
+    let failed = unsafe {
+        acl_get_flagset_np(acl, &mut flags) != 0
+            || acl_add_flag_np(flags, ACL_FLAG_NO_INHERIT) != 0
+            || acl_set_fd_np(folder.as_raw_fd(), acl, ACL_TYPE_EXTENDED) != 0
+    };
+    let result = if failed {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    };
+    // SAFETY: freed once, after its last use.
+    unsafe {
+        acl_free(acl);
+    }
+    result
+}
+
 pub(crate) fn write_config_temporary(
     source: Option<&Path>,
     temporary: &Path,

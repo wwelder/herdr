@@ -1,12 +1,12 @@
 //! A folder herdr keeps, used only through a handle to it. Each file or folder in it is
 //! opened, made, renamed, listed or removed relative to the folder herdr opened, never
-//! through a link. A folder moved away and replaced by a link while herdr works (while a hook
-//! runs, say) redirects nothing: herdr goes on with the folder it opened.
+//! through a link, with `openat` and its kin and `O_NOFOLLOW`. A folder moved away and
+//! replaced by a link while herdr works redirects nothing: herdr goes on with the folder it
+//! opened. A folder herdr makes is owner-only and passes no other access on to what is made
+//! in it ([`crate::platform::make_folder_private`]).
 //!
-//! On unix this is `openat` and its kin, with `O_NOFOLLOW`. Elsewhere it is path-based: each
-//! path is checked not to be a link before it is used, and folders and files are made
-//! owner-only through herdr's platform calls, as `.herdr` always was there; a folder swapped
-//! while herdr works is not caught.
+//! Unix only: Windows has no such calls in std, and a path-based store would look its paths
+//! up again after checking them.
 
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
@@ -31,16 +31,16 @@ enum Open {
     CreateNew,
 }
 
-/// A folder herdr opened, and the path it was opened at (for messages and hooks only:
-/// nothing is opened by it).
+/// A folder herdr opened, and the path it was opened at (for messages only: nothing is
+/// opened by it).
 pub(super) struct Dir {
     path: PathBuf,
-    #[cfg(unix)]
     fd: std::os::fd::OwnedFd,
 }
 
+/// A name of one entry of a folder: not empty, `.` or `..`, and without `/` or NUL.
 fn plain(name: &str) -> io::Result<()> {
-    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) {
+    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("{name:?} is not a plain file name"),
@@ -112,7 +112,7 @@ impl Dir {
     }
 
     /// Every entry of this folder by name, with what it is, `.` and `..` left out. A name
-    /// that is not UTF-8 or not a plain file name (on unix `\` is allowed in one) is none
+    /// that is not UTF-8 or not a plain file name is none
     /// herdr wrote and is left out.
     pub(super) fn entries(&self) -> io::Result<Vec<(String, Kind)>> {
         let mut found = Vec::new();
@@ -130,13 +130,12 @@ impl Dir {
     }
 }
 
-#[cfg(unix)]
 mod unix {
     use std::ffi::{CStr, CString};
     use std::fs::File;
     use std::io;
     use std::mem::MaybeUninit;
-    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd};
     use std::path::Path;
 
     use super::{not_regular, plain, Dir, Kind, Open};
@@ -212,11 +211,12 @@ mod unix {
             })
         }
 
-        /// The folder `name` in this one, not through a link: made owner-only first when
-        /// `create`.
+        /// The folder `name` in this one, not through a link: made first when `create`,
+        /// owner-only and passing no other access on ([`Dir::keep_private`]).
         pub(in super::super) fn sub(&self, name: &str, create: bool) -> io::Result<Dir> {
             let c_name = c_name(name)?;
             let at = self.fd.as_raw_fd();
+            let mut made = false;
             if create {
                 // SAFETY: a live descriptor and a NUL-terminated name.
                 if unsafe { libc::mkdirat(at, c_name.as_ptr(), 0o700) } < 0 {
@@ -224,6 +224,8 @@ mod unix {
                     if err.kind() != io::ErrorKind::AlreadyExists {
                         return Err(err);
                     }
+                } else {
+                    made = true;
                 }
             }
             // SAFETY: as above; the descriptor returned is owned just below.
@@ -234,11 +236,21 @@ mod unix {
                     libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
                 )
             })?;
-            Ok(Dir {
+            let sub = Dir {
                 path: self.path.join(name),
                 // SAFETY: a new descriptor openat returned, owned by nothing else.
                 fd: unsafe { OwnedFd::from_raw_fd(fd) },
-            })
+            };
+            if made {
+                sub.keep_private()?;
+            }
+            Ok(sub)
+        }
+
+        /// Makes this folder owner-only, passing no other access on to what is made in it
+        /// afterwards ([`crate::platform::make_folder_private`]).
+        pub(in super::super) fn keep_private(&self) -> io::Result<()> {
+            crate::platform::make_folder_private(self.fd.as_fd())
         }
 
         pub(super) fn open_file(&self, name: &str, how: Open) -> io::Result<File> {
@@ -354,119 +366,6 @@ mod unix {
                     if name != "." && name != ".." {
                         names.push(name.to_owned());
                     }
-                }
-            }
-            Ok(names)
-        }
-    }
-}
-
-#[cfg(not(unix))]
-mod other {
-    use std::fs::{File, OpenOptions};
-    use std::io;
-    use std::path::Path;
-
-    use super::{not_regular, plain, Dir, Kind, Open};
-
-    fn not_a_folder(path: &Path) -> io::Error {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{} is not a folder", path.display()),
-        )
-    }
-
-    fn is_link(path: &Path) -> bool {
-        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
-    }
-
-    impl Dir {
-        pub(super) fn base(path: &Path) -> io::Result<Dir> {
-            if !std::fs::metadata(path)?.is_dir() {
-                return Err(not_a_folder(path));
-            }
-            Ok(Dir {
-                path: path.to_path_buf(),
-            })
-        }
-
-        pub(in super::super) fn sub(&self, name: &str, create: bool) -> io::Result<Dir> {
-            plain(name)?;
-            let path = self.path.join(name);
-            if create && !is_link(&path) {
-                match crate::platform::create_remote_private_dir(&path) {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-                    Err(err) => return Err(err),
-                }
-            }
-            if !std::fs::symlink_metadata(&path)?.is_dir() {
-                return Err(not_a_folder(&path));
-            }
-            Ok(Dir { path })
-        }
-
-        pub(super) fn open_file(&self, name: &str, how: Open) -> io::Result<File> {
-            plain(name)?;
-            let path = self.path.join(name);
-            if is_link(&path) {
-                return Err(not_regular(name));
-            }
-            let file = match how {
-                Open::Read => OpenOptions::new().read(true).open(&path)?,
-                Open::CreateNew => crate::platform::create_config_temporary(&path, true)?,
-                Open::Lock => {
-                    match crate::platform::create_config_temporary(&path, true) {
-                        Ok(_) => {}
-                        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-                        Err(err) => return Err(err),
-                    }
-                    OpenOptions::new().read(true).write(true).open(&path)?
-                }
-            };
-            if !file.metadata()?.is_file() {
-                return Err(not_regular(name));
-            }
-            Ok(file)
-        }
-
-        pub(in super::super) fn rename(&self, from: &str, to: &str) -> io::Result<()> {
-            plain(from)?;
-            plain(to)?;
-            crate::platform::replace_file(&self.path.join(from), &self.path.join(to))
-        }
-
-        pub(in super::super) fn remove_file(&self, name: &str) -> io::Result<()> {
-            plain(name)?;
-            std::fs::remove_file(self.path.join(name))
-        }
-
-        pub(in super::super) fn kind(&self, name: &str) -> io::Result<Option<Kind>> {
-            plain(name)?;
-            Self::of(std::fs::symlink_metadata(self.path.join(name)))
-        }
-
-        pub(in super::super) fn kind_followed(&self, name: &str) -> io::Result<Option<Kind>> {
-            plain(name)?;
-            Self::of(std::fs::metadata(self.path.join(name)))
-        }
-
-        fn of(meta: io::Result<std::fs::Metadata>) -> io::Result<Option<Kind>> {
-            match meta {
-                Ok(meta) if meta.file_type().is_symlink() => Ok(Some(Kind::Other)),
-                Ok(meta) if meta.is_file() => Ok(Some(Kind::File)),
-                Ok(meta) if meta.is_dir() => Ok(Some(Kind::Folder)),
-                Ok(_) => Ok(Some(Kind::Other)),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-                Err(err) => Err(err),
-            }
-        }
-
-        pub(super) fn names(&self) -> io::Result<Vec<String>> {
-            let mut names = Vec::new();
-            for entry in std::fs::read_dir(&self.path)? {
-                if let Ok(name) = entry?.file_name().into_string() {
-                    names.push(name);
                 }
             }
             Ok(names)

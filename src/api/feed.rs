@@ -28,6 +28,7 @@
 //! herdr keeps no history of its own: a card asked again under its id carries its history
 //! forward, and each answer keeps the card as the owner answered it.
 
+#[cfg(unix)]
 mod dir;
 mod history;
 mod images;

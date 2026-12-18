@@ -452,6 +452,23 @@ pub(crate) fn prepare_server_process(_handoff_import: bool) -> std::io::Result<b
     Ok(false)
 }
 
+/// Makes the folder open at `folder` owner-only (mode 0700) and keeps it from passing other
+/// access on to what is made in it afterwards. On macOS that means replacing its access list
+/// with an empty one that inherits nothing: an inherited allow entry there is not limited by
+/// a file's mode. On Linux a default ACL is limited by the mode: the 0700 folder and the 0600
+/// files herdr makes in it grant no one else anything.
+#[cfg(unix)]
+pub(crate) fn make_folder_private(folder: std::os::fd::BorrowedFd<'_>) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    // SAFETY: a live descriptor the caller borrows to us.
+    if unsafe { libc::fchmod(folder.as_raw_fd(), 0o700) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    #[cfg(target_os = "macos")]
+    macos::clear_inherited_acl(folder)?;
+    Ok(())
+}
+
 /// The pid of the process that serves the other end of a connected Unix
 /// socket (`SO_PEERCRED` on Linux, `LOCAL_PEERPID` on macOS).
 #[cfg(unix)]

@@ -96,8 +96,10 @@ pub struct FeedHistoryStep {
 /// Parameters for `feed.discuss`: the owner says something about card `id` of `source`
 /// without answering it, on a card still open (a discussion) or one answered or done (a
 /// follow-up). The card, its answer and its state stay as they are, and herdr runs nothing.
-/// `text` is at most 4000 characters; `generation` is the question the owner saw, when the
-/// card has one. A card keeps its newest 200 messages: the 201st takes the oldest's place.
+/// `id` is any card id `feed.list` lists, up to any `/`. `text` is at most 4000 characters;
+/// `generation` is the question the owner saw, when the card has one. A card keeps its newest
+/// 200 messages: the 201st takes the oldest's place. A Windows Feed host keeps no messages and
+/// refuses it (`feed_unsupported`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FeedDiscussParams {
     pub source: String,

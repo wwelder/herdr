@@ -44,7 +44,7 @@ fn files_are_written_whole_read_listed_and_removed_in_the_folder_opened() {
     assert_eq!(dir.kind("x").unwrap(), Some(Kind::File));
     dir.remove_file("x").unwrap();
     assert_eq!(dir.kind("x").unwrap(), None);
-    for bad in ["", ".", "..", "a/b", "a\\b"] {
+    for bad in ["", ".", "..", "a/b", "a\0b"] {
         assert_eq!(
             dir.read(bad, 10).unwrap_err().kind(),
             io::ErrorKind::InvalidInput,

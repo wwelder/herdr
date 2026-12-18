@@ -605,6 +605,21 @@ fn main() -> io::Result<()> {
         return remote::run_remote_api_bridge(&args[2..]);
     }
 
+    match args.get(1).map(String::as_str) {
+        #[cfg(unix)]
+        Some("voice-call-host") => std::process::exit(voice::run_host(&args[2..])?),
+        #[cfg(unix)]
+        Some("voice-attach") => std::process::exit(voice::run_attach(&args[2..])?),
+        #[cfg(not(unix))]
+        Some("voice-call-host" | "voice-attach") => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "voice calls are unsupported on this platform",
+            ));
+        }
+        _ => {}
+    }
+
     // Subcommands and flags (no TUI, no logging needed)
     if args.get(1).map(|s| s.as_str()) == Some("remote-client-bridge") {
         return remote::run_remote_client_bridge(&args[2..]);

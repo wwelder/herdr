@@ -24,7 +24,9 @@ pub(crate) use super::unix_common::{
 };
 
 mod bootstrap;
+mod voice;
 pub(crate) use bootstrap::{configure_server_daemon_context, prepare_server_process};
+pub(super) use voice::peer_pid as voice_peer_pid;
 
 mod shutdown;
 pub(crate) use shutdown::monitor_host_shutdown;

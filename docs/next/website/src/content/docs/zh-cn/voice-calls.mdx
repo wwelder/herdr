@@ -19,7 +19,10 @@ Herdr 使用你设备上的麦克风和扬声器，通过 SSH 将音频传送到
 静音状态保持不变。点按 **End** 会关闭麦克风和扬声器的两条连接。`agy` 显示
 “the microphone stopped” 表示通话已正常结束。
 
-移动窗格不会中断通话。替换智能体或将其转入后台会结束通话。状态显示为 `ended` 后即可重拨。
+移动窗格不会中断通话。替换智能体或将其转入后台会结束通话。
+
+挂断后，Herdr 最多等待 3 秒让 agy 的通话状态行消失，然后报告 `ended`。
+如果 `agy_stop_confirmed` 为 `false`，请等状态行消失后再重拨。
 
 每台主机同时只能有一通电话。切换网络时，Herdr 会保留通话 30 秒，等待 HerdrUp
 重新连接。这段时间智能体听到的是静音，错过的音频不会重播。
@@ -64,6 +67,8 @@ ANTIGRAVITY_MIC=127.0.0.1:47130 agy --conversation <id>
 | 现象 | 处理方法 |
 | --- | --- |
 | `voice_needs_restart` | 检查地址并按上文步骤恢复同一对话。修改 shell 变量无法更新正在运行的 `agy`。 |
+| `voice_agy_live` 或 `agy_already_live` | 智能体仍在通话中。请等通话状态行消失后再试。 |
+| `agy_start_timeout` | 10 秒内未出现新的 “Started voice chat” 提示。请查看窗格中的错误后再试。 |
 | `voice_busy` | 返回当前通话，或先挂断，再呼叫这台主机上的另一个智能体。 |
 | `voice_port_in_use` 或 `port_in_use` | 其他进程占用了回环端口。请释放该端口，或另选 `HERDR_VOICE_PORT`，再用一致的端口重启服务器和 `agy`。 |
 | `agy_did_not_connect` | 10 秒内未能建立全部两条音频连接。请查看智能体窗格中的错误，核对地址，确保输入框可见且为空后重试。 |

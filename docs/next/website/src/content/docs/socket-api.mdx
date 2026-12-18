@@ -509,9 +509,15 @@ the foreground process and the live call ID before each write attempt.
 A refusal cancels the host and returns the original error. The server
 checks the call again after writing. Attach as soon as the request succeeds.
 
-The host allows 10 seconds for both audio connections. Each TCP socket
-must belong to the pinned PID. Admission, heartbeat and caption reads
-verify that the same process, start time and executable still identify
+The host records the voice notices already on screen before publishing
+`starting`. It allows 10 seconds for a new “Started voice chat” notice and
+both audio connections. The host reports `agy_ended` when agy closes an
+audio connection or displays a stop notice after this call's start notice.
+A missing start notice gives `agy_start_timeout`.
+If agy replies “Live mode is already on,” the call ends with `agy_already_live`.
+
+Each TCP socket must belong to the pinned PID. Admission, heartbeat
+and caption reads verify that the same process, start time and executable still identify
 the only foreground Antigravity process on that terminal. The call follows
 pane moves. A missing terminal, pending replacement or lost foreground
 identity ends it with `agent_changed`.
@@ -522,15 +528,27 @@ identity ends it with `agent_changed`.
 | `voice_not_agy` | Herdr cannot verify a unique foreground `agy` process. |
 | `agent_changed` | The pinned agent changed before the prompt. |
 | `voice_call_ended` | The call ended during startup. Check the pane before retrying. |
+| `voice_agy_live` | The input-box check found agy's live status row. Nothing was written. Wait for the row to disappear before retrying. |
+| `voice_start_failed` | The host could not start, for example because it could not read the initial voice notices. Check the pane and retry. |
 | `input_box_has_text` or `input_box_unread` | Clear the draft or make the empty input box visible, then retry. |
 | `voice_needs_restart` | The running agent's `ANTIGRAVITY_MIC` is missing or differs from `127.0.0.1:<port>`. If Herdr cannot read the environment, it allows the attempt. |
 | `voice_busy` | Another call holds the host. The error data includes `active_call_id` and `active_pane_id`. A startup race with reason `busy` also returns this code. |
 | `voice_port_in_use` | The host could not bind the loopback port (`port_in_use`). |
 
-`voice.call.stop` requests hangup and waits up to 4 seconds for `ended`.
-Once `ended` is reported, the audio sockets and call lock are free for redial.
-If termination is unconfirmed, it returns `timeout`. Stopping an ended call is safe to repeat. `voice.call.status` lists the active
-call and calls that ended in the past 24 hours, newest first. A live record
+`voice.call.stop` waits up to 5 seconds for an `ended` record and returns
+`timeout` if none arrives. Stopping an ended call is safe to repeat.
+
+On hangup or reconnect expiry, the host closes both audio connections,
+then holds the call lock for up to 3 seconds while it checks whether agy's
+live row has disappeared or the pinned agent has gone. It releases the
+lock before publishing `ended`. The stop result, status record and final
+`S` frame can include `agy_stop_confirmed`. It is `true` when this check
+succeeds and `false` if the wait expires or the host dies. In that case,
+wait for the live row to clear before redialing. A natural end skips the
+wait and omits the field.
+
+`voice.call.status` lists the active call and calls that ended in the
+past 24 hours, newest first. A live record
 whose host process disappeared is reported as `ended` with `reason: "host_died"`.
 Each item in `calls` has this shape.
 
@@ -589,8 +607,8 @@ seconds forwarding speaker frames through EOF before the final `S`.
 `state` is `starting`, `listening`, `speaking`, `thinking`, `muted`,
 `reconnecting` or `ended`. Captions are strings when available, otherwise
 `null`. `reason` is `null`, `hangup`, `agy_ended`, `agent_changed`, `connection_lost`,
-`agy_did_not_connect`, `port_in_use` or `error:<text>`. Attaching to an
-unknown or ended call writes a single `S` frame
+`agy_did_not_connect`, `agy_start_timeout`, `agy_already_live`, `port_in_use`
+or `error:<text>`. Attaching to an unknown or ended call writes a single `S` frame
 `{"v":1,"call_id":"c1","state":"ended","reason":"no_such_call"}` and exits 2.
 
 The host reports `speaking` for 400 ms after a speaker frame. Otherwise it

@@ -346,7 +346,12 @@ PTY 写入器将 `/voice live` 和回车一次写入，每次尝试写入前都�
 和当前通话 ID。如果提交被拒绝，服务器会结束通话进程并返回原始错误。
 写入后服务器会再次确认通话仍在进行。成功返回后请立即连接。
 
-通话进程最多等待 10 秒，让 agy 建立两条音频连接。每条 TCP 连接的客户端套接字都必须
+通话进程会在发布 `starting` 前记录屏幕上已有的通话提示，然后最多等待 10 秒，
+让 agy 显示新的 “Started voice chat” 并建立两条音频连接。当 agy 关闭音频连接或在
+本次开始提示之后显示停止提示时，主机会报告 `agy_ended`。未看到开始提示时，通话以 `agy_start_timeout` 结束。
+如果 agy 回复 “Live mode is already on”，则以 `agy_already_live` 结束。
+
+每条 TCP 连接的客户端套接字都必须
 属于锁定的 PID。接入、心跳和读取字幕时，主机都会确认该终端前台只有一个 Antigravity
 进程，且 PID、启动时间和可执行文件都与原进程一致。移动窗格后通话仍跟随原终端。
 如果终端消失、新进程正等待替换原进程或前台身份不再匹配，通话以 `agent_changed` 结束。
@@ -357,14 +362,23 @@ PTY 写入器将 `/voice live` 和回车一次写入，每次尝试写入前都�
 | `voice_not_agy` | 无法确定唯一的前台 `agy` 进程。 |
 | `agent_changed` | 提交前目标智能体已更换。 |
 | `voice_call_ended` | 通话在启动期间结束。重试前请先检查窗格。 |
+| `voice_agy_live` | 检查输入框时仍能看到 agy 的通话状态行，未写入任何内容。请等状态行消失后再试。 |
+| `voice_start_failed` | 通话主机启动失败，例如无法读取初始通话提示。请检查窗格后重试。 |
 | `input_box_has_text` 或 `input_box_unread` | 清空草稿，确保空输入框可见后重试。 |
 | `voice_needs_restart` | 运行中的智能体缺少 `ANTIGRAVITY_MIC`，或其值与 `127.0.0.1:<port>` 不符。如果 Herdr 无法读取环境，则允许尝试启动。 |
 | `voice_busy` | 主机已有通话。错误数据中包含 `active_call_id` 和 `active_pane_id`。并发启动导致的 `busy` 也返回此错误码。 |
 | `voice_port_in_use` | 通话进程无法绑定回环端口（`port_in_use`）。 |
 
-`voice.call.stop` 请求挂断，最多等待 4 秒让通话进入 `ended` 状态。报告 `ended` 时音频套接字和通话锁均已释放，可立即重拨。
-若无法确认通话已结束，则返回 `timeout`。对已结束的
-通话可重复调用。`voice.call.status` 按从新到旧的顺序列出当前通话和过去 24 小时
+`voice.call.stop` 最多等待 5 秒确认 `ended` 记录，超时则返回 `timeout`。
+对已结束的通话可重复调用。
+
+挂断或重连超时后，主机会关闭两条音频连接并继续持有通话锁，最多等待 3 秒，
+直到 agy 的通话状态行消失或原智能体已离开。主机先释放锁，再发布 `ended`。
+停止结果、通话记录和最后一帧 `S` 可包含 `agy_stop_confirmed`。
+确认成功时该字段为 `true`，等待超时或主机异常退出时为 `false`。此时请等通话状态行
+消失后再重拨。若通话由 agy 自然结束，主机跳过等待并省略该字段。
+
+`voice.call.status` 按从新到旧的顺序列出当前通话和过去 24 小时
 内结束的通话。如果记录显示通话仍在进行，但通话进程已消失，则返回 `ended` 和
 `reason: "host_died"`。`calls` 中每条记录的结构如下。
 
@@ -420,7 +434,7 @@ JSON 使用 UTF-8，PCM 使用有符号 16 位小端单声道格式。
 `state` 的取值为 `starting`、`listening`、`speaking`、`thinking`、`muted`、
 `reconnecting` 或 `ended`。字幕可用时为字符串，否则为 `null`。
 `reason` 为 `null`、`hangup`、`agy_ended`、`agent_changed`、`connection_lost`、
-`agy_did_not_connect`、`port_in_use` 或 `error:<text>`。连接未知或已结束的
+`agy_did_not_connect`、`agy_start_timeout`、`agy_already_live`、`port_in_use` 或 `error:<text>`。连接未知或已结束的
 通话时，命令只写入一帧 `S`，内容为
 `{"v":1,"call_id":"c1","state":"ended","reason":"no_such_call"}`，随后以退出码 2 结束。
 

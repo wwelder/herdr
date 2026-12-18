@@ -349,7 +349,13 @@ worktree コマンドはライフサイクルイベントも発行します。`w
 プロセスを終了し、元のエラーを返します。書き込み後にも通話が継続中かを確認します。
 成功したらすぐに接続してください。
 
-音声接続が 2 本そろうまで最大 10 秒待ちます。各 TCP ソケットの所有者は元の PID で
+通話ホストは `starting` を公開する前に画面上の通話通知を記録し、新しい「Started voice chat」
+と 2 本の音声接続がそろうまで最大 10 秒待ちます。agy が音声接続を閉じた場合や、
+今回の開始通知より後に停止通知が表示された場合は `agy_ended` で終了します。
+開始通知がなければ `agy_start_timeout`、agy が「Live mode is already on」
+と返した場合は `agy_already_live` で終了します。
+
+各 TCP ソケットの所有者は元の PID で
 なければなりません。接続時、定期的な生存確認時、字幕の読み取り時に、PID、起動時刻、
 実行ファイルが一致するプロセスが同じ端末のフォアグラウンドで唯一の Antigravity
 であることを確認します。ペインの移動には追従します。端末がなくなった場合、
@@ -361,14 +367,24 @@ worktree コマンドはライフサイクルイベントも発行します。`w
 | `voice_not_agy` | フォアグラウンドの `agy` プロセスを 1 つに特定できません。 |
 | `agent_changed` | 送信前に対象のエージェントが変わりました。 |
 | `voice_call_ended` | 開始処理中に通話が終了しました。再試行する前にペインを確認してください。 |
+| `voice_agy_live` | 入力欄の確認時に agy の通話中の表示が残っていたため、何も書き込んでいません。表示が消えてから再試行してください。 |
+| `voice_start_failed` | 最初の通話通知を読み取れないなどの理由で通話ホストを起動できませんでした。ペインを確認して再試行してください。 |
 | `input_box_has_text` または `input_box_unread` | 下書きを消し、空の入力欄が見える状態で再試行してください。 |
 | `voice_needs_restart` | 実行中のエージェントで `ANTIGRAVITY_MIC` が未設定か `127.0.0.1:<port>` と異なります。Herdr が環境を読み取れない場合は開始を試みます。 |
 | `voice_busy` | ホストで別の通話が進行中です。エラーデータには `active_call_id` と `active_pane_id` が含まれます。同時起動による `busy` もこのコードになります。 |
 | `voice_port_in_use` | 通話プロセスがループバックポートにバインドできませんでした（`port_in_use`）。 |
 
-`voice.call.stop` は切断を要求し、`ended` になるまで最大 4 秒待ちます。`ended` を返す時点で音声ソケットと通話ロックは解放され、すぐに再発信できます。
-終了を確認できなければ `timeout` を返します。終了済みの
-通話にも繰り返し呼び出せます。`voice.call.status` は進行中の通話と過去 24 時間に
+`voice.call.stop` は `ended` の記録を最大 5 秒待ち、確認できなければ `timeout` を返します。
+終了済みの通話にも繰り返し呼び出せます。
+
+切断操作や再接続期限の経過時には、ホストは両方の音声接続を閉じてから、通話ロックを
+保持したまま、agy の通話中の表示が消えるか対象のエージェントがいなくなるまで最大 3 秒
+待ちます。ロックを解放した後に `ended` を公開します。停止結果、通話記録、最後の
+`S` フレームには、任意の `agy_stop_confirmed` が含まれます。確認できれば `true`、
+待機期限を過ぎた場合やホストが異常終了した場合は `false` です。その場合は通話中の表示が
+消えてから再発信してください。agy 側で自然に終了した場合は待機せず、このフィールドを省略します。
+
+`voice.call.status` は進行中の通話と過去 24 時間に
 終了した通話を新しい順に返します。記録が通話中のままプロセスが消えた場合は
 `ended` と `reason: "host_died"` を返します。`calls` の各項目は次の形式です。
 
@@ -426,7 +442,7 @@ JSON は UTF-8、PCM は符号付き 16 ビットのリトルエンディアン�
 `state` は `starting`、`listening`、`speaking`、`thinking`、`muted`、
 `reconnecting`、`ended` のいずれかです。字幕は取得できれば文字列、なければ
 `null` です。`reason` は `null`、`hangup`、`agy_ended`、`agent_changed`、`connection_lost`、
-`agy_did_not_connect`、`port_in_use` または `error:<text>` です。不明な通話や
+`agy_did_not_connect`、`agy_start_timeout`、`agy_already_live`、`port_in_use` または `error:<text>` です。不明な通話や
 終了済みの通話に接続すると、`S` フレーム
 `{"v":1,"call_id":"c1","state":"ended","reason":"no_such_call"}` を 1 件だけ書き込み、
 終了コード 2 で終了します。

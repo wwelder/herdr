@@ -23,7 +23,12 @@ connection, so the mute indicator in `agy` stays unchanged. **End** closes
 both audio connections. When `agy` reports “the microphone stopped,” the
 call has ended normally.
 
-The call follows the terminal when you move a pane. Replacing the agent or moving it into the background ends the call. Once the call shows `ended`, you can dial again.
+The call follows the terminal when you move a pane. Replacing the agent
+or moving it into the background ends the call.
+
+After hangup, Herdr waits up to 3 seconds for agy's live status row to
+disappear before reporting `ended`. If `agy_stop_confirmed` is `false`,
+wait until the row disappears before calling again.
 
 Only one call can run per host. If your network changes, Herdr keeps the
 call open for 30 seconds while HerdrUp reconnects. The agent hears silence
@@ -75,6 +80,8 @@ restore half duplex.
 | Symptom | What to do |
 | --- | --- |
 | `voice_needs_restart` | Check the address and resume the same conversation as described above. Changing a shell variable cannot update an already running `agy`. |
+| `voice_agy_live` or `agy_already_live` | The agent is still in a voice call. Wait for its live status row to disappear, then retry. |
+| `agy_start_timeout` | No new “Started voice chat” notice appeared within 10 seconds. Check the pane for an error before retrying. |
 | `voice_busy` | Return to the active call or end it before calling another agent on this host. |
 | `voice_port_in_use` or `port_in_use` | Another process holds the loopback port. Free it or choose a different `HERDR_VOICE_PORT` and restart the server and `agy` with matching ports. |
 | `agy_did_not_connect` | One or both audio connections failed to open within 10 seconds. Check the agent pane for an error, verify the address, and retry with the input box visible and empty. |

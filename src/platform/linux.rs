@@ -684,6 +684,14 @@ pub fn foreground_process_group_id_for_tty_fd(fd: RawFd) -> Option<u32> {
     (pgid > 0).then_some(pgid as u32)
 }
 
+pub(crate) fn process_executable(pid: u32) -> Option<String> {
+    std::fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()?
+        .into_os_string()
+        .into_string()
+        .ok()
+}
+
 /// Start time of `pid` in clock ticks since boot. It tells a process apart
 /// from a later one that reuses its pid.
 pub fn process_start_token(pid: u32) -> Option<u64> {

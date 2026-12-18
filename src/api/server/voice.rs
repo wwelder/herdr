@@ -8,11 +8,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use super::{
     dispatch_to_app_with_timeout, error_response_json, ApiRequestSender, APP_RESPONSE_TIMEOUT,
 };
+use crate::api::schema::AgyPin;
 use crate::api::schema::{
     Method, Request, ResponseResult, SuccessResponse, VoiceCallInfo, VoiceCallStartParams,
     VoiceCallStartResult, VoiceCallStatusResult, VoiceCallStopResult,
 };
-use crate::detect::Agent;
 use crate::voice::{self, CallStatus};
 
 const START_TIMEOUT: Duration = Duration::from_secs(2);
@@ -54,8 +54,7 @@ impl Failure {
 }
 
 struct Foreground {
-    pid: u32,
-    start: u64,
+    pin: AgyPin,
     microphone: Option<Option<String>>,
 }
 
@@ -81,16 +80,14 @@ impl CallHost for LocalHost {
                 "cannot verify the foreground agy process".into(),
             )
         };
-        let Some((Agent::Antigravity, pid)) =
-            shell_pid.and_then(crate::pane::identified_foreground_agent)
-        else {
+        let pin = shell_pid
+            .and_then(AgyPin::resolve)
+            .ok_or_else(unavailable)?;
+        let microphone = crate::platform::process_env_var(pin.pid, crate::voice_env::MIC_ENV);
+        if !pin.matches(shell_pid) {
             return Err(unavailable());
-        };
-        Ok(Foreground {
-            pid,
-            start: crate::platform::process_start_token(pid).ok_or_else(unavailable)?,
-            microphone: crate::platform::process_env_var(pid, "ANTIGRAVITY_MIC"),
-        })
+        }
+        Ok(Foreground { pin, microphone })
     }
 
     fn spawn(&self, mut command: Command) -> io::Result<u32> {
@@ -216,9 +213,11 @@ fn start(
         .arg("--terminal-id")
         .arg(&terminal_id)
         .arg("--agent-pid")
-        .arg(foreground.pid.to_string())
+        .arg(foreground.pin.pid.to_string())
         .arg("--agent-start")
-        .arg(foreground.start.to_string())
+        .arg(foreground.pin.start.to_string())
+        .arg("--agent-executable")
+        .arg(&foreground.pin.executable)
         .arg("--port")
         .arg(port.to_string())
         .arg("--dir")

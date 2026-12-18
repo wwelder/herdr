@@ -48,6 +48,7 @@ async fn voice_commands(root: &Path) {
     let socket = root.join("stub.sock");
     let api = UnixListener::bind(&socket).unwrap();
     let (requests, mut seen) = tokio::sync::mpsc::channel(8);
+    let expected_call = call_id.clone();
     let stub = tokio::spawn(async move {
         loop {
             let mut stream = BufReader::new(api.accept().await.unwrap().0);
@@ -55,10 +56,17 @@ async fn voice_commands(root: &Path) {
             stream.read_line(&mut line).await.unwrap();
             let request: Value = serde_json::from_str(&line).unwrap();
             assert_eq!(request["method"], "voice.call.pane");
+            assert_eq!(request["params"]["call_id"], expected_call);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64;
+            let deadline = request["params"]["deadline_unix_ms"].as_u64().unwrap();
+            assert!(deadline > now && deadline <= now + 2000);
             assert_eq!(
                 request["params"]["target"],
                 json!({
-                    "terminal_id":"t-stable", "agent_pid":42, "agent_start":123456
+                    "terminal_id":"t-stable", "pin":{"pid":42, "start":123456, "executable":"/test/agy"}
                 })
             );
             let result = match request["params"]["action"].as_str().unwrap() {
@@ -91,6 +99,8 @@ async fn voice_commands(root: &Path) {
             "42",
             "--agent-start",
             "123456",
+            "--agent-executable",
+            "/test/agy",
             "--agent-label",
             "fleet",
             "--port",

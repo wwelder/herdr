@@ -1513,7 +1513,7 @@ impl App {
 
     /// [`Self::agent_info`] for whatever the pane hosts, agent or not. A clear
     /// that forgot an inactive agent's claim answers with the shell it left.
-    fn pane_agent_info(
+    pub(super) fn pane_agent_info(
         &self,
         ws_idx: usize,
         pane_id: crate::layout::PaneId,

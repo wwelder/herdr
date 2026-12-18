@@ -1,6 +1,6 @@
 use super::*;
 use crate::api::server::remote_gate::test_app;
-use crate::detect::AgentState;
+use crate::detect::{Agent, AgentState};
 use serde_json::{json, Value};
 use std::cell::{Cell, RefCell};
 use std::fs::{self, File};
@@ -8,6 +8,7 @@ use std::fs::{self, File};
 struct FakeHost {
     app: test_app::Harness,
     mic: Option<Option<String>>,
+    verified: bool,
     lookups: Cell<usize>,
     spawns: Cell<usize>,
     end_reason: Option<&'static str>,
@@ -58,6 +59,7 @@ impl FakeHost {
         Self {
             app,
             mic: Some(Some(format!("127.0.0.1:{}", voice::voice_port()))),
+            verified: true,
             lookups: Cell::default(),
             spawns: Cell::default(),
             end_reason: None,
@@ -121,9 +123,18 @@ impl CallHost for FakeHost {
 
     fn foreground(&self, _: Option<u32>) -> Result<Foreground, Failure> {
         self.lookups.set(self.lookups.get() + 1);
+        if !self.verified {
+            return Err(Failure::Error(
+                "voice_not_agy",
+                "cannot verify the foreground agy process".into(),
+            ));
+        }
         Ok(Foreground {
-            pid: 42,
-            start: 123456,
+            pin: AgyPin {
+                pid: 42,
+                start: 123456,
+                executable: "/test/agy".into(),
+            },
             microphone: self.mic.clone(),
         })
     }
@@ -161,6 +172,8 @@ impl CallHost for FakeHost {
                 "42",
                 "--agent-start",
                 "123456",
+                "--agent-executable",
+                "/test/agy",
                 "--port",
                 &voice::voice_port().to_string(),
                 "--dir",
@@ -216,12 +229,14 @@ fn checks_target_and_agent_before_environment_then_busy_before_spawn() {
     let correct = host.mic.take();
     host.mic = Some(None);
     assert_eq!(host.start("absent")["error"]["code"], "agent_not_found");
+    host.verified = false;
     assert_eq!(host.start("other-agent")["error"]["code"], "voice_not_agy");
     assert_eq!(
         host.start(&host.app.pane_ids[1])["error"]["code"],
         "voice_not_agy"
     );
-    assert_eq!(host.lookups.get(), 0);
+    assert_eq!(host.lookups.get(), 2);
+    host.verified = true;
 
     let missing = host.start("llm-opt");
     assert_eq!(missing["error"]["code"], "voice_needs_restart");

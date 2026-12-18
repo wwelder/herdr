@@ -3601,6 +3601,22 @@ fn dispatch_to_app(
     response_write_complete: Option<std::sync::mpsc::Receiver<()>>,
     timeout_response: Option<(&str, &str)>,
 ) -> String {
+    #[cfg(unix)]
+    let timeout = if let Method::VoiceCallPane(params) = &request.method {
+        let Some(remaining) = crate::voice::voice_dir()
+            .ok()
+            .and_then(|dir| params.remaining(&dir))
+        else {
+            return error_response_json(
+                request.id,
+                "voice_call_expired",
+                "voice call ended or action expired".into(),
+            );
+        };
+        Some(timeout.unwrap_or(APP_RESPONSE_TIMEOUT).min(remaining))
+    } else {
+        timeout
+    };
     let request_id = request.id.clone();
     let (respond_to, response_rx) = std::sync::mpsc::channel();
     if let Err(err) = api_tx.send(ApiRequestMessage {

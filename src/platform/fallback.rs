@@ -251,6 +251,11 @@ pub fn session_processes(_child_pid: u32) -> Vec<u32> {
 pub fn signal_processes(_pids: &[u32], _signal: Signal) {}
 
 /// Unsupported platform stub.
+#[cfg(unix)]
+pub(crate) fn process_executable(_pid: u32) -> Option<String> {
+    None
+}
+
 pub fn process_start_token(_pid: u32) -> Option<u64> {
     None
 }

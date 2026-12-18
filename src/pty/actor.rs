@@ -6,6 +6,9 @@ pub(crate) fn submission_text_unwritten(source: &std::io::Error) -> std::io::Err
 
 #[derive(Clone)]
 pub(crate) struct SubmissionGuard {
+    /// Pinned submissions must also validate every attempt to write text.
+    #[cfg(unix)]
+    pub(crate) check_text: bool,
     pub(crate) occupant_unchanged: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
     pub(crate) watch: Option<std::sync::Arc<crate::terminal::PromptSubmitWatch>>,
 }
@@ -925,6 +928,8 @@ mod windows {
                     delay: Duration::ZERO,
                     deadline: None,
                     guard: Some(SubmissionGuard {
+                        #[cfg(unix)]
+                        check_text: false,
                         occupant_unchanged: Arc::new(|| false),
                         watch: Some(Arc::clone(&watch)),
                     }),

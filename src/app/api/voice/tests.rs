@@ -1,11 +1,17 @@
 use super::*;
+use crate::api::schema::{AgyPin, VoiceTarget};
 use crate::api::schema::{PaneMoveDestination, PaneMoveParams, SplitDirection};
+use crate::detect::Agent;
+use crate::guest::store::tests::TempDir;
 use crate::terminal::TurnOrigin;
 use crate::workspace::Workspace;
 use serde_json::Value;
+use std::fs::{self, File};
 
 struct Fixture {
     app: App,
+    dir: TempDir,
+    _lock: File,
     target: VoiceTarget,
     rx: tokio::sync::mpsc::Receiver<Bytes>,
 }
@@ -33,27 +39,60 @@ impl Fixture {
         let (runtime, rx) = TerminalRuntime::test_with_channel(80, 24);
         runtime.test_process_pty_bytes(rows.join("\r\n").as_bytes());
         app.terminal_runtimes.insert(terminal.clone(), runtime);
+        let dir = TempDir::new("voice");
+        fs::create_dir_all(&dir.0).unwrap();
+        let lock = File::create(dir.0.join("active.lock")).unwrap();
+        lock.try_lock().unwrap();
+        fs::write(dir.0.join("active.lock"), "call").unwrap();
+        crate::voice::CallStatus {
+            v: 1,
+            call_id: "call".into(),
+            pane_id: "w1:p1".into(),
+            agent: "agy".into(),
+            port: 47130,
+            pid: std::process::id(),
+            state: "listening".into(),
+            attached: true,
+            muted: false,
+            started_unix_ms: 1,
+            ended_unix_ms: None,
+            reason: None,
+        }
+        .save(&dir.0)
+        .unwrap();
         Self {
             app,
+            dir,
+            _lock: lock,
             target: VoiceTarget {
                 terminal_id: terminal.to_string(),
-                agent_pid: 0,
-                agent_start: 0,
+                pin: AgyPin {
+                    pid: 0,
+                    start: 0,
+                    executable: "/test/agy".into(),
+                },
             },
             rx,
         }
     }
 
     fn call(&mut self, action: VoiceAction) -> Value {
+        self.dispatch(self.params(action))
+    }
+
+    fn params(&self, action: VoiceAction) -> VoicePaneParams {
+        VoicePaneParams {
+            target: self.target.clone(),
+            action,
+            deadline_unix_ms: crate::app::actions::current_unix_ms() + 2000,
+            call_id: "call".into(),
+        }
+    }
+
+    fn dispatch(&mut self, params: VoicePaneParams) -> Value {
         let (tx, rx) = std::sync::mpsc::channel();
-        self.app.handle_voice_pane(
-            "v".into(),
-            VoicePaneParams {
-                target: self.target.clone(),
-                action,
-            },
-            tx,
-        );
+        self.app
+            .handle_voice_pane_in("v".into(), params, tx, self.dir.0.clone());
         serde_json::from_str(&rx.recv_timeout(Duration::from_secs(2)).unwrap()).unwrap()
     }
 
@@ -164,24 +203,62 @@ async fn voice_rejects_lost_or_replaced_agent_on_every_action() {
         VoiceAction::Unmute,
         VoiceAction::Stop,
     ] {
-        f.target.agent_start = 1;
+        let original = f.target.pin.clone();
+        f.target.pin.start = 1;
         assert_eq!(f.call(action)["error"]["code"], "agent_changed");
-        f.target.agent_start = 0;
-        for agent in [Some(Agent::Pi), None] {
-            f.app
-                .state
-                .terminals
-                .get_mut(f.target.terminal_id.as_str())
-                .unwrap()
-                .set_detected_state(agent, AgentState::Idle);
-            assert_eq!(f.call(action)["error"]["code"], "agent_changed");
-        }
-        f.app
-            .state
-            .terminals
-            .get_mut(f.target.terminal_id.as_str())
-            .unwrap()
-            .set_detected_state(Some(Agent::Antigravity), AgentState::Idle);
+        f.target.pin = original.clone();
+        f.target.pin.pid = 1;
+        assert_eq!(f.call(action)["error"]["code"], "agent_changed");
+        f.target.pin = original.clone();
+        f.target.pin.executable = "/bin/sh".into();
+        assert_eq!(f.call(action)["error"]["code"], "agent_changed");
+        f.target.pin = original;
     }
     assert!(f.rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn voice_stalled_app_rejects_expired_actions_and_stale_f6_after_new_call() {
+    let mut f = Fixture::new(&[RULE, ">", RULE, LIVE, RULE]);
+    for action in [
+        VoiceAction::Start,
+        VoiceAction::Stop,
+        VoiceAction::Mute,
+        VoiceAction::Unmute,
+        VoiceAction::Snapshot,
+    ] {
+        let mut queued = f.params(action);
+        // Simulate resuming after the caller's absolute deadline, even
+        // though both the original call lock and the original agy survive.
+        queued.deadline_unix_ms = crate::app::actions::current_unix_ms() - 1;
+        assert_eq!(f.dispatch(queued)["error"]["code"], "voice_call_expired");
+    }
+    let queued = f.params(VoiceAction::Mute);
+    assert!(queued.remaining(&f.dir.0).is_some());
+    fs::write(f.dir.0.join("active.lock"), "next").unwrap();
+    assert_eq!(f.dispatch(queued)["error"]["code"], "voice_call_expired");
+    fs::write(f.dir.0.join("active.lock"), "call").unwrap();
+    let mut ended = crate::voice::read_status(&f.dir.0, "call").unwrap();
+    ended.state = "ended".into();
+    ended.save(&f.dir.0).unwrap();
+    assert_eq!(
+        f.call(VoiceAction::Stop)["error"]["code"],
+        "voice_call_expired"
+    );
+    assert!(f.rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn voice_pinned_prompt_is_independent_of_screen_agent_hints() {
+    let mut f = Fixture::new(&[RULE, "\x1b[94m>\x1b[39m ", RULE, "? for shortcuts\x1b[2;3H"]);
+    f.app
+        .state
+        .terminals
+        .get_mut(f.target.terminal_id.as_str())
+        .unwrap()
+        .set_detected_state(None, AgentState::Idle);
+    let response = f.call(VoiceAction::Start);
+    assert!(response["result"].is_object(), "{response}");
+    assert_eq!(f.rx.try_recv().unwrap(), "/voice live");
+    assert_eq!(f.rx.try_recv().unwrap().as_ref(), b"\r");
 }

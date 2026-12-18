@@ -64,8 +64,15 @@ pub struct VoiceCallInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoiceTarget {
     pub terminal_id: String,
-    pub agent_pid: u32,
-    pub agent_start: u64,
+    pub pin: AgyPin,
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgyPin {
+    pub pid: u32,
+    pub start: u64,
+    pub executable: String,
 }
 
 #[cfg(unix)]
@@ -82,6 +89,8 @@ pub enum VoiceAction {
 #[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VoicePaneParams {
+    pub call_id: String,
+    pub deadline_unix_ms: u64,
     pub target: VoiceTarget,
     pub action: VoiceAction,
 }

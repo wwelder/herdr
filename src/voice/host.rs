@@ -45,6 +45,7 @@ pub(crate) fn run(args: &[String]) -> io::Result<i32> {
                 "terminal-id",
                 "agent-pid",
                 "agent-start",
+                "agent-executable",
             ]
             .map(|key| clap::Arg::new(key).long(key).required(true)),
         )
@@ -68,8 +69,11 @@ pub(crate) fn run(args: &[String]) -> io::Result<i32> {
     let bad_number = |err| io::Error::new(io::ErrorKind::InvalidInput, err);
     let target = VoiceTarget {
         terminal_id: required("terminal-id")?,
-        agent_pid: required("agent-pid")?.parse().map_err(bad_number)?,
-        agent_start: required("agent-start")?.parse().map_err(bad_number)?,
+        pin: crate::api::schema::AgyPin {
+            pid: required("agent-pid")?.parse().map_err(bad_number)?,
+            start: required("agent-start")?.parse().map_err(bad_number)?,
+            executable: required("agent-executable")?,
+        },
     };
     let port = args.remove_one::<u16>("port").unwrap_or_else(voice_port);
     let socket = args.remove_one::<String>("api-socket").map(PathBuf::from);
@@ -83,7 +87,7 @@ pub(crate) fn run(args: &[String]) -> io::Result<i32> {
         .with_writer(log)
         .try_init()
         .map_err(|e| io::Error::other(e.to_string()))?;
-    let api = Arc::new(LocalPane::new(target, socket));
+    let api = Arc::new(LocalPane::new(id.clone(), target, socket));
     let state = State::new(id, pane, agent, port);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

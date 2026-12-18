@@ -15,16 +15,21 @@ pub(super) trait Pane: Send + Sync + 'static {
 }
 
 pub(super) struct LocalPane {
+    call_id: String,
     client: ApiClient,
     target: VoiceTarget,
 }
 
 impl LocalPane {
-    pub fn new(target: VoiceTarget, socket: Option<PathBuf>) -> Self {
+    pub fn new(call_id: String, target: VoiceTarget, socket: Option<PathBuf>) -> Self {
         let client = socket.map_or_else(ApiClient::local, |path| {
             ApiClient::for_target(ConnectionTarget::SocketPath(path))
         });
-        Self { client, target }
+        Self {
+            call_id,
+            client,
+            target,
+        }
     }
 
     fn request(&self, action: VoiceAction) -> io::Result<Value> {
@@ -36,6 +41,9 @@ impl LocalPane {
         let request = Request {
             id: "voice-call-host".into(),
             method: Method::VoiceCallPane(VoicePaneParams {
+                call_id: self.call_id.clone(),
+                deadline_unix_ms: super::state::unix_ms()
+                    .saturating_add(timeout.as_millis() as u64),
                 target: self.target.clone(),
                 action,
             }),
@@ -63,7 +71,7 @@ impl Pane for LocalPane {
     fn verify_peer(&self, peer: SocketAddr, local: SocketAddr) -> bool {
         // Reconfirm occupancy after OS lookup. Only the pinned agy (or its
         // descendant), still in front of the original terminal, may stream.
-        crate::platform::voice_peer_in_pane(peer, local, self.target.agent_pid) == Some(true)
+        crate::platform::voice_peer_in_pane(peer, local, self.target.pin.pid) == Some(true)
             && self.snapshot().is_ok()
     }
 

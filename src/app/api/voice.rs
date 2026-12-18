@@ -8,21 +8,11 @@ use bytes::Bytes;
 use super::responses::{encode_error, encode_success};
 use crate::api::schema::{
     AgentPromptParams, InputSource, ReadFormat, ReadSource, ResponseResult, VoiceAction,
-    VoicePaneParams, VoiceTarget,
+    VoicePaneParams,
 };
 use crate::app::{api_helpers, App};
-use crate::detect::{Agent, AgentState};
+use crate::detect::AgentState;
 use crate::terminal::TerminalRuntime;
-
-fn still_foreground(shell: Option<u32>, target: &VoiceTarget) -> bool {
-    #[cfg(test)]
-    if shell.is_none() && target.agent_pid == 0 && target.agent_start == 0 {
-        return true; // Only the in-memory test runtime lacks a shell.
-    }
-    shell.and_then(crate::pane::identified_foreground_agent)
-        == Some((Agent::Antigravity, target.agent_pid))
-        && crate::platform::process_start_token(target.agent_pid) == Some(target.agent_start)
-}
 
 fn screen(runtime: &TerminalRuntime) -> String {
     // Detection always returns plain text. Recent keeps the bottom buffer
@@ -38,7 +28,35 @@ impl App {
         params: VoicePaneParams,
         reply: Sender<String>,
     ) -> bool {
-        let VoicePaneParams { target, action } = params;
+        let Ok(dir) = crate::voice::voice_dir() else {
+            let _ = reply.send(encode_error(
+                id,
+                "voice_call_expired",
+                "voice registry unavailable",
+            ));
+            return false;
+        };
+        self.handle_voice_pane_in(id, params, reply, dir)
+    }
+
+    fn handle_voice_pane_in(
+        &mut self,
+        id: String,
+        params: VoicePaneParams,
+        reply: Sender<String>,
+        dir: std::path::PathBuf,
+    ) -> bool {
+        // The app queue can outlive the connection's response timeout.
+        if params.remaining(&dir).is_none() {
+            let _ = reply.send(encode_error(
+                id,
+                "voice_call_expired",
+                "voice call ended or action expired",
+            ));
+            return false;
+        }
+        let target = &params.target;
+        let action = params.action;
         let changed = || {
             let _ = reply.send(encode_error(
                 id.clone(),
@@ -60,13 +78,11 @@ impl App {
             return changed();
         };
         let shell = runtime.child_pid();
-        if terminal.effective_known_agent() != Some(Agent::Antigravity)
-            || terminal.managed_agent_launch_pending()
-            || !still_foreground(shell, &target)
-        {
+        if terminal.managed_agent_launch_pending() || !target.pin.matches(shell) {
             return changed();
         }
-        let guard = Arc::new(move || still_foreground(shell, &target));
+        let guard =
+            Arc::new(move || params.remaining(&dir).is_some() && params.target.pin.matches(shell));
         match action {
             VoiceAction::Snapshot => {
                 let _ = reply.send(encode_success(
@@ -96,7 +112,11 @@ impl App {
                         resize_settling: None,
                     },
                     true,
-                    Some(guard),
+                    Some(super::agents::PinnedPrompt {
+                        target: pane,
+                        expected: crate::detect::Agent::Antigravity,
+                        current: guard,
+                    }),
                     reply,
                 )
             }
@@ -120,6 +140,7 @@ impl App {
                     None,
                     Some(crate::pty::SubmissionGuard {
                         occupant_unchanged: guard,
+                        check_text: true,
                         watch: None,
                     }),
                 );

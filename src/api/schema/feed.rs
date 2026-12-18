@@ -96,8 +96,9 @@ pub struct FeedHistoryStep {
 /// Parameters for `feed.discuss`: the owner says something about card `id` of `source`
 /// without answering it, on a card still open (a discussion) or one answered or done (a
 /// follow-up). The card, its answer and its state stay as they are. `generation` is the
-/// question the owner saw, when the card has one; `images` are `gram.upload_chunk`
-/// uploads, at most four PNG or JPEG images of at most 5 MiB each.
+/// question the owner saw, when the card has one; `images` are uploads staged with
+/// `feed.upload_chunk` (on this machine, never relayed), at most four PNG or JPEG images of
+/// at most 5 MiB each. A refused `feed.discuss` discards its uploads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FeedDiscussParams {
     pub source: String,
@@ -162,17 +163,19 @@ pub struct FeedQuestionRef {
     pub generation: String,
 }
 
-/// Where waking `on-reply` with an answer stands. herdr wakes it at least once: again,
-/// with backoff, until it exits 0 or the answer has a receipt, for a day after the
-/// answer; `feed.recover` wakes it again after that.
+/// Where waking a source's program stands: `on-reply` with an answer (`FeedReceipt::wake`)
+/// or `on-message` with one of the owner's messages (`FeedMessage::wake`). herdr wakes it at
+/// least once, then again with backoff until it exits 0 (or, for an answer, the answer has
+/// a receipt), for a day. A failed answer can be woken again with `feed.recover`; a failed
+/// message can't (the owner sends it again).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum FeedWakeStatus {
     /// Not yet woken, or the last attempt failed and herdr tries again at `next`.
     Pending,
-    /// `on-reply` took the answer (exited 0). Not a receipt.
+    /// The program took it (exited 0). Not a receipt.
     Woken,
-    /// herdr stopped trying; `feed.recover` wakes it again.
+    /// herdr stopped trying (for an answer, `feed.recover` wakes it again).
     Failed,
 }
 
@@ -188,7 +191,7 @@ pub struct FeedWake {
     /// When herdr tries again, while pending.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<String>,
-    /// What `on-reply` printed, or why the last attempt failed.
+    /// What the program printed, or why the last attempt failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }

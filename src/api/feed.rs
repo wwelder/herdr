@@ -49,8 +49,8 @@ use time::OffsetDateTime;
 
 use crate::api::schema::{
     ErrorBody, ErrorResponse, FeedActParams, FeedAskWaitParams, FeedCardInfo, FeedDiscussParams,
-    FeedImageParams, FeedMarkParams, FeedMessage, FeedMessagesParams, FeedReceiptParams,
-    FeedRecoverParams, FeedReplyParams, FeedWake, ResponseResult, SuccessResponse,
+    FeedImageParams, FeedMarkParams, FeedMessagesParams, FeedReceiptParams, FeedRecoverParams,
+    FeedReplyParams, FeedWake, GramUploadChunkParams, ResponseResult, SuccessResponse,
 };
 
 /// A card is served whole, up to this size; a larger one is listed with an error.
@@ -770,6 +770,12 @@ pub(crate) fn discuss_response(request_id: String, params: &FeedDiscussParams) -
         }
         discussed
     })();
+    // A refused message leaves its uploads to nobody: they are discarded, as the CLI does.
+    if discussed.is_err() {
+        for image in &params.images {
+            let _ = crate::persist::gram_files::discard_staged(&image.upload_id);
+        }
+    }
     match discussed {
         Ok((message, output)) => serde_json::to_string(&SuccessResponse {
             id: request_id,
@@ -798,9 +804,55 @@ pub(crate) fn messages_response(request_id: String, params: &FeedMessagesParams)
     .expect("feed.messages response serializes")
 }
 
-/// The owner's messages about the `cards` `feed.list` lists ([`messages`]).
-pub(crate) fn list_messages(dir: &Path, cards: &[FeedCardInfo]) -> Vec<FeedMessage> {
-    messages::listed(dir, cards)
+/// `feed.list`, on the API connection thread like the other Feed requests, so reading the
+/// cards and the owner's messages about them ([`messages`]) never holds up the app loop.
+pub(crate) fn list_response(request_id: String) -> String {
+    let dir = feeds_dir();
+    let cards = list(&dir, OffsetDateTime::now_utc());
+    let messages = messages::listed(&dir, &cards);
+    serde_json::to_string(&SuccessResponse {
+        id: request_id,
+        result: ResponseResult::FeedList { cards, messages },
+    })
+    .expect("feed.list response serializes")
+}
+
+/// `feed.upload_chunk`: one piece of an image for `feed.discuss`, staged on this machine
+/// whatever Gram coordinator it uses (a `gram.upload_chunk` may be relayed to another), so
+/// the `feed.discuss` here finds it. One writer per upload, as `gram.upload_chunk`.
+pub(crate) fn upload_chunk_response(request_id: String, params: &GramUploadChunkParams) -> String {
+    use base64::Engine as _;
+    let staged = (|| {
+        let Some(_claim) = crate::api::UploadClaim::acquire(&params.upload_id) else {
+            return Err(error(
+                "upload_in_progress",
+                "another writer owns this upload_id",
+            ));
+        };
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(params.data_base64.as_bytes())
+            .map_err(|_| error("invalid_params", "data_base64 is not valid base64"))?;
+        crate::persist::gram_files::append_chunk(&params.upload_id, params.offset, &bytes).map_err(
+            |err| {
+                if err.kind() == std::io::ErrorKind::InvalidInput {
+                    error("invalid_params", err.to_string())
+                } else {
+                    error("feed_upload_failed", err.to_string())
+                }
+            },
+        )
+    })();
+    match staged {
+        Ok(()) => serde_json::to_string(&SuccessResponse {
+            id: request_id,
+            result: ResponseResult::Ok {},
+        }),
+        Err(error) => serde_json::to_string(&ErrorResponse {
+            id: request_id,
+            error,
+        }),
+    }
+    .expect("feed.upload_chunk response serializes")
 }
 
 /// Takes the staged uploads a `feed.ask_images` names ([`images::claim`]).

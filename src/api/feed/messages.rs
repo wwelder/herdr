@@ -15,7 +15,13 @@
 //! A card's messages are kept while anything of the card is (its card, its waiting question,
 //! a kept answer or receipt: [`super::images::has_record`]) and at least [`KEEP_SECS`]; then
 //! the tick removes them.
+//!
+//! The store is herdr's alone. Its entries are known by their exact names and types
+//! ([`entry`]); nothing else in it is read, counted or removed. Nothing is read, written or
+//! locked through a link, and a store or `.herdr` that is a link is not used at all.
 
+use std::fs::{File, OpenOptions};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -23,10 +29,10 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use super::images::{self, PendingImages};
-use super::{answer_id, answer_time, error, is_name, names, private_dir, write_private};
-use super::{with_lock, STATE_DIR};
+use super::{answer_id, error, is_name, names, private_dir, write_private, STATE_DIR};
 use crate::api::schema::{
-    ErrorBody, FeedCardImage, FeedDiscussParams, FeedMessage, FeedWake, FeedWakeStatus,
+    ErrorBody, FeedCardImage, FeedCardInfo, FeedDiscussParams, FeedMessage, FeedWake,
+    FeedWakeStatus,
 };
 
 /// herdr's folder for messages, in a source's [`STATE_DIR`].
@@ -40,6 +46,8 @@ const TEXT_MAX_CHARS: usize = 4000;
 const MAX_PER_CARD: usize = 200;
 /// The largest record read back: the text, its images and their names fit well within it.
 const RECORD_MAX_BYTES: u64 = 64 * 1024;
+/// The largest wake state read back.
+const WAKE_MAX_BYTES: u64 = 16 * 1024;
 /// A message is kept at least this long, and longer while anything of its card is.
 const KEEP_SECS: i64 = super::ANSWERED_KEEP.as_secs() as i64;
 
@@ -65,9 +73,33 @@ struct Record {
     wake: bool,
 }
 
-/// A message's token as herdr makes them (as an answer's): it names exactly one message.
+/// A token as herdr mints them ([`answer_id`]): Unix seconds, `-`, then 16 lowercase hex
+/// digits. It names exactly one message.
 pub(super) fn is_token(token: &str) -> bool {
-    is_name(token) && !token.contains('@') && answer_time(token).is_some()
+    token_time(token).is_some()
+}
+
+/// When the message (or answer) `token` names was sent, in Unix seconds; none for anything
+/// that is not a token as herdr mints them.
+fn token_time(token: &str) -> Option<i64> {
+    let (seconds, random) = token.split_once('-')?;
+    let plain_seconds = !seconds.is_empty()
+        && seconds.bytes().all(|byte| byte.is_ascii_digit())
+        && (seconds == "0" || !seconds.starts_with('0'));
+    let plain_random = random.len() == 16
+        && random
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    if !plain_seconds || !plain_random {
+        return None;
+    }
+    seconds.parse().ok()
+}
+
+/// An id a card can have in `feed.list`: a plain name that is not a card's reply
+/// (`<id>.reply.json`).
+fn is_card_id(id: &str) -> bool {
+    is_name(id) && !format!("{id}.json").ends_with(super::REPLY_SUFFIX)
 }
 
 pub(super) fn store(source: &Path) -> PathBuf {
@@ -81,12 +113,27 @@ fn has_store(source: &Path) -> bool {
     images::is_real_dir(&source.join(STATE_DIR)) && images::is_real_dir(&store(source))
 }
 
+/// The source's message store, made if it isn't there. `.herdr` is checked to be a folder,
+/// not a link, before anything is made in it.
+fn make_store(source: &Path) -> std::io::Result<PathBuf> {
+    for dir in [source.join(STATE_DIR), store(source)] {
+        private_dir(&dir)?;
+        if !images::is_real_dir(&dir) {
+            return Err(std::io::Error::other(format!(
+                "{} is not a directory",
+                dir.display()
+            )));
+        }
+    }
+    Ok(store(source))
+}
+
 fn path(source: &Path, id: &str, token: &str, suffix: &str) -> PathBuf {
     store(source).join(format!("{token}@{id}{suffix}"))
 }
 
 /// The folder of a message's images.
-pub(super) fn folder(source: &Path, id: &str, token: &str) -> PathBuf {
+fn folder(source: &Path, id: &str, token: &str) -> PathBuf {
     path(source, id, token, "")
 }
 
@@ -94,36 +141,154 @@ fn write_failed(err: impl std::fmt::Display) -> ErrorBody {
     error("feed_write_failed", err.to_string())
 }
 
-/// Every `(token, id)` of a message kept in `source`, from the names of its records.
-fn keys(source: &Path) -> Vec<(String, String)> {
+/// Whether nothing is at `path`. An error other than "not there" is not taken for absence.
+fn absent(path: &Path) -> bool {
+    matches!(std::fs::symlink_metadata(path), Err(err) if err.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Makes `options` refuse a link at `path` and never wait on a FIFO there.
+#[cfg(unix)]
+fn no_follow(options: &mut OpenOptions, _path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn no_follow(_options: &mut OpenOptions, path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::other("a link")),
+        _ => Ok(()),
+    }
+}
+
+/// Opens `path` with `options` only if it is a regular file there, not a link to one.
+fn open_regular(path: &Path, options: &mut OpenOptions) -> std::io::Result<File> {
+    no_follow(options, path)?;
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    Ok(file)
+}
+
+/// The bytes of the regular file at `path`, if it holds at most `max`.
+fn read_bounded(path: &Path, max: u64) -> Option<Vec<u8>> {
+    let file = open_regular(path, OpenOptions::new().read(true)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(max + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= max).then_some(bytes)
+}
+
+/// The lock file at `path`, made if it isn't there.
+fn open_lock(path: &Path) -> std::io::Result<File> {
+    open_regular(
+        path,
+        OpenOptions::new().create(true).truncate(false).write(true),
+    )
+}
+
+/// Runs `operation` holding the store's lock, which keeps a message being written and the
+/// sweep of what one cut short left apart. The store must be herdr's ([`has_store`]).
+fn with_store_lock<T>(
+    source: &Path,
+    operation: impl FnOnce() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let lock = open_lock(&store(source).join(".lock"))?;
+    lock.lock()?;
+    operation()
+}
+
+/// What an entry of the store is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// `<token>@<id>.json`, a file: the message.
+    Record,
+    /// `<token>@<id>.wake`, a file: how waking `on-message` with it went.
+    Wake,
+    /// `<token>@<id>.lock`, a file: held while it is woken or removed.
+    Lock,
+    /// `<token>@<id>`, a folder: its images.
+    Images,
+    /// `.<token>@<id>.json.<pid>.tmp` or the same of its wake, a file: what [`write_private`]
+    /// leaves when it is cut short.
+    Temp,
+}
+
+/// One entry of a message store, as herdr names it.
+struct Entry {
+    kind: Kind,
+    token: String,
+    id: String,
+    name: String,
+}
+
+/// What the store entry `name` of type `file_type` is; none for anything herdr does not
+/// write there, which is then neither read, counted nor removed.
+fn entry(name: &str, file_type: std::fs::FileType) -> Option<Entry> {
+    let (kind, stem) = if file_type.is_dir() {
+        (Kind::Images, name)
+    } else if !file_type.is_file() {
+        return None;
+    } else if let Some(hidden) = name.strip_prefix('.') {
+        let (written, pid) = hidden.strip_suffix(".tmp")?.rsplit_once('.')?;
+        if pid.is_empty() || !pid.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let stem = written
+            .strip_suffix(".json")
+            .or_else(|| written.strip_suffix(".wake"))?;
+        (Kind::Temp, stem)
+    } else {
+        [
+            (".json", Kind::Record),
+            (".wake", Kind::Wake),
+            (".lock", Kind::Lock),
+        ]
+        .into_iter()
+        .find_map(|(suffix, kind)| Some((kind, name.strip_suffix(suffix)?)))?
+    };
+    let (token, id) = stem.split_once('@')?;
+    (is_token(token) && is_card_id(id)).then(|| Entry {
+        kind,
+        token: token.to_owned(),
+        id: id.to_owned(),
+        name: name.to_owned(),
+    })
+}
+
+/// Every entry herdr wrote in `source`'s message store; none when it has no store herdr made.
+fn entries(source: &Path) -> Vec<Entry> {
     if !has_store(source) {
         return Vec::new();
     }
-    names(&store(source))
-        .into_iter()
-        .filter_map(|name| {
-            let (token, id) = name.strip_suffix(".json")?.split_once('@')?;
-            (is_token(token) && is_name(id)).then(|| (token.to_owned(), id.to_owned()))
-        })
-        .collect()
+    let Ok(read) = std::fs::read_dir(store(source)) else {
+        return Vec::new();
+    };
+    let mut found: Vec<Entry> = read
+        .flatten()
+        .filter_map(|item| entry(item.file_name().to_str()?, item.file_type().ok()?))
+        .collect();
+    found.sort_by(|a, b| a.name.cmp(&b.name));
+    found
 }
 
-/// The record of message `token` about `id`; none when there is none or it can't be read
-/// as one herdr wrote.
-fn read(source: &Path, id: &str, token: &str) -> Option<Record> {
-    let path = path(source, id, token, ".json");
-    let meta = std::fs::symlink_metadata(&path).ok()?;
-    if !meta.is_file() || meta.len() > RECORD_MAX_BYTES {
-        return None;
-    }
-    let record: Record = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    (record.v == VERSION && record.id == id && record.message == token).then_some(record)
+/// The record of message `token` about `id` in `source` (named `source_name`); none when
+/// there is none or it is not one herdr wrote there.
+fn read(source: &Path, source_name: &str, id: &str, token: &str) -> Option<Record> {
+    let bytes = read_bounded(&path(source, id, token, ".json"), RECORD_MAX_BYTES)?;
+    let record: Record = serde_json::from_slice(&bytes).ok()?;
+    (record.v == VERSION
+        && record.source == source_name
+        && record.id == id
+        && record.message == token)
+        .then_some(record)
 }
 
 fn info(source: &Path, source_name: &str, record: Record) -> FeedMessage {
     let wake = record
         .wake
-        .then(|| read_wake(source, &record.id, &record.message));
+        .then(|| load_wake(source, &record.id, &record.message).unwrap_or_else(unreadable_wake));
     FeedMessage {
         source: source_name.to_owned(),
         id: record.id,
@@ -136,23 +301,38 @@ fn info(source: &Path, source_name: &str, record: Record) -> FeedMessage {
     }
 }
 
-/// The messages kept about `id` in `source`, oldest first, in the order they were sent.
-fn of(source: &Path, source_name: &str, id: Option<&str>) -> Vec<FeedMessage> {
-    let mut found: Vec<Record> = keys(source)
-        .into_iter()
-        .filter(|(_, of)| id.is_none_or(|id| id == of))
-        .filter_map(|(token, id)| read(source, &id, &token))
-        .collect();
-    found.sort_by(|a, b| a.sent.cmp(&b.sent).then_with(|| a.message.cmp(&b.message)));
+/// The messages kept under `dir` in `sources` about the cards `wanted` takes, oldest first
+/// across them all. A record is read only when its name says it is about a wanted card.
+fn gather(dir: &Path, sources: &[&str], wanted: &dyn Fn(&str, &str) -> bool) -> Vec<FeedMessage> {
+    let mut found: Vec<(&str, Record)> = Vec::new();
+    for &source_name in sources {
+        if !is_name(source_name) {
+            continue;
+        }
+        let source = dir.join(source_name);
+        for entry in entries(&source) {
+            if entry.kind == Kind::Record && wanted(source_name, &entry.id) {
+                if let Some(record) = read(&source, source_name, &entry.id, &entry.token) {
+                    found.push((source_name, record));
+                }
+            }
+        }
+    }
+    found.sort_by(|(a_source, a), (b_source, b)| {
+        a.sent
+            .cmp(&b.sent)
+            .then_with(|| a_source.cmp(b_source))
+            .then_with(|| a.message.cmp(&b.message))
+    });
     found
         .into_iter()
-        .map(|record| info(source, source_name, record))
+        .map(|(source_name, record)| info(&dir.join(source_name), source_name, record))
         .collect()
 }
 
 /// The messages about the cards `feed.list` lists (an entry's card is its `id` up to any
-/// `/`), by source, each source's oldest first.
-pub(super) fn listed(dir: &Path, cards: &[crate::api::schema::FeedCardInfo]) -> Vec<FeedMessage> {
+/// `/`), oldest first.
+pub(super) fn listed(dir: &Path, cards: &[FeedCardInfo]) -> Vec<FeedMessage> {
     let listed: std::collections::HashSet<(&str, &str)> = cards
         .iter()
         .map(|card| {
@@ -166,23 +346,75 @@ pub(super) fn listed(dir: &Path, cards: &[crate::api::schema::FeedCardInfo]) -> 
     let mut sources: Vec<&str> = listed.iter().map(|(source, _)| *source).collect();
     sources.sort_unstable();
     sources.dedup();
-    sources
-        .into_iter()
-        .filter(|source| is_name(source))
-        .flat_map(|source| {
-            of(&dir.join(source), source, None)
-                .into_iter()
-                .filter(|message| listed.contains(&(source, message.id.as_str())))
-        })
-        .collect()
+    gather(dir, &sources, &|source, id| listed.contains(&(source, id)))
 }
 
 /// `feed.messages`: the messages about card `id` of `source`, oldest first.
 pub(super) fn about(dir: &Path, source: &str, id: &str) -> Result<Vec<FeedMessage>, ErrorBody> {
-    if !is_name(source) || !is_name(id) {
-        return Err(error("invalid_params", "source and id must be plain names"));
+    if !is_name(source) || !is_card_id(id) {
+        return Err(error(
+            "invalid_params",
+            "source must be a plain name and id a card's",
+        ));
     }
-    Ok(of(&dir.join(source), source, Some(id)))
+    Ok(gather(dir, &[source], &|_, of| of == id))
+}
+
+/// The folder of message `token` about `id` of `source` (named `source_name`), when the
+/// message lists image `sha256`: `feed.image` serves a message's own images only.
+pub(super) fn image_folder(
+    source: &Path,
+    source_name: &str,
+    id: &str,
+    token: &str,
+    sha256: &str,
+) -> Option<PathBuf> {
+    if !has_store(source) {
+        return None;
+    }
+    let record = read(source, source_name, id, token)?;
+    record
+        .images
+        .iter()
+        .any(|image| image.sha256 == sha256)
+        .then(|| folder(source, id, token))
+}
+
+/// Whether herdr knows card `id` of `source`, each record found by its exact name: the card,
+/// its waiting question, or an answer kept for it or a receipt of it. An error other than
+/// "not there" is said rather than taken for either.
+fn card_known(source: &Path, id: &str) -> std::io::Result<bool> {
+    let card = format!("{id}.json");
+    for path in [
+        source.join(&card),
+        super::receipts::waiting_dir(source).join(&card),
+    ] {
+        match std::fs::metadata(&path) {
+            Ok(meta) if meta.is_file() => return Ok(true),
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    let answer_of = |name: &str| {
+        name.strip_suffix(".json")
+            .and_then(|stem| stem.split_once('@'))
+            .is_some_and(|(answer, of)| of == id && is_token(answer))
+    };
+    for dir in [source.join(STATE_DIR), super::receipts::store(source)] {
+        let read = match std::fs::read_dir(&dir) {
+            Ok(read) => read,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        for item in read {
+            let item = item?;
+            if item.file_name().to_str().is_some_and(answer_of) && item.file_type()?.is_file() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// `feed.discuss`: keeps what the owner said about a card, with the images `pending` holds
@@ -196,8 +428,8 @@ pub(super) fn discuss(
     now: OffsetDateTime,
 ) -> Result<(FeedMessage, Option<String>), ErrorBody> {
     let invalid = |message: &str| error("invalid_params", message);
-    if !is_name(&params.source) || !is_name(&params.id) {
-        return Err(invalid("source and id must be plain names"));
+    if !is_name(&params.source) || !is_card_id(&params.id) {
+        return Err(invalid("source must be a plain name and id a card's"));
     }
     if params.text.trim().is_empty() {
         return Err(invalid("text is required"));
@@ -215,28 +447,35 @@ pub(super) fn discuss(
         return Err(invalid("generation must be a receipt_generation"));
     }
     let source = dir.join(&params.source);
-    if !source.is_dir() || !images::has_record(&source, &params.id) {
-        return Err(error(
+    let not_found = || {
+        error(
             "feed_card_not_found",
             format!("no card {}/{} on this machine", params.source, params.id),
-        ));
+        )
+    };
+    if !source.is_dir() {
+        return Err(not_found());
     }
-    private_dir(&source.join(STATE_DIR))
-        .and_then(|()| private_dir(&store(&source)))
-        .map_err(write_failed)?;
-    if !has_store(&source) {
-        return Err(write_failed(format!(
-            "{} is not a directory",
-            store(&source).display()
-        )));
+    match card_known(&source, &params.id) {
+        Ok(true) => {}
+        Ok(false) => return Err(not_found()),
+        Err(err) => {
+            return Err(error(
+                "feed_read_failed",
+                format!(
+                    "couldn't look for card {}/{}: {err}",
+                    params.source, params.id
+                ),
+            ))
+        }
     }
-    let record = with_lock(&store(&source).join(".lock"), || {
-        if keys(&source)
+    make_store(&source).map_err(write_failed)?;
+    let record = with_store_lock(&source, || {
+        let kept = entries(&source)
             .iter()
-            .filter(|(_, id)| *id == params.id)
-            .count()
-            >= MAX_PER_CARD
-        {
+            .filter(|entry| entry.kind == Kind::Record && entry.id == params.id)
+            .count();
+        if kept >= MAX_PER_CARD {
             return Ok(Err(error(
                 "feed_messages_full",
                 format!("this card already has {MAX_PER_CARD} messages"),
@@ -299,19 +538,22 @@ pub(super) fn discuss(
 }
 
 /// How waking `on-message` with one message went: `<token>@<id>.wake`, written only by the
-/// holder of the message's lock (or by the call that creates the message). One that can't be
-/// read is due now.
-fn read_wake(source: &Path, id: &str, token: &str) -> FeedWake {
-    std::fs::read(path(source, id, token, ".wake"))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or(FeedWake {
-            status: FeedWakeStatus::Pending,
-            attempts: 0,
-            at: None,
-            next: None,
-            detail: Some("the wake record can't be read".to_owned()),
-        })
+/// holder of the message's lock (or by the call that creates the message, before the
+/// message exists). None when it can't be read.
+fn load_wake(source: &Path, id: &str, token: &str) -> Option<FeedWake> {
+    let bytes = read_bounded(&path(source, id, token, ".wake"), WAKE_MAX_BYTES)?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// What is shown, and done, for a wake whose state can't be read: due now.
+fn unreadable_wake() -> FeedWake {
+    FeedWake {
+        status: FeedWakeStatus::Pending,
+        attempts: 0,
+        at: None,
+        next: None,
+        detail: Some("the wake record can't be read".to_owned()),
+    }
 }
 
 fn write_wake(source: &Path, record: &Record, wake: &FeedWake) -> std::io::Result<()> {
@@ -325,7 +567,7 @@ fn write_wake(source: &Path, record: &Record, wake: &FeedWake) -> std::io::Resul
 enum Woke {
     /// Another server is running `on-message` for it right now.
     Busy,
-    /// Not due.
+    /// Not due, done, or given up.
     Skipped,
     /// `on-message` ran: what it said, or why it failed.
     Ran(Result<Option<String>, String>),
@@ -361,14 +603,10 @@ fn payload(source: &Path, record: &Record) -> Vec<u8> {
 
 /// Runs the source's `on-message` once for `record` when it is due, unless another server is
 /// running it right now. The attempt is recorded before the program starts, so one that is
-/// cut short runs again.
+/// cut short runs again. The first attempt runs however late; after that, a message older
+/// than a day is given up without running the program.
 fn wake(source: &Path, record: &Record, timeout: Duration, now: OffsetDateTime) -> Woke {
-    let lock = match std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path(source, &record.id, &record.message, ".lock"))
-    {
+    let lock = match open_lock(&path(source, &record.id, &record.message, ".lock")) {
         Ok(lock) => lock,
         Err(err) => return Woke::Ran(Err(err.to_string())),
     };
@@ -377,18 +615,32 @@ fn wake(source: &Path, record: &Record, timeout: Duration, now: OffsetDateTime) 
         Err(std::fs::TryLockError::WouldBlock) => return Woke::Busy,
         Err(std::fs::TryLockError::Error(err)) => return Woke::Ran(Err(err.to_string())),
     }
-    let mut state = read_wake(source, &record.id, &record.message);
-    let due = state.status == FeedWakeStatus::Pending
-        && state
-            .next
-            .as_deref()
-            .and_then(super::receipts::parse_stamp)
-            .is_none_or(|next| next <= now.unix_timestamp());
+    let loaded = load_wake(source, &record.id, &record.message);
+    let first = loaded.as_ref().is_some_and(|state| state.attempts == 0);
+    let mut state = loaded.unwrap_or_else(unreadable_wake);
+    if state.status != FeedWakeStatus::Pending {
+        return Woke::Skipped;
+    }
+    let expired = token_time(&record.message).is_none_or(|at| {
+        now.unix_timestamp().saturating_sub(at) >= super::receipts::WAKE_GIVE_UP_SECS
+    });
+    if expired && !first {
+        state.status = FeedWakeStatus::Failed;
+        state.next = None;
+        if let Err(err) = write_wake(source, record, &state) {
+            tracing::warn!(error = %err, "feed: couldn't record that on-message was given up");
+        }
+        return Woke::Skipped;
+    }
+    let due = state
+        .next
+        .as_deref()
+        .and_then(super::receipts::parse_stamp)
+        .is_none_or(|next| next <= now.unix_timestamp());
     if !due {
         return Woke::Skipped;
     }
     state.attempts = state.attempts.saturating_add(1);
-    state.status = FeedWakeStatus::Pending;
     state.at = Some(super::stamp(now));
     state.next = Some(super::stamp(now + super::receipts::backoff(state.attempts)));
     state.detail = None;
@@ -409,9 +661,7 @@ fn wake(source: &Path, record: &Record, timeout: Duration, now: OffsetDateTime) 
             state.detail = output.clone();
         }
         Err(why) => {
-            if answer_time(&record.message).is_some_and(|at| {
-                now.unix_timestamp().saturating_sub(at) >= super::receipts::WAKE_GIVE_UP_SECS
-            }) {
+            if expired {
                 state.status = FeedWakeStatus::Failed;
                 state.next = None;
             }
@@ -424,51 +674,72 @@ fn wake(source: &Path, record: &Record, timeout: Duration, now: OffsetDateTime) 
     Woke::Ran(result)
 }
 
-/// Removes everything of message `token` about `id`: its record first, so it is never
-/// listed without the rest.
-fn remove(source: &Path, id: &str, token: &str) {
-    let _ = std::fs::remove_file(path(source, id, token, ".json"));
+/// Removes message `token` about `id`: its record first and, only once the record is gone,
+/// its images and wake, so a listed message never loses them. False when the record is still
+/// there.
+fn remove(source: &Path, id: &str, token: &str) -> bool {
+    match std::fs::remove_file(path(source, id, token, ".json")) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return false,
+    }
     let _ = std::fs::remove_dir_all(folder(source, id, token));
     let _ = std::fs::remove_file(path(source, id, token, ".wake"));
+    true
 }
 
-/// Removes what a `feed.discuss` cut short left beside no record: a wake, a lock or an images
-/// folder. Under the store lock, which `feed.discuss` holds until its record is written.
+/// Removes an old message whose card is gone, unless a server is waking it: the message's
+/// lock is held until all of it is removed.
+fn retire(source: &Path, id: &str, token: &str) {
+    let Ok(lock) = open_lock(&path(source, id, token, ".lock")) else {
+        return;
+    };
+    if lock.try_lock().is_err() {
+        return;
+    }
+    if remove(source, id, token) {
+        let _ = std::fs::remove_file(path(source, id, token, ".lock"));
+    }
+}
+
+/// Removes what a `feed.discuss` or a wake cut short left: a wake, a lock or an images folder
+/// beside no record, and the temp files of a write that never finished. Under the store
+/// lock, which `feed.discuss` holds until its record is written; a temp file only while its
+/// message's lock is free too, since a wake writes under that one.
 fn sweep(source: &Path) {
     if !has_store(source) {
         return;
     }
-    let store = store(source);
-    let _ = with_lock(&store.join(".lock"), || {
-        for name in names(&store) {
-            let leftover = store.join(&name);
-            let (stem, folder) = match [".wake", ".lock"]
-                .iter()
-                .find_map(|suffix| name.strip_suffix(suffix))
-            {
-                Some(stem) => (stem, false),
-                None if std::fs::symlink_metadata(&leftover).is_ok_and(|meta| meta.is_dir()) => {
-                    (name.as_str(), true)
+    let _ = with_store_lock(source, || {
+        for entry in entries(source) {
+            let at = store(source).join(&entry.name);
+            let lock = path(source, &entry.id, &entry.token, ".lock");
+            match entry.kind {
+                Kind::Record => {}
+                Kind::Images | Kind::Wake | Kind::Lock
+                    if absent(&path(source, &entry.id, &entry.token, ".json")) =>
+                {
+                    let _ = if entry.kind == Kind::Images {
+                        std::fs::remove_dir_all(at)
+                    } else {
+                        std::fs::remove_file(at)
+                    };
                 }
-                None => continue,
-            };
-            let Some((token, id)) = stem.split_once('@') else {
-                continue;
-            };
-            if is_token(token) && is_name(id) && !path(source, id, token, ".json").exists() {
-                let _ = if folder {
-                    std::fs::remove_dir_all(leftover)
-                } else {
-                    std::fs::remove_file(leftover)
-                };
+                Kind::Images | Kind::Wake | Kind::Lock => {}
+                Kind::Temp => {
+                    if open_lock(&lock).is_ok_and(|lock| lock.try_lock().is_ok()) {
+                        let _ = std::fs::remove_file(at);
+                    }
+                }
             }
         }
         Ok(())
     });
 }
 
-/// The Feed host's work on messages, on every server's tick: each message past [`KEEP_SECS`]
-/// whose card has nothing left is removed, and each wake that is due is run.
+/// The Feed host's work on messages, on every server's tick: what was cut short is swept,
+/// each message past [`KEEP_SECS`] whose card has nothing left is removed, and each wake
+/// that is due is run.
 pub(super) fn tick(dir: &Path, now: OffsetDateTime) {
     for source_name in names(dir) {
         let source = dir.join(&source_name);
@@ -476,31 +747,24 @@ pub(super) fn tick(dir: &Path, now: OffsetDateTime) {
             continue;
         }
         sweep(&source);
-        for (token, id) in keys(&source) {
-            let old = answer_time(&token)
-                .is_some_and(|at| now.unix_timestamp().saturating_sub(at) >= KEEP_SECS);
-            if old && !images::has_record(&source, &id) {
-                // Not while a server is waking it: its lock is held until all is removed.
-                let held = std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(path(&source, &id, &token, ".lock"))
-                    .ok();
-                if held.as_ref().is_some_and(|lock| lock.try_lock().is_err()) {
-                    continue;
-                }
-                remove(&source, &id, &token);
-                let _ = std::fs::remove_file(path(&source, &id, &token, ".lock"));
-                drop(held);
+        for entry in entries(&source) {
+            if entry.kind != Kind::Record {
                 continue;
             }
-            let Some(record) = read(&source, &id, &token) else {
+            let old = token_time(&entry.token)
+                .is_some_and(|at| now.unix_timestamp().saturating_sub(at) >= KEEP_SECS);
+            if old && !images::has_record(&source, &entry.id) {
+                retire(&source, &entry.id, &entry.token);
+                continue;
+            }
+            let Some(record) = read(&source, &source_name, &entry.id, &entry.token) else {
                 continue;
             };
             if !record.wake {
                 continue;
             }
             if let Woke::Ran(Err(why)) = wake(&source, &record, super::HANDLER_TIMEOUT, now) {
-                tracing::warn!(source = %source_name, id = %id, why = %why, "feed: on-message failed; it is woken again later");
+                tracing::warn!(source = %source_name, id = %entry.id, why = %why, "feed: on-message failed; it is woken again later");
             }
         }
     }

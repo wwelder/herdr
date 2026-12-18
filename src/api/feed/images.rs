@@ -293,7 +293,8 @@ pub(crate) fn chunk(
         None => (state.join(IMAGES_DIR), state.join(IMAGES_DIR).join(id)),
         Some(message) => (
             super::messages::store(&feeds.join(source)),
-            super::messages::folder(&feeds.join(source), id, message),
+            super::messages::image_folder(&feeds.join(source), source, id, message, sha256)
+                .ok_or_else(gone)?,
         ),
     };
     if ![&state, &store, &folder].iter().all(|dir| is_real_dir(dir)) {

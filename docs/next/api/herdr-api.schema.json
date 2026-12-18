@@ -3504,7 +3504,7 @@
           "type": "object"
         },
         "FeedDiscussParams": {
-          "description": "Parameters for `feed.discuss`: the owner says something about card `id` of `source`\nwithout answering it, on a card still open (a discussion) or one answered or done (a\nfollow-up). The card, its answer and its state stay as they are. `generation` is the\nquestion the owner saw, when the card has one; `images` are `gram.upload_chunk`\nuploads, at most four PNG or JPEG images of at most 5 MiB each.",
+          "description": "Parameters for `feed.discuss`: the owner says something about card `id` of `source`\nwithout answering it, on a card still open (a discussion) or one answered or done (a\nfollow-up). The card, its answer and its state stay as they are. `generation` is the\nquestion the owner saw, when the card has one; `images` are uploads staged with\n`feed.upload_chunk` (on this machine, never relayed), at most four PNG or JPEG images of\nat most 5 MiB each. A refused `feed.discuss` discards its uploads.",
           "properties": {
             "generation": {
               "type": [
@@ -9517,6 +9517,23 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/FeedDiscussParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Stages a piece of an image for `feed.discuss` on this machine, never relayed.",
+          "properties": {
+            "method": {
+              "const": "feed.upload_chunk",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/GramUploadChunkParams"
             }
           },
           "required": [
@@ -16373,7 +16390,7 @@
               "type": "integer"
             },
             "detail": {
-              "description": "What `on-reply` printed, or why the last attempt failed.",
+              "description": "What the program printed, or why the last attempt failed.",
               "type": [
                 "string",
                 "null"
@@ -16396,7 +16413,7 @@
           "type": "object"
         },
         "FeedWakeStatus": {
-          "description": "Where waking `on-reply` with an answer stands. herdr wakes it at least once: again,\nwith backoff, until it exits 0 or the answer has a receipt, for a day after the\nanswer; `feed.recover` wakes it again after that.",
+          "description": "Where waking a source's program stands: `on-reply` with an answer (`FeedReceipt::wake`)\nor `on-message` with one of the owner's messages (`FeedMessage::wake`). herdr wakes it at\nleast once, then again with backoff until it exits 0 (or, for an answer, the answer has\na receipt), for a day. A failed answer can be woken again with `feed.recover`; a failed\nmessage can't (the owner sends it again).",
           "oneOf": [
             {
               "const": "pending",
@@ -16405,12 +16422,12 @@
             },
             {
               "const": "woken",
-              "description": "`on-reply` took the answer (exited 0). Not a receipt.",
+              "description": "The program took it (exited 0). Not a receipt.",
               "type": "string"
             },
             {
               "const": "failed",
-              "description": "herdr stopped trying; `feed.recover` wakes it again.",
+              "description": "herdr stopped trying (for an answer, `feed.recover` wakes it again).",
               "type": "string"
             }
           ]

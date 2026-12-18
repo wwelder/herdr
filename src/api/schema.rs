@@ -209,6 +209,8 @@ operations::define_operations! {
     FeedRecover(FeedRecoverParams) => "feed.recover", false, false;
     /// The owner says something about a card without answering it.
     FeedDiscuss(FeedDiscussParams) => "feed.discuss", false, false;
+    /// Stages a piece of an image for `feed.discuss` on this machine, never relayed.
+    FeedUploadChunk(GramUploadChunkParams) => "feed.upload_chunk", false, false;
     FeedMessages(FeedMessagesParams) => "feed.messages", false, false;
     PaneSplit(PaneSplitParams) => "pane.split", true, true;
     PaneSwap(PaneSwapParams) => "pane.swap", true, true;

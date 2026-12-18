@@ -2114,6 +2114,14 @@ fn handle_principal_connection(
             let response = crate::api::feed::recover_response(request_id.clone(), &params);
             finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
         }
+        Method::FeedList(_) => {
+            let response = crate::api::feed::list_response(request_id.clone());
+            finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
+        }
+        Method::FeedUploadChunk(params) => {
+            let response = crate::api::feed::upload_chunk_response(request_id.clone(), &params);
+            finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
+        }
         Method::FeedDiscuss(params) => {
             let response = crate::api::feed::discuss_response(request_id.clone(), &params);
             finish_wait_response(&mut stream, Some(response), &request_id, method, changes_ui)
@@ -5878,6 +5886,7 @@ mod federation_tests {
             ("feed.receipt", Denied),
             ("feed.recover", Denied),
             ("feed.discuss", Denied),
+            ("feed.upload_chunk", Denied),
             ("feed.messages", Denied),
             ("agent.prompt", AllowedAt(Interact)),
             ("agent.prompt_into_empty_box", AllowedAt(Interact)),

@@ -88,10 +88,9 @@ fn answer(dir: &Path, source: &str, generation: Option<&str>, at: OffsetDateTime
 
 /// Every message kept under `dir`: by source, each source's oldest first.
 fn all(dir: &Path) -> Vec<FeedMessage> {
-    names(dir)
-        .into_iter()
-        .flat_map(|source| of(&dir.join(&source), &source, None))
-        .collect()
+    let sources = names(dir);
+    let sources: Vec<&str> = sources.iter().map(String::as_str).collect();
+    gather(dir, &sources, &|_, _| true)
 }
 
 fn texts(messages: &[FeedMessage]) -> Vec<&str> {
@@ -191,6 +190,7 @@ fn what_a_message_must_be() {
         params("../kg", "q", "hi"),
         params("kg", ".q", "hi"),
         params("kg", "a/q", "hi"),
+        params("kg", "q.reply", "hi"),
         FeedDiscussParams {
             generation: Some("a/b".to_owned()),
             ..params("kg", "q", "hi")
@@ -207,6 +207,10 @@ fn what_a_message_must_be() {
     assert!(all(dir).is_empty());
     say(dir, "kg", "q", &"é".repeat(TEXT_MAX_CHARS), now());
     assert_eq!(about(dir, "kg", "a/q").unwrap_err().code, "invalid_params");
+    assert_eq!(
+        about(dir, "kg", "q.reply").unwrap_err().code,
+        "invalid_params"
+    );
 }
 
 #[test]
@@ -226,7 +230,8 @@ fn messages_are_listed_oldest_first_by_when_they_were_sent() {
     say(dir, "kg", "q", "first", sent);
     say(dir, "fleet", "q", "elsewhere", later(9));
     assert_eq!(texts(&about(dir, "kg", "q").unwrap()), ["first", "second"]);
-    assert_eq!(texts(&all(dir)), ["elsewhere", "first", "second"]);
+    // Across sources too, oldest first.
+    assert_eq!(texts(&all(dir)), ["first", "second", "elsewhere"]);
     // Sent within one second: served alike, to the second, and still in the order sent.
     let root = TestDir::new();
     let dir = root.0.as_path();
@@ -253,7 +258,16 @@ fn a_card_takes_at_most_its_share_of_messages() {
     let dir = root.0.as_path();
     legacy(dir, "kg");
     std::fs::write(dir.join("kg").join("other.json"), "{}").unwrap();
-    for n in 0..MAX_PER_CARD {
+    say(dir, "kg", "q", "0", now());
+    // A folder named as a record of `q` is not one of its messages.
+    std::fs::create_dir(path(
+        &dir.join("kg"),
+        "q",
+        "1800000001-00000000000000a7",
+        ".json",
+    ))
+    .unwrap();
+    for n in 1..MAX_PER_CARD {
         say(dir, "kg", "q", &n.to_string(), now());
     }
     assert_eq!(
@@ -342,14 +356,34 @@ fn a_failed_wake_is_tried_again_until_it_works_and_given_up_after_a_day() {
         (wake(dir).status, wake(dir).attempts),
         (FeedWakeStatus::Woken, 3)
     );
-    // One that never works stops after a day.
+    // After a day it is given up without running the program again, whatever it would do.
+    let give_up = super::super::receipts::WAKE_GIVE_UP_SECS;
     install(&kg.join("on-message"), "#!/bin/sh\nexit 1\n");
     std::fs::remove_dir_all(store(&kg)).unwrap();
     say(dir, "kg", "q", "again", now());
-    tick(dir, later(super::super::receipts::WAKE_GIVE_UP_SECS + 1));
-    assert_eq!(wake(dir).status, FeedWakeStatus::Failed);
-    tick(dir, later(super::super::receipts::WAKE_GIVE_UP_SECS + 4000));
-    assert_eq!(wake(dir).attempts, 2, "a failed wake is not tried again");
+    install(&kg.join("on-message"), "#!/bin/sh\ntouch ran\n");
+    tick(dir, later(give_up + 1));
+    assert_eq!(
+        (wake(dir).status, wake(dir).attempts),
+        (FeedWakeStatus::Failed, 1)
+    );
+    tick(dir, later(give_up + 4000));
+    assert_eq!(wake(dir).attempts, 1, "a failed wake is not tried again");
+    assert!(!kg.join("ran").exists());
+    // The first wake runs however late: a message whose server stopped before its first
+    // attempt began is woken once when a server runs again.
+    let token = about(dir, "kg", "q").unwrap()[0].message.clone();
+    std::fs::write(
+        path(&kg, "q", &token, ".wake"),
+        serde_json::to_vec(&super::super::receipts::first_wake(now())).unwrap(),
+    )
+    .unwrap();
+    tick(dir, later(3 * give_up));
+    assert!(kg.join("ran").exists());
+    assert_eq!(
+        (wake(dir).status, wake(dir).attempts),
+        (FeedWakeStatus::Woken, 1)
+    );
 }
 
 /// A whole 2x2 PNG.
@@ -500,6 +534,11 @@ fn a_record_herdr_did_not_write_is_not_listed() {
     as_token("1800000001-00000000000000a2", &|record| {
         record["text"] = "x".repeat(RECORD_MAX_BYTES as usize).into()
     });
+    as_token("1800000001-00000000000000a6", &|record| {
+        record["source"] = "fleet".into()
+    });
+    // A folder named as a record is neither a message nor counted as one.
+    std::fs::create_dir(path(&kg, "q", "1800000001-00000000000000a7", ".json")).unwrap();
     as_token("1800000001-00000000000000a3", &|record| {
         record["text"] = "another token's".into()
     });
@@ -533,7 +572,7 @@ fn only_the_listed_cards_messages_are_listed() {
     let cards = list(dir, now());
     assert_eq!(
         texts(&listed(dir, &cards)),
-        ["about fleet's q", "about q", "about r"]
+        ["about q", "about r", "about fleet's q"]
     );
     // A card not listed (past the cap, or another source's) brings no messages; an entry of
     // the card's thread (`q/<answer>`) brings its card's.
@@ -558,10 +597,34 @@ fn what_a_discuss_cut_short_left_is_swept() {
     std::fs::write(folder(&kg, "q", cut).join("image"), PNG).unwrap();
     std::fs::write(path(&kg, "q", cut, ".wake"), "{}").unwrap();
     std::fs::write(path(&kg, "q", cut, ".lock"), "").unwrap();
+    // Folders named like a lock or a wake are images folders (of cards `q.lock`, `q.wake.d`).
+    std::fs::create_dir(path(&kg, "q", cut, ".wake.d")).unwrap();
+    std::fs::create_dir(store(&kg).join("1800000001-00000000000000ce@q.lock")).unwrap();
+    // Temp files of writes that never finished.
+    let temps = [
+        format!(".{cut}@q.json.4242.tmp"),
+        format!(".{}@q.wake.4242.tmp", kept.message),
+    ];
+    for temp in &temps {
+        std::fs::write(store(&kg).join(temp), "{").unwrap();
+    }
     // Not herdr's: left alone.
     std::fs::write(store(&kg).join("notes.txt"), "mine").unwrap();
     std::fs::create_dir(store(&kg).join("x@q")).unwrap();
+    std::fs::create_dir(store(&kg).join("2026-12@notes")).unwrap();
+    std::fs::create_dir(store(&kg).join("1-@notes")).unwrap();
+    std::fs::write(store(&kg).join(".notes.4242.tmp"), "mine").unwrap();
     tick(dir, now());
+    assert!(!path(&kg, "q", cut, ".wake.d").exists());
+    assert!(!store(&kg)
+        .join("1800000001-00000000000000ce@q.lock")
+        .exists());
+    for temp in &temps {
+        assert!(!store(&kg).join(temp).exists(), "{temp}");
+    }
+    for mine in ["2026-12@notes", "1-@notes", ".notes.4242.tmp"] {
+        assert!(store(&kg).join(mine).exists(), "{mine}");
+    }
     assert!(!folder(&kg, "q", cut).exists());
     assert!(!path(&kg, "q", cut, ".wake").exists());
     assert!(!path(&kg, "q", cut, ".lock").exists());
@@ -596,4 +659,325 @@ fn a_linked_store_is_neither_written_read_nor_swept() {
     tick(dir, later(KEEP_SECS + 60));
     assert!(leftover.exists());
     assert!(elsewhere.join(format!("{}@q.json", kept.message)).exists());
+}
+
+#[test]
+fn a_token_is_exactly_what_herdr_mints() {
+    assert!(is_token(&super::super::answer_id(now())));
+    assert!(is_token("1800000000-00000000000000ab"));
+    assert!(is_token("0-0123456789abcdef"));
+    for bad in [
+        "2026-12",
+        "1-",
+        "-1-0123456789abcdef",
+        "01-0123456789abcdef",
+        "1-0123456789ABCDEF",
+        "1-0123456789abcde",
+        "1-0123456789abcdef0",
+        "1-0123456789abcdeg",
+        "99999999999999999999-0123456789abcdef",
+        "1@-0123456789abcdef",
+        "",
+    ] {
+        assert!(!is_token(bad), "{bad}");
+    }
+}
+
+#[test]
+fn a_card_is_found_by_its_records_exact_names_and_a_lookup_that_fails_is_said() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let kg = dir.join("kg");
+    std::fs::create_dir_all(kg.join(STATE_DIR)).unwrap();
+    // Another card's kept answer, and a card's reply, are not card `q`.
+    std::fs::write(
+        kg.join(STATE_DIR)
+            .join("1800000000-00000000000000ab@team@q.json"),
+        "{}",
+    )
+    .unwrap();
+    std::fs::write(kg.join(STATE_DIR).join("2026-12@q.json"), "{}").unwrap();
+    std::fs::write(kg.join("q.reply.json"), "{}").unwrap();
+    std::fs::create_dir(kg.join("q.json")).unwrap();
+    assert_eq!(
+        discuss(dir, &params("kg", "q", "hi"), None, HANDLER_TIMEOUT, now())
+            .unwrap_err()
+            .code,
+        "feed_card_not_found"
+    );
+    // Its own kept answer is.
+    std::fs::write(
+        kg.join(STATE_DIR)
+            .join("1800000000-00000000000000ab@q.json"),
+        "{}",
+    )
+    .unwrap();
+    say(dir, "kg", "q", "found", now());
+    // A lookup that fails is not "no card".
+    let broken = legacy(dir, "broken");
+    std::fs::remove_file(broken.join("q.json")).unwrap();
+    std::fs::write(broken.join(STATE_DIR), "not a folder").unwrap();
+    assert_eq!(
+        discuss(
+            dir,
+            &params("broken", "q", "hi"),
+            None,
+            HANDLER_TIMEOUT,
+            now()
+        )
+        .unwrap_err()
+        .code,
+        "feed_read_failed"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn nothing_is_made_read_or_locked_through_a_link_or_a_fifo() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    // A linked `.herdr` gets no store made in it.
+    let linked = legacy(dir, "linked");
+    let elsewhere = root.0.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, linked.join(STATE_DIR)).unwrap();
+    assert_eq!(
+        discuss(
+            dir,
+            &params("linked", "q", "hi"),
+            None,
+            HANDLER_TIMEOUT,
+            now()
+        )
+        .unwrap_err()
+        .code,
+        "feed_write_failed"
+    );
+    assert!(!elsewhere.join(STORE).exists());
+    // A linked store lock is not followed.
+    let kg = legacy(dir, "kg");
+    say(dir, "kg", "q", "first", now());
+    let target = root.0.join("lock-target");
+    std::fs::remove_file(store(&kg).join(".lock")).unwrap();
+    std::os::unix::fs::symlink(&target, store(&kg).join(".lock")).unwrap();
+    assert_eq!(
+        discuss(dir, &params("kg", "q", "hi"), None, HANDLER_TIMEOUT, now())
+            .unwrap_err()
+            .code,
+        "feed_write_failed"
+    );
+    assert!(!target.exists());
+    std::fs::remove_file(store(&kg).join(".lock")).unwrap();
+    // A FIFO or a link where a wake is kept is not waited on or read: listing goes on.
+    install(&kg.join("on-message"), "#!/bin/sh\necho ok\n");
+    let (message, _) = discuss(
+        dir,
+        &params("kg", "q", "woken"),
+        None,
+        HANDLER_TIMEOUT,
+        now(),
+    )
+    .unwrap();
+    let wake = path(&kg, "q", &message.message, ".wake");
+    std::fs::remove_file(&wake).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(&wake)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let (done, listed) = std::sync::mpsc::channel();
+    let feeds = dir.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = done.send(about(&feeds, "kg", "q").unwrap());
+    });
+    let messages = listed
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("listing waited on a FIFO");
+    let shown = messages.iter().find(|shown| shown.text == "woken").unwrap();
+    assert_eq!(
+        shown.wake.as_ref().and_then(|wake| wake.detail.as_deref()),
+        Some("the wake record can't be read")
+    );
+    std::fs::remove_file(&wake).unwrap();
+    let written = root.0.join("wake.json");
+    std::fs::write(&written, r#"{"status":"woken","attempts":7}"#).unwrap();
+    std::os::unix::fs::symlink(&written, &wake).unwrap();
+    let shown = about(dir, "kg", "q").unwrap();
+    let shown = shown.iter().find(|shown| shown.text == "woken").unwrap();
+    assert_eq!(shown.wake.as_ref().map(|wake| wake.attempts), Some(0));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_message_whose_record_cant_be_removed_keeps_its_images_and_wake() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let kg = legacy(dir, "kg");
+    install(&kg.join("on-message"), "#!/bin/sh\necho ok\n");
+    let pending = pending_png(dir, &root.0, "kg");
+    let (message, _) = discuss(
+        dir,
+        &params("kg", "q", "kept"),
+        Some(&pending),
+        HANDLER_TIMEOUT,
+        now(),
+    )
+    .unwrap();
+    std::fs::remove_file(kg.join("q.json")).unwrap();
+    let set = |mode: u32| {
+        std::fs::set_permissions(store(&kg), std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    set(0o500);
+    tick(dir, later(KEEP_SECS + 60));
+    set(0o700);
+    assert_eq!(texts(&all(dir)), ["kept"]);
+    assert!(folder(&kg, "q", &message.message)
+        .join(&message.images[0].sha256)
+        .exists());
+    assert!(path(&kg, "q", &message.message, ".wake").exists());
+    tick(dir, later(KEEP_SECS + 60));
+    assert!(all(dir).is_empty());
+    assert!(!folder(&kg, "q", &message.message).exists());
+}
+
+#[test]
+fn a_message_serves_only_the_images_its_record_lists_under_its_own_source() {
+    let root = TestDir::new();
+    let feeds = root.0.join("feeds");
+    std::fs::create_dir(&feeds).unwrap();
+    let dir = feeds.as_path();
+    let kg = legacy(dir, "kg");
+    let pending = pending_png(dir, &root.0, "kg");
+    let (message, _) = discuss(
+        dir,
+        &params("kg", "q", "see this"),
+        Some(&pending),
+        HANDLER_TIMEOUT,
+        now(),
+    )
+    .unwrap();
+    let sha256 = message.images[0].sha256.clone();
+    assert!(images::chunk(dir, "kg", "q", Some(&message.message), &sha256, 0).is_ok());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&kg, dir.join("alias")).unwrap();
+        assert_eq!(
+            images::chunk(dir, "alias", "q", Some(&message.message), &sha256, 0)
+                .unwrap_err()
+                .code,
+            "not_found"
+        );
+    }
+    let record = path(&kg, "q", &message.message, ".json");
+    let mut written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
+    written["images"] = serde_json::json!([]);
+    std::fs::write(&record, written.to_string()).unwrap();
+    assert_eq!(
+        images::chunk(dir, "kg", "q", Some(&message.message), &sha256, 0)
+            .unwrap_err()
+            .code,
+        "not_found"
+    );
+}
+
+/// Points the config folder, so the Feed's and Gram's staging, at a scratch folder.
+struct ConfigHome {
+    previous: Option<std::ffi::OsString>,
+    dir: TestDir,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl ConfigHome {
+    fn new() -> Self {
+        let lock = crate::config::test_config_env_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = TestDir::new();
+        let previous = std::env::var_os("XDG_CONFIG_HOME");
+        std::env::set_var("XDG_CONFIG_HOME", &dir.0);
+        Self {
+            previous,
+            dir,
+            _lock: lock,
+        }
+    }
+}
+
+impl Drop for ConfigHome {
+    fn drop(&mut self) {
+        match self.previous.take() {
+            Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
+            None => std::env::remove_var("XDG_CONFIG_HOME"),
+        }
+    }
+}
+
+#[test]
+fn images_uploaded_here_go_with_a_message_and_a_refused_one_discards_them() {
+    use base64::Engine as _;
+    let config = ConfigHome::new();
+    let _ = &config.dir;
+    let feeds = super::super::feeds_dir();
+    std::fs::create_dir_all(&feeds).unwrap();
+    legacy(&feeds, "kg");
+    let upload = |id: &str| {
+        let response: serde_json::Value =
+            serde_json::from_str(&super::super::upload_chunk_response(
+                "r".to_owned(),
+                &crate::api::schema::GramUploadChunkParams {
+                    upload_id: id.to_owned(),
+                    offset: 0,
+                    data_base64: base64::engine::general_purpose::STANDARD.encode(PNG),
+                },
+            ))
+            .unwrap();
+        assert!(response.get("error").is_none(), "{response}");
+    };
+    let staged = |id: &str| {
+        crate::persist::gram_files::staged_upload_path(id)
+            .unwrap()
+            .exists()
+    };
+    let send = |id: &str, source: &str, card: &str| -> serde_json::Value {
+        serde_json::from_str(&super::super::discuss_response(
+            "r".to_owned(),
+            &FeedDiscussParams {
+                images: vec![FeedImageUpload {
+                    upload_id: id.to_owned(),
+                    name: "shot.png".to_owned(),
+                }],
+                ..params(source, card, "see this")
+            },
+        ))
+        .unwrap()
+    };
+    upload("feed-test-1");
+    assert!(staged("feed-test-1"));
+    let sent = send("feed-test-1", "kg", "q");
+    assert_eq!(
+        sent["result"]["message"]["images"][0]["name"], "shot.png",
+        "{sent}"
+    );
+    assert!(!staged("feed-test-1"));
+    upload("feed-test-2");
+    // Refused after its images were taken, and before.
+    let refused = send("feed-test-2", "kg", "gone");
+    assert_eq!(refused["error"]["code"], "feed_card_not_found");
+    assert!(!staged("feed-test-2"));
+    upload("feed-test-4");
+    let refused = send("feed-test-4", "nowhere", "q");
+    assert_eq!(refused["error"]["code"], "feed_card_not_found");
+    assert!(!staged("feed-test-4"));
+    let bad: serde_json::Value = serde_json::from_str(&super::super::upload_chunk_response(
+        "r".to_owned(),
+        &crate::api::schema::GramUploadChunkParams {
+            upload_id: "feed-test-3".to_owned(),
+            offset: 0,
+            data_base64: "not base64!".to_owned(),
+        },
+    ))
+    .unwrap();
+    assert_eq!(bad["error"]["code"], "invalid_params");
 }

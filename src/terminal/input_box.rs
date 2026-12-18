@@ -208,7 +208,9 @@ fn is_box_rule(line: &[InputBoxCell]) -> bool {
 
 /// agy's tray of running background tasks and subagents: rows of
 /// `  ● [07:44:58] <command>` or `  ● Agent(<name>) …` directly below the
-/// box's closing rule, then a rule of its own. Returns that rule's row. Any
+/// box's closing rule, then a rule of its own. A live voice call (agy 1.6.0
+/// `/voice live`) draws its status row, `  ● Live 00:14 · listening · …`, in
+/// the same place; typed prompts still reach the box during the call. Returns that rule's row. Any
 /// other row before the rule, or more than [`MAX_TRAY_ROWS`] rows, is no
 /// tray.
 fn agy_tray_end(lines: &[Vec<InputBoxCell>], box_bottom: usize) -> Option<usize> {
@@ -240,7 +242,34 @@ fn is_tray_row(line: &[InputBoxCell]) -> bool {
             _ => byte.is_ascii_digit(),
         })
     });
-    task || item.starts_with("Agent(")
+    task || item.starts_with("Agent(") || is_live_voice_row(item)
+}
+
+/// agy's live voice status: `Live <mm:ss> · <state> · … · esc hang up`. The
+/// timer may grow to `h:mm:ss`; the rest varies (mute, a caption).
+fn is_live_voice_row(item: &str) -> bool {
+    let Some((timer, tail)) = item
+        .strip_prefix("Live ")
+        .and_then(|rest| rest.split_once(" · "))
+    else {
+        return false;
+    };
+    let digits = |field: &str| !field.is_empty() && field.bytes().all(|byte| byte.is_ascii_digit());
+    let fields: Vec<&str> = timer.split(':').collect();
+    let clock = match fields.as_slice() {
+        [minutes, seconds] => {
+            minutes.len() == 2 && digits(minutes) && seconds.len() == 2 && digits(seconds)
+        }
+        [hours, minutes, seconds] => {
+            digits(hours)
+                && minutes.len() == 2
+                && digits(minutes)
+                && seconds.len() == 2
+                && digits(seconds)
+        }
+        _ => false,
+    };
+    clock && !tail.is_empty()
 }
 
 fn opens_box(line: &[InputBoxCell], agent: Agent, glyph: char) -> bool {
@@ -527,6 +556,63 @@ mod tests {
                     "{glyph_line:?} over {fixture:?}"
                 );
             }
+        }
+    }
+
+    /// agy 1.6.0 during `/voice live` (r2, 2026-12-17): the call's status row
+    /// sits between the box and the footer, closed by its own rule.
+    #[test]
+    fn agys_live_voice_row_is_not_a_draft() {
+        let rule = "─".repeat(52);
+        for live in [
+            "  ● Live 00:01 · listening · f6 mute · esc hang up",
+            "  ● Live 00:06 · listening · You: I see your note in the chat and will gladly say · f6 mute · esc hang up",
+            "  ● Live 01:02:03 · speaking · f6 mute · esc hang up",
+        ] {
+            for (glyph_line, expected) in [
+                (">", InputBoxReading::Empty),
+                ("> /voice stop", InputBoxReading::HasText),
+            ] {
+                let text = [
+                    "  ⎿  🎤 Started voice chat · 7:36PM",
+                    "     Talk to the agent; typed prompts still work.",
+                    rule.as_str(),
+                    glyph_line,
+                    rule.as_str(),
+                    live,
+                    rule.as_str(),
+                    "? for shortcuts            auto · Gemini 4 Neon · xhigh",
+                ]
+                .join("\n");
+                assert_eq!(
+                    read(Agent::Antigravity, &screen(&text)),
+                    expected,
+                    "{glyph_line:?} over {live:?}"
+                );
+            }
+        }
+        for not_live in [
+            "  ● Live · listening",
+            "  ● Live 0:01 · listening",
+            "  ● Live 00:01",
+            "  ● Live 00:1x · listening",
+            "  ● Lively 00:01 · listening",
+        ] {
+            let text = [
+                "output",
+                rule.as_str(),
+                ">",
+                rule.as_str(),
+                not_live,
+                rule.as_str(),
+                "? for shortcuts",
+            ]
+            .join("\n");
+            assert_eq!(
+                read(Agent::Antigravity, &screen(&text)),
+                InputBoxReading::NotFound,
+                "{not_live:?}"
+            );
         }
     }
 

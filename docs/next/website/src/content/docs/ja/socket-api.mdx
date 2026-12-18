@@ -335,7 +335,7 @@ worktree コマンドはライフサイクルイベントも発行します。`w
 
 | メソッド | パラメーター | 結果の例 |
 | --- | --- | --- |
-| `voice.call.start` | `{"target":"fleet"}` にペイン ID またはエージェント名を指定します。 | `{"type":"voice_call_started","call_id":"c1","pane_id":"w1:p2","agent":"fleet","port":47130,"state":"starting","attach":["/state/herdr/voice/bin/herdr-c1","voice-attach","--call","c1"]}` |
+| `voice.call.start` | `{"target":"fleet"}` にペイン ID またはエージェント名を指定します。 | `{"type":"voice_call_started","call_id":"c1","pane_id":"w1:p2","agent":"fleet","port":47130,"state":"starting","attach":["herdr","voice-attach","--call","c1"]}` |
 | `voice.call.stop` | `{"call_id":"c1"}` | `{"type":"voice_call_stopped","call_id":"c1","state":"ended"}` |
 | `voice.call.status` | `{}` または 1 件に絞る場合は `{"call_id":"c1"}`。 | 記録がないときは `{"type":"voice_call_status","calls":[],"port":47130}`。 |
 
@@ -403,16 +403,20 @@ Herdr は agy の入力欄直下のトレイで通話状態を確認します。
 
 ### 音声と制御フレーム
 
-返された `attach` コマンド（`herdr voice-attach --call <call_id>`）を同じホストで
-PTY なしの SSH exec チャンネル経由で実行します。`--active` は現在の状態ディレクトリの通話を選択します。返された `--call` コマンドは SSH の状態ディレクトリが異なる場合も使えます。フレームを stdin に書き込み、stdout から読み取ります。形式は
+同じホストで、PTY なしの SSH exec チャンネルを使って
+`herdr voice-attach --call <call_id>` を実行します。`herdr` はそのホストで
+ほかの Herdr コマンドを実行するときと同じ方法で呼び出します。
+HerdrUp は `call_id` から同じコマンドを組み立てます。返された `attach` 配列を
+使う場合は、リモートシェル用に各引数を個別にクォートしてください。
+ホストの CLI に `voice-attach` がない場合は Herdr を更新してください。
+
+`--active` は現在の状態ディレクトリの通話を選択します。`--call` は SSH の
+状態ディレクトリが異なる場合も使えます。
+
+フレームを stdin に書き込み、stdout から読み取ります。形式は
 `[type: u8][length: u32 little-endian][payload]` です。型は ASCII 1 バイトで、
 長さはペイロードのバイト数です。長さが 1 MiB を超えると接続を閉じます。
 JSON は UTF-8、PCM は符号付き 16 ビットのリトルエンディアン、モノラルです。
-`attach[0]` はサーバーの状態ディレクトリ内の非公開の `voice/bin/` にある、
-通話専用の実行ファイルの絶対パスです。ホストは自身のバイナリへのハードリンクを作成し、
-作成できなければコピーします。Herdr の更新後も同じコマンドで再接続できます。
-通話終了時にホストがこのパスを削除します。異常終了した場合は、次の通話開始または
-状態確認時に削除されます。リモートシェル用に各引数を個別にクォートしてください。
 
 | 方向 | 型 | ペイロード |
 | --- | --- | --- |

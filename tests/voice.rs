@@ -2,7 +2,6 @@
 
 //! Exercise the hidden SSH and host entry points with an isolated JSON API.
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -13,9 +12,15 @@ use tokio::net::{TcpStream, UnixListener};
 use tokio::process::Command;
 use tokio::time::timeout;
 
-fn command(root: &Path, executable: &Path) -> Command {
-    let mut cmd = Command::new(executable);
+fn command(root: &Path) -> Command {
+    // Resolve the advertised command through PATH, including after hangup.
+    // Only the build under test is on the search path.
+    let mut cmd = Command::new("herdr");
     cmd.env_clear()
+        .env(
+            "PATH",
+            Path::new(env!("CARGO_BIN_EXE_herdr")).parent().unwrap(),
+        )
         .env("HOME", root)
         .env("XDG_CONFIG_HOME", root)
         .env("XDG_STATE_HOME", root)
@@ -101,7 +106,8 @@ async fn voice_commands(root: &Path, agent_changed: bool) {
     let (requests, mut seen) = tokio::sync::mpsc::channel(8);
     let pid = std::process::id();
     let start = own_start_token();
-    // This is the socket owner's image, never a program to launch.
+    // This is the socket owner's image, never a program to launch. Both
+    // hidden commands run Cargo's separate herdr binary via command().
     let exe = std::env::current_exe().unwrap();
     let expected = json!({
         "terminal_id":"t-stable", "pin":{"pid":pid, "start":start, "executable":exe}
@@ -135,16 +141,8 @@ async fn voice_commands(root: &Path, agent_changed: bool) {
         }
     });
 
-    // Start the host from an update, then let another update delete it.
-    let binary = Path::new(env!("CARGO_BIN_EXE_herdr"));
-    let build = root.join("updates/old");
-    fs::create_dir_all(&build).unwrap();
-    let serving = build.join("herdr");
-    if fs::hard_link(binary, &serving).is_err() {
-        fs::copy(binary, &serving).unwrap();
-    }
-    let launch = |exe_path: &Path, id: &str, port: u16| {
-        command(root, exe_path)
+    let launch = |id: &str, port: u16| {
+        command(root)
             .args([
                 "voice-call-host",
                 "--call-id",
@@ -171,20 +169,12 @@ async fn voice_commands(root: &Path, agent_changed: bool) {
             .spawn()
             .unwrap()
     };
-    let mut host = launch(&serving, &call_id, 0);
+    let mut host = launch(&call_id, 0);
     seen.recv().await.unwrap(); // pre-write baseline
                                 // The public start waits for the bound host to publish its status.
     while !dir.join(format!("{call_id}.json")).exists() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    let attach = dir.join("bin").join(format!("herdr-{call_id}"));
-    let pinned = fs::metadata(&attach).unwrap();
-    let original = fs::metadata(&serving).unwrap();
-    assert_eq!(
-        (pinned.dev(), pinned.ino()),
-        (original.dev(), original.ino())
-    );
-    fs::remove_dir_all(build).unwrap();
     let started = "> /voice\nStarted voice chat · 10:23PM";
     let live = "● Live 00:01 · listening · You: welcome · f6 mute · f7 hang up";
     screen
@@ -192,7 +182,7 @@ async fn voice_commands(root: &Path, agent_changed: bool) {
         .unwrap();
     // The optional --active lookup uses the host registry. The returned
     // --call command must also work in a fresh SSH environment without it.
-    let mut active = command(root, binary)
+    let mut active = command(root)
         .env("XDG_STATE_HOME", &state)
         .args(["voice-attach", "--active"])
         .stdin(Stdio::piped())
@@ -203,7 +193,7 @@ async fn voice_commands(root: &Path, agent_changed: bool) {
     assert_eq!(initial["call_id"], call_id);
     assert_eq!(initial["state"], "starting");
 
-    let mut phone = command(root, &attach)
+    let mut phone = command(root)
         .args(["voice-attach", "--call", &call_id])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -278,18 +268,17 @@ async fn voice_commands(root: &Path, agent_changed: bool) {
             break;
         }
     }
-    assert!(!attach.exists());
     if !agent_changed {
         // Redial immediately on the same port, before reaping the old host.
         // The previous stop stays on screen. Both starts have the same time.
         while seen.try_recv().is_ok() {}
         let next = format!("{call_id}-redial");
-        let mut redial = launch(binary, &next, port);
+        let mut redial = launch(&next, port);
         seen.recv().await.unwrap();
         while !dir.join(format!("{next}.json")).exists() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        let mut second = command(root, &dir.join("bin").join(format!("herdr-{next}")))
+        let mut second = command(root)
             .args(["voice-attach", "--call", &next])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -339,7 +328,7 @@ async fn voice_commands(root: &Path, agent_changed: bool) {
     assert!(stub.await.unwrap_err().is_cancelled());
     assert!(dir.join(format!("{call_id}.log")).is_file());
     for id in [call_id.as_str(), "unknown"] {
-        let result = command(root, binary)
+        let result = command(root)
             .args(["voice-attach", "--call", id])
             .output()
             .await

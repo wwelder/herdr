@@ -212,19 +212,9 @@ fn start(
     let mut bytes = [0; 16];
     getrandom::getrandom(&mut bytes).map_err(io::Error::other)?;
     let call_id = format!("{:032x}", u128::from_be_bytes(bytes));
-    // The detached host pins its own executable before publishing readiness.
-    let attach = std::path::absolute(voice::executable::path(&dir, &call_id))?
-        .into_os_string()
-        .into_string()
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "voice attach path is not UTF-8",
-            )
-        })?;
     let executable =
         voice_executable(std::env::current_exe()?, crate::platform::launch_executable)?;
-    let mut command = Command::new(&executable);
+    let mut command = Command::new(executable);
     command
         .arg("voice-call-host")
         .arg("--call-id")
@@ -285,15 +275,6 @@ fn start(
                     ),
                 });
             }
-            // A replacement binary from an older release might start a host
-            // without pinning an executable. Refuse before the guarded write.
-            Ok(_) if !Path::new(&attach).is_file() => {
-                cancel_start(host, &dir, &call_id, pid);
-                return Err(Failure::Error(
-                    "voice_start_failed",
-                    "voice attach executable unavailable".into(),
-                ));
-            }
             // A live status may already have advanced beyond starting by the first poll.
             Ok(_) => break,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -341,7 +322,12 @@ fn start(
     else {
         // Preserve the original guard error. This is a control socket, so a
         // reconnecting phone cannot replace the hangup.
-        cancel_start(host, &dir, &call_id, pid);
+        if let Err(err) = host.hangup(&dir, &call_id) {
+            tracing::warn!(%err, %call_id, "failed to cancel refused voice start");
+            if let Err(err) = host.terminate(pid, &call_id) {
+                tracing::warn!(%err, %call_id, "could not terminate voice host");
+            }
+        }
         return Err(Failure::App(response));
     };
     // A stop can race the successful syscall or its completion receipt.
@@ -354,7 +340,7 @@ fn start(
     }
     Ok(ResponseResult::VoiceCallStarted(VoiceCallStartResult {
         attach: vec![
-            attach,
+            "herdr".into(),
             "voice-attach".into(),
             "--call".into(),
             call_id.clone(),
@@ -365,15 +351,6 @@ fn start(
         port,
         state: "starting".into(),
     }))
-}
-
-fn cancel_start(host: &impl CallHost, dir: &Path, call_id: &str, pid: u32) {
-    if let Err(err) = host.hangup(dir, call_id) {
-        tracing::warn!(%err, %call_id, "failed to cancel refused voice start");
-        if let Err(err) = host.terminate(pid, call_id) {
-            tracing::warn!(%err, %call_id, "could not terminate voice host");
-        }
-    }
 }
 
 fn stop(call_id: &str, host: &impl CallHost, timeout: Duration) -> Result<ResponseResult, Failure> {
@@ -474,9 +451,6 @@ fn check_host(dir: &Path, mut call: CallStatus) -> io::Result<CallStatus> {
 }
 
 fn calls(dir: &Path) -> io::Result<Vec<CallStatus>> {
-    if let Err(err) = voice::executable::cleanup(dir) {
-        tracing::warn!(%err, "could not clean up orphaned voice attach executables");
-    }
     let calls = match voice::list_statuses(dir) {
         Ok(calls) => calls,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),

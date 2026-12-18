@@ -495,7 +495,7 @@ Owner browser grants need `terminal` scope to control calls.
 
 | Method | Params | Result example |
 | --- | --- | --- |
-| `voice.call.start` | `{"target":"fleet"}` accepts a pane ID or agent name. | `{"type":"voice_call_started","call_id":"c1","pane_id":"w1:p2","agent":"fleet","port":47130,"state":"starting","attach":["/state/herdr/voice/bin/herdr-c1","voice-attach","--call","c1"]}` |
+| `voice.call.start` | `{"target":"fleet"}` accepts a pane ID or agent name. | `{"type":"voice_call_started","call_id":"c1","pane_id":"w1:p2","agent":"fleet","port":47130,"state":"starting","attach":["herdr","voice-attach","--call","c1"]}` |
 | `voice.call.stop` | `{"call_id":"c1"}` | `{"type":"voice_call_stopped","call_id":"c1","state":"ended"}` |
 | `voice.call.status` | `{}` or `{"call_id":"c1"}` to select one call. | `{"type":"voice_call_status","calls":[],"port":47130}` when there are no records. |
 
@@ -568,18 +568,19 @@ Each item in `calls` has this shape.
 
 ### Audio and control frames
 
-Run the returned `attach` command (`herdr voice-attach --call <call_id>`)
-on the same host over an SSH exec channel without a PTY. `--active` selects
-the active call in the current state directory. The returned `--call` command also works when SSH inherits a different state directory. Write frames to stdin and read frames from stdout. Each
-frame is `[type: u8][length: u32 little-endian][payload]`. The type is one
-ASCII byte and the length counts payload bytes. A length over 1 MiB closes
-the connection. All JSON is UTF-8. All PCM is signed 16-bit little-endian mono.
-`attach[0]` is the absolute path to a private, per-call executable in
-`voice/bin/` under the server's state directory. The host hard-links its
-binary there, or copies it if linking fails. Reuse the returned command
-for reconnects, even after a Herdr update. The host removes the path when
-the call ends. After a crash, the next start or status check removes it.
-Quote each argument separately for the remote shell.
+Run `herdr voice-attach --call <call_id>` on the same host over an SSH exec
+channel without a PTY. Resolve `herdr` as you would for any other Herdr
+command on that host. HerdrUp builds the same command from `call_id`.
+If you use the returned `attach` array, quote each argument separately for
+the remote shell. If the host's CLI lacks `voice-attach`, update Herdr.
+
+`--active` selects the active call in the current state directory. `--call`
+also works when SSH inherits a different state directory.
+
+Write frames to stdin and read frames from stdout. Each frame is
+`[type: u8][length: u32 little-endian][payload]`. The type is one ASCII
+byte and the length counts payload bytes. A length over 1 MiB closes the
+connection. All JSON is UTF-8. All PCM is signed 16-bit little-endian mono.
 
 | Direction | Type | Payload |
 | --- | --- | --- |

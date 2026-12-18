@@ -334,7 +334,7 @@ Worktree 命令也发出生命周期事件。`worktree.create` 发出 `workspace
 
 | 方法 | 参数 | 结果示例 |
 | --- | --- | --- |
-| `voice.call.start` | `{"target":"fleet"}`，可指定窗格 ID 或智能体名称。 | `{"type":"voice_call_started","call_id":"c1","pane_id":"w1:p2","agent":"fleet","port":47130,"state":"starting","attach":["/state/herdr/voice/bin/herdr-c1","voice-attach","--call","c1"]}` |
+| `voice.call.start` | `{"target":"fleet"}`，可指定窗格 ID 或智能体名称。 | `{"type":"voice_call_started","call_id":"c1","pane_id":"w1:p2","agent":"fleet","port":47130,"state":"starting","attach":["herdr","voice-attach","--call","c1"]}` |
 | `voice.call.stop` | `{"call_id":"c1"}` | `{"type":"voice_call_stopped","call_id":"c1","state":"ended"}` |
 | `voice.call.status` | `{}`，或用 `{"call_id":"c1"}` 查询一通电话。 | 无记录时为 `{"type":"voice_call_status","calls":[],"port":47130}`。 |
 
@@ -397,15 +397,16 @@ Herdr 只检查 agy 当前输入框下方的状态栏，忽略对话中引用的
 
 ### 音频帧与控制帧
 
-在同一主机上，通过不分配 PTY 的 SSH exec 通道执行返回的 `attach` 命令
-（`herdr voice-attach --call <call_id>`）。`--active` 选择当前状态目录中的通话。即使 SSH 使用不同的状态目录，返回的 `--call` 命令也能连接。
+在同一主机上，通过不分配 PTY 的 SSH exec 通道运行 `herdr voice-attach --call <call_id>`。
+调用 `herdr` 的方式与在该主机上运行其他 Herdr 命令相同。HerdrUp 会根据 `call_id`
+自行构造同一条命令。如果使用返回的 `attach` 数组，请按远程 shell 的规则为每个参数单独加引号。
+如果主机上的 CLI 不支持 `voice-attach`，请更新 Herdr。
+
+`--active` 选择当前状态目录中的通话。即使 SSH 使用不同的状态目录，`--call` 也能连接。
+
 将帧写入 stdin，从 stdout 读取帧。格式为 `[type: u8][length: u32 little-endian][payload]`。
 类型是一个 ASCII 字节，长度按载荷字节数计算。长度超过 1 MiB 会关闭连接。
 JSON 使用 UTF-8，PCM 使用有符号 16 位小端单声道格式。
-`attach[0]` 是本次通话专用的可执行文件的绝对路径，位于服务器状态目录下的私有
-`voice/bin/` 目录中。通话主机会为自身的二进制文件创建硬链接，如果创建失败则复制文件。
-即使 Herdr 已更新，仍可使用返回的同一条命令重连。通话结束时主机会删除该路径。
-如果主机异常退出，下次发起通话或查询状态时会清理该路径。请按远程 shell 的规则为每个参数单独加引号。
 
 | 方向 | 类型 | 载荷 |
 | --- | --- | --- |

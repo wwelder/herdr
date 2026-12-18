@@ -6,7 +6,6 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 mod attach;
-pub(crate) mod executable;
 mod frames;
 mod host;
 mod legs;

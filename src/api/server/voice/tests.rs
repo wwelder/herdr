@@ -18,8 +18,6 @@ struct FakeHost {
     socket_error: bool,
     ignore_stop: bool,
     lock: RefCell<Option<File>>,
-    legacy: bool,
-    attach: RefCell<Option<voice::executable::AttachExecutable>>,
     stops: RefCell<Vec<&'static str>>,
 }
 
@@ -76,8 +74,6 @@ impl FakeHost {
             socket_error: false,
             ignore_stop: false,
             lock: RefCell::default(),
-            legacy: false,
-            attach: RefCell::default(),
             stops: RefCell::default(),
         }
     }
@@ -120,7 +116,6 @@ impl FakeHost {
     }
 
     fn end(&self, call_id: &str) {
-        self.attach.take();
         let mut call = voice::read_status(&self.app.dir.0, call_id).unwrap();
         call.state = "ended".into();
         call.ended_unix_ms = Some(now_ms());
@@ -209,13 +204,6 @@ impl CallHost for FakeHost {
             call.ended_unix_ms = Some(now_ms());
         } else {
             self.hold(id);
-            if !self.legacy {
-                self.attach
-                    .replace(Some(voice::executable::AttachExecutable::create(
-                        &self.app.dir.0,
-                        id,
-                    )?));
-            }
             // Draw the box only after the server has spawned the host.
             let draft = if self.draft { "draft" } else { "" };
             let live = self.live;
@@ -345,62 +333,14 @@ fn unreadable_environment_allows_start_by_pane_and_returns_attach_command() {
         (Some(crate::terminal::TurnOrigin::Mine), 0)
     );
     let id = result["call_id"].as_str().unwrap();
-    let attach = host.app.dir.0.join("bin").join(format!("herdr-{id}"));
-    assert!(attach.is_file());
     assert_eq!(
         result,
         &json!({
             "type":"voice_call_started", "call_id":id, "pane_id":host.app.pane_ids[0],
             "agent":"llm-opt", "state":"starting", "port":voice::voice_port(),
-            "attach":[attach,"voice-attach","--call",id]
+            "attach":["herdr","voice-attach","--call",id]
         })
     );
-    assert_eq!(
-        host.request("stop", json!({"call_id":id}))["result"]["state"],
-        "ended"
-    );
-    assert!(!attach.exists());
-}
-
-#[test]
-fn voice_start_cancels_a_legacy_host_without_an_attach_executable_before_writing() {
-    let mut host = FakeHost::new();
-    host.legacy = true;
-    assert_eq!(host.start("llm-opt")["error"]["code"], "voice_start_failed");
-    assert_eq!(*host.stops.borrow(), ["hangup"]);
-    assert!(host.app.pty.try_recv().is_err());
-}
-
-#[test]
-fn voice_status_and_start_clean_orphans_but_preserve_a_starting_or_stopping_host() {
-    let host = FakeHost::new();
-    host.hold("current");
-    let dir = &host.app.dir.0;
-    let bin = dir.join("bin");
-    crate::platform::ensure_remote_ssh_config_dir(&bin).unwrap();
-    let link = |id| voice::executable::path(dir, id);
-    for id in ["current", "crashed", "no-status"] {
-        fs::write(link(id), b"exe").unwrap();
-    }
-    fs::write(bin.join("other"), b"unrelated").unwrap();
-    host.write(&fixture("crashed", now_ms()));
-    // Current host has its lock but no status yet. A different host died
-    // before its first save, and a third left a stale live status.
-    let status = host.request("status", json!({}));
-    assert_eq!(status["result"]["calls"][0]["reason"], "host_died");
-    assert!(!link("crashed").exists());
-    assert!(!link("no-status").exists());
-    assert!(link("current").exists());
-    host.write(&CallStatus {
-        stopping: true,
-        ..fixture("current", now_ms())
-    });
-    assert_eq!(host.start("llm-opt")["error"]["code"], "voice_busy");
-    assert!(link("current").exists());
-    drop(host.lock.take());
-    assert_eq!(host.start("llm-opt")["result"]["state"], "starting");
-    assert!(!link("current").exists());
-    assert!(bin.join("other").exists());
 }
 
 #[test]

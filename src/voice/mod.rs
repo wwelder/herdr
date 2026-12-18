@@ -37,6 +37,26 @@ pub(crate) fn voice_port() -> u16 {
     crate::voice_env::configured_port()
 }
 
+/// Server-only identity of the host that bound the sockets for this start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BoundCall {
+    pub dir: PathBuf,
+    pub call_id: String,
+    pub pid: u32,
+}
+
+impl BoundCall {
+    pub(crate) fn live(&self) -> bool {
+        read_status(&self.dir, &self.call_id).is_ok_and(|status| {
+            status.state != "ended"
+                && status.pid == self.pid
+                && self.pid > 1
+                && crate::platform::process_alive(self.pid)
+                && locked_call(&self.dir).ok().flatten().as_ref() == Some(&self.call_id)
+        })
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CallStatus {
     pub(crate) v: u32,

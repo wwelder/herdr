@@ -302,6 +302,81 @@ fn unreadable_environment_allows_start_by_pane_and_returns_attach_command() {
 }
 
 #[test]
+fn voice_start_rejects_a_host_that_stops_before_or_after_the_write() {
+    for before in [true, false] {
+        let host = FakeHost::new();
+        // Interpose at the app handoff and at the PTY receipt, without sleeps.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<crate::api::ApiRequestMessage>();
+        let app = host.app.api_tx.clone();
+        let bridge = std::thread::spawn(move || {
+            app.send(rx.blocking_recv().unwrap()).unwrap(); // probe
+            let mut msg = rx.blocking_recv().unwrap();
+            let Method::VoiceCallStart(params) = &msg.request.method else {
+                panic!()
+            };
+            let (_, bound) = params.ready.clone().unwrap();
+            let end = || {
+                let mut call = voice::read_status(&bound.dir, &bound.call_id).unwrap();
+                call.state = "ended".into();
+                call.reason = Some("hangup".into());
+                call.ended_unix_ms = Some(now_ms());
+                call.save(&bound.dir).unwrap();
+            };
+            if before {
+                end();
+            }
+            let (receipt, result) = std::sync::mpsc::channel();
+            let reply = std::mem::replace(&mut msg.respond_to, receipt);
+            app.send(msg).unwrap();
+            let response = result.recv_timeout(Duration::from_secs(2)).unwrap();
+            if !before {
+                end();
+            }
+            reply.send(response).unwrap();
+        });
+        let request = serde_json::from_value(json!({
+            "method": "voice.call.start", "params": {"target":"llm-opt"}, "id":"test"
+        }))
+        .unwrap();
+        let reply: Value = serde_json::from_str(&handle_with(request, &tx, &host)).unwrap();
+        bridge.join().unwrap();
+        assert_eq!(reply["error"]["code"], "voice_call_ended", "{reply}");
+        if before {
+            assert_eq!(*host.stops.borrow(), ["hangup"]);
+        } else {
+            let (_, bytes) = host.app.pty.recv_timeout(Duration::from_secs(1)).unwrap();
+            assert_eq!(bytes.as_ref(), b"/voice live\r");
+        }
+        assert!(host.app.pty.try_recv().is_err());
+    }
+}
+
+#[test]
+fn voice_bound_call_requires_the_matching_live_host_record_and_lock() {
+    let host = FakeHost::new();
+    let call = fixture("original", now_ms());
+    let bound = voice::BoundCall {
+        dir: host.app.dir.0.clone(),
+        call_id: call.call_id.clone(),
+        pid: call.pid,
+    };
+    host.hold("original");
+    assert!(!bound.live());
+    host.write(&call);
+    assert!(bound.live());
+    host.write(&CallStatus {
+        pid: u32::MAX,
+        ..call.clone()
+    });
+    assert!(!bound.live());
+    host.write(&call);
+    drop(host.lock.take());
+    assert!(!bound.live());
+    host.hold("new");
+    assert!(!bound.live());
+}
+
+#[test]
 fn held_lock_covers_host_startup_and_an_unlocked_file_does_not_block_start() {
     let host = FakeHost::new();
     fs::create_dir_all(&host.app.dir.0).unwrap();

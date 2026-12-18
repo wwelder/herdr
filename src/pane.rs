@@ -2000,16 +2000,13 @@ impl PaneRuntimeIo {
                     .and_then(|()| {
                         std::thread::sleep(delay);
                         if let Some(guard) = guard.as_ref() {
-                            if !(guard.occupant_unchanged)() {
+                            if let Err(err) = guard.validate() {
                                 if let Some(watch) = guard.watch.as_ref() {
                                     watch
                                         .abandoned
                                         .store(true, std::sync::atomic::Ordering::SeqCst);
                                 }
-                                return Err(std::io::Error::new(
-                                    std::io::ErrorKind::Interrupted,
-                                    "pane occupant changed before prompt submission",
-                                ));
+                                return Err(err);
                             }
                         }
                         if let Err(err) = sender.try_send(enter) {

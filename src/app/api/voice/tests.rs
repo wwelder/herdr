@@ -62,11 +62,38 @@ impl Fixture {
 
     fn start(&mut self) -> Value {
         let (tx, rx) = std::sync::mpsc::channel();
+        let dir = crate::guest::store::tests::TempDir::new("voice-app");
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("active.lock");
+        std::fs::write(&path, "call").unwrap();
+        let lock = std::fs::File::open(&path).unwrap();
+        lock.try_lock().unwrap();
+        let call = crate::voice::BoundCall {
+            dir: dir.0.clone(),
+            call_id: "call".into(),
+            pid: std::process::id(),
+        };
+        crate::voice::CallStatus {
+            v: 1,
+            call_id: call.call_id.clone(),
+            pane_id: "w1:p1".into(),
+            agent: "agy".into(),
+            pid: call.pid,
+            port: 1,
+            state: "starting".into(),
+            attached: false,
+            muted: false,
+            started_unix_ms: 1,
+            ended_unix_ms: None,
+            reason: None,
+        }
+        .save(&dir.0)
+        .unwrap();
         self.app.handle_voice_call_start(
             "v".into(),
             VoiceCallStartParams {
                 target: "agy".into(),
-                ready: Some((self.target.clone(), std::process::id())),
+                ready: Some((self.target.clone(), call)),
             },
             tx,
         );
@@ -140,10 +167,12 @@ async fn voice_start_is_one_owner_prompt_and_refuses_drafts_and_unread_boxes() {
     let mut f = Fixture::new(&[RULE, "\x1b[94m>\x1b[39m ", RULE, "? for shortcuts\x1b[2;3H"]);
     let response = f.start();
     assert!(response["result"].is_object(), "{response}");
-    assert_eq!(f.rx.try_recv().unwrap(), "/voice live");
-    assert_eq!(f.rx.try_recv().unwrap().as_ref(), b"\r");
+    assert_eq!(f.rx.try_recv().unwrap().as_ref(), b"/voice live\r");
     assert!(f.rx.try_recv().is_err());
     f.assert_owner();
+    // Even before agy redraws the box, recent input prevents a second write.
+    assert_eq!(f.start()["error"]["code"], "input_box_has_text");
+    assert!(f.rx.try_recv().is_err());
     let mut draft = Fixture::new(&[
         RULE,
         "\x1b[94m>\x1b[39m draft",

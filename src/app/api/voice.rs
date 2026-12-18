@@ -2,11 +2,11 @@
 //! host to bind never stalls input. Only the second turn may send input.
 use std::sync::mpsc::Sender;
 
-use super::agents::agent_not_found;
+use super::agents::{agent_not_found, PromptRefusal, PromptWrite};
 use super::responses::{encode_error, encode_error_body, encode_success};
 use crate::api::schema::{
-    AgentPromptParams, InputSource, Method, ReadFormat, ReadSource, Request, ResponseResult,
-    VoiceCallStartParams, VoiceTarget,
+    AgentPromptParams, InputSource, ReadFormat, ReadSource, ResponseResult, VoiceCallStartParams,
+    VoiceTarget,
 };
 use crate::app::{api_helpers, App};
 use crate::detect::{Agent, AgentState};
@@ -86,7 +86,7 @@ impl App {
         params: VoiceCallStartParams,
         reply: Sender<String>,
     ) -> bool {
-        let Some((target, host_pid)) = params.ready else {
+        let Some((target, call)) = params.ready else {
             let _ = reply.send(encode_error(
                 id,
                 "voice_start_failed",
@@ -97,30 +97,48 @@ impl App {
         // A stalled app can outlive the host's connection window. Resolve
         // by stable terminal id, then use its current public pane id in this
         // same turn, with all the usual empty-box and submission guards.
-        if !crate::platform::process_alive(host_pid)
-            || !self
-                .state
-                .terminals
-                .get(target.terminal_id.as_str())
-                .is_some_and(|t| t.effective_known_agent() == Some(Agent::Antigravity))
+        if !self
+            .state
+            .terminals
+            .get(target.terminal_id.as_str())
+            .is_some_and(|t| t.effective_known_agent() == Some(Agent::Antigravity))
         {
             let _ = reply.send(agent_changed(id));
             return false;
         }
-        let Some((pane_id, _, _)) = self.voice_pane(&target) else {
+        let Some((pane_id, runtime, _)) = self.voice_pane(&target) else {
             let _ = reply.send(agent_changed(id));
             return false;
         };
-        self.handle_deferred_agent_api_request(
-            Request {
-                id,
-                method: Method::AgentPromptIntoEmptyBox(AgentPromptParams {
-                    target: pane_id,
-                    text: "/voice live".into(),
-                    wait: None,
-                    input_source: Some(InputSource::App),
-                    guest_prompt: None,
-                    resize_settling: None,
+        let shell = runtime.child_pid();
+        // agy 1.6.0 accepts the entire command and CR in one write. There
+        // is no delayed Enter window for a replacement or a stopped call.
+        // If the host exits just after the syscall, the worst case is agy's
+        // harmless "Couldn't open the microphone" (connection refused).
+        self.handle_prompt(
+            id,
+            AgentPromptParams {
+                target: pane_id,
+                text: "/voice live".into(),
+                wait: None,
+                input_source: Some(InputSource::App),
+                guest_prompt: None,
+                resize_settling: None,
+            },
+            true,
+            PromptWrite::Single {
+                bytes: bytes::Bytes::from_static(b"/voice live\r"),
+                check: std::sync::Arc::new(move || {
+                    if !target.pin.matches(shell) {
+                        return Err(std::io::Error::other(AGENT_CHANGED));
+                    }
+                    if !call.live() {
+                        return Err(std::io::Error::other(PromptRefusal {
+                            code: "voice_call_ended",
+                            message: "the voice call ended before submission",
+                        }));
+                    }
+                    Ok(())
                 }),
             },
             reply,
@@ -128,12 +146,13 @@ impl App {
     }
 }
 
+const AGENT_CHANGED: PromptRefusal = PromptRefusal {
+    code: "agent_changed",
+    message: "the original agy is no longer in the foreground",
+};
+
 fn agent_changed(id: String) -> String {
-    encode_error(
-        id,
-        "agent_changed",
-        "the original agy is no longer in the foreground",
-    )
+    encode_error(id, AGENT_CHANGED.code, AGENT_CHANGED.message)
 }
 
 #[cfg(test)]

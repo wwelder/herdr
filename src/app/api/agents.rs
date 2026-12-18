@@ -469,7 +469,24 @@ impl App {
             crate::api::schema::Method::AgentPromptIntoEmptyBox(params) => (params, true),
             _ => return false,
         };
-        let validated = match self.validate_agent_prompt(request.id, &params, into_empty_box) {
+        self.handle_prompt(
+            request.id,
+            params,
+            into_empty_box,
+            PromptWrite::Standard,
+            respond_to,
+        )
+    }
+
+    pub(super) fn handle_prompt(
+        &mut self,
+        id: String,
+        params: AgentPromptParams,
+        into_empty_box: bool,
+        write: PromptWrite,
+        respond_to: std::sync::mpsc::Sender<String>,
+    ) -> bool {
+        let validated = match self.validate_agent_prompt(id, &params, into_empty_box) {
             Ok(validated) => validated,
             Err(response) => {
                 let _ = respond_to.send(response);
@@ -514,7 +531,13 @@ impl App {
                 Ok(Err(err)) if err.kind() == std::io::ErrorKind::TimedOut => {
                     encode_error(id, "timeout", err.to_string())
                 }
-                Ok(Err(err)) => encode_error(id, "agent_prompt_failed", err.to_string()),
+                Ok(Err(err)) => match err
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<PromptRefusal>())
+                {
+                    Some(refusal) => encode_error(id, refusal.code, refusal.message),
+                    None => encode_error(id, "agent_prompt_failed", err.to_string()),
+                },
                 Err(_) => encode_error(id, "agent_prompt_failed", "pty actor closed"),
             };
             let _ = waiter_respond_to.send(response);
@@ -528,7 +551,7 @@ impl App {
             ));
             return true;
         }
-        match self.submit_agent_prompt(validated, &params) {
+        match self.submit_agent_prompt(validated, &params, write) {
             Ok(submission) => {
                 if let Err(std::sync::mpsc::SendError(submission)) = handoff_tx.send(submission) {
                     // The waiter is gone: nobody will report this submission.
@@ -1431,6 +1454,7 @@ impl App {
         &mut self,
         validated: ValidatedAgentPrompt,
         params: &AgentPromptParams,
+        write: PromptWrite,
     ) -> Result<PromptSubmission, String> {
         let ValidatedAgentPrompt {
             id,
@@ -1459,6 +1483,7 @@ impl App {
         let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
             return Err(agent_not_found(id, &params.target));
         };
+        use crate::pty::actor::{SubmissionCheck, SubmissionGuard};
         #[cfg(windows)]
         let submit_deadline = params
             .wait
@@ -1466,50 +1491,69 @@ impl App {
             .and_then(|wait| wait.submission_deadline);
         #[cfg(not(windows))]
         let submit_deadline = None;
-        if expected_agent == crate::detect::Agent::GithubCopilot {
-            // Copilot ignores synthetic Enter after focus loss until it receives focus gained.
-            let focus = match crate::ghostty::encode_focus(crate::ghostty::FocusEvent::Gained) {
-                Ok(focus) => focus,
-                Err(err) => {
-                    return Err(encode_error(id, "agent_prompt_failed", err.to_string()));
+        let (text, submit, delay, check) = match write {
+            #[cfg(herdr_voice)]
+            PromptWrite::Single { bytes, check } => (
+                Bytes::new(),
+                bytes,
+                Duration::ZERO,
+                SubmissionCheck::SingleWrite(check),
+            ),
+            PromptWrite::Standard => {
+                if expected_agent == crate::detect::Agent::GithubCopilot {
+                    // Copilot ignores synthetic Enter after focus loss until it receives focus gained.
+                    let focus =
+                        match crate::ghostty::encode_focus(crate::ghostty::FocusEvent::Gained) {
+                            Ok(focus) => focus,
+                            Err(err) => {
+                                return Err(encode_error(
+                                    id,
+                                    "agent_prompt_failed",
+                                    err.to_string(),
+                                ));
+                            }
+                        };
+                    if let Err(err) = runtime.try_send_bytes(Bytes::from(focus)) {
+                        return Err(encode_error(id, "agent_prompt_failed", err.to_string()));
+                    }
                 }
-            };
-            if let Err(err) = runtime.try_send_bytes(Bytes::from(focus)) {
-                return Err(encode_error(id, "agent_prompt_failed", err.to_string()));
+                // Bind the occupant baseline HERE, before a single byte is written.
+                // Capturing it after the blocking acknowledgement would adopt whatever
+                // occupies the pane by then as the expected occupant.
+                let expected_group = super::super::agents::capture_occupant_group(runtime);
+                let (text, enter) =
+                    crate::app::api_helpers::encode_api_submission_parts(runtime, &params.text);
+                #[cfg(windows)]
+                let text = if expected_agent == crate::detect::Agent::Codex {
+                    let mut text = text;
+                    append_codex_paste_boundary(runtime, &mut text);
+                    text
+                } else {
+                    text
+                };
+                let check = SubmissionCheck::BeforeEnter(std::sync::Arc::new(
+                    super::super::agents::runtime_agent_guard(
+                        runtime,
+                        expected_agent,
+                        expected_group,
+                    ),
+                ));
+                (
+                    Bytes::from(text),
+                    Bytes::from(enter),
+                    AGENT_PROMPT_SUBMIT_DELAY,
+                    check,
+                )
             }
-        }
-        // Bind the occupant baseline HERE, before a single byte is written.
-        // Capturing it after the blocking acknowledgement would adopt whatever
-        // occupies the pane by then as the expected occupant.
-        let expected_group = super::super::agents::capture_occupant_group(runtime);
-        let (text, enter) =
-            crate::app::api_helpers::encode_api_submission_parts(runtime, &params.text);
-        #[cfg(windows)]
-        let text = if expected_agent == crate::detect::Agent::Codex {
-            let mut text = text;
-            append_codex_paste_boundary(runtime, &mut text);
-            text
-        } else {
-            text
         };
         let composer_baseline = runtime.detection_content_seq();
         let submit_watch = std::sync::Arc::new(crate::terminal::PromptSubmitWatch::default());
-        let guard = crate::pty::actor::SubmissionGuard {
-            occupant_unchanged: std::sync::Arc::new(super::super::agents::runtime_agent_guard(
-                runtime,
-                expected_agent,
-                expected_group,
-            )),
-            watch: Some(std::sync::Arc::clone(&submit_watch)),
+        let guard = SubmissionGuard {
+            check,
+            watch: Some(submit_watch.clone()),
         };
         let completion = runtime
-            .queue_user_input_submission_guarded(
-                Bytes::from(text),
-                Bytes::from(enter),
-                AGENT_PROMPT_SUBMIT_DELAY,
-                submit_deadline,
-                Some(guard),
-            )
+            .queue_user_input_submission_guarded(text, submit, delay, submit_deadline, Some(guard))
             .map_err(|err| encode_error(id.clone(), "agent_prompt_failed", err.to_string()))?;
         self.record_pane_prompt_submit_watch(ws_idx, pane_id, submit_watch);
         self.record_pane_composer_write(
@@ -1802,6 +1846,30 @@ type PromptSubmission = (
     // The pending prompt log entry this submission settles.
     Option<String>,
 );
+
+/// A guarded write can refuse with an API error through the actor's I/O receipt.
+#[derive(Debug)]
+pub(super) struct PromptRefusal {
+    pub code: &'static str,
+    pub message: &'static str,
+}
+
+impl std::fmt::Display for PromptRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message)
+    }
+}
+
+impl std::error::Error for PromptRefusal {}
+
+pub(super) enum PromptWrite {
+    Standard,
+    #[cfg(herdr_voice)]
+    Single {
+        bytes: Bytes,
+        check: crate::pty::actor::WritePrecondition,
+    },
+}
 
 struct ValidatedAgentPrompt {
     id: String,
@@ -3013,7 +3081,9 @@ mod tests {
                 AGENT_PROMPT_SUBMIT_DELAY,
                 None,
                 Some(crate::pty::actor::SubmissionGuard {
-                    occupant_unchanged: Arc::new(move || guard_flag.load(Ordering::SeqCst)),
+                    check: crate::pty::actor::SubmissionCheck::BeforeEnter(Arc::new(move || {
+                        guard_flag.load(Ordering::SeqCst)
+                    })),
                     watch: Some(Arc::clone(&abandoned)),
                 }),
             )
@@ -3069,7 +3139,7 @@ mod tests {
                 AGENT_PROMPT_SUBMIT_DELAY,
                 None,
                 Some(crate::pty::actor::SubmissionGuard {
-                    occupant_unchanged: Arc::new(|| true),
+                    check: crate::pty::actor::SubmissionCheck::BeforeEnter(Arc::new(|| true)),
                     watch: Some(Arc::clone(&abandoned)),
                 }),
             )
@@ -3111,7 +3181,7 @@ mod tests {
                 AGENT_PROMPT_SUBMIT_DELAY,
                 None,
                 Some(crate::pty::actor::SubmissionGuard {
-                    occupant_unchanged: Arc::new(|| true),
+                    check: crate::pty::actor::SubmissionCheck::BeforeEnter(Arc::new(|| true)),
                     watch: Some(Arc::clone(&watch)),
                 }),
             )

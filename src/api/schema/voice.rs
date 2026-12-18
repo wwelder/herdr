@@ -9,7 +9,7 @@ pub struct VoiceCallStartParams {
     #[cfg(herdr_voice)]
     #[serde(skip)]
     #[schemars(skip)]
-    pub(crate) ready: Option<(VoiceTarget, u32)>,
+    pub(crate) ready: Option<(VoiceTarget, crate::voice::BoundCall)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

@@ -237,6 +237,16 @@ fn start(
                         "agent_changed",
                         "the original agy exited or changed during startup".into(),
                     ),
+                    Some(
+                        "hangup"
+                        | "connection_lost"
+                        | "host_died"
+                        | "agy_did_not_connect"
+                        | "agy_ended",
+                    ) => Failure::Error(
+                        "voice_call_ended",
+                        "the voice call ended during startup".into(),
+                    ),
                     Some("busy") => active_call(&dir)?.unwrap_or(Failure::Busy {
                         call_id: None,
                         pane_id: None,
@@ -263,6 +273,11 @@ fn start(
         }
         std::thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
     }
+    let bound = voice::BoundCall {
+        dir: dir.clone(),
+        call_id: call_id.clone(),
+        pid,
+    };
     let response = dispatch_to_app_with_timeout(
         Request {
             id: id.into(),
@@ -272,7 +287,7 @@ fn start(
                         terminal_id,
                         pin: foreground.pin,
                     },
-                    pid,
+                    bound.clone(),
                 )),
                 ..params
             }),
@@ -297,6 +312,14 @@ fn start(
         }
         return Err(Failure::App(response));
     };
+    // A stop can race the successful syscall or its completion receipt.
+    // Never report a dead call to a phone that is about to attach.
+    if !bound.live() {
+        return Err(Failure::Error(
+            "voice_call_ended",
+            "the voice call ended during startup".into(),
+        ));
+    }
     Ok(ResponseResult::VoiceCallStarted(VoiceCallStartResult {
         attach: vec![
             "herdr".into(),

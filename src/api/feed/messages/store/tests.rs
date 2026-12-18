@@ -111,7 +111,7 @@ fn all(dir: &Path) -> Vec<FeedMessage> {
         .map(String::as_str)
         .filter(|name| dir.join(name).is_dir())
         .collect();
-    let gathered = gather(dir, &sources, &|_, _| true, &|_, _| true);
+    let gathered = gather(dir, &sources, &|_, _| true, &|_, _| true, now());
     assert_eq!(gathered.errors, Vec::<String>::new());
     gathered.messages
 }
@@ -174,7 +174,7 @@ fn a_message_answers_nothing_and_changes_no_card() {
     assert!(receipts::lookup(dir, "fleet", "q", Some("g1")).is_none());
     // It is kept and listed, and the card can still be answered.
     assert_eq!(all(dir), vec![message.clone()]);
-    assert_eq!(about(dir, "fleet", "q").unwrap(), vec![message]);
+    assert_eq!(about(dir, "fleet", "q", now()).unwrap(), vec![message]);
     answer(dir, "fleet", Some("g1"), later(1));
     assert_eq!(list(dir, later(1))[0].state, FeedState::AnsweredWaiting);
 }
@@ -217,7 +217,7 @@ fn a_follow_up_goes_on_an_answered_card_and_on_one_whose_card_is_gone() {
     std::fs::remove_file(kg.join(format!("q{REPLY_SUFFIX}"))).unwrap();
     say(dir, "kg", "q", "and later still", later(3));
     assert_eq!(
-        texts(&about(dir, "kg", "q").unwrap()),
+        texts(&about(dir, "kg", "q", now()).unwrap()),
         ["first", "after the answer", "and later still"]
     );
     for (source, id) in [("kg", "other"), ("nowhere", "q")] {
@@ -252,9 +252,12 @@ fn what_a_message_must_be() {
     }
     assert!(all(dir).is_empty());
     say(dir, "kg", "q", &"é".repeat(TEXT_MAX_CHARS), now());
-    assert_eq!(about(dir, "kg", "a/q").unwrap_err().code, "invalid_params");
     assert_eq!(
-        about(dir, "kg", "q.reply").unwrap_err().code,
+        about(dir, "kg", "a/q", now()).unwrap_err().code,
+        "invalid_params"
+    );
+    assert_eq!(
+        about(dir, "kg", "q.reply", now()).unwrap_err().code,
         "invalid_params"
     );
 }
@@ -275,7 +278,10 @@ fn messages_are_listed_oldest_first_by_when_they_were_sent() {
     );
     say(dir, "kg", "q", "first", sent);
     say(dir, "fleet", "q", "elsewhere", later(9));
-    assert_eq!(texts(&about(dir, "kg", "q").unwrap()), ["first", "second"]);
+    assert_eq!(
+        texts(&about(dir, "kg", "q", now()).unwrap()),
+        ["first", "second"]
+    );
     // Across sources too, oldest first.
     assert_eq!(texts(&all(dir)), ["first", "second", "elsewhere"]);
     // Sent within one second: served alike, to the second, and still in the order sent.
@@ -291,7 +297,7 @@ fn messages_are_listed_oldest_first_by_when_they_were_sent() {
             now() + time::Duration::milliseconds(n * 100),
         );
     }
-    let messages = about(dir, "kg", "q").unwrap();
+    let messages = about(dir, "kg", "q", now()).unwrap();
     assert_eq!(texts(&messages), ["0", "1", "2", "3", "4", "5"]);
     assert!(messages
         .iter()
@@ -332,7 +338,7 @@ fn a_card_keeps_its_newest_messages_and_only_its_own_count() {
         "and another",
         newest + time::Duration::seconds(1),
     );
-    let messages = about(dir, "kg", "q").unwrap();
+    let messages = about(dir, "kg", "q", now()).unwrap();
     assert_eq!(messages.len(), MAX_PER_CARD);
     assert_eq!(messages[0].text, "2", "the oldest went");
     assert_eq!(
@@ -347,7 +353,7 @@ fn a_card_keeps_its_newest_messages_and_only_its_own_count() {
         assert!(kept(&kg, &named(left, "q")).exists(), "{left}");
     }
     assert_eq!(
-        texts(&about(dir, "kg", "other").unwrap()),
+        texts(&about(dir, "kg", "other", now()).unwrap()),
         ["another card's"]
     );
 }
@@ -438,7 +444,8 @@ fn only_the_listed_cards_messages_are_listed() {
     say(dir, "kg", "r", "about r", later(1));
     say(dir, "fleet", "q", "about fleet's q", later(2));
     let cards = list(dir, now());
-    let (messages, error) = listed(dir, &cards);
+    let (messages, error) = listed(dir, &cards, now());
+    let messages = messages.unwrap();
     assert_eq!(error, None);
     assert_eq!(texts(&messages), ["about q", "about r", "about fleet's q"]);
     // A card not listed (past the cap, or another source's) brings no messages; an entry of
@@ -448,7 +455,7 @@ fn only_the_listed_cards_messages_are_listed() {
         .find(|card| card.source == "kg" && card.id == "q")
         .unwrap();
     only.id = "q/1800000000-00000000000000ab".to_owned();
-    assert_eq!(texts(&listed(dir, &[only]).0), ["about q"]);
+    assert_eq!(texts(&listed(dir, &[only], now()).0.unwrap()), ["about q"]);
 }
 
 #[test]
@@ -502,10 +509,10 @@ fn a_store_another_holds_is_left_for_the_next_tick() {
     let kg = legacy(dir, "kg");
     say(dir, "kg", "q", "old", now());
     let source = Dir::open(&kg, &[], false).unwrap();
-    let store = store_in(&source, false).unwrap();
-    let held = lock_store(&store).unwrap();
+    let held = store_in(&source, false).unwrap();
+    assert!(held.lock(Lock::Write).unwrap());
     tick(dir, later(KEEP_SECS));
-    assert_eq!(texts(&all(dir)), ["old"]);
+    assert_eq!(std::fs::read_dir(store_of(&kg)).unwrap().count(), 1);
     drop(held);
     tick(dir, later(KEEP_SECS));
     assert!(all(dir).is_empty());
@@ -599,7 +606,7 @@ fn a_token_is_exactly_what_herdr_mints() {
 
 #[cfg(unix)]
 #[test]
-fn a_linked_herdr_store_or_lock_is_neither_written_read_nor_tidied() {
+fn a_linked_herdr_or_store_is_neither_written_read_nor_tidied() {
     let root = TestDir::new();
     let dir = root.0.as_path();
     // A linked `.herdr` gets no store made in it.
@@ -612,24 +619,19 @@ fn a_linked_herdr_store_or_lock_is_neither_written_read_nor_tidied() {
         "feed_write_failed"
     );
     assert!(!elsewhere.join(STORE).exists());
-    // A linked store lock is not followed.
     let kg = legacy(dir, "kg");
     let message = say(dir, "kg", "q", "kept", now());
-    let target = root.0.join("lock-target");
-    std::fs::remove_file(kept(&kg, STORE_LOCK)).unwrap();
-    std::os::unix::fs::symlink(&target, kept(&kg, STORE_LOCK)).unwrap();
-    assert_eq!(refused(dir, &params("kg", "q", "hi")), "feed_write_failed");
-    tick(dir, later(KEEP_SECS));
-    assert!(!target.exists());
-    assert!(kept(&kg, &named(&message.message, "q")).exists());
-    std::fs::remove_file(kept(&kg, STORE_LOCK)).unwrap();
     // The store moved elsewhere and linked back: not used, and said.
     let moved = root.0.join("moved");
     std::fs::rename(store_of(&kg), &moved).unwrap();
     std::os::unix::fs::symlink(&moved, store_of(&kg)).unwrap();
     assert_eq!(refused(dir, &params("kg", "q", "hi")), "feed_write_failed");
-    assert_eq!(about(dir, "kg", "q").unwrap_err().code, "feed_read_failed");
-    let (messages, error) = listed(dir, &list(dir, now()));
+    assert_eq!(
+        about(dir, "kg", "q", now()).unwrap_err().code,
+        "feed_read_failed"
+    );
+    let (messages, error) = listed(dir, &list(dir, now()), now());
+    let messages = messages.unwrap();
     assert!(messages.is_empty());
     assert!(error.is_some_and(|error| error.contains("kg")));
     tick(dir, later(KEEP_SECS));
@@ -669,8 +671,12 @@ fn a_store_that_cant_be_read_is_said_and_takes_no_message() {
     if std::fs::read_dir(&store).is_ok() {
         return; // Root reads it anyway.
     }
-    assert_eq!(about(dir, "kg", "q").unwrap_err().code, "feed_read_failed");
-    let (messages, error) = listed(dir, &list(dir, now()));
+    assert_eq!(
+        about(dir, "kg", "q", now()).unwrap_err().code,
+        "feed_read_failed"
+    );
+    let (messages, error) = listed(dir, &list(dir, now()), now());
+    let messages = messages.unwrap();
     assert!(messages.is_empty());
     assert!(error.is_some());
     assert!(discuss(dir, &params("kg", "q", "hi"), now()).is_err());
@@ -688,7 +694,10 @@ fn a_record_that_cant_be_read_is_said_and_nothing_is_written_past_it() {
     if std::fs::read(&record).is_ok() {
         return; // Root reads it anyway.
     }
-    assert_eq!(about(dir, "kg", "q").unwrap_err().code, "feed_read_failed");
+    assert_eq!(
+        about(dir, "kg", "q", now()).unwrap_err().code,
+        "feed_read_failed"
+    );
     assert_eq!(refused(dir, &params("kg", "q", "hi")), "feed_read_failed");
     // It stays, and holds up no other: an old message listed after it still goes.
     std::fs::write(kg.join("r.json"), "{}").unwrap();
@@ -709,7 +718,10 @@ fn a_store_name_herdr_would_never_write_blocks_nothing() {
     // A legal name on unix that is no plain file name.
     std::fs::write(kept(&kg, "odd\\name"), "mine").unwrap();
     say(dir, "kg", "q", "second", later(1));
-    assert_eq!(texts(&about(dir, "kg", "q").unwrap()), ["first", "second"]);
+    assert_eq!(
+        texts(&about(dir, "kg", "q", now()).unwrap()),
+        ["first", "second"]
+    );
     tick(dir, later(KEEP_SECS + 1));
     assert!(all(dir).is_empty());
     assert!(kept(&kg, "odd\\name").exists());
@@ -735,9 +747,10 @@ fn any_card_feed_list_lists_takes_messages_however_long_its_id() {
         );
         let message = say(dir, source, id, "about it", now());
         assert_eq!((message.source.as_str(), message.id.as_str()), (source, id));
-        assert_eq!(texts(&about(dir, source, id).unwrap()), ["about it"]);
+        assert_eq!(texts(&about(dir, source, id, now()).unwrap()), ["about it"]);
     }
-    let (messages, error) = listed(dir, &cards);
+    let (messages, error) = listed(dir, &cards, now());
+    let messages = messages.unwrap();
     assert_eq!(error, None);
     assert_eq!(messages.len(), 2);
     // Each record's name is short whatever the id.
@@ -773,16 +786,17 @@ fn a_card_shows_only_its_newest_messages_wherever_they_are_read() {
     for (n, token) in tokens.iter().enumerate() {
         sent_at(&kg, token, base + n as i64);
     }
-    let shown = about(dir, "kg", "q").unwrap();
+    let shown = about(dir, "kg", "q", now()).unwrap();
     assert_eq!(shown.len(), MAX_PER_CARD);
     assert_eq!(shown[0].message, tokens[1], "the oldest is not shown");
-    let (messages, _) = listed(dir, &list(dir, now()));
+    let (messages, _) = listed(dir, &list(dir, now()), now());
+    let messages = messages.unwrap();
     assert_eq!(messages, shown);
     // The tick removes it, though none is old.
     tick(dir, now());
     assert!(!kept(&kg, &named(&tokens[0], "q")).exists());
     assert!(kept(&kg, &named(&tokens[1], "q")).exists());
-    assert_eq!(about(dir, "kg", "q").unwrap(), shown);
+    assert_eq!(about(dir, "kg", "q", now()).unwrap(), shown);
     // A message sent with the clock behind all of them is refused, and nothing goes.
     assert_eq!(
         discuss(dir, &params("kg", "q", "late"), later(-60))
@@ -790,10 +804,10 @@ fn a_card_shows_only_its_newest_messages_wherever_they_are_read() {
             .code,
         "feed_write_failed"
     );
-    assert_eq!(about(dir, "kg", "q").unwrap(), shown);
+    assert_eq!(about(dir, "kg", "q", now()).unwrap(), shown);
     // One sent now takes the oldest's place.
     say(dir, "kg", "q", "now", later(1));
-    let shown = about(dir, "kg", "q").unwrap();
+    let shown = about(dir, "kg", "q", now()).unwrap();
     assert_eq!(shown.len(), MAX_PER_CARD);
     assert_eq!(shown[0].message, tokens[2]);
     assert!(!kept(&kg, &named(&tokens[1], "q")).exists());
@@ -838,12 +852,15 @@ fn nothing_in_the_store_inherits_access_from_above_it() {
     std::fs::create_dir_all(store_of(&fleet)).unwrap();
     assert!(!acl(&store_of(&fleet)).is_empty());
     let other = say(dir, "fleet", "q", "private too", now());
+    // And one the tick comes to first.
+    let team = legacy(dir, "team");
+    allow(&team);
+    std::fs::create_dir_all(store_of(&team)).unwrap();
+    assert!(!acl(&store_of(&team)).is_empty());
+    tick(dir, now());
+    assert!(acl(&store_of(&team)).is_empty(), "the tick made it private");
     for (source, token) in [(&kg, &message.message), (&fleet, &other.message)] {
-        for path in [
-            store_of(source),
-            kept(source, &named(token, "q")),
-            kept(source, STORE_LOCK),
-        ] {
+        for path in [store_of(source), kept(source, &named(token, "q"))] {
             assert!(acl(&path).is_empty(), "{} inherited access", path.display());
         }
     }
@@ -861,5 +878,71 @@ fn a_store_is_owner_only_however_it_was_made() {
     let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&store_of(&kg)), 0o700);
     assert_eq!(mode(&kept(&kg, &named(&message.message, "q"))), 0o600);
-    assert_eq!(mode(&kept(&kg, STORE_LOCK)), 0o600);
+    // The tick, coming first to a store made otherwise, makes it private too.
+    let fleet = legacy(dir, "fleet");
+    std::fs::create_dir_all(store_of(&fleet)).unwrap();
+    std::fs::set_permissions(store_of(&fleet), std::fs::Permissions::from_mode(0o755)).unwrap();
+    tick(dir, now());
+    assert_eq!(mode(&store_of(&fleet)), 0o700);
+    // Locking it made nothing in it.
+    assert_eq!(
+        std::fs::read_dir(store_of(&kg)).unwrap().count(),
+        1,
+        "only the record"
+    );
+}
+
+#[test]
+fn a_reader_reads_the_store_whole_never_halfway_through_a_change() {
+    let root = TestDir::new();
+    let dir = root.0.clone();
+    let kg = legacy(&dir, "kg");
+    say(&dir, "kg", "q", "first", now());
+    let source = Dir::open(&kg, &[], false).unwrap();
+    let held = store_in(&source, false).unwrap();
+    assert!(held.lock(Lock::Write).unwrap());
+    let (sent, read) = std::sync::mpsc::channel();
+    let reader = {
+        let dir = dir.clone();
+        std::thread::spawn(move || {
+            let _ = sent.send(about(&dir, "kg", "q", now()));
+        })
+    };
+    assert!(
+        read.recv_timeout(std::time::Duration::from_millis(300))
+            .is_err(),
+        "a reader waits while the store is changed"
+    );
+    drop(held);
+    let messages = read.recv().unwrap().unwrap();
+    assert_eq!(texts(&messages), ["first"]);
+    reader.join().unwrap();
+}
+
+#[test]
+fn a_message_past_its_time_is_not_served_though_it_is_still_there() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let kg = legacy(dir, "kg");
+    let message = say(dir, "kg", "q", "old", now());
+    let at = later(KEEP_SECS);
+    assert!(about(dir, "kg", "q", at).unwrap().is_empty());
+    assert_eq!(listed(dir, &list(dir, at), at).0, Some(Vec::new()));
+    assert!(kept(&kg, &named(&message.message, "q")).exists());
+    assert_eq!(
+        texts(&about(dir, "kg", "q", later(KEEP_SECS - 1)).unwrap()),
+        ["old"]
+    );
+}
+
+#[test]
+fn a_host_that_keeps_messages_always_says_so_in_the_listing() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    assert_eq!(listed(dir, &[], now()), (Some(Vec::new()), None));
+    legacy(dir, "kg");
+    assert_eq!(
+        listed(dir, &list(dir, now()), now()),
+        (Some(Vec::new()), None)
+    );
 }

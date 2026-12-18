@@ -110,7 +110,7 @@ pub struct FeedDiscussParams {
 }
 
 /// Parameters for `feed.messages`: the owner's messages about card `id` of `source`,
-/// oldest first.
+/// oldest first. A Windows Feed host keeps none and refuses it (`feed_unsupported`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FeedMessagesParams {
     pub source: String,
@@ -120,8 +120,8 @@ pub struct FeedMessagesParams {
 /// One thing the owner said about a card with `feed.discuss`, as herdr keeps it: written
 /// once, never changed, and never an answer. herdr runs nothing for it; a publisher reads
 /// it with `feed.messages` (or `feed.list`) and replies with a step in its card's `history`
-/// whose `re` is `message`. herdr keeps a card's newest 200 messages, each for 90 days after
-/// it was sent.
+/// whose `re` is `message`. A card's messages are those sent in the last 90 days, and of those
+/// its newest 200; herdr serves no others and removes them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FeedMessage {
     pub source: String,

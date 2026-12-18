@@ -8,7 +8,6 @@
 //! Unix only: Windows has no such calls in std, and a path-based store would look its paths
 //! up again after checking them.
 
-use std::fs::File;
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
@@ -25,10 +24,19 @@ pub(super) enum Kind {
 enum Open {
     /// To read; never waits on a FIFO.
     Read,
-    /// To lock, made owner-only if it isn't there.
-    Lock,
     /// To write, made new and owner-only; one that is there already is an error.
     CreateNew,
+}
+
+/// How [`Dir::lock`] locks a folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Lock {
+    /// Shared with other readers, waiting for a writer to finish.
+    Read,
+    /// Alone, waiting for the others to finish.
+    Write,
+    /// Alone, or not at all when another holds it.
+    TryWrite,
 }
 
 /// A folder herdr opened, and the path it was opened at (for messages only: nothing is
@@ -106,11 +114,6 @@ impl Dir {
         written
     }
 
-    /// The lock file `name`, made owner-only if it isn't there.
-    pub(super) fn lock_file(&self, name: &str) -> io::Result<File> {
-        self.open_file(name, Open::Lock)
-    }
-
     /// Every entry of this folder by name, with what it is, `.` and `..` left out. A name
     /// that is not UTF-8 or not a plain file name is none
     /// herdr wrote and is left out.
@@ -138,7 +141,7 @@ mod unix {
     use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd};
     use std::path::Path;
 
-    use super::{not_regular, plain, Dir, Kind, Open};
+    use super::{not_regular, plain, Dir, Kind, Lock, Open};
 
     fn c_name(name: &str) -> io::Result<CString> {
         plain(name)?;
@@ -253,11 +256,33 @@ mod unix {
             crate::platform::make_folder_private(self.fd.as_fd())
         }
 
+        /// Locks this folder itself (`flock` on its handle), so locking makes nothing in it.
+        /// Held until this handle is dropped; false when `how` is [`Lock::TryWrite`] and
+        /// another holds it.
+        pub(in super::super) fn lock(&self, how: Lock) -> io::Result<bool> {
+            let operation = match how {
+                Lock::Read => libc::LOCK_SH,
+                Lock::Write => libc::LOCK_EX,
+                Lock::TryWrite => libc::LOCK_EX | libc::LOCK_NB,
+            };
+            loop {
+                // SAFETY: a live descriptor.
+                if unsafe { libc::flock(self.fd.as_raw_fd(), operation) } == 0 {
+                    return Ok(true);
+                }
+                let err = io::Error::last_os_error();
+                match err.kind() {
+                    io::ErrorKind::Interrupted => continue,
+                    io::ErrorKind::WouldBlock if how == Lock::TryWrite => return Ok(false),
+                    _ => return Err(err),
+                }
+            }
+        }
+
         pub(super) fn open_file(&self, name: &str, how: Open) -> io::Result<File> {
             let c_name = c_name(name)?;
             let flags = match how {
                 Open::Read => libc::O_RDONLY | libc::O_NONBLOCK,
-                Open::Lock => libc::O_RDWR | libc::O_CREAT | libc::O_NONBLOCK,
                 Open::CreateNew => libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
             };
             // SAFETY: a live descriptor and a NUL-terminated name; the mode is read only

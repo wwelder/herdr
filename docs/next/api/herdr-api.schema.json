@@ -3613,7 +3613,7 @@
           "type": "object"
         },
         "FeedMessagesParams": {
-          "description": "Parameters for `feed.messages`: the owner's messages about card `id` of `source`,\noldest first.",
+          "description": "Parameters for `feed.messages`: the owner's messages about card `id` of `source`,\noldest first. A Windows Feed host keeps none and refuses it (`feed_unsupported`).",
           "properties": {
             "id": {
               "type": "string"
@@ -16353,7 +16353,7 @@
           "type": "object"
         },
         "FeedMessage": {
-          "description": "One thing the owner said about a card with `feed.discuss`, as herdr keeps it: written\nonce, never changed, and never an answer. herdr runs nothing for it; a publisher reads\nit with `feed.messages` (or `feed.list`) and replies with a step in its card's `history`\nwhose `re` is `message`. herdr keeps a card's newest 200 messages, each for 90 days after\nit was sent.",
+          "description": "One thing the owner said about a card with `feed.discuss`, as herdr keeps it: written\nonce, never changed, and never an answer. herdr runs nothing for it; a publisher reads\nit with `feed.messages` (or `feed.list`) and replies with a step in its card's `history`\nwhose `re` is `message`. A card's messages are those sent in the last 90 days, and of those\nits newest 200; herdr serves no others and removes them.",
           "properties": {
             "at": {
               "description": "When the owner sent it (RFC 3339, UTC).",
@@ -20299,12 +20299,14 @@
                   "type": "array"
                 },
                 "messages": {
-                  "default": [],
-                  "description": "The owner's messages about the listed cards (`feed.discuss`), oldest first. Always\nsent, so a client can tell a server that keeps them from an older one.",
+                  "description": "The owner's messages about the listed cards (`feed.discuss`), oldest first. Sent,\nempty or not, by a server that keeps them: a client offers `feed.discuss` only\nthen. Absent from an older server and from a Windows Feed host, which keep none.",
                   "items": {
                     "$ref": "#/schemas/success_response/$defs/FeedMessage"
                   },
-                  "type": "array"
+                  "type": [
+                    "array",
+                    "null"
+                  ]
                 },
                 "messages_error": {
                   "description": "Why the messages of some listed cards are not in `messages`, when a source's\nmessages can't be read; absent when all are listed.",

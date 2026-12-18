@@ -6,11 +6,16 @@
 //! ([`card_key`]): any id `feed.list` lists fits, however long. Its entries are known by their
 //! exact names and types ([`entry`]), and a message is one only when its record reads as one
 //! herdr wrote for that source, card and token ([`read`]): only those are counted, listed and
-//! removed. Of a card's messages, the newest [`MAX_PER_CARD`] are its messages ([`newest`]),
-//! wherever they are read; the others go when the card next takes a message or on the tick.
-//! A store that can't be read is said, never taken for an empty one. A source is found by
-//! its exact name and opened once ([`Feeds`]), and its card is looked up relative to that
-//! folder.
+//! removed. A card's messages are those sent within [`KEEP_SECS`], and of those its newest
+//! [`MAX_PER_CARD`] ([`current`]), wherever they are read; the others go when the card next
+//! takes a message or on the tick.
+//!
+//! The store is locked through its own handle, so locking makes nothing in it. A reader reads
+//! it whole under a shared lock, so it never sees a write half done. Whoever changes it, the
+//! owner's `feed.discuss` or the tick, gets it only through [`Changing`]: made owner-only and
+//! passing no access on before anything is made in it, then locked alone. A store that can't
+//! be read is said, never taken for an empty one. A source is found by its exact name and
+//! opened once ([`Feeds`]), and its card is looked up relative to that folder.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -20,15 +25,12 @@ use sha2::{Digest as _, Sha256};
 use time::OffsetDateTime;
 
 use super::{is_token, token_time};
-use crate::api::feed::dir::{Dir, Kind};
+use crate::api::feed::dir::{Dir, Kind, Lock};
 use crate::api::feed::{answer_id, error, is_name, receipts, stamp, REPLY_SUFFIX, STATE_DIR};
 use crate::api::schema::{ErrorBody, FeedCardInfo, FeedDiscussParams, FeedMessage};
 
 /// herdr's folder for messages, in a source's [`STATE_DIR`].
 const STORE: &str = "messages";
-/// The store's lock: held while a message is written or removed, so the store has one
-/// writer at a time.
-const STORE_LOCK: &str = ".lock";
 const VERSION: u32 = 1;
 /// The longest message, in characters.
 const TEXT_MAX_CHARS: usize = 4000;
@@ -211,6 +213,29 @@ fn open_store(source: &Dir) -> std::io::Result<Option<Dir>> {
     }
 }
 
+/// A message store opened to change: owner-only and passing no access on to what is made in
+/// it, then locked against every other reader and writer. The only way anything is written
+/// to or removed from a store.
+struct Changing(Dir);
+
+impl Changing {
+    /// `store`, made private ([`Dir::keep_private`]: one made by hand, by an older herdr or
+    /// before its owner could make it private is made so now, whoever comes first) and then
+    /// locked alone (`how`); none when `how` is [`Lock::TryWrite`] and another holds it.
+    fn take(store: Dir, how: Lock) -> std::io::Result<Option<Self>> {
+        store.keep_private()?;
+        Ok(store.lock(how)?.then_some(Self(store)))
+    }
+}
+
+impl std::ops::Deref for Changing {
+    type Target = Dir;
+
+    fn deref(&self) -> &Dir {
+        &self.0
+    }
+}
+
 fn entries(store: &Dir) -> std::io::Result<Vec<Entry>> {
     Ok(store
         .entries()?
@@ -259,14 +284,22 @@ fn records(
     Ok(found)
 }
 
-/// Each card's messages among `records`: its newest [`MAX_PER_CARD`], oldest first; then the
-/// others, which are no longer its messages.
-fn newest(records: Vec<Record>) -> (Vec<Record>, Vec<Record>) {
+/// Whether message `token` was sent [`KEEP_SECS`] before `now` or longer.
+fn expired(token: &str, now: OffsetDateTime) -> bool {
+    token_time(token).is_some_and(|at| now.unix_timestamp().saturating_sub(at) >= KEEP_SECS)
+}
+
+/// Each card's messages among `records` at `now`: of those not [`expired`], its newest
+/// [`MAX_PER_CARD`], oldest first; then the others, which are no longer its messages.
+fn current(records: Vec<Record>, now: OffsetDateTime) -> (Vec<Record>, Vec<Record>) {
+    let (mut over, records): (Vec<Record>, Vec<Record>) = records
+        .into_iter()
+        .partition(|record| expired(&record.message, now));
     let mut by_card: HashMap<String, Vec<Record>> = HashMap::new();
     for record in records {
         by_card.entry(record.id.clone()).or_default().push(record);
     }
-    let (mut kept, mut over) = (Vec::new(), Vec::new());
+    let mut kept = Vec::new();
     for (_, mut card) in by_card {
         card.sort_by(|a, b| a.order().cmp(&b.order()));
         let past = card.len().saturating_sub(MAX_PER_CARD);
@@ -295,14 +328,16 @@ struct Gathered {
     errors: Vec<String>,
 }
 
-/// The messages kept under `dir` in `sources` about the cards `wanted` takes (by source and
-/// id), oldest first across them all; `keys` takes the keys of those cards. A store or record
-/// that can't be read is said in `errors`.
+/// The messages at `now` kept under `dir` in `sources` about the cards `wanted` takes (by
+/// source and id), oldest first across them all; `keys` takes the keys of those cards. Each
+/// store is read whole under a shared lock. A store or record that can't be read is said in
+/// `errors`.
 fn gather(
     dir: &Path,
     sources: &[&str],
     keys: &dyn Fn(&str, &str) -> bool,
     wanted: &dyn Fn(&str, &str) -> bool,
+    now: OffsetDateTime,
 ) -> Gathered {
     let feeds = match Feeds::open(dir) {
         Ok(feeds) => feeds,
@@ -321,15 +356,19 @@ fn gather(
             .and_then(|source| source.map(|source| open_store(&source)).transpose());
         let read = store.and_then(|store| match store.flatten() {
             None => Ok(Vec::new()),
-            Some(store) => records(&store, source_name, &|key| keys(source_name, key)),
+            Some(store) => {
+                store.lock(Lock::Read)?;
+                records(&store, source_name, &|key| keys(source_name, key))
+            }
         });
         match read {
             Ok(records) => {
-                let (kept, _) = newest(
+                let (kept, _) = current(
                     records
                         .into_iter()
                         .filter(|record| wanted(source_name, &record.id))
                         .collect(),
+                    now,
                 );
                 found.extend(kept);
             }
@@ -347,12 +386,14 @@ fn unreadable(errors: &[String]) -> String {
     format!("messages can't be read for {}", errors.join("; "))
 }
 
-/// The messages about the cards `feed.list` lists (an entry's card is its `id` up to any
-/// `/`), oldest first, and why any source's can't be listed.
+/// The messages at `now` about the cards `feed.list` lists (an entry's card is its `id` up
+/// to any `/`), oldest first, and why any source's can't be listed. Always some: this host
+/// keeps messages.
 pub(in crate::api::feed) fn listed(
     dir: &Path,
     cards: &[FeedCardInfo],
-) -> (Vec<FeedMessage>, Option<String>) {
+    now: OffsetDateTime,
+) -> (Option<Vec<FeedMessage>>, Option<String>) {
     let listed: HashSet<(&str, &str)> = cards
         .iter()
         .map(|card| {
@@ -375,17 +416,19 @@ pub(in crate::api::feed) fn listed(
         &sources,
         &|source, key| keys.contains(&(source, key.to_owned())),
         &|source, id| listed.contains(&(source, id)),
+        now,
     );
     let error = (!gathered.errors.is_empty()).then(|| unreadable(&gathered.errors));
-    (gathered.messages, error)
+    (Some(gathered.messages), error)
 }
 
-/// `feed.messages`: the messages about card `id` of `source`, oldest first. A store that
-/// can't be read is an error, never an empty list.
+/// `feed.messages`: the messages at `now` about card `id` of `source`, oldest first. A store
+/// that can't be read is an error, never an empty list.
 pub(in crate::api::feed) fn about(
     dir: &Path,
     source: &str,
     id: &str,
+    now: OffsetDateTime,
 ) -> Result<Vec<FeedMessage>, ErrorBody> {
     if !is_source(source) || !is_card_id(id) {
         return Err(error(
@@ -394,7 +437,7 @@ pub(in crate::api::feed) fn about(
         ));
     }
     let key = card_key(id);
-    let gathered = gather(dir, &[source], &|_, of| of == key, &|_, of| of == id);
+    let gathered = gather(dir, &[source], &|_, of| of == key, &|_, of| of == id, now);
     if !gathered.errors.is_empty() {
         return Err(error("feed_read_failed", unreadable(&gathered.errors)));
     }
@@ -466,15 +509,8 @@ fn card_known(source: &Dir, id: &str) -> std::io::Result<bool> {
     Ok(false)
 }
 
-/// The store's lock, taken: the one writer of `store`.
-fn lock_store(store: &Dir) -> std::io::Result<std::fs::File> {
-    let lock = store.lock_file(STORE_LOCK)?;
-    lock.lock()?;
-    Ok(lock)
-}
-
 /// Removes `records` from `store`, saying in the log any that can't be.
-fn remove(store: &Dir, source_name: &str, records: &[Record]) {
+fn remove(store: &Changing, source_name: &str, records: &[Record]) {
     for record in records {
         let name = record_name(&record.message, &card_key(&record.id));
         if let Err(err) = store.remove_file(&name) {
@@ -530,10 +566,10 @@ pub(in crate::api::feed) fn discuss(
     if !card_known(&source, &params.id).map_err(lookup_failed)? {
         return Err(not_found());
     }
-    let store = store_in(&source, true).map_err(write_failed)?;
-    // Made by an older herdr or by hand, it may pass access on: not to what is made now.
-    store.keep_private().map_err(write_failed)?;
-    let _lock = lock_store(&store).map_err(write_failed)?;
+    let store = store_in(&source, true)
+        .and_then(|store| Changing::take(store, Lock::Write))
+        .map_err(write_failed)?
+        .ok_or_else(|| write_failed("the message store is locked"))?;
     let key = card_key(&params.id);
     let mut all = records(&store, &params.source, &|of| of == key)
         .map_err(|err| {
@@ -557,7 +593,7 @@ pub(in crate::api::feed) fn discuss(
         generation: params.generation.clone(),
     };
     all.push(record.clone());
-    let (_, over) = newest(all);
+    let (_, over) = current(all, now);
     if over.iter().any(|old| old.message == token) {
         return Err(error(
             "feed_write_failed",
@@ -575,11 +611,10 @@ pub(in crate::api::feed) fn discuss(
     Ok(info(record))
 }
 
-/// The Feed host's work on messages, on every server's tick, under each store's lock (a
-/// store another server holds waits for the next tick): what a write cut short left is
-/// removed, and so is each message sent [`KEEP_SECS`] ago or more and each past its card's
-/// newest [`MAX_PER_CARD`]. Only a record that reads as herdr's for that source and card is
-/// removed.
+/// The Feed host's work on messages, on every server's tick, each store taken to change
+/// ([`Changing`]; one another holds waits for the next tick): what a write cut short left is
+/// removed, and so is each message no longer its card's ([`current`]). Only a record that
+/// reads as herdr's for that source and card is removed.
 pub(in crate::api::feed) fn tick(dir: &Path, now: OffsetDateTime) {
     let feeds = match Feeds::open(dir) {
         Ok(feeds) => feeds,
@@ -592,9 +627,13 @@ pub(in crate::api::feed) fn tick(dir: &Path, now: OffsetDateTime) {
         let store = feeds
             .source(source_name)
             .and_then(|source| source.map(|source| open_store(&source)).transpose());
+        let store = store.and_then(|store| match store.flatten() {
+            Some(store) => Changing::take(store, Lock::TryWrite),
+            None => Ok(None),
+        });
         let store = match store {
-            Ok(Some(Some(store))) => store,
-            Ok(_) => continue,
+            Ok(Some(store)) => store,
+            Ok(None) => continue,
             Err(err) => {
                 tracing::debug!(source = %source_name, error = %err, "feed: a message store can't be opened");
                 continue;
@@ -607,16 +646,7 @@ pub(in crate::api::feed) fn tick(dir: &Path, now: OffsetDateTime) {
 }
 
 /// [`tick`]'s work on one store.
-fn tidy(store: &Dir, source_name: &str, now: OffsetDateTime) -> std::io::Result<()> {
-    let lock = store.lock_file(STORE_LOCK)?;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
-        Err(std::fs::TryLockError::Error(err)) => return Err(err),
-    }
-    let old = |token: &str| {
-        token_time(token).is_some_and(|at| now.unix_timestamp().saturating_sub(at) >= KEEP_SECS)
-    };
+fn tidy(store: &Changing, source_name: &str, now: OffsetDateTime) -> std::io::Result<()> {
     let mut cards: HashMap<String, Vec<Entry>> = HashMap::new();
     for entry in entries(store)? {
         match entry.part {
@@ -632,7 +662,7 @@ fn tidy(store: &Dir, source_name: &str, now: OffsetDateTime) -> std::io::Result<
     }
     for (_, card) in cards {
         // Read only when something of the card may go.
-        if card.len() <= MAX_PER_CARD && !card.iter().any(|entry| old(&entry.token)) {
+        if card.len() <= MAX_PER_CARD && !card.iter().any(|entry| expired(&entry.token, now)) {
             continue;
         }
         let mut found = Vec::new();
@@ -645,10 +675,7 @@ fn tidy(store: &Dir, source_name: &str, now: OffsetDateTime) -> std::io::Result<
                 }
             }
         }
-        let (aged, young): (Vec<Record>, Vec<Record>) =
-            found.into_iter().partition(|record| old(&record.message));
-        remove(store, source_name, &aged);
-        remove(store, source_name, &newest(young).1);
+        remove(store, source_name, &current(found, now).1);
     }
     Ok(())
 }

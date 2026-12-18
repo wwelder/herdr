@@ -197,10 +197,11 @@ pub enum ResponseResult {
     },
     FeedList {
         cards: Vec<FeedCardInfo>,
-        /// The owner's messages about the listed cards (`feed.discuss`), oldest first. Always
-        /// sent, so a client can tell a server that keeps them from an older one.
-        #[serde(default)]
-        messages: Vec<FeedMessage>,
+        /// The owner's messages about the listed cards (`feed.discuss`), oldest first. Sent,
+        /// empty or not, by a server that keeps them: a client offers `feed.discuss` only
+        /// then. Absent from an older server and from a Windows Feed host, which keep none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        messages: Option<Vec<FeedMessage>>,
         /// Why the messages of some listed cards are not in `messages`, when a source's
         /// messages can't be read; absent when all are listed.
         #[serde(default, skip_serializing_if = "Option::is_none")]

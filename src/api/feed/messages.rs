@@ -47,7 +47,8 @@ fn token_time(token: &str) -> Option<i64> {
     seconds.parse().ok()
 }
 
-/// Where no message store is kept: nothing is listed and `feed.discuss` is refused.
+/// Where no message store is kept: `feed.list` sends no `messages`, and `feed.discuss` and
+/// `feed.messages` are refused.
 #[cfg(not(unix))]
 mod unsupported {
     use std::path::Path;
@@ -57,30 +58,36 @@ mod unsupported {
     use crate::api::feed::error;
     use crate::api::schema::{ErrorBody, FeedCardInfo, FeedDiscussParams, FeedMessage};
 
+    fn unsupported() -> ErrorBody {
+        error(
+            "feed_unsupported",
+            "the owner's messages are kept only on a macOS or Linux Feed host",
+        )
+    }
+
     pub(in crate::api::feed) fn discuss(
         _dir: &Path,
         _params: &FeedDiscussParams,
         _now: OffsetDateTime,
     ) -> Result<FeedMessage, ErrorBody> {
-        Err(error(
-            "feed_unsupported",
-            "the owner's messages are kept only on a macOS or Linux Feed host",
-        ))
+        Err(unsupported())
     }
 
     pub(in crate::api::feed) fn about(
         _dir: &Path,
         _source: &str,
         _id: &str,
+        _now: OffsetDateTime,
     ) -> Result<Vec<FeedMessage>, ErrorBody> {
-        Ok(Vec::new())
+        Err(unsupported())
     }
 
     pub(in crate::api::feed) fn listed(
         _dir: &Path,
         _cards: &[FeedCardInfo],
-    ) -> (Vec<FeedMessage>, Option<String>) {
-        (Vec::new(), None)
+        _now: OffsetDateTime,
+    ) -> (Option<Vec<FeedMessage>>, Option<String>) {
+        (None, None)
     }
 
     pub(in crate::api::feed) fn tick(_dir: &Path, _now: OffsetDateTime) {}

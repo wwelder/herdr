@@ -755,7 +755,12 @@ pub(crate) fn discuss_response(request_id: String, params: &FeedDiscussParams) -
 
 /// `feed.messages`: what the owner said about one card ([`messages`]).
 pub(crate) fn messages_response(request_id: String, params: &FeedMessagesParams) -> String {
-    match messages::about(&feeds_dir(), &params.source, &params.id) {
+    match messages::about(
+        &feeds_dir(),
+        &params.source,
+        &params.id,
+        OffsetDateTime::now_utc(),
+    ) {
         Ok(messages) => serde_json::to_string(&SuccessResponse {
             id: request_id,
             result: ResponseResult::FeedMessages { messages },
@@ -772,8 +777,9 @@ pub(crate) fn messages_response(request_id: String, params: &FeedMessagesParams)
 /// cards and the owner's messages about them ([`messages`]) never holds up the app loop.
 pub(crate) fn list_response(request_id: String) -> String {
     let dir = feeds_dir();
-    let cards = list(&dir, OffsetDateTime::now_utc());
-    let (messages, messages_error) = messages::listed(&dir, &cards);
+    let now = OffsetDateTime::now_utc();
+    let cards = list(&dir, now);
+    let (messages, messages_error) = messages::listed(&dir, &cards, now);
     serde_json::to_string(&SuccessResponse {
         id: request_id,
         result: ResponseResult::FeedList {

@@ -335,7 +335,7 @@ worktree コマンドはライフサイクルイベントも発行します。`w
 
 | メソッド | パラメーター | 結果の例 |
 | --- | --- | --- |
-| `voice.call.start` | `{"target":"fleet"}` にペイン ID またはエージェント名を指定します。 | `{"type":"voice_call_started","call_id":"c1","pane_id":"w1:p2","agent":"fleet","port":47130,"state":"starting","attach":["herdr","voice-attach","--call","c1"]}` |
+| `voice.call.start` | `{"target":"fleet"}` にペイン ID またはエージェント名を指定します。 | `{"type":"voice_call_started","call_id":"c1","pane_id":"w1:p2","agent":"fleet","port":47130,"state":"starting","attach":["/opt/bin/herdr","voice-attach","--call","c1"]}` |
 | `voice.call.stop` | `{"call_id":"c1"}` | `{"type":"voice_call_stopped","call_id":"c1","state":"ended"}` |
 | `voice.call.status` | `{}` または 1 件に絞る場合は `{"call_id":"c1"}`。 | 記録がないときは `{"type":"voice_call_status","calls":[],"port":47130}`。 |
 
@@ -404,6 +404,8 @@ PTY なしの SSH exec チャンネル経由で実行します。`--active` は�
 `[type: u8][length: u32 little-endian][payload]` です。型は ASCII 1 バイトで、
 長さはペイロードのバイト数です。長さが 1 MiB を超えると接続を閉じます。
 JSON は UTF-8、PCM は符号付き 16 ビットのリトルエンディアン、モノラルです。
+先頭の要素はインストール済みの実行ファイルのパスです。UTF-8 で表せない場合は
+`herdr` になります。各要素を個別の引数としてリモートシェル用にクォートしてください。
 
 | 方向 | 型 | ペイロード |
 | --- | --- | --- |

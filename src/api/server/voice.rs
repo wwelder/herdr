@@ -193,7 +193,10 @@ fn start(
     let mut bytes = [0; 16];
     getrandom::getrandom(&mut bytes).map_err(io::Error::other)?;
     let call_id = format!("{:032x}", u128::from_be_bytes(bytes));
-    let mut command = Command::new(std::env::current_exe()?);
+    // The daemon may outlive an atomic update of the installation. Both
+    // commands must run the executable that is still available to children.
+    let executable = crate::platform::launch_executable()?;
+    let mut command = Command::new(&executable);
     command
         .arg("voice-call-host")
         .arg("--call-id")
@@ -319,7 +322,10 @@ fn start(
     }
     Ok(ResponseResult::VoiceCallStarted(VoiceCallStartResult {
         attach: vec![
-            "herdr".into(),
+            executable
+                .into_os_string()
+                .into_string()
+                .unwrap_or_else(|_| "herdr".into()),
             "voice-attach".into(),
             "--call".into(),
             call_id.clone(),

@@ -100,6 +100,8 @@ async fn voice_commands(root: &Path, agent_changed: bool) {
     let (requests, mut seen) = tokio::sync::mpsc::channel(8);
     let pid = std::process::id();
     let start = own_start_token();
+    // This is the socket owner's image, never a program to launch. Both
+    // hidden commands run Cargo's separate herdr binary via command().
     let exe = std::env::current_exe().unwrap();
     let expected = json!({
         "terminal_id":"t-stable", "pin":{"pid":pid, "start":start, "executable":exe}

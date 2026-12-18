@@ -103,9 +103,12 @@ struct ProcGroupMember {
 }
 
 pub(super) fn running_executable() -> std::io::Result<PathBuf> {
+    std::env::current_exe().map(resolve_running_executable)
+}
+
+fn resolve_running_executable(executable: PathBuf) -> PathBuf {
     use std::os::unix::ffi::OsStrExt;
 
-    let executable = std::env::current_exe()?;
     if !executable.is_file() {
         // Linux marks the old inode as deleted after an update replaces the binary.
         if let Some(path) = executable
@@ -115,11 +118,11 @@ pub(super) fn running_executable() -> std::io::Result<PathBuf> {
         {
             let replacement = PathBuf::from(std::ffi::OsStr::from_bytes(path));
             if replacement.is_file() {
-                return Ok(replacement);
+                return replacement;
             }
         }
     }
-    Ok(executable)
+    executable
 }
 
 pub(crate) fn config_file_link_count(path: &std::path::Path) -> std::io::Result<u64> {
@@ -1284,6 +1287,20 @@ mod tests {
     fn env_lock() -> &'static Mutex<()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    #[test]
+    fn launch_executable_uses_the_replacement_after_an_atomic_update() {
+        let dir = crate::guest::store::tests::TempDir::new("launch-executable");
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let installed = dir.0.join("herdr");
+        let deleted = dir.0.join("herdr (deleted)");
+        assert_eq!(resolve_running_executable(deleted.clone()), deleted);
+        std::fs::write(&installed, b"new build").unwrap();
+        assert_eq!(resolve_running_executable(deleted.clone()), installed);
+        // A literal filename that happens to end this way still wins.
+        std::fs::write(&deleted, b"literal").unwrap();
+        assert_eq!(resolve_running_executable(deleted.clone()), deleted);
     }
 
     #[test]

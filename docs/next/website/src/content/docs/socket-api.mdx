@@ -495,7 +495,7 @@ Owner browser grants need `terminal` scope to control calls.
 
 | Method | Params | Result example |
 | --- | --- | --- |
-| `voice.call.start` | `{"target":"fleet"}` accepts a pane ID or agent name. | `{"type":"voice_call_started","call_id":"c1","pane_id":"w1:p2","agent":"fleet","port":47130,"state":"starting","attach":["herdr","voice-attach","--call","c1"]}` |
+| `voice.call.start` | `{"target":"fleet"}` accepts a pane ID or agent name. | `{"type":"voice_call_started","call_id":"c1","pane_id":"w1:p2","agent":"fleet","port":47130,"state":"starting","attach":["/opt/bin/herdr","voice-attach","--call","c1"]}` |
 | `voice.call.stop` | `{"call_id":"c1"}` | `{"type":"voice_call_stopped","call_id":"c1","state":"ended"}` |
 | `voice.call.status` | `{}` or `{"call_id":"c1"}` to select one call. | `{"type":"voice_call_status","calls":[],"port":47130}` when there are no records. |
 
@@ -569,6 +569,9 @@ the active call in the current state directory. The returned `--call` command al
 frame is `[type: u8][length: u32 little-endian][payload]`. The type is one
 ASCII byte and the length counts payload bytes. A length over 1 MiB closes
 the connection. All JSON is UTF-8. All PCM is signed 16-bit little-endian mono.
+The first element is the path to the installed executable, or `herdr` if
+the path cannot be represented in UTF-8. Treat each element as a separate
+argument and quote it for the remote shell.
 
 | Direction | Type | Payload |
 | --- | --- | --- |

@@ -334,7 +334,7 @@ Worktree 命令也发出生命周期事件。`worktree.create` 发出 `workspace
 
 | 方法 | 参数 | 结果示例 |
 | --- | --- | --- |
-| `voice.call.start` | `{"target":"fleet"}`，可指定窗格 ID 或智能体名称。 | `{"type":"voice_call_started","call_id":"c1","pane_id":"w1:p2","agent":"fleet","port":47130,"state":"starting","attach":["herdr","voice-attach","--call","c1"]}` |
+| `voice.call.start` | `{"target":"fleet"}`，可指定窗格 ID 或智能体名称。 | `{"type":"voice_call_started","call_id":"c1","pane_id":"w1:p2","agent":"fleet","port":47130,"state":"starting","attach":["/opt/bin/herdr","voice-attach","--call","c1"]}` |
 | `voice.call.stop` | `{"call_id":"c1"}` | `{"type":"voice_call_stopped","call_id":"c1","state":"ended"}` |
 | `voice.call.status` | `{}`，或用 `{"call_id":"c1"}` 查询一通电话。 | 无记录时为 `{"type":"voice_call_status","calls":[],"port":47130}`。 |
 
@@ -398,6 +398,8 @@ PTY 写入器将 `/voice live` 和回车一次写入，每次尝试写入前都�
 将帧写入 stdin，从 stdout 读取帧。格式为 `[type: u8][length: u32 little-endian][payload]`。
 类型是一个 ASCII 字节，长度按载荷字节数计算。长度超过 1 MiB 会关闭连接。
 JSON 使用 UTF-8，PCM 使用有符号 16 位小端单声道格式。
+第一个元素为已安装的可执行文件路径。如果路径无法用 UTF-8 表示，则使用 `herdr`。
+请将每个元素作为单独的参数，并按远程 shell 的规则加引号。
 
 | 方向 | 类型 | 载荷 |
 | --- | --- | --- |

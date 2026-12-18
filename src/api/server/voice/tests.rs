@@ -151,7 +151,7 @@ impl CallHost for FakeHost {
         self.spawns.set(self.spawns.get() + 1);
         assert_eq!(
             command.get_program(),
-            std::env::current_exe().unwrap().as_os_str()
+            crate::platform::launch_executable().unwrap().as_os_str()
         );
         let args: Vec<_> = command
             .get_args()
@@ -306,7 +306,7 @@ fn unreadable_environment_allows_start_by_pane_and_returns_attach_command() {
         &json!({
             "type":"voice_call_started", "call_id":id, "pane_id":host.app.pane_ids[0],
             "agent":"llm-opt", "state":"starting", "port":voice::voice_port(),
-            "attach":["herdr","voice-attach","--call",id]
+            "attach":[crate::platform::launch_executable().unwrap(),"voice-attach","--call",id]
         })
     );
 }

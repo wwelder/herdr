@@ -106,15 +106,17 @@ async fn wait_status(dir: &Path, name: &str) -> CallStatus {
 
 impl Host {
     async fn start() -> Self {
+        Self::start_with_timing(timing()).await
+    }
+
+    async fn start_with_timing(timing: Timing) -> Self {
         let dir = TempDir::new();
         let api = Arc::new(FakePane::default());
         api.screen.lock().unwrap().live = AgyLive::Inactive;
         let path = dir.0.clone();
         let pane = api.clone();
         let task =
-            tokio::spawn(
-                async move { serve(&path, state(call_id(&path), 0), pane, timing()).await },
-            );
+            tokio::spawn(async move { serve(&path, state(call_id(&path), 0), pane, timing).await });
         let status = wait_status(&dir.0, "starting").await;
         assert!(!status.attached);
         assert_eq!(
@@ -427,6 +429,122 @@ async fn voice_control_stop_closes_legs_but_holds_lock_until_agy_settles() {
     assert_eq!(end["agy_stop_confirmed"], true);
     assert_eq!(end["reason"], "hangup");
     assert_eq!(host.ended("hangup").await.agy_stop_confirmed, Some(true));
+}
+
+async fn reconnect_during_teardown(host: &Host, old: &mut UnixStream) -> UnixStream {
+    let dir = &host.dir.0;
+    let id = call_id(dir);
+    timeout(WAIT, async {
+        while !read_status(dir, id).unwrap().stopping {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let mut phone = host.attach().await;
+    let initial = timeout(
+        Duration::from_millis(400),
+        phone_state(&mut phone, "listening"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(initial["call_id"], id);
+    timeout(WAIT, old.read_to_end(&mut Vec::new()))
+        .await
+        .unwrap()
+        .unwrap();
+    control(&mut phone, json!({"op":"ping", "t":1234})).await;
+    assert_eq!(phone_frame(&mut phone, b'P').await, br#"{"t":1234}"#);
+    control(&mut phone, json!({"op":"hello", "client":"herdrup/test"})).await;
+    let hello = timeout(
+        Duration::from_millis(400),
+        phone_state(&mut phone, "listening"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(hello["call_id"], id);
+    let heartbeat = timeout(
+        Duration::from_millis(1300),
+        phone_state(&mut phone, "listening"),
+    )
+    .await
+    .unwrap();
+    assert!(heartbeat["elapsed_ms"].as_u64() >= hello["elapsed_ms"].as_u64());
+    assert!(read_status(dir, id).unwrap().stopping);
+    phone
+}
+
+#[tokio::test]
+async fn voice_reconnect_during_stop_serves_controls_and_waits_for_confirmation() {
+    let host = Host::start_with_timing(Timing {
+        stop: Duration::from_secs(3),
+        ..timing()
+    })
+    .await;
+    let mut old = host.attach().await;
+    let (_mic, _speaker) = host.agy().await;
+    phone_state(&mut old, "listening").await;
+    host.api.screen.lock().unwrap().live = AgyLive::Unknown;
+    control(&mut old, json!({"op":"hangup"})).await;
+    let mut phone = reconnect_during_teardown(&host, &mut old).await;
+    // An idempotent hangup cannot bypass or restart confirmation.
+    control(&mut phone, json!({"op":"hangup"})).await;
+    control(&mut phone, json!({"op":"ping", "t":7})).await;
+    assert_eq!(phone_frame(&mut phone, b'P').await, br#"{"t":7}"#);
+    host.api.screen.lock().unwrap().live = AgyLive::Inactive;
+    let end = phone_state(&mut phone, "ended").await;
+    assert_eq!(end["reason"], "hangup");
+    assert_eq!(end["agy_stop_confirmed"], true);
+    host.ended("hangup").await;
+}
+
+#[tokio::test]
+async fn voice_reconnect_during_natural_drain_receives_tail_and_final_state() {
+    let host = Host::start().await;
+    let mut old = host.attach().await;
+    let (mic, mut speaker) = host.agy().await;
+    phone_state(&mut old, "listening").await;
+    drop(mic);
+    let mut phone = reconnect_during_teardown(&host, &mut old).await;
+    speaker
+        .write_all(&frames::encode(b'A', &[42; 640]).unwrap())
+        .await
+        .unwrap();
+    speaker.shutdown().await.unwrap();
+    assert_eq!(phone_frame(&mut phone, b'A').await, [42; 640]);
+    let end = phone_state(&mut phone, "ended").await;
+    assert_eq!(end["reason"], "agy_ended");
+    assert!(end.get("agy_stop_confirmed").is_none());
+    host.ended("agy_ended").await;
+}
+
+#[tokio::test]
+async fn voice_drain_without_a_phone_accepts_a_reconnect_and_hangup() {
+    let host = Host::start().await;
+    let mut old = host.attach().await;
+    let (mic, _speaker) = host.agy().await;
+    phone_state(&mut old, "listening").await;
+    drop(old);
+    wait_status(&host.dir.0, "reconnecting").await;
+    drop(mic);
+    timeout(WAIT, async {
+        while !read_status(&host.dir.0, call_id(&host.dir.0))
+            .unwrap()
+            .stopping
+        {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut phone = host.attach().await;
+    phone_state(&mut phone, "listening").await;
+    control(&mut phone, json!({"op":"hangup"})).await;
+    phone.shutdown().await.unwrap();
+    let end = phone_state(&mut phone, "ended").await;
+    assert_eq!(end["reason"], "hangup");
+    host.ended("hangup").await;
 }
 
 #[tokio::test]
@@ -860,14 +978,15 @@ async fn drain_speaker(mic_first: bool) {
 async fn voice_natural_drain_respects_existing_phone_queue_and_hangup_skips_tail() {
     for natural in [true, false] {
         let (local, mut peer) = UnixStream::pair().unwrap();
-        let mut phone = Phone::new(local);
+        let phone = Phone::new(local);
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         assert!(phone.send(frames::encode(b'A', b"first").unwrap()));
         tx.try_send(b"last".to_vec()).unwrap();
         let end = frames::json(b'S', &json!({"state":"ended"})).unwrap();
         drop(tx);
         if natural {
-            assert!(!phone.drain(&mut rx).await);
+            assert!(Phone::forward_tail(Some(&phone), &mut rx).await.unwrap());
+            assert!(!Phone::forward_tail(Some(&phone), &mut rx).await.unwrap());
         }
         phone.finish(end).await;
         assert_eq!(

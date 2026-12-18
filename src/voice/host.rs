@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use tokio::net::{TcpListener, UnixListener};
 use tokio::task::JoinSet;
-use tokio::time::{interval, timeout, Instant, MissedTickBehavior};
+use tokio::time::{interval, timeout, timeout_at, Instant, Interval, MissedTickBehavior};
 
 use super::attach::Phone;
 use super::frames::{self, Control, Input};
@@ -106,6 +106,12 @@ struct Endpoint {
     path: PathBuf,
 }
 
+enum PhoneEvent {
+    Attached(tokio::net::UnixStream),
+    Input(Option<Input>),
+    Heartbeat,
+}
+
 impl Endpoint {
     fn bind(id: &str, control: bool) -> io::Result<Self> {
         validate_id(id)?;
@@ -125,6 +131,19 @@ impl Endpoint {
                 return Ok(stream);
             }
             tracing::warn!("refusing voice connection from a fenced or unidentified peer");
+        }
+    }
+
+    async fn phone_event(
+        &self,
+        phone: &mut Option<Phone>,
+        heartbeat: &mut Interval,
+        stopping: bool,
+    ) -> io::Result<PhoneEvent> {
+        tokio::select! {
+            stream = self.accept_owner() => stream.map(PhoneEvent::Attached),
+            input = Phone::receive(phone, stopping) => Ok(PhoneEvent::Input(input)),
+            _ = heartbeat.tick() => Ok(PhoneEvent::Heartbeat),
         }
     }
 
@@ -186,7 +205,10 @@ async fn serve(
         }
     };
     state.status.port = tcp.local_addr()?.port();
+    let mut heartbeat = interval(Duration::from_secs(1));
+    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut call = Call {
+        heartbeat,
         dir,
         state,
         api,
@@ -195,8 +217,6 @@ async fn serve(
         legs: Legs::new(),
     };
     let result = async {
-        let phones = Endpoint::bind(&call.state.status.call_id, false)?;
-        let control = Endpoint::bind(&call.state.status.call_id, true)?;
         // Publishing "starting" lets the server write immediately. Take the
         // baseline first, so even the first poll can see a new start and stop.
         let api = call.api.clone();
@@ -205,6 +225,8 @@ async fn serve(
             Ok(None) => return Err(io::Error::other("voice snapshot unavailable before start")),
             Err(err) => return err.end_reason(),
         };
+        let phones = Endpoint::bind(&call.state.status.call_id, false)?;
+        let control = Endpoint::bind(&call.state.status.call_id, true)?;
         call.state.status.save(dir)?;
         tracing::info!(port = call.state.status.port, "starting voice call");
         let result = call
@@ -254,6 +276,7 @@ async fn serve(
 }
 
 struct Call<'a> {
+    heartbeat: Interval,
     dir: &'a Path,
     state: State,
     api: Arc<dyn Pane>,
@@ -337,6 +360,7 @@ impl Call<'_> {
 
     fn mark_stopping(&mut self) {
         if !self.state.status.stopping {
+            self.legs.mic.clear();
             self.state.status.stopping = true;
             if let Err(err) = self.state.status.save(self.dir) {
                 tracing::warn!(%err, "could not mark voice call as stopping");
@@ -344,13 +368,72 @@ impl Call<'_> {
         }
     }
 
+    fn publish(&mut self, muted: bool, announce: bool) -> io::Result<()> {
+        let changed = self.state.update(self.dir, self.phone.is_some(), muted)?;
+        if self.phone.is_some() && (changed || announce) {
+            self.send(self.state.frame()?);
+        }
+        Ok(())
+    }
+
+    /// All phases share the phone protocol. Hangup interrupts a playing tail
+    /// but is idempotent once the legs are closed and confirmation is pending.
+    fn service_phone(&mut self, event: PhoneEvent) -> io::Result<bool> {
+        let mut muted = self.state.status.muted;
+        let mut announce = false;
+        match event {
+            PhoneEvent::Attached(stream) => {
+                self.detach();
+                tracing::info!("phone attached");
+                self.phone = Some(Phone::new(stream));
+                announce = true;
+            }
+            PhoneEvent::Heartbeat => announce = true,
+            PhoneEvent::Input(None) => self.detach(),
+            PhoneEvent::Input(Some(Input::Rejected(message))) => {
+                tracing::warn!(%message, "invalid phone frame");
+                self.legs.mic.clear();
+                if let Some(phone) = self.phone.take() {
+                    self.state.update(self.dir, false, muted)?;
+                    let frame = self
+                        .state
+                        .frame_with_reason(Some(&format!("error:{message}")))?;
+                    tokio::spawn(phone.finish(frame));
+                }
+            }
+            PhoneEvent::Input(Some(Input::Mic(bytes))) => {
+                if !muted && !self.state.status.stopping {
+                    self.legs.mic.push(&bytes);
+                }
+            }
+            PhoneEvent::Input(Some(Input::Control(control))) => match control {
+                Control::Hello { .. } => announce = true,
+                Control::Ping { t } => {
+                    self.send(frames::json(b'P', &serde_json::json!({ "t": t }))?);
+                }
+                Control::Hangup => return Ok(true),
+                Control::Mute | Control::Unmute => {
+                    let value = control == Control::Mute;
+                    if value != muted {
+                        self.legs.mic.clear();
+                    }
+                    muted = value;
+                    announce = true;
+                }
+            },
+        }
+        self.publish(muted, announce)?;
+        Ok(false)
+    }
+
     /// Closing the mic tells agy to end the call. Keep ownership until a
     /// fresh snapshot confirms the live row is gone. A failed read proves
     /// nothing, and even a stuck read must fit inside the total budget.
     async fn wait_for_stop(&mut self, phones: &Endpoint) -> bool {
-        let wait = timeout(self.timing.stop, async {
+        let pane = self.api.clone();
+        let wait = timeout(self.timing.stop, async move {
             loop {
-                let api = self.api.clone();
+                let api = pane.clone();
                 match tokio::task::spawn_blocking(move || api.checked_snapshot()).await {
                     Ok(Ok(Some(screen))) if screen.live == AgyLive::Inactive => return,
                     Ok(Err(PaneError::AgentChanged)) => return,
@@ -362,12 +445,11 @@ impl Call<'_> {
         loop {
             tokio::select! {
                 done = &mut wait => return done.is_ok(),
-                // A reconnect during this wait must receive the final state,
-                // not a premature no_such_call from a missing phone socket.
-                result = phones.accept_owner() => match result {
-                    Ok(stream) => self.phone = Some(Phone::new(stream)),
-                    Err(_) => return wait.await.is_ok(),
-                },
+                event = phones.phone_event(&mut self.phone, &mut self.heartbeat, self.state.status.stopping) => {
+                    if let Err(err) = event.and_then(|event| self.service_phone(event)) {
+                        tracing::warn!(%err, "phone error during voice stop");
+                    }
+                }
             }
         }
     }
@@ -381,7 +463,6 @@ impl Call<'_> {
     ) -> io::Result<&'static str> {
         let mut terminate = crate::platform::voice_termination_signal()?;
         let connect_by = Instant::now() + self.timing.connect;
-        let mut muted = false;
         let hangup = control.hangup();
         tokio::pin!(hangup);
         let mut polls = JoinSet::new();
@@ -389,8 +470,6 @@ impl Call<'_> {
         poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut clock = interval(Duration::from_millis(20));
         clock.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let mut heartbeat = interval(Duration::from_secs(1));
-        heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let reason = loop {
             let mut announce = false;
             tokio::select! {
@@ -429,45 +508,20 @@ impl Call<'_> {
                     result?;
                     return Ok("hangup");
                 }
-                result = phones.accept_owner() => {
-                    let phone = Phone::new(result?);
-                    self.detach();
-                    tracing::info!("phone attached");
-                    self.phone = Some(phone);
-                    poll.reset_immediately();
-                    announce = true;
-                }
-                input = Phone::receive(&mut self.phone) => {
-                    match input {
-                        None => self.detach(),
-                        Some(Input::Rejected(message)) => {
-                            tracing::warn!(%message, "invalid phone frame");
-                            self.legs.mic.clear();
-                            if let Some(phone) = self.phone.take() {
-                                self.state.update(self.dir, false, muted)?;
-                                let frame = self.state.frame_with_reason(Some(&format!("error:{message}")))?;
-                                tokio::spawn(phone.finish(frame));
-                            }
+                event = phones.phone_event(&mut self.phone, &mut self.heartbeat, self.state.status.stopping) => {
+                    let event = event?;
+                    match &event {
+                        PhoneEvent::Attached(_) => poll.reset_immediately(),
+                        PhoneEvent::Heartbeat if polls.is_empty() => {
+                            let api = self.api.clone();
+                            polls.spawn_blocking(move || api.checked_snapshot());
                         }
-                        Some(Input::Mic(bytes)) => {
-                            if !muted {
-                                self.legs.mic.push(&bytes);
-                            }
-                        }
-                        Some(Input::Control(Control::Hello { .. })) => announce = true,
-                        Some(Input::Control(Control::Ping { t })) => {
-                            self.send(frames::json(b'P', &serde_json::json!({ "t": t }))?);
-                        }
-                        Some(Input::Control(Control::Hangup)) => break "hangup",
-                        Some(Input::Control(op @ (Control::Mute | Control::Unmute))) => {
-                            let value = op == Control::Mute;
-                            if value != muted {
-                                self.legs.mic.clear();
-                            }
-                            muted = value;
-                            announce = true;
-                        }
+                        _ => {}
                     }
+                    if self.service_phone(event)? {
+                        return Ok("hangup");
+                    }
+                    continue;
                 }
                 _ = poll.tick(), if polls.is_empty() => {
                     let api = self.api.clone();
@@ -502,62 +556,58 @@ impl Call<'_> {
                         break "connection_lost";
                     }
                 }
-                _ = heartbeat.tick() => {
-                    // A caption read already in flight is the same authoritative
-                    // terminal check. Keep checking even with no phone attached.
-                    if polls.is_empty() {
-                        let api = self.api.clone();
-                        polls.spawn_blocking(move || api.checked_snapshot());
-                    }
-                    announce = true;
-                }
             }
-            let changed = self.state.update(self.dir, self.phone.is_some(), muted)?;
-            if self.phone.is_some() && (changed || announce) {
-                self.send(self.state.frame()?);
-            }
+            self.publish(self.state.status.muted, announce)?;
         };
         if reason != "agy_ended" {
             return Ok(reason);
         }
         self.mark_stopping();
         // A mic FIN or stopped screen can beat the speaker FIN. Keep the
-        // reader alive and drain concurrently, including frames still in TCP.
-        // Continue checking identity during the tail as well as at EOF.
-        if let Some(phone) = &mut self.phone {
-            if self.state.speaker_rate.is_some() {
-                let drain = timeout(Duration::from_secs(2), phone.drain(&mut self.legs.audio));
-                tokio::pin!(drain);
-                loop {
-                    tokio::select! {
-                        done = &mut drain => {
-                            if matches!(done, Ok(true)) { return Ok("hangup"); }
-                            break;
-                        }
-                        _ = terminate.recv() => return Ok("hangup"),
-                        result = &mut hangup => {
-                            result?;
-                            return Ok("hangup");
-                        }
-                        _ = heartbeat.tick(), if polls.is_empty() => {
-                            let api = self.api.clone();
-                            polls.spawn_blocking(move || api.checked_snapshot());
-                        }
-                        Some(result) = polls.join_next() => {
-                            if let Err(err) = result? { return err.end_reason(); }
-                        }
+        // speaker reader and phone service alive through the tail and the
+        // final pin check. A replacement never extends the drain deadline.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut draining = self.state.speaker_rate.is_some();
+        if !draining {
+            let api = self.api.clone();
+            polls.spawn_blocking(move || api.checked_snapshot());
+        }
+        loop {
+            let tail = Phone::forward_tail(self.phone.as_ref(), &mut self.legs.audio);
+            tokio::select! {
+                next = timeout_at(deadline, tail), if draining => {
+                    if next.unwrap_or(Ok(false))? && Instant::now() < deadline {
+                        self.state.last_audio = Some(Instant::now());
+                        self.publish(self.state.status.muted, false)?;
+                    } else {
+                        draining = false;
+                        let api = self.api.clone();
+                        polls.spawn_blocking(move || api.checked_snapshot());
+                    }
+                }
+                _ = terminate.recv() => return Ok("hangup"),
+                result = &mut hangup => {
+                    result?;
+                    return Ok("hangup");
+                }
+                event = phones.phone_event(&mut self.phone, &mut self.heartbeat, self.state.status.stopping) => {
+                    let event = event?;
+                    if matches!(event, PhoneEvent::Heartbeat) && draining && polls.is_empty() {
+                        let api = self.api.clone();
+                        polls.spawn_blocking(move || api.checked_snapshot());
+                    }
+                    if self.service_phone(event)? {
+                        return Ok("hangup");
+                    }
+                }
+                Some(result) = polls.join_next() => {
+                    if let Err(err) = result? { return err.end_reason(); }
+                    if !draining && polls.is_empty() {
+                        return Ok("agy_ended");
                     }
                 }
             }
         }
-        let api = self.api.clone();
-        polls.spawn_blocking(move || api.checked_snapshot());
-        while let Some(result) = polls.join_next().await {
-            if let Err(err) = result? {
-                return err.end_reason();
-            }
-        }
-        Ok("agy_ended")
     }
 }
 

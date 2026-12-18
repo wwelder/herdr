@@ -165,6 +165,10 @@ async fn voice_commands(root: &Path, agent_changed: bool) {
     };
     let mut host = launch(&call_id, 0);
     seen.recv().await.unwrap(); // pre-write baseline
+                                // The public start waits for the bound host to publish its status.
+    while !dir.join(format!("{call_id}.json")).exists() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let started = "> /voice\nStarted voice chat · 10:23PM";
     let live = "● Live 00:01 · listening · You: welcome · f6 mute · f7 hang up";
     screen
@@ -224,6 +228,10 @@ async fn voice_commands(root: &Path, agent_changed: bool) {
             .write_all(b"C\x0f\0\0\0{\"op\":\"hangup\"}")
             .await
             .unwrap();
+        // A phone can finish its SSH upload immediately after hangup.
+        // The half-closed attachment must still receive the final S.
+        stdin.shutdown().await.unwrap();
+        drop(stdin);
         mic.read_to_end(&mut Vec::new()).await.unwrap();
         speaker.read_to_end(&mut Vec::new()).await.unwrap();
         // Leave the row live through several fresh post-close snapshots.
@@ -261,6 +269,9 @@ async fn voice_commands(root: &Path, agent_changed: bool) {
         let next = format!("{call_id}-redial");
         let mut redial = launch(&next, port);
         seen.recv().await.unwrap();
+        while !dir.join(format!("{next}.json")).exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         let mut second = command(root)
             .args(["voice-attach", "--call", &next])
             .stdin(Stdio::piped())

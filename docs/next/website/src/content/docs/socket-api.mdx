@@ -628,6 +628,12 @@ The newest attachment replaces the previous one. While detached, status
 shows `reconnecting`. Reattach with the same call ID within 30 seconds or
 the call ends with `connection_lost`.
 
+During stop confirmation and speaker drain, a replacement receives the
+current state immediately. The host continues to send heartbeats, answers
+`hello` with state and `ping` with pong, and sends the final `ended` state
+to the newest attachment. A hangup interrupts the drain. Repeating it
+during confirmation leaves the original timeout in effect.
+
 When agy saves a spoken exchange, `agent.transcript` returns a `note` with
 `source: "other"`, `title: "Voice call"` and a readable `body`. Identify voice notes by the presence of the optional
 `voice_lines` field. It lists `{"role":"user","at":"2026-12-17T17:59:13-08:00","text":"Hello"}`

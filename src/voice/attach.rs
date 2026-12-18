@@ -88,11 +88,20 @@ impl Phone {
         }
     }
 
-    pub async fn receive(phone: &mut Option<Self>) -> Option<frames::Input> {
+    pub async fn receive(phone: &mut Option<Self>, stopping: bool) -> Option<frames::Input> {
         let Some(phone) = phone else {
             return std::future::pending().await;
         };
-        phone.input.recv().await
+        if !stopping {
+            return phone.input.recv().await;
+        }
+        // SSH can close stdin immediately after sending hangup. During
+        // teardown EOF on input still leaves stdout open for the tail and
+        // final state. A writer failure or a newer attachment ends that wait.
+        tokio::select! {
+            Some(input) = phone.input.recv() => Some(input),
+            _ = phone.output.closed() => None,
+        }
     }
 
     // A blocked phone must never stall agy audio. Let the phone reconnect
@@ -101,27 +110,35 @@ impl Phone {
         self.output.try_send(frame).is_ok()
     }
 
-    /// Wait for the reader to reach EOF while the phone consumes its tail.
-    /// The host bounds this wait and continues to listen for API hangups.
-    pub async fn drain(&mut self, audio: &mut mpsc::Receiver<Vec<u8>>) -> bool {
-        tokio::select! {
-            hangup = async {
-                while let Some(input) = self.input.recv().await {
-                    if matches!(input, frames::Input::Control(frames::Control::Hangup)) {
-                        return true;
-                    }
+    /// Forward one tail frame or finish at EOF. A control, heartbeat or
+    /// replacement can cancel this at any await. Reserve space before taking
+    /// audio so cancellation cannot lose a frame, and keep two slots free
+    /// for state and pong. Missed audio is never replayed on reconnect.
+    pub fn forward_tail<'a>(
+        phone: Option<&Self>,
+        audio: &'a mut mpsc::Receiver<Vec<u8>>,
+    ) -> impl std::future::Future<Output = io::Result<bool>> + 'a {
+        let output = phone.map(|phone| phone.output.clone());
+        async move {
+            let Some(output) = output else {
+                return Ok(audio.recv().await.is_some());
+            };
+            let Ok(mut slots) = output.reserve_many(3).await else {
+                // A failed phone writer is not speaker EOF. The phone event
+                // loop will detach it, and a replacement may still arrive.
+                return Ok(audio.recv().await.is_some());
+            };
+            if let Some(pcm) = audio.recv().await {
+                if let Some(slot) = slots.next() {
+                    slot.send(frames::encode(b'A', &pcm)?);
                 }
-                false
-            } => hangup,
-            _ = async {
-                while let Some(pcm) = audio.recv().await {
-                    let Ok(bytes) = frames::encode(b'A', &pcm) else { break };
-                    if self.output.send(bytes).await.is_err() { break; }
-                }
-                // Stay in the interruptible drain until the writer has
-                // picked up the whole queue, including the last audio frame.
-                let _ = self.output.reserve_many(self.output.max_capacity()).await;
-            } => false,
+                return Ok(true);
+            }
+            drop(slots);
+            // The final state follows all accepted speaker frames. Keep the
+            // wait for the writer interruptible under the same drain bound.
+            let _ = output.reserve_many(output.max_capacity()).await;
+            Ok(false)
         }
     }
 

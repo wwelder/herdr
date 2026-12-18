@@ -218,6 +218,9 @@ const TABLE: &[(&str, &str)] = &[
     ("feed.ask_images", "-"),
     ("feed.receipt", "-"),
     ("feed.recover", "-"),
+    ("feed.trace", "-"),
+    ("feed.thread", "-"),
+    ("feed.order", "-"),
 ];
 
 #[test]

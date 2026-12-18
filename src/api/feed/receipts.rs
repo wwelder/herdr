@@ -61,7 +61,7 @@ pub(super) struct Saved {
 
 /// A stored answer this herdr can't read: another format, or damaged.
 pub(super) struct Unreadable {
-    source: String,
+    pub(super) source: String,
     id: String,
     answer: String,
     why: String,
@@ -74,7 +74,24 @@ pub(super) struct Store {
     pub(super) unreadable: Vec<Unreadable>,
 }
 
+impl Unreadable {
+    /// The id of the question it answers.
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+}
+
 impl Saved {
+    /// The id of the question this answers.
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Orders the answers to one id.
+    pub(super) fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
     pub(super) fn info(
         &self,
         dir: &Path,
@@ -176,7 +193,7 @@ pub(super) fn create_waiting_dir(source: &Path) -> std::io::Result<PathBuf> {
 }
 
 /// The valid generation a card's text declares.
-fn card_generation(raw: &str) -> Option<String> {
+pub(super) fn card_generation(raw: &str) -> Option<String> {
     serde_json::from_str::<Card>(raw)
         .ok()?
         .generation()
@@ -184,7 +201,7 @@ fn card_generation(raw: &str) -> Option<String> {
 }
 
 /// The generation a reply file says it answers, when it says.
-fn reply_generation(raw: &str) -> Option<String> {
+pub(super) fn reply_generation(raw: &str) -> Option<String> {
     serde_json::from_str::<serde_json::Value>(raw).ok()?["receipt_generation"]
         .as_str()
         .map(str::to_owned)
@@ -294,6 +311,87 @@ pub(super) fn all(dir: &Path) -> Store {
         }
     }
     all
+}
+
+/// A managed answer to a card, as a thread reads it.
+pub(super) struct Answered {
+    pub(super) generation: String,
+    pub(super) answer: String,
+    /// Orders the answers to one id, also two given in the same second.
+    pub(super) sequence: u64,
+    /// The round herdr numbered the question (`round` in a card herdr asked again).
+    pub(super) round: Option<u64>,
+    /// When it was given, to the nanosecond when herdr recorded that.
+    pub(super) at_ns: i128,
+    /// The card it answered, as the owner saw it, and the reply.
+    pub(super) card: String,
+    pub(super) reply: String,
+    pub(super) receipt: Option<FeedReceipt>,
+}
+
+impl Answered {
+    fn of(saved: Saved, receipt: Option<FeedReceipt>) -> Self {
+        let card = serde_json::from_str::<serde_json::Value>(&saved.card).unwrap_or_default();
+        Self {
+            round: card["round"].as_u64(),
+            at_ns: super::answered_ns(&saved.reply, &saved.answer),
+            generation: saved.generation,
+            answer: saved.answer,
+            sequence: saved.sequence,
+            card: saved.card,
+            reply: saved.reply,
+            receipt,
+        }
+    }
+}
+
+/// The managed answers to `id` this herdr can read, with their receipts.
+pub(super) fn answers(source: &Path, source_name: &str, id: &str) -> Vec<Answered> {
+    saved_for(source, source_name, id)
+        .map(|saved| {
+            let receipt = read_receipt(source, &saved.id, &saved.answer);
+            Answered::of(saved, receipt)
+        })
+        .collect()
+}
+
+/// Whether any managed answer to `id` is still unresolved: no receipt yet, a failed one, or
+/// a record this herdr can't read (taken as unresolved, so nothing is dropped on a guess).
+pub(super) fn has_unresolved(source: &Path, id: &str) -> bool {
+    saved_keys(source)
+        .filter(|(_, saved_id)| saved_id == id)
+        .any(|(answer, _)| {
+            read_receipt(source, id, &answer)
+                .is_none_or(|receipt| receipt.status != FeedReceiptStatus::Done)
+        })
+}
+
+/// Whether any managed record of `id` is stored, readable by this herdr or not; also when
+/// the store can't be listed, so nothing is dropped on a guess.
+pub(super) fn has_records(source: &Path, id: &str) -> bool {
+    let entries = match std::fs::read_dir(store(source)) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    entries.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_str()
+            .and_then(|file| file.split_once('@'))
+            .and_then(|(_, rest)| rest.strip_prefix(id))
+            .is_some_and(|suffix| [".json", ".receipt", ".wake", ".overdue"].contains(&suffix))
+    })
+}
+
+/// The round live under `id`: a `feed ask --wait` question's generation, else the
+/// publisher's card's (none when it names none). None when no card is live.
+pub(super) fn live_round(source: &Path, id: &str) -> Option<Option<String>> {
+    let [card, question] = live_paths(source, id);
+    if let Some(generation) = generation_at(&question) {
+        return Some(Some(generation));
+    }
+    card.is_file().then(|| generation_at(&card))
 }
 
 fn saved_for<'a>(
@@ -452,17 +550,28 @@ pub(super) fn answer(
         // The record stands for it now; one left behind is removed on the next tick.
         let _ = std::fs::remove_file(card_path);
     }
+    Ok(first_run(source, &saved, now, timeout))
+}
+
+/// Wakes `on-reply` once with a new answer, when it is to be woken: what it printed, or
+/// how the wake went.
+fn first_run(
+    source: &Path,
+    saved: &Saved,
+    now: OffsetDateTime,
+    timeout: Duration,
+) -> Option<String> {
     if !saved.wake {
-        return Ok(None);
+        return None;
     }
-    Ok(match wake(source, &saved, timeout, now, false) {
+    match wake(source, saved, timeout, now, false) {
         Woke::Ran(Ok(output)) => output,
         Woke::Ran(Err(why)) => Some(format!(
             "Answer saved; on-reply failed ({why}). herdr wakes it again."
         )),
         Woke::Busy => Some("Answer saved; on-reply is being woken.".to_owned()),
         Woke::Skipped => None,
-    })
+    }
 }
 
 /// Records the answer as the one to its `(source, id, generation)`, under the store lock.
@@ -511,15 +620,51 @@ fn commit(source: &Path, new: NewAnswer<'_>, now: OffsetDateTime) -> Result<Save
             card: new.card.to_owned(),
             reply: String::from_utf8_lossy(new.reply).into_owned(),
         };
-        // The wake is due before the answer exists, so no answer is ever left unwoken.
-        if new.wake {
-            write_wake(source, &record, &first_wake(now))?;
-        }
-        write_private(
-            &path(source, new.id, new.answer, ".json"),
-            &serde_json::to_vec(&record)?,
-        )?;
-        Ok(Ok(record))
+        // Written ahead, under the timeline lock (inside the store lock), once what the
+        // files say happened is recorded: the question as the owner saw it, then the answer
+        // pending; it stands once its record is saved, before anyone can act on it.
+        let card = serde_json::from_str::<serde_json::Value>(&record.card).ok();
+        let written = std::fs::metadata(new.card_path)
+            .and_then(|meta| meta.modified())
+            .map_or(now, OffsetDateTime::from);
+        let saved_path = path(source, new.id, new.answer, ".json");
+        let bytes = serde_json::to_vec(&record)?;
+        let id = record.id.clone();
+        super::thread::touch(source, &id, now, |log| {
+            if let Some(card) = &card {
+                super::thread::question_seen(log, source, card, written, now);
+            }
+            let text = super::thread::answer_text(card.as_ref(), &record.reply);
+            let step = super::trace::steps::answered(
+                Some(&record.generation),
+                &record.answer,
+                &text,
+                now,
+                false,
+            );
+            let target = log.answer_target(Some(&record.generation), &record.answer);
+            let pending = super::trace::Pending {
+                observe: vec![super::trace::Observed::file(source, &saved_path, &bytes)],
+                inflight: false,
+            };
+            let prepared = match log.prepare(step, target, pending, now) {
+                Ok(prepared) => prepared,
+                Err(refused) => return Ok(Err(refused)),
+            };
+            // The wake is due before the answer exists, so no answer is ever left unwoken.
+            let written = (if new.wake {
+                write_wake(source, &record, &first_wake(now))
+            } else {
+                Ok(())
+            })
+            .and_then(|()| write_private(&saved_path, &bytes));
+            if let Err(err) = written {
+                log.abort(prepared);
+                return Err(err);
+            }
+            log.commit(prepared);
+            Ok(Ok(record))
+        })
     })
     .map_err(write_failed)?
 }
@@ -811,12 +956,22 @@ fn prune(source: &Path, source_name: &str, now: OffsetDateTime) {
         let live = live_paths(source, &id)
             .iter()
             .any(|live| generation_at(live).as_deref() == Some(saved.generation.as_str()));
-        if expired && !live {
-            for suffix in [".json", ".receipt", ".wake", ".overdue", ".lock"] {
-                let _ = std::fs::remove_file(path(source, &id, &answer, suffix));
-            }
-            let _ = std::fs::remove_dir_all(snapshot_dir(source, &id, &answer));
-        } else {
+        // A thread still going keeps its earlier rounds. Decided and removed under the
+        // timeline lock, so no step is recorded on the round in between.
+        let removed = expired
+            && !live
+            && super::trace::locked(source, &id, |_| {
+                if super::thread::keeps(source, &id, oldest, now) {
+                    return Ok(false);
+                }
+                for suffix in [".json", ".receipt", ".wake", ".overdue", ".lock"] {
+                    let _ = std::fs::remove_file(path(source, &id, &answer, suffix));
+                }
+                let _ = std::fs::remove_dir_all(snapshot_dir(source, &id, &answer));
+                Ok(true)
+            })
+            .unwrap_or(false);
+        if !removed {
             answered.insert((saved.id, saved.generation));
         }
     }
@@ -889,9 +1044,9 @@ pub(crate) fn record(
     }
     with_store_lock(&source_dir, || {
         // An answer this herdr can't read still takes its receipt.
-        if load(&source_dir, source, id, answer).is_none() {
+        let Some(saved) = load(&source_dir, source, id, answer) else {
             return Ok(Err(absent()));
-        }
+        };
         let receipt = FeedReceipt {
             status,
             text: text.trim().to_owned(),
@@ -912,11 +1067,46 @@ pub(crate) fn record(
                 )));
             }
         }
-        write_private(
-            &path(&source_dir, id, answer, ".receipt"),
-            &serde_json::to_vec(&receipt)?,
-        )?;
-        Ok(Ok(receipt))
+        // Written ahead, under the timeline lock (inside the store lock): every receipt
+        // taken is a step, in the order taken, pending until it is saved.
+        let generation = saved.as_ref().ok().map(|saved| saved.generation.as_str());
+        let done = status == FeedReceiptStatus::Done;
+        let status = if done { "done" } else { "failed" };
+        let receipt_path = path(&source_dir, id, answer, ".receipt");
+        let bytes = serde_json::to_vec(&receipt)?;
+        super::thread::touch(&source_dir, id, now, |log| {
+            if let Err(refused) = log.receipt_room(answer, done) {
+                return Ok(Err(refused));
+            }
+            let step = super::trace::steps::receipt(
+                generation,
+                answer,
+                status,
+                &receipt.text,
+                &receipt.by,
+                now,
+                false,
+            );
+            let target = log.answer_round(answer);
+            let pending = super::trace::Pending {
+                observe: vec![super::trace::Observed::file(
+                    &source_dir,
+                    &receipt_path,
+                    &bytes,
+                )],
+                inflight: false,
+            };
+            let prepared = match log.prepare(step, target, pending, now) {
+                Ok(prepared) => prepared,
+                Err(refused) => return Ok(Err(refused)),
+            };
+            if let Err(err) = write_private(&receipt_path, &bytes) {
+                log.abort(prepared);
+                return Err(err);
+            }
+            log.commit(prepared);
+            Ok(Ok(receipt))
+        })
     })
     .map_err(write_failed)?
 }
@@ -1909,6 +2099,7 @@ mod tests {
                 .map(|_| crate::api::schema::FeedCardRef {
                     source: name.to_owned(),
                     id: name.to_owned(),
+                    generation: None,
                 })
                 .collect(),
             read: true,

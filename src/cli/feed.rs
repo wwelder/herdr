@@ -2,16 +2,22 @@ use std::io::Read;
 use std::time::{Duration, Instant};
 
 use crate::api::schema::{
-    FeedAskImagesParams, FeedAskParams, FeedAskWaitParams, FeedImageUpload, FeedReceiptParams,
-    FeedReceiptStatus, FeedRecoverParams, FeedReplyParams, Method, Request,
+    FeedAskImagesParams, FeedAskParams, FeedAskWaitParams, FeedImageUpload, FeedOrderParams,
+    FeedReceiptParams, FeedReceiptStatus, FeedRecoverParams, FeedReplyParams, FeedThreadParams,
+    FeedTraceParams, Method, Request,
 };
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 
 const USAGE: &str = "usage: herdr feed ask [--source NAME] [--image PATH]... [--wait [--timeout SECONDS]] < card.json
        herdr feed done SOURCE/ID --answer TOKEN --text RESULT [--failed] [--by NAME] [--local]
        herdr feed recover SOURCE/ID --answer TOKEN [--local]
-       herdr feed reply SOURCE/ID [--generation GENERATION] | herdr feed pending";
+       herdr feed reply SOURCE/ID [--generation GENERATION] | herdr feed pending
+       herdr feed trace SOURCE/ID --kind KIND --text TEXT|- [--by NAME] [--at RFC3339]
+             [--answer TOKEN | --generation GENERATION] [--meta KEY=VALUE]... [--key KEY] [--local]
+       herdr feed thread SOURCE/ID [--local]
+       herdr feed order SOURCE ID...";
 
 pub(super) fn run_feed_command(args: &[String]) -> std::io::Result<i32> {
     match args {
@@ -29,13 +35,7 @@ pub(super) fn run_feed_command(args: &[String]) -> std::io::Result<i32> {
             let Some((answer, status, text, by, local)) = done_args(flags) else {
                 return Ok(usage());
             };
-            let by = by.map(str::to_owned).unwrap_or_else(|| {
-                std::env::var("USER")
-                    .or_else(|_| std::env::var("USERNAME"))
-                    .ok()
-                    .filter(|user| !user.trim().is_empty())
-                    .unwrap_or_else(|| "local asker".to_owned())
-            });
+            let by = by.map(str::to_owned).unwrap_or_else(default_by);
             if !local {
                 return super::print_response(&request(Method::FeedReceipt(FeedReceiptParams {
                     card: reference.clone(),
@@ -112,8 +112,178 @@ pub(super) fn run_feed_command(args: &[String]) -> std::io::Result<i32> {
             }))?)
         }
         [ask, flags @ ..] if ask == "ask" => ask_command(flags),
+        [trace, reference, flags @ ..] if trace == "trace" => trace_command(reference, flags),
+        [thread, reference, flags @ ..] if thread == "thread" => {
+            let local = match flags {
+                [] => false,
+                [flag] if flag == "--local" => true,
+                _ => return Ok(usage()),
+            };
+            let Some((source, id)) = reference.split_once('/') else {
+                return Ok(usage());
+            };
+            if !local {
+                return super::print_response(&request(Method::FeedThread(FeedThreadParams {
+                    source: source.to_owned(),
+                    id: id.to_owned(),
+                }))?);
+            }
+            local_result(
+                crate::api::feed::thread_of(
+                    &crate::api::feed::feeds_dir(),
+                    source,
+                    id,
+                    OffsetDateTime::now_utc(),
+                )
+                .map(|thread| json!({"type": "feed_thread", "thread": thread})),
+            )
+        }
+        [order, source, ids @ ..] if order == "order" => {
+            super::print_response(&request(Method::FeedOrder(FeedOrderParams {
+                source: source.clone(),
+                order: ids.to_vec(),
+            }))?)
+        }
         _ => Ok(usage()),
     }
+}
+
+/// Who the step or card is by when `--by` does not say: the user running the command.
+fn default_by() -> String {
+    std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .ok()
+        .filter(|user| !user.trim().is_empty())
+        .unwrap_or_else(|| "local asker".to_owned())
+}
+
+/// Prints a local call's result as the server would, or its error.
+fn local_result(result: Result<Value, crate::api::schema::ErrorBody>) -> std::io::Result<i32> {
+    match result {
+        Ok(result) => {
+            println!("{}", json!({ "result": result }));
+            Ok(0)
+        }
+        Err(error) => {
+            eprintln!("{}", json!({ "error": error }));
+            Ok(1)
+        }
+    }
+}
+
+/// Up to `limit` bytes of stdin; None (after saying why) when there is more, so nothing is
+/// sent cut short.
+fn read_stdin(limit: u64) -> std::io::Result<Option<String>> {
+    let mut text = String::new();
+    std::io::stdin().take(limit + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > limit {
+        eprintln!("stdin holds more than {limit} bytes");
+        return Ok(None);
+    }
+    Ok(Some(text))
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TraceArgs {
+    kind: Option<String>,
+    text: Option<String>,
+    by: Option<String>,
+    at: Option<String>,
+    answer: Option<String>,
+    generation: Option<String>,
+    meta: BTreeMap<String, String>,
+    key: Option<String>,
+    local: bool,
+}
+
+fn trace_args(mut flags: &[String]) -> Option<TraceArgs> {
+    let mut args = TraceArgs::default();
+    while let [flag, rest @ ..] = flags {
+        let set = |slot: &mut Option<String>, value: &String| {
+            slot.is_none().then(|| *slot = Some(value.clone()))
+        };
+        match (flag.as_str(), rest) {
+            ("--kind", [value, next @ ..]) => {
+                set(&mut args.kind, value)?;
+                flags = next;
+            }
+            ("--text", [value, next @ ..]) => {
+                set(&mut args.text, value)?;
+                flags = next;
+            }
+            ("--by", [value, next @ ..]) => {
+                set(&mut args.by, value)?;
+                flags = next;
+            }
+            ("--at", [value, next @ ..]) => {
+                set(&mut args.at, value)?;
+                flags = next;
+            }
+            ("--answer", [value, next @ ..]) if args.generation.is_none() => {
+                set(&mut args.answer, value)?;
+                flags = next;
+            }
+            ("--generation", [value, next @ ..]) if args.answer.is_none() => {
+                set(&mut args.generation, value)?;
+                flags = next;
+            }
+            ("--key", [value, next @ ..]) => {
+                set(&mut args.key, value)?;
+                flags = next;
+            }
+            ("--meta", [pair, next @ ..]) => {
+                let (key, value) = pair.split_once('=')?;
+                if args.meta.insert(key.to_owned(), value.to_owned()).is_some() {
+                    return None;
+                }
+                flags = next;
+            }
+            ("--local", _) if !args.local => {
+                args.local = true;
+                flags = rest;
+            }
+            _ => return None,
+        }
+    }
+    (args.kind.is_some() && args.text.is_some()).then_some(args)
+}
+
+fn trace_command(reference: &str, flags: &[String]) -> std::io::Result<i32> {
+    let Some(args) = trace_args(flags) else {
+        return Ok(usage());
+    };
+    let text = match args.text.as_deref() {
+        Some("-") => match read_stdin(8 * 1024)? {
+            Some(text) => text,
+            None => return Ok(2),
+        },
+        Some(text) => text.to_owned(),
+        None => return Ok(usage()),
+    };
+    let params = FeedTraceParams {
+        card: reference.to_owned(),
+        kind: args.kind.unwrap_or_default(),
+        text,
+        by: args.by.unwrap_or_else(default_by),
+        at: args.at,
+        generation: args.generation,
+        answer: args.answer,
+        meta: args.meta,
+        key: args.key,
+    };
+    if !args.local {
+        return super::print_response(&request(Method::FeedTrace(params))?);
+    }
+    local_result(
+        crate::api::feed::trace_step(
+            &crate::api::feed::feeds_dir(),
+            &params,
+            OffsetDateTime::now_utc(),
+        )
+        .map(|(event, duplicate)| {
+            json!({"type": "feed_traced", "event": event, "duplicate": duplicate})
+        }),
+    )
 }
 
 fn usage() -> i32 {
@@ -539,6 +709,59 @@ mod tests {
         assert!(recover_args(&flags(&["--confirm-not-executed", "--answer", "id"])).is_none());
         assert!(recover_args(&flags(&["--local"])).is_none());
         assert!(recover_args(&flags(&["--answer", "a", "--answer", "b"])).is_none());
+    }
+
+    #[test]
+    fn feed_trace_flags_are_explicit() {
+        let args = trace_args(&flags(&[
+            "--kind",
+            "merged",
+            "--text",
+            "PR merged",
+            "--by",
+            "w12",
+            "--meta",
+            "pr=wwelder/herdr#36",
+            "--meta",
+            "commit=abc",
+            "--key",
+            "t1",
+            "--answer",
+            "1-a",
+        ]))
+        .unwrap();
+        assert_eq!(args.kind.as_deref(), Some("merged"));
+        assert_eq!(args.meta.len(), 2);
+        assert_eq!(args.answer.as_deref(), Some("1-a"));
+        assert!(!args.local);
+        // kind and text are required; answer and generation exclude each other; a meta
+        // key is named once.
+        assert!(trace_args(&flags(&["--kind", "note"])).is_none());
+        assert!(trace_args(&flags(&["--text", "x"])).is_none());
+        assert!(trace_args(&flags(&[
+            "--kind",
+            "note",
+            "--text",
+            "x",
+            "--answer",
+            "a",
+            "--generation",
+            "g"
+        ]))
+        .is_none());
+        assert!(trace_args(&flags(&[
+            "--kind", "note", "--text", "x", "--meta", "pr=1", "--meta", "pr=2"
+        ]))
+        .is_none());
+        assert!(trace_args(&flags(&[
+            "--kind", "note", "--text", "x", "--meta", "novalue"
+        ]))
+        .is_none());
+        assert!(
+            trace_args(&flags(&["--kind", "note", "--text", "x", "--local"]))
+                .unwrap()
+                .local
+        );
     }
 
     #[test]

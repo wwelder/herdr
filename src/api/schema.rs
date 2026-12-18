@@ -207,6 +207,12 @@ operations::define_operations! {
     FeedImage(FeedImageParams) => "feed.image", false, false;
     FeedReceipt(FeedReceiptParams) => "feed.receipt", false, false;
     FeedRecover(FeedRecoverParams) => "feed.recover", false, false;
+    /// A step on a card's timeline.
+    FeedTrace(FeedTraceParams) => "feed.trace", false, false;
+    /// A card's rounds and steps.
+    FeedThread(FeedThreadParams) => "feed.thread", false, false;
+    /// The owner's order of a source's cards.
+    FeedOrder(FeedOrderParams) => "feed.order", false, false;
     PaneSplit(PaneSplitParams) => "pane.split", true, true;
     PaneSwap(PaneSwapParams) => "pane.swap", true, true;
     PaneMove(PaneMoveParams) => "pane.move", true, false;

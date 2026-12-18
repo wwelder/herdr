@@ -246,8 +246,9 @@ fn prompt_agent_with_effect_timeout(
     let mut pinned_agent: Option<crate::detect::Agent> = None;
 
     let Some(wait) = params.wait.clone() else {
-        let mut settle_deadline =
-            std::time::Instant::now() + crate::terminal::INPUT_BOX_RESIZE_SETTLE;
+        let started = std::time::Instant::now();
+        let mut settle_deadline = started + crate::terminal::INPUT_BOX_RESIZE_SETTLE;
+        let mut redraw_nudged_at = None;
         let mut last_settling_response: Option<String> = None;
         let mut attempt_idx = 0usize;
         loop {
@@ -282,7 +283,13 @@ fn prompt_agent_with_effect_timeout(
             let Some(occupant) = retry_state.and_then(|state| state.settling_occupant()) else {
                 return Ok(Some(response));
             };
-            settle_deadline = settle_deadline_after_redraw_nudge(settle_deadline, &occupant, None);
+            redraw_nudged_at = occupant.redraw_nudged_at.or(redraw_nudged_at);
+            settle_deadline = settle_deadline_for_occupant(
+                started,
+                occupant.agent.or(pinned_agent),
+                redraw_nudged_at,
+                None,
+            );
             if pinned_terminal_id.is_none() {
                 pinned_terminal_id = Some(occupant.terminal_id);
             }
@@ -309,6 +316,7 @@ fn prompt_agent_with_effect_timeout(
         let bound = wait_started + crate::terminal::INPUT_BOX_RESIZE_SETTLE;
         caller_deadline.map_or(bound, |deadline| bound.min(deadline))
     };
+    let mut redraw_nudged_at = None;
     let target = params.target.clone();
     let mut last_settling_response: Option<String> = None;
     let mut attempt_idx = 0usize;
@@ -418,8 +426,13 @@ fn prompt_agent_with_effect_timeout(
                 prompt_response,
             );
         };
-        settle_deadline =
-            settle_deadline_after_redraw_nudge(settle_deadline, &occupant, caller_deadline);
+        redraw_nudged_at = occupant.redraw_nudged_at.or(redraw_nudged_at);
+        settle_deadline = settle_deadline_for_occupant(
+            wait_started,
+            occupant.agent.or(pinned_agent),
+            redraw_nudged_at,
+            caller_deadline,
+        );
         if pinned_terminal_id.is_none() {
             pinned_terminal_id = Some(occupant.terminal_id);
         }
@@ -591,20 +604,26 @@ fn prompt_agent_with_effect_timeout(
     agent_prompt_success(request_id, agent, delivery).map(Some)
 }
 
-/// The settle deadline once the app asked the agent to redraw a stale screen:
-/// long enough for that redraw (a full settle window from the nudge), never
-/// past the caller's own deadline.
-fn settle_deadline_after_redraw_nudge(
-    settle_deadline: std::time::Instant,
-    occupant: &crate::api::schema::SettlingOccupant,
+/// The settle deadline of a request started at `started`: the settle window
+/// of its occupant's kind once the app named it (Claude and Codex redraw at
+/// once), or, once the app asked the agent to redraw a stale screen, a full
+/// window from that nudge if later; never past the caller's own deadline.
+fn settle_deadline_for_occupant(
+    started: std::time::Instant,
+    agent: Option<crate::detect::Agent>,
+    redraw_nudged_at: Option<std::time::Instant>,
     caller_deadline: Option<std::time::Instant>,
 ) -> std::time::Instant {
-    let Some(nudged_at) = occupant.redraw_nudged_at else {
-        return settle_deadline;
-    };
-    let redrawn_by = nudged_at + crate::terminal::INPUT_BOX_RESIZE_SETTLE;
-    let redrawn_by = caller_deadline.map_or(redrawn_by, |deadline| redrawn_by.min(deadline));
-    settle_deadline.max(redrawn_by)
+    let bound =
+        |deadline: std::time::Instant| caller_deadline.map_or(deadline, |c| deadline.min(c));
+    let window = agent.map_or(
+        crate::terminal::INPUT_BOX_RESIZE_SETTLE,
+        crate::terminal::input_box_resize_settle,
+    );
+    let settled_by = bound(started + window);
+    redraw_nudged_at.map_or(settled_by, |at| {
+        settled_by.max(bound(at + crate::terminal::INPUT_BOX_RESIZE_SETTLE))
+    })
 }
 
 fn remaining_timeout_ms(total_ms: Option<u64>, started: std::time::Instant) -> Option<u64> {
@@ -2145,59 +2164,76 @@ mod tests {
         }
     }
 
-    /// A redraw nudge late in the settle window (after a resize the agent
-    /// missed) still leaves its redraw a full window, within the caller's own
-    /// deadline; retries marked settling without a nudge keep their deadline.
+    /// Claude and Codex settle no longer than before; agy may take its full
+    /// redraw window. A nudge extends the deadline to a full window from the
+    /// nudge, never past the caller's deadline nor short of the first one, and
+    /// the deadline does not depend on how often it is recomputed.
     #[test]
-    fn a_redraw_nudge_extends_the_settle_deadline_within_the_caller_deadline() {
-        use crate::terminal::INPUT_BOX_RESIZE_SETTLE;
+    fn the_settle_deadline_follows_the_occupant_and_its_redraw_nudge() {
+        use crate::detect::Agent;
+        use crate::terminal::{input_box_resize_settle, INPUT_BOX_RESIZE_SETTLE};
 
         let started = std::time::Instant::now();
-        let settle = started + INPUT_BOX_RESIZE_SETTLE;
-        let occupant = |redraw_nudged_at| crate::api::schema::SettlingOccupant {
-            terminal_id: "term_1".into(),
-            agent: Some(crate::detect::Agent::Antigravity),
-            redraw_nudged_at,
-        };
+        let ms = std::time::Duration::from_millis;
         assert_eq!(
-            settle_deadline_after_redraw_nudge(settle, &occupant(None), None),
+            settle_deadline_for_occupant(started, None, None, None),
+            started + INPUT_BOX_RESIZE_SETTLE
+        );
+        for agent in [Agent::Claude, Agent::Codex] {
+            assert_eq!(
+                settle_deadline_for_occupant(started, Some(agent), None, None),
+                started + ms(500)
+            );
+        }
+        let agy = Some(Agent::Antigravity);
+        let settle = started + input_box_resize_settle(Agent::Antigravity);
+        assert_eq!(settle, started + INPUT_BOX_RESIZE_SETTLE);
+        assert_eq!(
+            settle_deadline_for_occupant(started, agy, None, None),
             settle
         );
-        let late = started + std::time::Duration::from_millis(2_900);
+        let late = started + ms(2_900);
         assert_eq!(
-            settle_deadline_after_redraw_nudge(settle, &occupant(Some(late)), None),
+            settle_deadline_for_occupant(started, agy, Some(late), None),
             late + INPUT_BOX_RESIZE_SETTLE
         );
         let caller = started + std::time::Duration::from_secs(4);
         assert_eq!(
-            settle_deadline_after_redraw_nudge(settle, &occupant(Some(late)), Some(caller)),
+            settle_deadline_for_occupant(started, agy, Some(late), Some(caller)),
             caller
         );
-        // Never shortened.
         assert_eq!(
-            settle_deadline_after_redraw_nudge(
-                settle,
-                &occupant(Some(started)),
-                Some(started + std::time::Duration::from_millis(100))
-            ),
-            settle
+            settle_deadline_for_occupant(started, agy, Some(started), Some(started + ms(100))),
+            started + ms(100)
+        );
+        assert_eq!(
+            settle_deadline_for_occupant(started, agy, Some(started + ms(10)), None),
+            started + ms(10) + INPUT_BOX_RESIZE_SETTLE
         );
     }
 
+    /// Retries stop at the occupant kind's settle window (Claude's is short,
+    /// agy's long) or the caller's timeout, whichever comes first.
     #[test]
     fn prompt_into_empty_box_fails_closed_after_resize_settle_deadline() {
-        for (wait, max_elapsed) in [
+        use crate::detect::Agent;
+        let ms = std::time::Duration::from_millis;
+        let with_timeout = |timeout_ms| {
+            Some(crate::api::schema::AgentPromptWaitOptions {
+                until: vec![crate::api::schema::AgentStatus::Working],
+                timeout_ms: Some(timeout_ms),
+                submission_deadline: None,
+            })
+        };
+        for (agent, wait, min_elapsed, max_elapsed) in [
+            (Agent::Claude, None, ms(400), ms(1_000)),
+            (Agent::Claude, with_timeout(10_000), ms(400), ms(1_000)),
+            (Agent::Claude, with_timeout(250), ms(150), ms(750)),
             (
+                Agent::Antigravity,
                 None,
-                crate::terminal::INPUT_BOX_RESIZE_SETTLE + std::time::Duration::from_millis(500),
-            ),
-            (
-                Some(crate::api::schema::AgentPromptWaitOptions {
-                    until: vec![crate::api::schema::AgentStatus::Working],
-                    timeout_ms: Some(250),
-                    submission_deadline: None,
-                }),
-                std::time::Duration::from_millis(750),
+                ms(2_500),
+                crate::terminal::INPUT_BOX_RESIZE_SETTLE + ms(500),
             ),
         ] {
             let attempts = Arc::new(AtomicU64::new(0));
@@ -2218,7 +2254,7 @@ mod tests {
                                 .resize_settling
                                 .as_ref()
                                 .expect("settle state attached")
-                                .mark_settling("term_1".into(), Some(crate::detect::Agent::Claude));
+                                .mark_settling("term_1".into(), Some(agent));
                             serde_json::to_string(&ErrorResponse {
                                 id,
                                 error: ErrorBody {
@@ -2275,7 +2311,11 @@ mod tests {
             );
             assert!(
                 elapsed <= max_elapsed,
-                "settle retry ran too long: {elapsed:?} > {max_elapsed:?} (wait={wait:?})"
+                "settle retry ran too long: {elapsed:?} > {max_elapsed:?} ({agent:?}, wait={wait:?})"
+            );
+            assert!(
+                elapsed >= min_elapsed,
+                "settle retry stopped early: {elapsed:?} < {min_elapsed:?} ({agent:?}, wait={wait:?})"
             );
         }
     }

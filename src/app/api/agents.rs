@@ -1397,11 +1397,7 @@ impl App {
                         }
                         (code, message)
                     }
-                    InputBoxRefusal::Stale {
-                        code,
-                        message,
-                        settling,
-                    } => {
+                    InputBoxRefusal::Stale(code, message) => {
                         // A screen left stale (by a live handoff, or a resize the
                         // child never saw) stays unreadable until the agent draws
                         // again, which an idle agent never does by itself. Ask it
@@ -1418,16 +1414,9 @@ impl App {
                                     now,
                                 );
                                 redraw_nudged = true;
-                            } else if settling {
-                                signal.mark_settling(
-                                    terminal_id.as_str().to_owned(),
-                                    Some(expected_agent),
-                                );
                             }
                         }
-                        if redraw_nudged || !settling {
-                            log_input_box_refusal(&params.target, code, &message, redraw_nudged);
-                        }
+                        log_input_box_refusal(&params.target, code, &message, redraw_nudged);
                         (code, message)
                     }
                 };
@@ -1854,15 +1843,11 @@ enum InputBoxRefusal {
     /// The box was missing or mid-redraw shortly after an actual PTY resize;
     /// the API thread may briefly retry while the agent finishes redrawing.
     ResizeSettling(&'static str, String),
-    /// The box was not found, or not redrawn since a resize, on a screen that
-    /// may be stale: no resize is settling, or the child drew nothing after
-    /// the last one. A kind that redraws on a nudge may be asked to;
-    /// `settling` says a resize is still settling if it is not.
-    Stale {
-        code: &'static str,
-        message: String,
-        settling: bool,
-    },
+    /// The box was not found, or not redrawn since a resize or nudge, on a
+    /// screen that may be stale: no resize is settling, or the child printed
+    /// nothing within the grace after the last one. Final, unless the kind
+    /// redraws on a nudge and may be asked to.
+    Stale(&'static str, String),
 }
 
 /// Why `agent.prompt_into_empty_box` refuses a prompt to `target` now, as an
@@ -1886,8 +1871,11 @@ fn input_box_refusal(
     let recently_resized = last_resize.is_some_and(|resize| now < resize.at + settle);
     let awaiting_post_resize_output = last_resize
         .is_some_and(|resize| runtime.pty_screen_output_seq() == resize.pty_screen_output_seq);
-    let unredrawn_shrink =
-        awaiting_post_resize_output && last_resize.is_some_and(|resize| resize.unredrawn_shrink);
+    // A shrink may have cut a draft off the box, and a nudge was asked of a
+    // screen herdr could not read: until the child prints, neither screen is
+    // trusted to show the box as it is.
+    let unredrawn = awaiting_post_resize_output
+        && last_resize.is_some_and(|resize| resize.unredrawn_shrink || resize.redraw_nudged);
     let unread_or_settling = |why: String| {
         let message = format!("{why}; nothing was written");
         Some(if recently_resized {
@@ -1896,7 +1884,7 @@ fn input_box_refusal(
             InputBoxRefusal::Immediate("input_box_unread", message)
         })
     };
-    // A child that drew nothing well after a resize never saw it.
+    // A child that printed nothing well after a resize never saw it.
     let resize_missed = awaiting_post_resize_output
         && last_resize.is_some_and(|resize| now >= resize.at + INPUT_BOX_RESIZE_OUTPUT_GRACE);
     if !crate::terminal::INPUT_BOX_AGENTS.contains(&agent) {
@@ -1953,19 +1941,16 @@ fn input_box_refusal(
                     "agent {target} has not redrawn its screen after a resize; nothing was written"
                 )
             };
-            if unredrawn_shrink {
-                // The shrink may have cut a draft off the box. Only printing
-                // clears this guard (a cursor show or a style reset does
-                // not), so the redraw a nudge asks for must print the box
-                // again, bringing back the draft.
-                Some(if recently_resized && !resize_missed {
-                    InputBoxRefusal::ResizeSettling("input_box_unread", message())
+            if unredrawn {
+                // Only printing clears this guard (a cursor show or a style
+                // reset does not), so the redraw a nudge asks for must print
+                // the box again, bringing back any draft. Past the grace the
+                // child did not answer: waiting longer would only let
+                // unrelated output pass for its redraw.
+                Some(if resize_missed {
+                    InputBoxRefusal::Stale("input_box_unread", message())
                 } else {
-                    InputBoxRefusal::Stale {
-                        code: "input_box_unread",
-                        message: message(),
-                        settling: recently_resized,
-                    }
+                    InputBoxRefusal::ResizeSettling("input_box_unread", message())
                 })
             } else if awaiting_post_resize_output && recently_resized && !resize_missed {
                 // A redraw may still be on its way; past the grace the child
@@ -1987,16 +1972,13 @@ fn input_box_refusal(
             let message = format!(
                 "agent {target}'s input box is not on its screen with the cursor in it (a dialog, a panel or viewer, or a box taller than the pane); nothing was written"
             );
-            // A frame still being drawn is not nudged; a box not found may be
-            // stale.
+            // A redraw the child began after a resize may take agy ~2s; a box
+            // not found otherwise may be stale. (A frame still being drawn is
+            // never nudged.)
             Some(if recently_resized && !resize_missed {
                 InputBoxRefusal::ResizeSettling("input_box_unread", message)
             } else {
-                InputBoxRefusal::Stale {
-                    code: "input_box_unread",
-                    message,
-                    settling: recently_resized,
-                }
+                InputBoxRefusal::Stale("input_box_unread", message)
             })
         }
         InputBoxReading::Unsupported => unread(format!(
@@ -3866,11 +3848,7 @@ mod tests {
         // screen may be stale, so agy may be asked to redraw.
         assert!(matches!(
             check(shrink.at + INPUT_BOX_RESIZE_SETTLE),
-            Some(InputBoxRefusal::Stale {
-                code: "input_box_unread",
-                settling: false,
-                ..
-            })
+            Some(InputBoxRefusal::Stale("input_box_unread", _))
         ));
         // Widening back without child output preserves unredrawn_shrink.
         runtime.resize(25, 80, 0, 0);
@@ -3880,11 +3858,7 @@ mod tests {
         assert!(resized.unredrawn_shrink);
         assert!(matches!(
             check(resized.at + INPUT_BOX_RESIZE_SETTLE),
-            Some(InputBoxRefusal::Stale {
-                code: "input_box_unread",
-                settling: false,
-                ..
-            })
+            Some(InputBoxRefusal::Stale("input_box_unread", _))
         ));
 
         // Non-visual OSC title updates and local clear_screen must NOT satisfy
@@ -3893,21 +3867,13 @@ mod tests {
         assert!(resized.unredrawn_shrink);
         assert!(matches!(
             check(resized.at + INPUT_BOX_RESIZE_SETTLE),
-            Some(InputBoxRefusal::Stale {
-                code: "input_box_unread",
-                settling: false,
-                ..
-            })
+            Some(InputBoxRefusal::Stale("input_box_unread", _))
         ));
         runtime.clear_screen().unwrap();
         // The cleared screen has no box: it may be stale, so agy may be nudged.
         assert!(matches!(
             check(resized.at + INPUT_BOX_RESIZE_SETTLE),
-            Some(InputBoxRefusal::Stale {
-                code: "input_box_unread",
-                settling: false,
-                ..
-            })
+            Some(InputBoxRefusal::Stale("input_box_unread", _))
         ));
 
         // agy's SIGWINCH blackout: cursor hidden, box cleared, sync-output closed.
@@ -3924,11 +3890,7 @@ mod tests {
         ));
         assert!(matches!(
             check(resized.at + INPUT_BOX_RESIZE_SETTLE),
-            Some(InputBoxRefusal::Stale {
-                code: "input_box_unread",
-                settling: false,
-                ..
-            })
+            Some(InputBoxRefusal::Stale("input_box_unread", _))
         ));
 
         // Mid-redraw (DEC 2026 still open) is also settling only within the window.
@@ -4002,11 +3964,7 @@ mod tests {
         }
         assert!(matches!(
             check(resized.at + INPUT_BOX_RESIZE_SETTLE),
-            Some(InputBoxRefusal::Stale {
-                code: "input_box_unread",
-                settling: false,
-                ..
-            })
+            Some(InputBoxRefusal::Stale("input_box_unread", _))
         ));
         draw();
         assert_eq!(check(resized.at + Duration::from_millis(1_800)), None);
@@ -4060,15 +4018,10 @@ mod tests {
             let narrower = runtime.last_resize().expect("resize recorded");
             assert!(narrower.unredrawn_shrink);
             let after_grace = check(narrower.at + INPUT_BOX_RESIZE_OUTPUT_GRACE);
-            let settling = agent == Agent::Antigravity;
             assert!(
                 matches!(
                     after_grace,
-                    Some(InputBoxRefusal::Stale {
-                        code: "input_box_unread",
-                        settling: s,
-                        ..
-                    }) if s == settling
+                    Some(InputBoxRefusal::Stale("input_box_unread", _))
                 ),
                 "{agent:?}: {after_grace:?}"
             );
@@ -4096,7 +4049,7 @@ mod tests {
         let check = |now| input_box_refusal(&runtime, Agent::Antigravity, "reviewer", now);
         assert!(matches!(
             check(shrink.at + INPUT_BOX_RESIZE_OUTPUT_GRACE),
-            Some(InputBoxRefusal::Stale { settling: true, .. })
+            Some(InputBoxRefusal::Stale("input_box_unread", _))
         ));
         for quiet in [&b"\x1b[?25h"[..], b"\x1b[0m", b"\x1b[3;3H"] {
             runtime.test_process_pty_bytes(quiet);
@@ -4108,10 +4061,7 @@ mod tests {
                     matches!(
                         check(at),
                         Some(InputBoxRefusal::ResizeSettling("input_box_unread", _))
-                            | Some(InputBoxRefusal::Stale {
-                                code: "input_box_unread",
-                                ..
-                            })
+                            | Some(InputBoxRefusal::Stale("input_box_unread", _))
                     ),
                     "{quiet:?}"
                 );
@@ -4132,9 +4082,61 @@ mod tests {
         ));
     }
 
-    /// A resize the child never answered (it drew nothing; say the size
+    /// A nudge is asked of a screen herdr could not read (a live handoff may
+    /// have brought a draft a shrink had cut off). Until the child prints, the
+    /// box is not trusted, even once a cursor move makes it read empty, and
+    /// past the output grace the child did not answer.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn into_empty_box_check_trusts_a_nudged_screen_only_once_the_child_prints() {
+        use crate::terminal::{INPUT_BOX_RESIZE_OUTPUT_GRACE, INPUT_BOX_RESIZE_SETTLE};
+
+        let (runtime, _rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        let draw = || {
+            runtime.test_process_pty_bytes(
+                format!(
+                    "\x1b[2J\x1b[Hearlier\r\n{BOX_RULE}\r\n\x1b[94m>\x1b[39m \r\n{BOX_RULE}\r\n? for shortcuts"
+                )
+                .as_bytes(),
+            );
+        };
+        draw();
+        let check = |now| input_box_refusal(&runtime, Agent::Antigravity, "reviewer", now);
+        let now = std::time::Instant::now();
+        assert!(matches!(
+            check(now),
+            Some(InputBoxRefusal::Stale("input_box_unread", _))
+        ));
+        runtime.nudge_child_redraw();
+        let nudge = runtime.last_resize().expect("nudge recorded");
+        assert!(nudge.redraw_nudged && !nudge.unredrawn_shrink);
+        // The child only puts its cursor back.
+        runtime.test_process_pty_bytes(b"\x1b[3;3H\x1b[?25h");
+        assert!(matches!(
+            check(nudge.at + Duration::from_millis(100)),
+            Some(InputBoxRefusal::ResizeSettling("input_box_unread", _))
+        ));
+        for at in [
+            nudge.at + INPUT_BOX_RESIZE_OUTPUT_GRACE,
+            nudge.at + INPUT_BOX_RESIZE_SETTLE,
+        ] {
+            assert!(matches!(
+                check(at),
+                Some(InputBoxRefusal::Stale("input_box_unread", _))
+            ));
+        }
+        // A resize before the child prints keeps the doubt.
+        runtime.resize(25, 80, 0, 0);
+        assert!(runtime.last_resize().expect("resize").redraw_nudged);
+        // It prints its box again.
+        draw();
+        runtime.test_process_pty_bytes(b"\x1b[3;3H");
+        assert_eq!(check(nudge.at + Duration::from_millis(100)), None);
+    }
+
+    /// A resize the child never answered (it printed nothing; say the size
     /// changed back before the PTY saw it) leaves a box herdr's own reflow
-    /// broke. Past the output grace it may be stale, while still settling.
+    /// broke. Past the output grace it may be stale.
     #[tokio::test]
     async fn into_empty_box_check_takes_an_unanswered_resize_for_a_stale_screen() {
         use crate::terminal::INPUT_BOX_RESIZE_OUTPUT_GRACE;
@@ -4156,11 +4158,7 @@ mod tests {
         ));
         assert!(matches!(
             check(resized.at + INPUT_BOX_RESIZE_OUTPUT_GRACE),
-            Some(InputBoxRefusal::Stale {
-                code: "input_box_unread",
-                settling: true,
-                ..
-            })
+            Some(InputBoxRefusal::Stale("input_box_unread", _))
         ));
     }
 

@@ -1683,6 +1683,9 @@ pub(crate) struct ResizeObservation {
     /// on the screen yet since the shrink (so Ghostty may have truncated
     /// draft text off the right edge of a line).
     pub(crate) unredrawn_shrink: bool,
+    /// True when herdr nudged the child to redraw (a screen it may have found
+    /// stale) and no child PTY output has printed since.
+    pub(crate) redraw_nudged: bool,
 }
 
 /// Tells child output that prints a character on the screen from output that
@@ -1756,6 +1759,18 @@ impl ScreenDrawScanner {
             }
             // The ESC ended the string and starts a new sequence.
             self.state = Escape;
+        }
+        if byte >= 0x80 && matches!(self.state, Escape | EscapeIntermediate | Csi) {
+            // A raw high byte inside a sequence is no character: Ghostty's
+            // parser takes a C1 control's transition and ignores the rest.
+            self.state = match byte {
+                0x9b => Csi,
+                0x9d => Osc,
+                0x90 | 0x98 | 0x9e | 0x9f => ControlString,
+                0x80..=0x9f => Ground,
+                _ => self.state,
+            };
+            return false;
         }
         let mut prints = false;
         self.state = match (self.state, byte) {
@@ -3922,10 +3937,13 @@ impl PaneRuntime {
             Err(poisoned) => poisoned.into_inner(),
         };
         let post_resize_seq = self.pty_screen_output_seq.load(Ordering::Acquire);
-        let prev_unredrawn_shrink = self.last_resize.get().is_some_and(|prev| {
-            prev.unredrawn_shrink && post_resize_seq == prev.pty_screen_output_seq
-        });
-        let unredrawn_shrink = cols < prev_size.1 || prev_unredrawn_shrink;
+        let prev_unredrawn = |flag: fn(&ResizeObservation) -> bool| {
+            self.last_resize
+                .get()
+                .is_some_and(|prev| flag(&prev) && post_resize_seq == prev.pty_screen_output_seq)
+        };
+        let unredrawn_shrink = cols < prev_size.1 || prev_unredrawn(|prev| prev.unredrawn_shrink);
+        let redraw_nudged = prev_unredrawn(|prev| prev.redraw_nudged);
         self.content_seq.fetch_add(1, Ordering::AcqRel);
         let terminal_responses = self
             .terminal
@@ -3945,6 +3963,7 @@ impl PaneRuntime {
             at: std::time::Instant::now(),
             pty_screen_output_seq: post_resize_seq,
             unredrawn_shrink,
+            redraw_nudged,
         }));
         drop(_content_write_guard);
         self.compression.wake();
@@ -3952,7 +3971,8 @@ impl PaneRuntime {
     }
 
     /// Asks the child to redraw its screen by briefly changing the PTY size,
-    /// recorded like a resize so `agent.prompt_into_empty_box` waits for it.
+    /// recorded like a resize so `agent.prompt_into_empty_box` waits for it
+    /// and trusts no box on the screen until the child prints.
     #[cfg(unix)]
     pub fn nudge_child_redraw(&self) {
         let (rows, cols, cell_width_px, cell_height_px) = self.current_size.get();
@@ -3972,6 +3992,7 @@ impl PaneRuntime {
             at,
             pty_screen_output_seq: seq,
             unredrawn_shrink,
+            redraw_nudged: true,
         }));
         self.last_redraw_nudge.set(Some(at));
     }
@@ -4824,6 +4845,10 @@ mod tests {
             b"\x1b\x07[0m",
             b"\x1b[3\x08;3H",
             b"\x1b]0;title\x1b\x7f[?25h\x07",
+            b"\x1b]0;title\x1b\xc2\xa0[?25h\x07",
+            b"\x1b\x9b?25h",
+            b"\x1b[\xff?25h",
+            b"\x1b(\x9d0;t\x07",
             b"\x1b\x7f[0m",
             b"\xc2\x9b",
             b"\xe2",
@@ -4848,6 +4873,11 @@ mod tests {
         assert_eq!(draws(&[b"\x1b]0;t\x1b", b"\\"]), [false, false]);
         assert_eq!(draws(&[b"\xe2\x94", b"\x80"]), [false, true]);
         assert_eq!(draws(&[b"\xc2", b"\x9b"]), [false, false]);
+        assert_eq!(
+            draws(&[b"\x1b", b"\xc2\xa0", b"[?25h"]),
+            [false, false, false]
+        );
+        assert_eq!(draws(&[b"\x1b\x9c", b"ok"]), [false, true]);
     }
 
     #[tokio::test]

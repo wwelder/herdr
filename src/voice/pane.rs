@@ -109,10 +109,33 @@ fn parse_check(response: Result<serde_json::Value, ApiClientError>) -> PaneCheck
     Ok(Some(snapshot))
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Notice {
+    Started(String),
+    Stopped,
+    AlreadyLive,
+}
+
+impl Notice {
+    fn parse(line: &str) -> Option<Self> {
+        let text = line.trim_start_matches(['⎿', '🎤', '●', ' ']);
+        if let Some(time) = text.strip_prefix("Started voice chat") {
+            Some(Self::Started(time.to_owned()))
+        } else if text.starts_with("Stopped voice chat") {
+            Some(Self::Stopped)
+        } else if text.starts_with("Live mode is already on") {
+            Some(Self::AlreadyLive)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Snapshot {
     pub pane_id: Option<String>,
     pub live: bool,
+    pub(super) notices: Vec<Notice>,
     pub stopped: bool,
     pub working: bool,
     pub speaking: bool,
@@ -125,6 +148,10 @@ impl Snapshot {
         let mut snapshot = Self::default();
         let styled: Vec<StyledLine> = text.lines().map(StyledLine::parse).collect();
         let lines: Vec<&str> = styled.iter().map(|line| line.plain.trim()).collect();
+        snapshot.notices = lines
+            .iter()
+            .filter_map(|line| Notice::parse(line))
+            .collect();
         // Newest first. A previous call's stop notice stays on screen above a
         // new `/voice` and its "Started voice chat", which supersede it.
         for line in lines.iter().rev().filter(|line| !line.is_empty()).take(12) {
@@ -145,10 +172,7 @@ impl Snapshot {
                     .map(str::to_owned);
                 break;
             }
-            if line
-                .trim_start_matches(['⎿', '🎤', '●', ' '])
-                .starts_with("Stopped voice chat")
-            {
+            if matches!(Notice::parse(line), Some(Notice::Stopped)) {
                 snapshot.stopped = true;
                 return snapshot;
             }

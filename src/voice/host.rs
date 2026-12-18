@@ -14,7 +14,7 @@ use tokio::time::{interval, timeout, Instant, MissedTickBehavior};
 use super::attach::Phone;
 use super::frames::{self, Control, Input};
 use super::legs::{Admission, Legs};
-use super::pane::{LocalPane, Pane, PaneError};
+use super::pane::{LocalPane, Notice, Pane, PaneError, Snapshot};
 use super::state::State;
 use super::{ensure_dir, validate_id, voice_port};
 use crate::api::schema::VoiceTarget;
@@ -193,9 +193,18 @@ async fn serve(
     let result = async {
         let phones = Endpoint::bind(&call.state.status.call_id, false)?;
         let control = Endpoint::bind(&call.state.status.call_id, true)?;
+        // Publishing "starting" lets the server write immediately. Take the
+        // baseline first, so even the first poll can see a new start and stop.
+        let api = call.api.clone();
+        let before = match tokio::task::spawn_blocking(move || api.checked_snapshot()).await? {
+            Ok(Some(screen)) => screen,
+            Ok(None) => return Err(io::Error::other("voice snapshot unavailable before start")),
+            Err(err) => return err.end_reason(),
+        };
         call.state.status.save(dir)?;
         tracing::info!(port = call.state.status.port, "starting voice call");
-        call.drive(tcp, phones, control).await
+        call.drive(tcp, phones, control, CallProgress::new(before))
+            .await
     }
     .await;
     let (reason, exit) = match result {
@@ -248,6 +257,44 @@ impl PaneError {
     }
 }
 
+/// The live row alone can belong to a call that is still winding down.
+/// Only a new start notice arms screen-based end detection for this host.
+struct CallProgress {
+    before: Vec<Notice>,
+    started: bool,
+}
+
+impl CallProgress {
+    fn new(before: Snapshot) -> Self {
+        Self {
+            before: before.notices,
+            started: false,
+        }
+    }
+
+    fn observe(&mut self, screen: &Snapshot) -> Option<&'static str> {
+        if !self.started {
+            // The Recent window can lose rows from the top. Match the longest
+            // suffix still present, including repeated starts in the same minute.
+            let old = (0..=self.before.len().min(screen.notices.len()))
+                .rev()
+                .find(|&n| self.before.ends_with(&screen.notices[..n]))
+                .unwrap_or(0);
+            for notice in &screen.notices[old..] {
+                match notice {
+                    Notice::Started(_) => {
+                        self.started = true;
+                        break;
+                    }
+                    Notice::AlreadyLive => return Some("agy_already_live"),
+                    Notice::Stopped => {}
+                }
+            }
+        }
+        (self.started && screen.stopped).then_some("agy_ended")
+    }
+}
+
 impl Call<'_> {
     fn send(&mut self, frame: Vec<u8>) {
         if self.phone.as_ref().is_some_and(|phone| !phone.send(frame)) {
@@ -267,6 +314,7 @@ impl Call<'_> {
         tcp: TcpListener,
         phones: Endpoint,
         control: Endpoint,
+        mut progress: CallProgress,
     ) -> io::Result<&'static str> {
         let mut terminate = crate::platform::voice_termination_signal()?;
         let connect_by = Instant::now() + self.timing.connect;
@@ -280,7 +328,6 @@ impl Call<'_> {
         clock.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut heartbeat = interval(Duration::from_secs(1));
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let mut saw_live = false;
         let reason = loop {
             let mut announce = false;
             tokio::select! {
@@ -359,11 +406,9 @@ impl Call<'_> {
                 Some(result) = polls.join_next() => {
                     match result? {
                         Ok(Some(screen)) => {
-                            // Ignore a previous call's stop notice at startup.
-                            if screen.stopped && saw_live {
-                                break "agy_ended";
+                            if let Some(reason) = progress.observe(&screen) {
+                                break reason;
                             }
-                            saw_live |= screen.live;
                             announce = self.state.screen != screen;
                             self.state.screen = screen;
                         }
@@ -375,8 +420,13 @@ impl Call<'_> {
                     }
                 }
                 _ = clock.tick() => {
-                    if !self.state.connected() && Instant::now() >= connect_by {
-                        return Ok("agy_did_not_connect");
+                    if Instant::now() >= connect_by {
+                        if !progress.started {
+                            return Ok("agy_start_timeout");
+                        }
+                        if !self.state.connected() {
+                            return Ok("agy_did_not_connect");
+                        }
                     }
                     if self.state.detached.is_some_and(|at| at.elapsed() >= self.timing.grace) {
                         break "connection_lost";

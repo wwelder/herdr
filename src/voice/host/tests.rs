@@ -1,5 +1,4 @@
 use super::*;
-use crate::voice::pane::Snapshot;
 use crate::voice::{list_statuses, read_status, send_hangup, CallStatus};
 use serde_json::{json, Value};
 use std::os::unix::fs::PermissionsExt;
@@ -430,12 +429,11 @@ async fn agy_disconnect_or_stop_row_ends_the_call() {
             "speaker" => drop(speaker),
             _ => {
                 *host.api.screen.lock().unwrap() = Snapshot {
-                    live: true,
                     working: true,
-                    ..Snapshot::default()
+                    ..Snapshot::parse("Started voice chat · 7:33PM\n● Live 00:02 · listening")
                 };
                 phone_state(&mut phone, "thinking").await;
-                host.api.screen.lock().unwrap().stopped = true;
+                *host.api.screen.lock().unwrap() = Snapshot::parse("Stopped voice chat · 00:04");
             }
         }
         assert_eq!(
@@ -476,10 +474,33 @@ async fn bind_refusal_and_startup_failures_are_terminal() {
         .unwrap();
     assert_eq!(
         read_status(&dir.0, "missing").unwrap().reason.as_deref(),
-        Some("agy_did_not_connect")
+        Some("agy_start_timeout")
     );
     assert!(read_status(&dir.0, "../other").is_err());
     assert!(send_hangup(&dir.0, "../other").is_err());
+}
+
+#[tokio::test]
+async fn voice_start_needs_both_a_new_notice_and_audio_connections() {
+    for connected in [false, true] {
+        let host = Host::start().await;
+        let mut phone = host.attach().await;
+        phone_state(&mut phone, "starting").await;
+        let _legs = if connected {
+            let legs = host.agy().await;
+            phone_state(&mut phone, "listening").await;
+            Some(legs)
+        } else {
+            *host.api.screen.lock().unwrap() = Snapshot::parse("Started voice chat · 7:33PM");
+            None
+        };
+        host.ended(if connected {
+            "agy_start_timeout"
+        } else {
+            "agy_did_not_connect"
+        })
+        .await;
+    }
 }
 
 #[tokio::test]
@@ -742,4 +763,45 @@ async fn voice_hangup_interrupts_a_natural_drain() {
         assert_eq!(end["reason"], "hangup");
         host.ended("hangup").await;
     }
+}
+
+#[test]
+fn voice_notices_only_end_the_call_after_its_own_start() {
+    let start = "> /voice\n  ⎿  🎤 Started voice chat · 10:23PM";
+    let stop = "> /voice\n  ⎿  🎤 Stopped voice chat · 00:03: the microphone stopped";
+    let live = "  ● Live 00:14 · listening · esc hang up";
+    let old = format!("{start}\n{stop}");
+    let mut progress = CallProgress::new(Snapshot::parse(&old));
+    for screen in [format!("{old}\n{live}"), old.clone(), stop.to_owned()] {
+        assert_eq!(progress.observe(&Snapshot::parse(&screen)), None);
+        assert!(!progress.started);
+    }
+    // The old start scrolled away, and the new one has the same clock time.
+    let current = format!("{stop}\n{start}\n{live}");
+    assert_eq!(progress.observe(&Snapshot::parse(&current)), None);
+    assert!(progress.started);
+    assert_eq!(progress.observe(&Snapshot::parse(stop)), Some("agy_ended"));
+
+    // A short call can start and stop between two snapshots.
+    let mut quick = CallProgress::new(Snapshot::parse(&old));
+    assert_eq!(
+        quick.observe(&Snapshot::parse(&format!("{old}\n{start}\n{stop}"))),
+        Some("agy_ended")
+    );
+}
+
+#[test]
+fn voice_already_live_beats_the_previous_calls_stop_in_the_same_snapshot() {
+    let start = "> /voice\nStarted voice chat · 10:23PM";
+    let refused = "> /voice\nLive mode is already on. /voice stop ends it.";
+    let stop = "> /voice\nStopped voice chat · 00:03: the microphone stopped";
+    let mut progress = CallProgress::new(Snapshot::parse(start));
+    let ended = Snapshot::parse(&format!("{start}\n{refused}\n{stop}"));
+    assert_eq!(progress.observe(&ended), Some("agy_already_live"));
+
+    // An old refusal must not poison the next redial.
+    let mut redial = CallProgress::new(ended);
+    let new = Snapshot::parse(&format!("{start}\n{refused}\n{stop}\n{start}"));
+    assert_eq!(redial.observe(&new), None);
+    assert!(redial.started);
 }

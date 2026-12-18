@@ -237,6 +237,8 @@ fn start(
                         | "connection_lost"
                         | "host_died"
                         | "agy_did_not_connect"
+                        | "agy_start_timeout"
+                        | "agy_already_live"
                         | "agy_ended",
                     ) => Failure::Error(
                         "voice_call_ended",

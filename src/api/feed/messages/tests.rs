@@ -173,7 +173,6 @@ fn answer(feed: &Feed, source: &str, generation: Option<&str>, at: OffsetDateTim
             source: source.to_owned(),
             id: "q".to_owned(),
             generation: generation.map(str::to_owned),
-            revision: None,
             action: Some("yes".to_owned()),
             text: None,
         },

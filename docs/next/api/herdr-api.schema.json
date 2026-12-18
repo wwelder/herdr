@@ -3498,13 +3498,6 @@
             "id": {
               "type": "string"
             },
-            "revision": {
-              "description": "The card's `revision` the app showed. Refused with `feed_card_changed` when the card\nherdr reads to answer is no longer that one, so an answer never goes to a card its\npublisher rewrote after it was shown; in receipt mode herdr also checks, under its\nlock, that the card stayed as it read it until the answer was kept. Any card takes it,\nwith a question generation or without. Any rewrite counts, one that leaves the question\nas it was too (a priority renumbered, a history step added): a client that is refused\nlists the Feed again and shows the card as it is now, and may answer again with the new\nrevision when what it showed did not change. An older server ignores it.",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
             "source": {
               "type": "string"
             },
@@ -3518,6 +3511,45 @@
           "required": [
             "source",
             "id"
+          ],
+          "type": "object"
+        },
+        "FeedActShownParams": {
+          "description": "Parameters for `feed.act_shown`: `feed.act`, answering only the card the owner was shown,\n`revision` as `feed.list` served it. The answer is kept only if the card is still that\nrevision when herdr keeps it: herdr reads the card, compares it, and compares it again under\nits lock as it records the answer, with a copy of the card as answered, which is what\n`on-reply` and `feed.reply` get. Otherwise it is `feed_card_changed`, and nothing is kept.\nAny rewrite counts, one that leaves the question as it was too (a priority renumbered, a\nhistory step added): a client that is refused lists the Feed again, shows the card as it\nis now, and may answer again with the new revision when what it showed did not change.\n\nOnly an answer herdr records itself can be held to a revision: a card in receipt mode, or\na question herdr asked. A card whose answer is a reply file beside its publisher's own file,\nwhich the publisher can rewrite at any moment while it is answered and handed on, is\n`feed_card_unguarded`, before anything is written: a client answers it with `feed.act`.\nA method of its own, so an older server refuses it rather than answer without the check.",
+          "properties": {
+            "action": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "generation": {
+              "description": "As `feed.act`'s; required in a receipt-mode source.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "revision": {
+              "type": "string"
+            },
+            "source": {
+              "type": "string"
+            },
+            "text": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "source",
+            "id",
+            "revision"
           ],
           "type": "object"
         },
@@ -3741,7 +3773,7 @@
           "type": "object"
         },
         "FeedOrderParams": {
-          "description": "Parameters for `feed.order`: the owner's order of the cards of source `source`, top first,\nas they dragged them, which replaces the order the source had. A source reads it\n(`feed.orders`, `feed.list`) and applies it to what it publishes; herdr decides nothing\nfrom it. `order` lists at most 1000 card ids, each once, as `feed.list` lists the\nsource's own cards (an answer's `<id>/<answer>` is no card id); ids of cards not on disk are\nkept as listed. An order whose record would be larger than 256 KiB is refused\n(`invalid_params`). `source` must be a source this machine's Feed has, or it is\n`feed_source_not_found`. The same order as the one there keeps it as it is, `order_at` and\nall, whatever `base_order_at` says, so a request resent after its answer was lost succeeds.\nOtherwise, with `base_order_at`, the `order_at` of the order the owner was shown exactly as\nit was served, the order is set only over that one: an order set since (on another device,\nsay) is `feed_order_changed`, and so is any order at all when the source had none and this\nis given. Without it, the newest order sent wins. herdr keeps orders in its own state\nfolder, never a source's, until the owner sets another.",
+          "description": "Parameters for `feed.order`: the owner's order of the cards of source `source`, top first,\nas they dragged them, which replaces the order the source had. A source reads it\n(`feed.orders`, `feed.list`) and applies it to what it publishes; herdr decides nothing\nfrom it. `order` lists at most 1000 card ids, each once, as `feed.list` lists the\nsource's own cards (an answer's `<id>/<answer>` is no card id); ids of cards not on disk are\nkept as listed. An order whose record would be larger than 256 KiB is refused\n(`invalid_params`). `source` must be a source this machine's Feed has, or it is\n`feed_source_not_found`. The same order as the one there keeps it as it is, `order_at` and\nall, whatever `base_order_at` says, so a request resent after its answer was lost succeeds.\nOtherwise, with `base_order_at`, the `order_at` of the order the owner was shown exactly as\nit was served, the order is set only over that one: an order set since (on another device,\nsay) is `feed_order_changed`, and so is any order at all when the source had none and this\nis given. With `shown_none`, sent when the owner was shown no order for the source, it is\nset only while there still is none: an order another device set first is\n`feed_order_changed`. Without either, the newest order sent wins; with both, it is\n`invalid_params`. herdr keeps orders in its own state folder, never a source's, until the\nowner sets another.",
           "properties": {
             "base_order_at": {
               "type": [
@@ -3754,6 +3786,9 @@
                 "type": "string"
               },
               "type": "array"
+            },
+            "shown_none": {
+              "type": "boolean"
             },
             "source": {
               "type": "string"
@@ -9767,6 +9802,23 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/EmptyParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "`feed.act`, kept only while the card is the revision the owner was shown.",
+          "properties": {
+            "method": {
+              "const": "feed.act_shown",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/FeedActShownParams"
             }
           },
           "required": [
@@ -16613,7 +16665,7 @@
               ]
             },
             "revision": {
-              "description": "The SHA-256 of `card`, as 64 lowercase hex digits, whenever `card` is sent: which\nversion of the card this is. `feed.act` takes it as `revision`, so the owner answers\nonly the card they were shown. Absent from an older server.",
+              "description": "The SHA-256 of `card`, as 64 lowercase hex digits, whenever `card` is sent: which\nversion of the card this is. `feed.act_shown` takes it, so the owner answers only the\ncard they were shown. Absent from an older server.",
               "type": [
                 "string",
                 "null"

@@ -15,8 +15,8 @@
 //! and later than the order it replaced (a second later when the clock says otherwise), so a
 //! source tells a newer order from one it already applied by comparing it with its own record
 //! of what it applied. A client that sends the `order_at` it was shown (`base_order_at`, as
-//! served) sets its order only over that one: one set since on another device is
-//! `feed_order_changed`, never silently replaced. The same order again changes nothing, not
+//! served), or that it was shown none (`shown_none`), sets its order only over that one: one
+//! set since on another device is `feed_order_changed`, never silently replaced. The same order again changes nothing, not
 //! even `order_at`, whatever it was sent over, so a request resent after its answer was lost
 //! is never taken for another device's.
 //!
@@ -243,6 +243,9 @@ pub(super) fn set(
     if let Some(refused) = refusal(&params.order) {
         return Err(invalid(&refused));
     }
+    if params.shown_none && params.base_order_at.is_some() {
+        return Err(invalid("send base_order_at or shown_none, not both"));
+    }
     let known = holds(feeds, &|name| name == params.source, true).map_err(|err| {
         error(
             "feed_read_failed",
@@ -266,8 +269,13 @@ pub(super) fn set(
     if let Some(was) = was.as_ref().filter(|was| was.order == params.order) {
         return Ok((was.clone().info(), false));
     }
-    if let Some(base) = &params.base_order_at {
-        if was.as_ref().map(|was| &was.order_at) != Some(base) {
+    let shown = match (&params.base_order_at, params.shown_none) {
+        (Some(base), _) => Some(Some(base)),
+        (None, true) => Some(None),
+        (None, false) => None,
+    };
+    if let Some(shown) = shown {
+        if was.as_ref().map(|was| &was.order_at) != shown {
             return Err(error(
                 "feed_order_changed",
                 format!(

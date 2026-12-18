@@ -338,8 +338,8 @@ fn a_card_replaced_by_one_of_the_same_size_and_time_is_still_seen() {
 #[test]
 fn herdrs_own_feed_writes_are_announced_when_they_succeed_and_only_then() {
     use crate::api::schema::{
-        FeedActParams, FeedCardRef, FeedCreateParams, FeedDiscussParams, FeedMarkParams,
-        FeedOrderParams, FeedReceiptParams, FeedReceiptStatus,
+        FeedActParams, FeedActShownParams, FeedCardRef, FeedCreateParams, FeedDiscussParams,
+        FeedMarkParams, FeedOrderParams, FeedReceiptParams, FeedReceiptStatus,
     };
     let _guard = crate::config::test_config_env_lock().lock().unwrap();
     let root = std::env::temp_dir().join(crate::persist::gram::new_id());
@@ -350,11 +350,18 @@ fn herdrs_own_feed_writes_are_announced_when_they_succeed_and_only_then() {
     let kg = feeds.join("kg");
     std::fs::create_dir_all(&kg).unwrap();
     std::fs::write(kg.join(".receipt-mode"), b"").unwrap();
-    std::fs::write(
-        kg.join("q.json"),
-        r#"{"title":"Ship?","receipt_generation":"g1","actions":[{"id":"yes","label":"Yes"}]}"#,
-    )
-    .unwrap();
+    let card =
+        r#"{"title":"Ship?","receipt_generation":"g1","actions":[{"id":"yes","label":"Yes"}]}"#;
+    std::fs::write(kg.join("q.json"), card).unwrap();
+    std::fs::write(kg.join("r.json"), card).unwrap();
+    let shown = |revision: String| FeedActShownParams {
+        source: "kg".into(),
+        id: "r".into(),
+        revision,
+        generation: Some("g1".into()),
+        action: Some("yes".into()),
+        text: None,
+    };
     let hub = EventHub::default();
     let said = |hub: &EventHub| -> Vec<(String, Option<String>, FeedChangeKind)> {
         hub.events_after(0)
@@ -378,7 +385,6 @@ fn herdrs_own_feed_writes_are_announced_when_they_succeed_and_only_then() {
         source: "kg".into(),
         id: id.into(),
         generation: Some("g1".into()),
-        revision: None,
         action: Some("yes".into()),
         text: None,
     };
@@ -429,6 +435,7 @@ fn herdrs_own_feed_writes_are_announced_when_they_succeed_and_only_then() {
         source: source.into(),
         order: vec!["q".into()],
         base_order_at: base.map(str::to_owned),
+        shown_none: false,
     };
     refused(super::super::order_response(
         "4a".into(),
@@ -440,9 +447,19 @@ fn herdrs_own_feed_writes_are_announced_when_they_succeed_and_only_then() {
         &order("kg", Some("2026-01-01T00:00:00Z")),
         &hub,
     ));
+    refused(super::super::act_shown_response(
+        "4c".into(),
+        &shown("0".repeat(64)),
+        &hub,
+    ));
     assert_eq!(said(&hub), []);
 
     ok(super::super::act_response("5".into(), &act("q"), &hub));
+    ok(super::super::act_shown_response(
+        "5a".into(),
+        &shown(super::super::revision(card)),
+        &hub,
+    ));
     ok(super::super::discuss_response(
         "6".into(),
         &discuss("q"),
@@ -462,7 +479,8 @@ fn herdrs_own_feed_writes_are_announced_when_they_succeed_and_only_then() {
         .to_owned();
     let answer = super::super::list(&feeds, time::OffsetDateTime::now_utc())
         .into_iter()
-        .find_map(|card| card.answer)
+        .find(|card| card.id.starts_with("q/"))
+        .and_then(|card| card.answer)
         .unwrap();
     ok(super::super::receipt_response(
         "10".into(),
@@ -504,6 +522,11 @@ fn herdrs_own_feed_writes_are_announced_when_they_succeed_and_only_then() {
         said(&hub),
         [
             ("kg".to_owned(), q(), FeedChangeKind::Answer),
+            (
+                "kg".to_owned(),
+                Some("r".to_owned()),
+                FeedChangeKind::Answer
+            ),
             ("kg".to_owned(), q(), FeedChangeKind::Message),
             ("kg".to_owned(), None, FeedChangeKind::Read),
             (OWNER.to_owned(), Some(request), FeedChangeKind::Request),

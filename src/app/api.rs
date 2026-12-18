@@ -1983,6 +1983,7 @@ impl App {
             | Method::FeedMessages(_)
             | Method::FeedCreate(_)
             | Method::FeedRequests(_)
+            | Method::FeedActShown(_)
             | Method::FeedOrder(_)
             | Method::FeedOrders(_) => {
                 return responses::encode_error(

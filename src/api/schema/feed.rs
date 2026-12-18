@@ -66,8 +66,8 @@ pub struct FeedCardInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_error: Option<String>,
     /// The SHA-256 of `card`, as 64 lowercase hex digits, whenever `card` is sent: which
-    /// version of the card this is. `feed.act` takes it as `revision`, so the owner answers
-    /// only the card they were shown. Absent from an older server.
+    /// version of the card this is. `feed.act_shown` takes it, so the owner answers only the
+    /// card they were shown. Absent from an older server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
 }
@@ -194,14 +194,19 @@ pub struct FeedRequest {
 /// Otherwise, with `base_order_at`, the `order_at` of the order the owner was shown exactly as
 /// it was served, the order is set only over that one: an order set since (on another device,
 /// say) is `feed_order_changed`, and so is any order at all when the source had none and this
-/// is given. Without it, the newest order sent wins. herdr keeps orders in its own state
-/// folder, never a source's, until the owner sets another.
+/// is given. With `shown_none`, sent when the owner was shown no order for the source, it is
+/// set only while there still is none: an order another device set first is
+/// `feed_order_changed`. Without either, the newest order sent wins; with both, it is
+/// `invalid_params`. herdr keeps orders in its own state folder, never a source's, until the
+/// owner sets another.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FeedOrderParams {
     pub source: String,
     pub order: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_order_at: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shown_none: bool,
 }
 
 /// A source's order as herdr keeps it (`feed.order`).
@@ -403,16 +408,34 @@ pub struct FeedActParams {
     /// the card now has another (or none); required in a receipt-mode source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<String>,
-    /// The card's `revision` the app showed. Refused with `feed_card_changed` when the card
-    /// herdr reads to answer is no longer that one, so an answer never goes to a card its
-    /// publisher rewrote after it was shown; in receipt mode herdr also checks, under its
-    /// lock, that the card stayed as it read it until the answer was kept. Any card takes it,
-    /// with a question generation or without. Any rewrite counts, one that leaves the question
-    /// as it was too (a priority renumbered, a history step added): a client that is refused
-    /// lists the Feed again and shows the card as it is now, and may answer again with the new
-    /// revision when what it showed did not change. An older server ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revision: Option<String>,
+    pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+/// Parameters for `feed.act_shown`: `feed.act`, answering only the card the owner was shown,
+/// `revision` as `feed.list` served it. The answer is kept only if the card is still that
+/// revision when herdr keeps it: herdr reads the card, compares it, and compares it again under
+/// its lock as it records the answer, with a copy of the card as answered, which is what
+/// `on-reply` and `feed.reply` get. Otherwise it is `feed_card_changed`, and nothing is kept.
+/// Any rewrite counts, one that leaves the question as it was too (a priority renumbered, a
+/// history step added): a client that is refused lists the Feed again, shows the card as it
+/// is now, and may answer again with the new revision when what it showed did not change.
+///
+/// Only an answer herdr records itself can be held to a revision: a card in receipt mode, or
+/// a question herdr asked. A card whose answer is a reply file beside its publisher's own file,
+/// which the publisher can rewrite at any moment while it is answered and handed on, is
+/// `feed_card_unguarded`, before anything is written: a client answers it with `feed.act`.
+/// A method of its own, so an older server refuses it rather than answer without the check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedActShownParams {
+    pub source: String,
+    pub id: String,
+    pub revision: String,
+    /// As `feed.act`'s; required in a receipt-mode source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

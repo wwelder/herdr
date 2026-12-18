@@ -93,6 +93,14 @@ fn params(source: &str, order: &[&str], base: Option<&str>) -> FeedOrderParams {
         source: source.to_owned(),
         order: order.iter().map(|id| (*id).to_owned()).collect(),
         base_order_at: base.map(str::to_owned),
+        shown_none: false,
+    }
+}
+
+fn first(source: &str, order: &[&str]) -> FeedOrderParams {
+    FeedOrderParams {
+        shown_none: true,
+        ..params(source, order, None)
     }
 }
 
@@ -226,6 +234,30 @@ fn an_order_sent_over_the_one_shown_is_set_only_over_that_one() {
     let (resent, changed) = feed.set(&params("fleet", &["b"], Some(&first.order_at)), later(9));
     assert!(!changed);
     assert_eq!(resent, second);
+}
+
+#[test]
+fn an_order_sent_over_none_is_set_only_while_there_is_none() {
+    let feed = Feed::new();
+    // Two devices shown no order: the first to send sets it, the other's is refused, not lost.
+    let (set, changed) = feed.set(&first("fleet", &["a", "b"]), now());
+    assert!(changed);
+    assert_eq!(set, order("fleet", &["a", "b"], now()));
+    assert_eq!(
+        feed.refused(&first("fleet", &["b", "a"])).code,
+        "feed_order_changed"
+    );
+    // The first, sent again after its answer was lost, is no other device's.
+    let (resent, changed) = feed.set(&first("fleet", &["a", "b"]), later(3));
+    assert!(!changed);
+    assert_eq!(resent, set);
+    // Over none and over an order at once is no request.
+    let both = FeedOrderParams {
+        shown_none: true,
+        ..params("sre", &["x"], Some(&set.order_at))
+    };
+    assert_eq!(feed.refused(&both).code, "invalid_params");
+    assert_eq!(all(&feed.store).unwrap(), [set]);
 }
 
 #[test]

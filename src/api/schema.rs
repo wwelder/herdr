@@ -215,6 +215,8 @@ operations::define_operations! {
     /// The owner opens a request for a source to take on ("+ New Card").
     FeedCreate(FeedCreateParams) => "feed.create", false, false;
     FeedRequests(EmptyParams) => "feed.requests", false, false;
+    /// `feed.act`, kept only while the card is the revision the owner was shown.
+    FeedActShown(FeedActShownParams) => "feed.act_shown", false, false;
     /// The owner sets the order of a source's cards (the Board's drag order).
     FeedOrder(FeedOrderParams) => "feed.order", false, false;
     FeedOrders(EmptyParams) => "feed.orders", false, false;

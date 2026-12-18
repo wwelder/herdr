@@ -34,7 +34,8 @@
 //! order the owner puts a source's cards in (`feed.order`), see [`orders`].
 //!
 //! Each card `feed.list` serves carries its `revision`, the SHA-256 of its bytes, and
-//! `feed.act` answers only the revision the owner was shown when it is sent.
+//! `feed.act_shown` answers only the revision the owner was shown, for an answer herdr records
+//! itself.
 //!
 //! A `feed.changed` event tells the owner's devices when anything the Feed shows changed,
 //! see [`changes`].
@@ -65,10 +66,10 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 use crate::api::schema::{
-    ErrorBody, ErrorResponse, FeedActParams, FeedAskWaitParams, FeedCardInfo, FeedChangeKind,
-    FeedCreateParams, FeedDiscussParams, FeedImageParams, FeedMarkParams, FeedMessagesParams,
-    FeedOrderParams, FeedReceiptParams, FeedRecoverParams, FeedReplyParams, FeedWake,
-    ResponseResult, SuccessResponse,
+    ErrorBody, ErrorResponse, FeedActParams, FeedActShownParams, FeedAskWaitParams, FeedCardInfo,
+    FeedChangeKind, FeedCreateParams, FeedDiscussParams, FeedImageParams, FeedMarkParams,
+    FeedMessagesParams, FeedOrderParams, FeedReceiptParams, FeedRecoverParams, FeedReplyParams,
+    FeedWake, ResponseResult, SuccessResponse,
 };
 use crate::api::EventHub;
 
@@ -738,9 +739,36 @@ fn with_lock<T>(path: &Path, operation: impl FnOnce() -> std::io::Result<T>) -> 
 /// `feed.act`, answered on the API connection thread so a slow handler never holds up
 /// the app loop. Each Feed write below that succeeds is announced on `hub` ([`changes`]).
 pub(crate) fn act_response(request_id: String, params: &FeedActParams, hub: &EventHub) -> String {
-    match act(
+    answered_response(request_id, params, None, hub)
+}
+
+/// `feed.act_shown`: `feed.act`, kept only while the card is the revision the owner was shown.
+pub(crate) fn act_shown_response(
+    request_id: String,
+    params: &FeedActShownParams,
+    hub: &EventHub,
+) -> String {
+    let act = FeedActParams {
+        source: params.source.clone(),
+        id: params.id.clone(),
+        generation: params.generation.clone(),
+        action: params.action.clone(),
+        text: params.text.clone(),
+    };
+    answered_response(request_id, &act, Some(&params.revision), hub)
+}
+
+/// The answer to `params`, held to revision `shown` when one is given, announced when kept.
+fn answered_response(
+    request_id: String,
+    params: &FeedActParams,
+    shown: Option<&str>,
+    hub: &EventHub,
+) -> String {
+    match act_with(
         &feeds_dir(),
         params,
+        shown,
         HANDLER_TIMEOUT,
         OffsetDateTime::now_utc(),
     ) {
@@ -1365,15 +1393,30 @@ impl Asker {
     }
 }
 
+/// [`act_with`] held to no revision.
+#[cfg(test)]
+fn act(
+    dir: &Path,
+    params: &FeedActParams,
+    timeout: Duration,
+    now: OffsetDateTime,
+) -> Result<Option<String>, ErrorBody> {
+    act_with(dir, params, None, timeout, now)
+}
+
 /// Checks the answer against the card, writes `<id>.reply.json` once, then runs
 /// `<source>/on-reply <card path>` with the reply on stdin, or delivers a pane prompt.
 /// In receipt mode (the source's `.receipt-mode`, or a blocking question) the answer is
 /// a record bound to the card's `receipt_generation`, which the app must send: no reply
 /// file, no pane prompt, and `on-reply` is woken until it takes it (see [`receipts`]).
-/// Waking is never a receipt. A card posted without receipts keeps the old way.
-fn act(
+/// Waking is never a receipt. A card posted without receipts keeps the old way. With `shown`,
+/// the card's revision the owner was shown, the card must be that revision, and its answer
+/// one herdr records itself under its lock (receipt mode, or a question it asked): the
+/// record's own check that the card is as read keeps it to that revision.
+fn act_with(
     dir: &Path,
     params: &FeedActParams,
+    shown: Option<&str>,
     timeout: Duration,
     now: OffsetDateTime,
 ) -> Result<Option<String>, ErrorBody> {
@@ -1397,11 +1440,7 @@ fn act(
             format!("{}/{}: {message}", params.source, params.id),
         )
     })?;
-    if params
-        .revision
-        .as_deref()
-        .is_some_and(|shown| shown != revision(&text))
-    {
+    if shown.is_some_and(|shown| shown != revision(&text)) {
         return Err(error(
             "feed_card_changed",
             "the card changed since it was shown; answer it as it is now",
@@ -1460,7 +1499,15 @@ fn act(
     }
 
     let answer = answer_id(now);
-    if blocking || (!card.posted_without_receipts() && receipts::mode_enabled(&source_dir)) {
+    let managed =
+        blocking || (!card.posted_without_receipts() && receipts::mode_enabled(&source_dir));
+    if shown.is_some() && !managed {
+        return Err(error(
+            "feed_card_unguarded",
+            "this card's answer is a reply file beside its publisher's card, which herdr can't hold to the revision shown; answer it with feed.act",
+        ));
+    }
+    if managed {
         let Some(generation) = card.generation() else {
             return Err(error("feed_card_invalid", receipts::MISSING_GENERATION));
         };
@@ -1858,7 +1905,6 @@ mod tests {
             source: "kg".to_owned(),
             id: id.to_owned(),
             generation: None,
-            revision: None,
             action: action.map(str::to_owned),
             text: text.map(str::to_owned),
         }
@@ -2348,22 +2394,39 @@ mod tests {
         assert_eq!(shown, revision(CARD));
         // No card served, no revision.
         assert_eq!(listed("big").revision, None);
-        // The publisher rewrites the card after it was shown.
+        // A card answered by a reply file beside its publisher's own can't be held to a
+        // revision: refused before anything is written, the revision shown or another.
+        let shown_act = |id: &str, shown: &str| {
+            act_with(
+                &dir,
+                &params(id, Some("add"), None),
+                Some(shown),
+                HANDLER_TIMEOUT,
+                at(NOW),
+            )
+        };
+        assert_eq!(
+            shown_act("a", &shown).unwrap_err().code,
+            "feed_card_unguarded"
+        );
         let rewritten = CARD.replace("Add?", "Add it?");
         std::fs::write(kg.join("a.json"), &rewritten).unwrap();
-        let answer = |revision: &str| {
-            let params = FeedActParams {
-                revision: Some(revision.to_owned()),
-                ..params("a", Some("add"), None)
-            };
-            act(&dir, &params, HANDLER_TIMEOUT, at(NOW))
-        };
-        assert_eq!(answer(&shown).unwrap_err().code, "feed_card_changed");
+        assert_eq!(
+            shown_act("a", &shown).unwrap_err().code,
+            "feed_card_changed"
+        );
         assert!(!kg.join("a.reply.json").exists());
-        // The card as it is now is answered.
-        let now_shown = listed("a").revision.unwrap();
-        assert_eq!(now_shown, revision(&rewritten));
-        assert_eq!(answer(&now_shown).unwrap(), None);
+        // `feed.act` answers it as before.
+        assert_eq!(
+            act(
+                &dir,
+                &params("a", Some("add"), None),
+                HANDLER_TIMEOUT,
+                at(NOW)
+            )
+            .unwrap(),
+            None
+        );
         assert!(kg.join("a.reply.json").exists());
         // In receipt mode too, whether or not the question's generation changed.
         let rm = dir.join("rm");
@@ -2387,13 +2450,14 @@ mod tests {
             let params = FeedActParams {
                 source: "rm".to_owned(),
                 generation: Some("g1".to_owned()),
-                revision: Some(revision.to_owned()),
                 ..params("q", Some("yes"), None)
             };
-            act(&dir, &params, HANDLER_TIMEOUT, at(NOW))
+            act_with(&dir, &params, Some(revision), HANDLER_TIMEOUT, at(NOW))
         };
         assert_eq!(answer(&shown).unwrap_err().code, "feed_card_changed");
+        assert!(receipts::all(&dir).saved.is_empty());
         assert!(answer(&revision(&stepped)).is_ok());
+        assert_eq!(receipts::all(&dir).saved.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

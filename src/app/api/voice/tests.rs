@@ -77,7 +77,7 @@ async fn voice_snapshot_preserves_ansi_through_the_api_and_follows_a_moved_termi
     let mut f = Fixture::new(&[
         "  ⎿  🎤 Started voice chat",
         "  Actual answer",
-        "\x1b[1;38;5;4m> blue user turn\x1b[0m",
+        "\x1b[1;38;5;4m> blue user turn that runs beyond the right margin of an eighty column terminal so the next physical row has no marker\x1b[0m",
         "\x1b[1;38;5;4m  wrapped without a marker\x1b[0m",
         "\x1b[38;5;7m  plain-looking call notice\x1b[0m",
         RULE,

@@ -103,6 +103,19 @@ async fn voice_commands(root: &Path) {
         .spawn()
         .unwrap();
     assert_eq!(seen.recv().await.unwrap(), "start");
+    // The optional --active lookup uses the host registry. The returned
+    // --call command must also work in a fresh SSH environment without it.
+    let mut active = command(root)
+        .env("XDG_STATE_HOME", &state)
+        .args(["voice-attach", "--active"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let initial = response(active.stdout.as_mut().unwrap(), b'S').await;
+    assert_eq!(initial["call_id"], call_id);
+    assert_eq!(initial["state"], "starting");
+
     let mut phone = command(root)
         .args(["voice-attach", "--call", &call_id])
         .stdin(Stdio::piped())
@@ -114,6 +127,7 @@ async fn voice_commands(root: &Path) {
     let mut initial = response(&mut stdout, b'S').await;
     assert_eq!(initial["call_id"], call_id);
     assert_eq!(initial["state"], "starting");
+    assert!(active.wait().await.unwrap().success());
     while initial["user_caption"].is_null() {
         initial = response(&mut stdout, b'S').await;
     }

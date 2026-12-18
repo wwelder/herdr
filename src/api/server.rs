@@ -5801,13 +5801,17 @@ mod federation_tests {
             ("voice.call.start", Denied),
             ("voice.call.stop", Denied),
             ("voice.call.status", Denied),
+            #[cfg(unix)]
             ("voice.call.probe", Denied),
+            #[cfg(unix)]
+            ("voice.call.pane", Denied),
             ("guest.invite.create", Denied),
             ("guest.list", Denied),
             ("guest.revoke", Denied),
             ("guest.update", Denied),
             ("guest.remove_device", Denied),
             ("guest.audit", Denied),
+            #[cfg(unix)]
             ("guest.agent_probe", Denied),
             ("owner_access.info", Denied),
             ("owner_access.list", Denied),
@@ -5937,6 +5941,7 @@ mod federation_tests {
             ("pane.stream", AllowedAt(Observe)),
             ("pane.stream.open", Denied),
             ("pane.stream.close", Denied),
+            #[cfg(unix)]
             ("pane.pty_lease.release", Denied),
             ("pane.input.stream", Denied),
             ("pane.input.stream.open", Denied),

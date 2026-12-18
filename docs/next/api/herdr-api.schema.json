@@ -16550,7 +16550,7 @@
           "type": "object"
         },
         "FeedTraceEvent": {
-          "description": "One step on a card's timeline: recorded with `feed.trace`, or by herdr when a round is\nasked (`asked`), answered (`answered`) or receipted (`receipt`). History herdr finds in\nthe files and its timeline has not got yet (answers from before timelines, or written\nby an older herdr) is recorded when herdr first looks at the thread, after what was\nrecorded before: `derived`, with `at` saying when the files say it happened.",
+          "description": "One step on a card's timeline: recorded with `feed.trace`, or by herdr when a round is\nasked (`asked`), answered (`answered`) or receipted (`receipt`). History herdr finds in\nthe files and its timeline has not got yet (answers from before timelines, or written\nby an older herdr) is recorded when herdr first looks at the thread, after what was\nrecorded before: `derived`, with `at` saying when the files say it happened. A `receipt`\nstep's `text` is the receipt's words, its `meta.status` `done` or `failed`; an `answered`\nstep's `meta.mode` is `managed` when its asker owes a receipt.",
           "properties": {
             "answer": {
               "type": [

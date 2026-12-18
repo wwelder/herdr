@@ -117,7 +117,9 @@ pub struct FeedWork {
 /// asked (`asked`), answered (`answered`) or receipted (`receipt`). History herdr finds in
 /// the files and its timeline has not got yet (answers from before timelines, or written
 /// by an older herdr) is recorded when herdr first looks at the thread, after what was
-/// recorded before: `derived`, with `at` saying when the files say it happened.
+/// recorded before: `derived`, with `at` saying when the files say it happened. A `receipt`
+/// step's `text` is the receipt's words, its `meta.status` `done` or `failed`; an `answered`
+/// step's `meta.mode` is `managed` when its asker owes a receipt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FeedTraceEvent {
     /// Its place in the thread's order of record, 1 first.

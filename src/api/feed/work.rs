@@ -50,15 +50,15 @@ pub(crate) fn trace(
     // bound and the step recorded with nothing in between.
     thread::touch(&source_dir, id, now, |log| {
         if let Some(found) = step.key.as_deref().and_then(|key| log.timeline.keyed(key)) {
-            return Ok(Ok((found.event.clone(), true)));
+            return Ok(Ok((log.timeline.projected(&found.event), true)));
         }
-        if !thread::exists(&source_dir, id, &log.timeline) {
+        let files = thread::files(&source_dir, id)?;
+        if !thread::exists(&files, &log.timeline) {
             return Ok(Err(not_found()));
         }
         let (round, target) = match thread::resolve_round(
             log,
-            &source_dir,
-            id,
+            &files,
             params.answer.as_deref(),
             params.generation.as_deref(),
         ) {

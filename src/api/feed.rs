@@ -82,7 +82,8 @@ const STATE_DIR: &str = ".herdr";
 /// card's id) a line, oldest first, so any name a folder can hold fits.
 const READ_FILE: &str = "read";
 /// The read marks that name a round (`{"id", "generation"}` lines), apart from `read`, whose
-/// bare ids an older herdr reads and rewrites whole.
+/// bare ids an older herdr reads and rewrites whole; and for each bare mark this herdr
+/// wrote, the round it stands for (`{"id", "generation", "bare": true}`).
 const ROUNDS_READ_FILE: &str = "read-rounds";
 /// The longest name `feed.mark` takes: longer than any file name.
 const MARK_NAME_MAX: usize = 1024;
@@ -342,16 +343,45 @@ pub(super) struct KeptArchive {
 /// reader takes it: named as herdr names them, its card a JSON object, its reply carrying
 /// that answer's id. Anything else (one staged and never published, or damaged) is no answer.
 pub(super) fn load_kept(state: &Path, answer: &str, id: &str) -> Option<KeptArchive> {
+    try_load_kept(state, answer, id).ok().flatten()
+}
+
+/// [`load_kept`], with an error when a file of it can't be read (as opposed to not being
+/// there, or not being one herdr keeps).
+pub(super) fn try_load_kept(
+    state: &Path,
+    answer: &str,
+    id: &str,
+) -> std::io::Result<Option<KeptArchive>> {
     if !kept_name(answer, id) {
-        return None;
+        return Ok(None);
     }
-    let raw = read_capped(&state.join(format!("{answer}@{id}.json"))).ok()?;
-    let card = serde_json::from_str::<serde_json::Value>(&raw)
-        .ok()
-        .filter(serde_json::Value::is_object)?;
+    let card_path = state.join(format!("{answer}@{id}.json"));
+    match std::fs::metadata(&card_path) {
+        Ok(meta) if !meta.is_file() || meta.len() > CARD_MAX_BYTES => return Ok(None),
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    }
+    let Some(raw) = try_read(&card_path)? else {
+        return Ok(None);
+    };
+    let Some((raw, card)) = String::from_utf8(raw).ok().and_then(|raw| {
+        let card = serde_json::from_str::<serde_json::Value>(&raw)
+            .ok()
+            .filter(serde_json::Value::is_object)?;
+        Some((raw, card))
+    }) else {
+        return Ok(None);
+    };
     // Read whole, as before: an answer's text was never capped as a card is.
-    let reply = std::fs::read_to_string(state.join(format!("{answer}@{id}{REPLY_SUFFIX}"))).ok()?;
-    (answer_of(&reply).as_deref() == Some(answer)).then_some(KeptArchive { raw, card, reply })
+    let Some(reply) = try_read(&state.join(format!("{answer}@{id}{REPLY_SUFFIX}")))? else {
+        return Ok(None);
+    };
+    let Ok(reply) = String::from_utf8(reply) else {
+        return Ok(None);
+    };
+    Ok((answer_of(&reply).as_deref() == Some(answer)).then_some(KeptArchive { raw, card, reply }))
 }
 
 /// Whether `<answer>@<id>` names what herdr keeps of an answer: an answer id as herdr makes
@@ -508,27 +538,54 @@ fn read_marks(source_dir: &Path) -> Vec<Mark> {
         .collect()
 }
 
-/// One read mark: a card's id and the generation of the question the owner read under it.
-/// A mark naming none (a bare id in `read`, as an older herdr writes every mark) is for a
-/// question with no generation, or, from an older herdr, for whichever round was live then;
-/// one naming a generation is kept in `read-rounds`.
+/// One line of a read file: a card's id and the generation of the question the owner read
+/// under it. A mark naming none (a bare id in `read`, as an older herdr writes every mark)
+/// is for a question with no generation, or for the round live while it stands (asking
+/// again takes it away); one naming a generation is kept in `read-rounds`. A `bare` line
+/// marks nothing read: it says which round the bare mark this herdr wrote stands for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Mark {
     id: String,
     generation: Option<String>,
+    bare: bool,
 }
 
-/// One line of a read file: `"<id>"` (in `read`), or `{"id": …, "generation": …}` (in
-/// `read-rounds`).
+impl Mark {
+    fn bare(id: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            generation: None,
+            bare: false,
+        }
+    }
+
+    fn round(id: &str, generation: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            generation: Some(generation.to_owned()),
+            bare: false,
+        }
+    }
+
+    /// The bare mark of `id` stands for the round `generation`.
+    fn stands_for(id: &str, generation: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            generation: Some(generation.to_owned()),
+            bare: true,
+        }
+    }
+}
+
+/// One line of a read file: `"<id>"` (in `read`), or `{"id": …, "generation": …}`, with
+/// `"bare": true` for the round a bare mark stands for (in `read-rounds`).
 fn mark_of(line: &str) -> Option<Mark> {
     match serde_json::from_str::<serde_json::Value>(line).ok()? {
-        serde_json::Value::String(id) => Some(Mark {
-            id,
-            generation: None,
-        }),
+        serde_json::Value::String(id) => Some(Mark::bare(&id)),
         serde_json::Value::Object(mark) => Some(Mark {
             id: mark.get("id")?.as_str()?.to_owned(),
             generation: Some(mark.get("generation")?.as_str()?.to_owned()),
+            bare: mark.get("bare") == Some(&serde_json::Value::Bool(true)),
         }),
         _ => None,
     }
@@ -537,21 +594,43 @@ fn mark_of(line: &str) -> Option<Mark> {
 fn mark_line(mark: &Mark) -> String {
     match &mark.generation {
         None => serde_json::json!(mark.id).to_string(),
+        Some(generation) if mark.bare => {
+            serde_json::json!({"id": mark.id, "generation": generation, "bare": true}).to_string()
+        }
         Some(generation) => {
             serde_json::json!({"id": mark.id, "generation": generation}).to_string()
         }
     }
 }
 
-/// Whether the owner read the card `id` as asked under `generation`: by a mark for that
-/// generation; a mark naming none counts only while no mark for the id names one.
-fn is_read(marks: &[Mark], id: &str, generation: Option<&str>) -> bool {
-    let of_id = || marks.iter().filter(|mark| mark.id == id);
-    match generation {
-        Some(generation) if of_id().any(|mark| mark.generation.is_some()) => {
-            of_id().any(|mark| mark.generation.as_deref() == Some(generation))
+/// The round the bare mark of `id` stands for, when this herdr wrote it.
+fn bare_round<'a>(marks: &'a [Mark], id: &str) -> Option<&'a str> {
+    marks
+        .iter()
+        .rev()
+        .find(|mark| mark.bare && mark.id == id)
+        .and_then(|mark| mark.generation.as_deref())
+}
+
+/// Whether the bare mark of `id` (when there is one) stands for the round `generation`:
+/// the round this herdr wrote it for, else (an older herdr's) the round live now, `live`.
+fn bare_stands_for(marks: &[Mark], id: &str, generation: &str, live: Option<&str>) -> bool {
+    marks.contains(&Mark::bare(id))
+        && match bare_round(marks, id) {
+            Some(round) => round == generation,
+            None => live == Some(generation),
         }
-        _ => of_id().any(|mark| mark.generation.is_none()),
+}
+
+/// Whether the owner read the card `id` listed now as asked under `generation` (the round
+/// live now): by a mark for that round, or by the bare mark when it stands for it.
+fn is_read(marks: &[Mark], id: &str, generation: Option<&str>) -> bool {
+    match generation {
+        Some(generation) => {
+            marks.contains(&Mark::round(id, generation))
+                || bare_stands_for(marks, id, generation, Some(generation))
+        }
+        None => marks.contains(&Mark::bare(id)),
     }
 }
 
@@ -584,7 +663,7 @@ fn edit_marks(source_dir: &Path, edit: impl FnOnce(&mut Vec<Mark>)) -> std::io::
             let of_kind = |marks: &[Mark]| -> Vec<Mark> {
                 marks
                     .iter()
-                    .filter(|mark| mark.generation.is_some() == rounds)
+                    .filter(|mark| (mark.generation.is_some() || mark.bare) == rounds)
                     .cloned()
                     .collect()
             };
@@ -669,59 +748,46 @@ pub(crate) fn mark(dir: &Path, params: &FeedMarkParams) -> Result<(), ErrorBody>
     }
     for (source, ids) in by_source {
         let source_dir = dir.join(&source);
-        // Each round named: the generation named, else the question live now; with none, a
-        // mark naming none. Each with the round live now, which a mark naming none an older
-        // herdr wrote stands for.
-        let rounds: Vec<(Mark, Option<Option<String>>)> = ids
+        // Each round named: the generation named, else the question live now; with none, the
+        // bare mark. Each with the round live now.
+        let rounds: Vec<(String, Option<String>, Option<String>)> = ids
             .iter()
             .map(|(id, generation)| {
                 let live = is_card_name(id)
                     .then(|| receipts::live_round(&source_dir, id))
+                    .flatten()
                     .flatten();
-                let generation = match generation {
-                    Some(generation) => Some((*generation).to_owned()),
-                    None => live.clone().flatten(),
-                };
-                (
-                    Mark {
-                        id: (*id).to_owned(),
-                        generation,
-                    },
-                    live,
-                )
+                let generation = generation.map(str::to_owned).or_else(|| live.clone());
+                ((*id).to_owned(), generation, live)
             })
             .collect();
         edit_marks(&source_dir, |marks| {
-            for (round, live) in &rounds {
-                // With a round that has a generation live, a mark naming none is an older
-                // herdr's for it (one for an earlier round went when it was asked again): that
-                // round has its own mark too. Then only the named round's mark changes, and
-                // for the round live now, the bare mark an older herdr reads with it.
-                let bare = Mark {
-                    id: round.id.clone(),
-                    generation: None,
-                };
-                if let Some(Some(live)) = live {
-                    let read = Mark {
-                        id: round.id.clone(),
-                        generation: Some(live.clone()),
-                    };
-                    if marks.contains(&bare) && !marks.contains(&read) {
-                        marks.push(read);
-                    }
-                }
-                marks.retain(|mark| mark != round);
-                if params.read {
-                    marks.push(round.clone());
-                }
-                let is_live = match live {
-                    Some(live) => *live == round.generation,
-                    None => false,
-                };
-                if is_live && round.generation.is_some() {
-                    marks.retain(|mark| *mark != bare);
+            for (id, generation, live) in &rounds {
+                let Some(generation) = generation else {
+                    // A question with no generation: its bare mark, standing for no round.
+                    marks.retain(|mark| *mark != Mark::bare(id) && !(mark.bare && mark.id == *id));
                     if params.read {
-                        marks.push(bare);
+                        marks.push(Mark::bare(id));
+                    }
+                    continue;
+                };
+                // Unread: the round's mark goes, and the bare mark too when it stands for
+                // the round.
+                if !params.read && bare_stands_for(marks, id, generation, live.as_deref()) {
+                    marks.retain(|mark| *mark != Mark::bare(id) && !(mark.bare && mark.id == *id));
+                }
+                let round = Mark::round(id, generation);
+                marks.retain(|mark| *mark != round);
+                if params.read {
+                    marks.push(round);
+                    // The round live now is read by an older herdr too: the bare mark stands
+                    // for it, and says so. Any other round's mark leaves the bare one alone.
+                    if live.as_deref() == Some(generation.as_str()) {
+                        marks.retain(|mark| {
+                            *mark != Mark::bare(id) && !(mark.bare && mark.id == *id)
+                        });
+                        marks.push(Mark::bare(id));
+                        marks.push(Mark::stands_for(id, generation));
                     }
                 }
             }
@@ -907,6 +973,17 @@ pub(crate) fn new_cards(dir: &Path, seen: &Path, now: OffsetDateTime) -> Vec<New
             Err(err) => return Err(err),
         };
         let cards = scan(dir, now);
+        let questions: Vec<(String, String, String)> = cards
+            .iter()
+            .filter_map(|info| {
+                let question = info.question.as_ref()?;
+                Some((
+                    info.source.clone(),
+                    info.id.clone(),
+                    question.generation.clone(),
+                ))
+            })
+            .collect();
         let mut ids: std::collections::BTreeSet<String> = known
             .iter()
             .flat_map(|text| text.lines())
@@ -914,63 +991,31 @@ pub(crate) fn new_cards(dir: &Path, seen: &Path, now: OffsetDateTime) -> Vec<New
             .collect();
         // One id per line: a name with a line break would never match itself again, so it
         // is skipped (never pushed) rather than pushed on every look.
-        // Whether an earlier round of the card was pushed: a key of its id other than this.
-        let earlier = |ids: &std::collections::BTreeSet<String>, info: &FeedCardInfo| {
-            let card = format!("{}/{}", info.source, info.id);
-            let rounds = format!("{card}/");
-            ids.range(card.clone()..)
-                .take_while(|key| key.starts_with(&card))
-                .any(|key| *key == card || key.starts_with(&rounds))
-        };
-        let fresh: Vec<(FeedCardInfo, bool)> = cards
+        let fresh: Vec<FeedCardInfo> = cards
             .into_iter()
             .map(|info| (push_key(&info), info))
             .filter(|(key, _)| !key.contains(['\n', '\r']))
-            .filter_map(|(key, info)| {
-                let again = earlier(&ids, &info);
-                ids.insert(key).then_some((info, again))
-            })
+            .filter_map(|(key, info)| ids.insert(key).then_some(info))
             .collect();
         if fresh.is_empty() && known.is_some() {
-            return Ok((Vec::new(), true));
+            return Ok((Vec::new(), true, questions));
         }
         let mut text = ids.into_iter().collect::<Vec<_>>().join("\n");
         text.push('\n');
         let temp = seen.with_file_name(format!(".feeds-pushed.{}.tmp", std::process::id()));
         std::fs::write(&temp, text)?;
         std::fs::rename(&temp, seen)?;
-        Ok((fresh, known.is_some()))
+        Ok((fresh, known.is_some(), questions))
     });
-    let (fresh, pushing, asked_again): (
-        Vec<FeedCardInfo>,
-        bool,
-        std::collections::HashSet<(String, String)>,
-    ) = match claimed {
-        Ok((fresh, pushing)) => {
-            let again = fresh
-                .iter()
-                .filter(|(_, again)| *again)
-                .map(|(info, _)| (info.source.clone(), info.id.clone()))
-                .collect();
-            (
-                fresh.into_iter().map(|(info, _)| info).collect(),
-                pushing,
-                again,
-            )
-        }
+    let (fresh, pushing, questions) = match claimed {
+        Ok(claimed) => claimed,
         Err(err) => {
             tracing::warn!(error = %err, "feed: couldn't record the cards seen; no card push");
             return Vec::new();
         }
     };
-    // A new question is asked now: its thread records it (as its card stands under the
-    // lock, not as this look saw it), on the first look too, which pushes nothing.
-    for info in fresh.iter().filter(|info| info.question.is_some()) {
-        let source_dir = dir.join(&info.source);
-        if let Err(err) = thread::touch(&source_dir, &info.id, now, |_| Ok(())) {
-            tracing::warn!(error = %err, "feed: couldn't record a question asked");
-        }
-    }
+    let again = questions_asked(dir, &questions, now);
+    settle_marks(dir, &questions, &again);
     if !pushing {
         return Vec::new();
     }
@@ -1000,23 +1045,112 @@ pub(crate) fn new_cards(dir: &Path, seen: &Path, now: OffsetDateTime) -> Vec<New
             })
         })
         .collect();
-    // A new question is unread, whatever was read under its id before.
-    for card in &new {
-        let source_dir = dir.join(&card.source);
-        // Asked again: a mark naming no round (an older herdr's) was for an earlier one.
-        // Marks that name one are for their own round and stay, and the first round of a
-        // card keeps what the owner read of it before this push.
-        let bare = |mark: &Mark| mark.id == card.id && mark.generation.is_none();
-        if card.generation.is_some()
-            && asked_again.contains(&(card.source.clone(), card.id.clone()))
-            && read_marks(&source_dir).iter().any(bare)
+    new
+}
+
+/// The questions (a source's folder, the id, the generation) this server recorded on their
+/// timelines as the files said: none is looked at again.
+// ponytail: a few hundred bytes a question for as long as the server runs.
+static QUESTIONS_RECORDED: std::sync::Mutex<std::collections::BTreeSet<(PathBuf, String, String)>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Records on its thread each question listed (`(source, id, generation)`) its timeline has
+/// not got, as its card stands under the lock: on every look, whichever herdr pushed it.
+/// Returns those this look found asked again (an earlier round recorded before), as
+/// `(source, id)`.
+fn questions_asked(
+    dir: &Path,
+    questions: &[(String, String, String)],
+    now: OffsetDateTime,
+) -> std::collections::HashSet<(String, String)> {
+    let mut again = std::collections::HashSet::new();
+    for (source, id, generation) in questions {
+        let source_dir = dir.join(source);
+        let key = (source_dir.clone(), id.clone(), generation.clone());
+        if QUESTIONS_RECORDED
+            .lock()
+            .is_ok_and(|recorded| recorded.contains(&key))
         {
-            if let Err(err) = edit_marks(&source_dir, |marks| marks.retain(|mark| !bare(mark))) {
-                tracing::warn!(error = %err, "feed: couldn't mark a new question unread");
+            continue;
+        }
+        let before = trace::read(&source_dir, id);
+        if before.failed {
+            continue;
+        }
+        if before.newest_of(generation).is_none() {
+            if let Err(err) = thread::touch(&source_dir, id, now, |_| Ok(())) {
+                tracing::warn!(error = %err, "feed: couldn't record a question asked");
+                continue;
+            }
+            if before
+                .rounds()
+                .iter()
+                .any(|round| round.generation.as_deref() != Some(generation.as_str()))
+            {
+                again.insert((source.clone(), id.clone()));
             }
         }
+        if let Ok(mut recorded) = QUESTIONS_RECORDED.lock() {
+            recorded.insert(key);
+        }
     }
-    new
+    again
+}
+
+/// Settles, for each question listed (`(source, id, generation)`), the round the bare mark
+/// of its id stands for ([`settle_mark`]): decided again under the marks' lock, and written
+/// only when it changes.
+fn settle_marks(
+    dir: &Path,
+    questions: &[(String, String, String)],
+    again: &std::collections::HashSet<(String, String)>,
+) {
+    let mut by_source: std::collections::BTreeMap<&str, Vec<(&str, &str, bool)>> =
+        std::collections::BTreeMap::new();
+    for (source, id, generation) in questions {
+        let asked_again = again.contains(&(source.clone(), id.clone()));
+        by_source
+            .entry(source)
+            .or_default()
+            .push((id, generation, asked_again));
+    }
+    for (source, questions) in by_source {
+        let source_dir = dir.join(source);
+        let settle = |marks: &mut Vec<Mark>| {
+            for (id, live, asked_again) in &questions {
+                settle_mark(marks, id, live, *asked_again);
+            }
+        };
+        let mut looked = read_marks(&source_dir);
+        let before = looked.clone();
+        settle(&mut looked);
+        if looked == before {
+            continue;
+        }
+        if let Err(err) = edit_marks(&source_dir, settle) {
+            tracing::warn!(error = %err, "feed: couldn't settle the read marks");
+        }
+    }
+}
+
+/// Settles what the bare mark of `id` stands for, with the round `live` live now
+/// (`asked_again`: this look was the first to see it asked again). A line saying what it
+/// stood for goes once an older herdr took the bare mark away; a bare mark standing for
+/// an earlier round goes (that round's own mark stays); one an older herdr wrote stands for
+/// the round live now, unless the round changed since the last look, when it stood for an
+/// earlier one and goes.
+fn settle_mark(marks: &mut Vec<Mark>, id: &str, live: &str, asked_again: bool) {
+    let plain = marks.contains(&Mark::bare(id));
+    let witness = |mark: &Mark| mark.bare && mark.id == id;
+    match (plain, bare_round(marks, id).map(str::to_owned)) {
+        (false, Some(_)) => marks.retain(|mark| !witness(mark)),
+        (true, Some(round)) if round != live => {
+            marks.retain(|mark| *mark != Mark::bare(id) && !witness(mark));
+        }
+        (true, None) if asked_again => marks.retain(|mark| *mark != Mark::bare(id)),
+        (true, None) => marks.push(Mark::stands_for(id, live)),
+        _ => {}
+    }
 }
 
 /// What `new_cards` records for a card: `<source>/<id>`, then `/<generation>` when the card
@@ -1665,9 +1799,6 @@ fn act(
         "answer": answer,
     }))
     .expect("reply serializes");
-    if let Some(refused) = receipts::refusal(&source_dir, &params.id, card.generation()) {
-        return Err(refused);
-    }
     // The answer is recorded either way; without what herdr keeps, the card only leaves the
     // Feed when its script removes it, as it did before.
     let mut kept = Kept::stage(dir, params, &answer, card_text.as_bytes(), &reply, now)
@@ -1692,51 +1823,38 @@ fn act(
             .collect(),
         inflight: handled,
     };
-    let logged = thread::touch(&source_dir, &params.id, now, |log| {
-        // As things stand now, under the lock: the card answered is still the one checked,
-        // and nothing answered it meanwhile; else nothing is written.
-        if !read_capped(&card_path).is_ok_and(|now_text| now_text == card_text) {
-            return Ok(Err(error(
-                "feed_card_changed",
-                "the card changed before the answer was saved",
-            )));
-        }
-        if reply_path.exists() {
-            return Ok(Err(error(
-                "feed_already_answered",
-                "this card was already answered",
-            )));
-        }
-        if let Some(value) = &value {
-            if let Err(refused) = thread::question_seen(log, &source_dir, value, card_written, now)
-            {
-                return Ok(Err(refused));
-            }
-        }
+    let question = receipts::Question {
+        card_path: &card_path,
+        card: &card_text,
+        value: value.as_ref(),
+        written: card_written,
+        id: &params.id,
+        generation: card.generation(),
+        beside: true,
+    };
+    let logged = receipts::answering(&source_dir, &question, false, now, |log, _| {
         let text = thread::answer_text(value.as_ref(), &String::from_utf8_lossy(&reply));
-        let mut steps = Vec::new();
-        // A question with no generation is asked, as the owner saw it, with its answer.
-        if card.generation().is_none() {
+        // A question with no generation is asked, as the owner saw it, with its answer, and
+        // the answer goes on that round.
+        let asked = card.generation().is_none().then(|| {
             let by = thread::asked_by(value.as_ref(), &params.source);
-            steps.push((
-                trace::steps::asked(None, Some(&answer), &by, &card.title, card_written, false),
-                trace::Target::NewRound,
-            ));
-        }
-        steps.push((
-            trace::steps::answered(card.generation(), &answer, &text, now, false),
-            log.answer_target(card.generation(), &answer),
-        ));
+            trace::steps::asked(None, Some(&answer), &by, &card.title, card_written, false)
+        });
+        let answered = trace::steps::answered(card.generation(), &answer, &text, now, false, false);
         let mut prepared: Vec<trace::Prepared> = Vec::new();
         let mut held: Vec<std::fs::File> = Vec::new();
-        for (step, target) in steps {
+        for (step, asks) in asked
+            .into_iter()
+            .map(|step| (step, true))
+            .chain([(answered, false)])
+        {
             if handled {
                 held.push(log.hold(log.next_seq())?);
             }
-            // The answer goes on the round asked with it.
-            let target = match (target, prepared.first()) {
-                (trace::Target::NewRound, _) | (_, None) => target,
-                (_, Some(asked)) => trace::Target::Round(asked.seq),
+            let target = match (asks, prepared.first()) {
+                (true, _) => trace::Target::NewRound,
+                (false, Some(asked)) => trace::Target::Round(asked.segment),
+                (false, None) => log.answer_target(card.generation(), &answer),
             };
             match log.prepare(step, target, pending.clone(), now) {
                 Ok(step) => prepared.push(step),
@@ -1764,9 +1882,7 @@ fn act(
             }
         }
         Ok(Ok((prepared, held)))
-    })
-    .map_err(|err| error("feed_write_failed", err.to_string()))
-    .and_then(|logged| logged);
+    });
     let (prepared, held) = match logged {
         Ok(logged) => logged,
         Err(refused) => {
@@ -2075,16 +2191,16 @@ fn is_name(name: &str) -> bool {
         && !name.contains(['/', '\\', '\0'])
 }
 
-/// A card id as `feed.list` lists it: a visible file name, with room for `.json`.
+/// A card id as `feed.list` lists it: the visible name of a file (how long one may be is
+/// the file system's to say, by its own rules).
 fn is_card_name(name: &str) -> bool {
-    name.len() <= 250 && is_source_name(name)
+    is_source_name(name)
 }
 
 /// A source as `feed.list` lists it: a visible folder name (a backslash is a separator only
-/// on Windows).
+/// on Windows). How long one may be is the file system's to say.
 fn is_source_name(name: &str) -> bool {
     !name.is_empty()
-        && name.len() <= 255
         && !name.starts_with('.')
         && !name.contains(['/', '\0'])
         && (!cfg!(windows) || !name.contains('\\'))
@@ -2092,16 +2208,58 @@ fn is_source_name(name: &str) -> bool {
 
 /// Visible entry names of `dir`, sorted; none when it can't be read.
 fn names(dir: &Path) -> Vec<String> {
-    let Ok(read_dir) = std::fs::read_dir(dir) else {
-        return Vec::new();
+    try_names(dir).unwrap_or_default()
+}
+
+/// Visible entry names of `dir`, sorted; none when it is not there, an error when it can't
+/// be listed whole. What decides from a folder's names (history, binding, retention) lists
+/// it this way, so nothing is decided on part of it.
+fn try_names(dir: &Path) -> std::io::Result<Vec<String>> {
+    let read_dir = match std::fs::read_dir(dir) {
+        Ok(read_dir) => read_dir,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err),
     };
-    let mut names: Vec<String> = read_dir
-        .flatten()
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| !name.starts_with('.'))
-        .collect();
+    let mut names = Vec::new();
+    for entry in read_dir {
+        if let Ok(name) = entry?.file_name().into_string() {
+            if !name.starts_with('.') {
+                names.push(name);
+            }
+        }
+    }
     names.sort();
-    names
+    Ok(names)
+}
+
+/// Reads the file at `path` whole: none when it is not there, an error when it can't be
+/// told.
+fn try_read(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Whether the file at `path` is there under exactly that name, not another spelling of it
+/// that a case-insensitive file system (on any platform) would open instead: by its
+/// folder's entries, as `feed.list` finds cards. An error when the folder can't be listed.
+fn named_exactly(path: &Path) -> std::io::Result<bool> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Ok(false);
+    };
+    let entries = match std::fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
+        if entry?.file_name().as_os_str() == name {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn read_capped(path: &Path) -> Result<String, String> {

@@ -620,32 +620,17 @@ fn build(members: &[Member<'_>], timeline: &trace::Timeline, live: Option<&Live>
     }
 }
 
-/// The steps that stand, in their order of record, each with its round number. A step
-/// that names an answer taken back (aborted, never standing) names none.
+/// The steps that stand, in their order of record, each with its round number, as every
+/// response shows them ([`trace::Timeline::projected`]).
 fn shown_events(timeline: &trace::Timeline, numbers: &HashMap<u64, u32>) -> Vec<FeedTraceEvent> {
-    let answered = |stands: bool| -> std::collections::HashSet<&str> {
-        timeline
-            .steps
-            .iter()
-            .filter(|step| step.event.kind == "answered" && step.counts() == stands)
-            .filter_map(|step| step.event.answer.as_deref())
-            .collect()
-    };
-    let (counting, aborted) = (answered(true), answered(false));
+    let withdrawn = timeline.withdrawn();
     timeline
         .steps
         .iter()
         .filter(|step| step.stands())
         .map(|step| {
-            let mut event = step.event.clone();
+            let mut event = trace::project(&step.event, &withdrawn);
             event.round = numbers.get(&step.segment).copied();
-            if event
-                .answer
-                .as_deref()
-                .is_some_and(|answer| aborted.contains(answer) && !counting.contains(answer))
-            {
-                event.answer = None;
-            }
             event
         })
         .collect()
@@ -825,19 +810,14 @@ fn timeline_receipt(
             && step.event.kind == "receipt"
             && step.event.answer.as_deref() == Some(answer)
     })?;
-    let (status, said) = match step.event.meta.get("status").map(String::as_str) {
-        Some("done") => (crate::api::schema::FeedReceiptStatus::Done, "done"),
-        Some("failed") => (crate::api::schema::FeedReceiptStatus::Failed, "failed"),
+    let status = match step.event.meta.get("status").map(String::as_str) {
+        Some("done") => crate::api::schema::FeedReceiptStatus::Done,
+        Some("failed") => crate::api::schema::FeedReceiptStatus::Failed,
         _ => return None,
     };
     Some(crate::api::schema::FeedReceipt {
         status,
-        text: step
-            .event
-            .text
-            .strip_prefix(&format!("{said}: "))
-            .unwrap_or(&step.event.text)
-            .to_owned(),
+        text: step.event.text.clone(),
         at: step.event.at.clone(),
         by: step.event.by.clone(),
     })
@@ -857,6 +837,14 @@ fn log_round(
     let receipt = answer
         .as_deref()
         .and_then(|answer| timeline_receipt(timeline, answer));
+    let managed = answer.as_deref().is_some_and(|answer| {
+        timeline.steps.iter().any(|step| {
+            step.stands()
+                && step.event.kind == "answered"
+                && step.event.answer.as_deref() == Some(answer)
+                && step.event.meta.get(trace::MODE).map(String::as_str) == Some("managed")
+        })
+    });
     FeedRound {
         round: place as u32 + 1,
         generation: round.and_then(|round| round.generation.clone()),
@@ -870,6 +858,8 @@ fn log_round(
                 FeedState::Done
             }
             (_, Some(_)) => FeedState::Failed,
+            // A managed answer its asker never recorded a receipt for, its record gone.
+            (Some(_), None) if managed => FeedState::Overdue,
             (Some(_), None) => FeedState::LegacyAnswered,
             (None, None) => FeedState::Expired,
         },
@@ -1239,6 +1229,8 @@ enum Fact {
         generation: Option<String>,
         answer: String,
         text: String,
+        /// A managed answer: its asker owes a receipt.
+        managed: bool,
     },
     Receipt {
         generation: Option<String>,
@@ -1258,51 +1250,61 @@ struct Given {
     at: i128,
     tie: (u64, u64),
     receipt: Option<crate::api::schema::FeedReceipt>,
+    managed: bool,
 }
 
-/// The answers the files keep for `id`.
-fn given(source: &Path, id: &str) -> Vec<Given> {
-    let source_name = source
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or_default();
-    let mut given: Vec<Given> = receipts::answers(source, source_name, id)
-        .into_iter()
+/// The answers the files keep of the thread.
+fn given(files: &Files) -> Vec<Given> {
+    let mut given: Vec<Given> = files
+        .records
+        .answered
+        .iter()
         .map(|answer| Given {
             at: answer.at_ns,
             tie: (answer.round.unwrap_or(1), answer.sequence),
             card: serde_json::from_str(&answer.card).ok(),
-            generation: Some(answer.generation),
-            token: answer.answer,
-            reply: answer.reply,
-            receipt: answer.receipt,
+            generation: Some(answer.generation.clone()),
+            token: answer.answer.clone(),
+            reply: answer.reply.clone(),
+            receipt: answer.receipt.clone(),
+            managed: true,
         })
         .collect();
-    for kept in kept_answers(source, id) {
+    for kept in &files.kept {
         if given.iter().any(|known| known.token == kept.answer) {
             continue;
         }
         given.push(Given {
             at: kept.at_ns,
             tie: (1, 0),
-            generation: kept.generation,
-            card: Some(kept.card),
-            token: kept.answer,
-            reply: kept.reply,
+            generation: kept.generation.clone(),
+            card: Some(kept.card.clone()),
+            token: kept.answer.clone(),
+            reply: kept.reply.clone(),
             receipt: None,
+            managed: false,
         });
     }
-    if let Some((reply, card)) = live_reply(source, id) {
+    if let Some(reply) = &files.reply {
         let token = reply_token(&reply.text, reply.generation.as_deref());
         if !given.iter().any(|known| known.token == token) {
+            // A reply that says when it was given, else when it was written.
+            let at = match answered_ns(&reply.text, &token) {
+                0 => nanos(reply.modified),
+                at => at,
+            };
             given.push(Given {
-                at: answered_ns(&reply.text, &token),
+                at,
                 tie: (1, 0),
-                generation: reply.generation,
-                card: reply.applies.then_some(card),
+                generation: reply.generation.clone(),
+                card: reply
+                    .applies
+                    .then(|| files.card.as_ref().map(|(card, _)| card.clone()))
+                    .flatten(),
                 token,
-                reply: reply.text,
+                reply: reply.text.clone(),
                 receipt: None,
+                managed: false,
             });
         }
     }
@@ -1310,53 +1312,163 @@ fn given(source: &Path, id: &str) -> Vec<Given> {
 }
 
 /// The reply beside a card in the source folder: what it says, the generation it answers
-/// (the one it names, else the card's) and whether it answers the card there now (it names
-/// no generation, or the card's).
+/// (the one it names, else the card's), whether it answers the card there now (it names no
+/// generation, or the card's) and when it was written.
 pub(super) struct LiveReply {
     pub(super) text: String,
     pub(super) generation: Option<String>,
     pub(super) applies: bool,
+    pub(super) modified: SystemTime,
 }
 
-/// The card in the source folder under `id` and the reply beside it, when both are there
-/// under exactly those names: the one reading of that reply every reader shares (listing,
-/// history, binding and retention). Once the card's question has a managed answer, the
-/// reply beside it is no owner's answer (`feed.list` lists the managed one), and none is
-/// read. It answers the card there now unless both name a generation and not the same one
-/// ([`receipts::reply_applies`]).
-pub(super) fn live_reply(source: &Path, id: &str) -> Option<(LiveReply, serde_json::Value)> {
-    if !is_card_name(id) {
-        return None;
-    }
-    let card_path = source.join(format!("{id}.json"));
-    let reply_path = source.join(format!("{id}{REPLY_SUFFIX}"));
-    if !named_exactly(&card_path) || !named_exactly(&reply_path) {
-        return None;
-    }
-    let card: serde_json::Value = serde_json::from_str(&read_capped(&card_path).ok()?).ok()?;
-    let text = std::fs::read_to_string(&reply_path).ok()?;
-    let card_generation = generation_of(&card);
-    if let Some(generation) = &card_generation {
-        let source_name = source
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default();
-        if receipts::answers(source, source_name, id)
+/// What the files keep of a thread, read whole: history, binding and retention all decide
+/// from one reading, and a file or folder that can't be read (as opposed to not being
+/// there) fails it, so nothing is decided on part of them.
+pub(super) struct Files {
+    /// The managed answers.
+    records: receipts::Records,
+    /// The answers kept the old way this herdr can read, and every one's answer by its
+    /// files' names.
+    kept: Vec<KeptAnswer>,
+    kept_tokens: Vec<String>,
+    /// herdr's waiting question, and the card in the source folder, each with when it was
+    /// written, when there under exactly its name and readable as a card.
+    waiting: Option<(serde_json::Value, SystemTime)>,
+    card: Option<(serde_json::Value, SystemTime)>,
+    /// Whether either is there, readable or not.
+    live: bool,
+    /// The reply beside the card, under exactly its name, as every reader of it takes it:
+    /// none once the question it answers (the generation it names, else the card's) has a
+    /// managed answer (`feed.list` lists that one), or while a managed record of the id
+    /// can't be read, so it can't be told.
+    reply: Option<LiveReply>,
+}
+
+impl Files {
+    /// Every answer the files keep, by their names, read or not.
+    fn tokens(&self) -> std::collections::HashSet<String> {
+        self.records
+            .tokens
             .iter()
-            .any(|answer| answer.generation == *generation)
-        {
-            return None;
+            .chain(&self.kept_tokens)
+            .cloned()
+            .chain(
+                self.reply
+                    .as_ref()
+                    .map(|reply| reply_token(&reply.text, reply.generation.as_deref())),
+            )
+            .collect()
+    }
+}
+
+/// Reads what the files keep of the thread `id` of `source` ([`Files`]).
+pub(super) fn files(source: &Path, id: &str) -> std::io::Result<Files> {
+    let source_name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    if !is_card_name(id) {
+        return Ok(Files {
+            records: receipts::Records::default(),
+            kept: Vec::new(),
+            kept_tokens: Vec::new(),
+            waiting: None,
+            card: None,
+            live: false,
+            reply: None,
+        });
+    }
+    let records = receipts::records(source, source_name, id)?;
+    let (kept, kept_tokens) = kept_answers(source, id)?;
+    // Each folder listed once: a file is there under exactly its name when listed so.
+    let in_source = entries(source)?;
+    let waiting_dir = receipts::waiting_dir(source);
+    let (waiting_there, waiting) = read_card(
+        &waiting_dir.join(format!("{id}.json")),
+        &entries(&waiting_dir)?,
+    )?;
+    let (card_there, card) = read_card(&source.join(format!("{id}.json")), &in_source)?;
+    let mut reply = None;
+    let reply_path = source.join(format!("{id}{REPLY_SUFFIX}"));
+    // Beside a card file, readable or not, as `feed.list` lists it.
+    if card_there && in_source.contains(std::ffi::OsStr::new(&format!("{id}{REPLY_SUFFIX}"))) {
+        if let Some(bytes) = try_read(&reply_path)? {
+            let modified = std::fs::metadata(&reply_path)?.modified()?;
+            if let Ok(text) = String::from_utf8(bytes) {
+                let card_generation = card.as_ref().and_then(|(card, _)| generation_of(card));
+                let generation = receipts::reply_generation(&text).or(card_generation.clone());
+                let superseded = records.damaged
+                    || generation.as_deref().is_some_and(|generation| {
+                        records
+                            .answered
+                            .iter()
+                            .any(|answer| answer.generation == generation)
+                    });
+                if !superseded {
+                    reply = Some(LiveReply {
+                        applies: receipts::reply_applies(card_generation.as_deref(), &text),
+                        generation,
+                        text,
+                        modified,
+                    });
+                }
+            }
         }
     }
-    let named = receipts::reply_generation(&text);
-    let applies = receipts::reply_applies(card_generation.as_deref(), &text);
-    Some((
-        LiveReply {
-            generation: named.or(card_generation),
-            applies,
-            text,
-        },
+    Ok(Files {
+        records,
+        kept,
+        kept_tokens,
+        waiting,
         card,
+        live: waiting_there || card_there,
+        reply,
+    })
+}
+
+/// Every entry name of `dir` (none when it is not there); an error when it can't be listed
+/// whole.
+fn entries(dir: &Path) -> std::io::Result<std::collections::HashSet<std::ffi::OsString>> {
+    let read_dir = match std::fs::read_dir(dir) {
+        Ok(read_dir) => read_dir,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(err) => return Err(err),
+    };
+    read_dir
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect()
+}
+
+/// The card at `path`: whether a file is there under exactly that name (listed in its
+/// folder's `listed` entries), and the card it holds when it is one (an object within a
+/// card's size).
+fn read_card(
+    path: &Path,
+    listed: &std::collections::HashSet<std::ffi::OsString>,
+) -> std::io::Result<(bool, Option<(serde_json::Value, SystemTime)>)> {
+    if !path.file_name().is_some_and(|name| listed.contains(name)) {
+        return Ok((false, None));
+    }
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((false, None)),
+        Err(err) => return Err(err),
+    };
+    if !meta.is_file() {
+        return Ok((false, None));
+    }
+    if meta.len() > CARD_MAX_BYTES {
+        return Ok((true, None));
+    }
+    let Some(bytes) = try_read(path)? else {
+        return Ok((false, None));
+    };
+    let card = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .filter(serde_json::Value::is_object);
+    Ok((
+        true,
+        card.map(|card| (card, meta.modified().unwrap_or(SystemTime::UNIX_EPOCH))),
     ))
 }
 
@@ -1366,34 +1478,6 @@ fn generation_of(card: &serde_json::Value) -> Option<String> {
         .as_str()
         .filter(|generation| is_name(generation))
         .map(str::to_owned)
-}
-
-/// Whether the file at `path` is there under exactly that name, not another spelling of
-/// it that a case-insensitive file system would open instead.
-fn named_exactly(path: &Path) -> bool {
-    if cfg!(any(target_os = "macos", windows)) {
-        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-            return false;
-        };
-        std::fs::read_dir(parent).is_ok_and(|entries| {
-            entries
-                .flatten()
-                .any(|entry| entry.file_name().as_os_str() == name)
-        })
-    } else {
-        path.exists()
-    }
-}
-
-/// Whether a card is live under `id`: in the source folder, or herdr's waiting question.
-fn live_files(source: &Path, id: &str) -> bool {
-    is_card_name(id)
-        && [
-            source.join(format!("{id}.json")),
-            receipts::waiting_dir(source).join(format!("{id}.json")),
-        ]
-        .iter()
-        .any(|path| path.is_file() && named_exactly(path))
 }
 
 /// The answer id a reply stands for: the one it carries, else (a reply from before answers
@@ -1419,30 +1503,21 @@ pub(super) fn reply_token(reply: &str, card_generation: Option<&str>) -> String 
     })
 }
 
-/// The questions live under `id`: herdr's waiting question, then the card in the source
+/// The questions live on the thread: herdr's waiting question, then the card in the source
 /// folder, each with when it was written and whether a reply beside it answers it.
-fn live_questions(source: &Path, id: &str) -> Vec<(serde_json::Value, SystemTime, bool)> {
-    if !is_card_name(id) {
-        return Vec::new();
-    }
-    let replied = live_reply(source, id).is_some_and(|(reply, _)| reply.applies);
-    [
-        (
-            receipts::waiting_dir(source).join(format!("{id}.json")),
-            false,
-        ),
-        (source.join(format!("{id}.json")), replied),
-    ]
-    .into_iter()
-    .filter(|(path, _)| named_exactly(path))
-    .filter_map(|(path, replied)| {
-        let card = serde_json::from_str(&read_capped(&path).ok()?).ok()?;
-        let modified = std::fs::metadata(&path)
-            .and_then(|meta| meta.modified())
-            .ok()?;
-        Some((card, modified, replied))
-    })
-    .collect()
+fn live_questions(files: &Files) -> Vec<(&serde_json::Value, SystemTime, bool)> {
+    let replied = files.reply.as_ref().is_some_and(|reply| reply.applies);
+    files
+        .waiting
+        .iter()
+        .map(|(card, modified)| (card, *modified, false))
+        .chain(
+            files
+                .card
+                .iter()
+                .map(|(card, modified)| (card, *modified, replied)),
+        )
+        .collect()
 }
 
 fn time_of(nanos: i128) -> OffsetDateTime {
@@ -1468,7 +1543,13 @@ fn import(
         .and_then(|name| name.to_str())
         .unwrap_or_default();
     let mut facts: Vec<(i128, u8, (u64, u64), Fact)> = Vec::new();
-    let given = given(source, id);
+    let files = files(source, id).map_err(|err| {
+        error(
+            "feed_write_failed",
+            format!("what is kept of the card can't be read: {err}"),
+        )
+    })?;
+    let given = given(&files);
     for answer in &given {
         if log.timeline.round_of(&answer.token).is_none() {
             let text = answer_text(answer.card.as_ref(), &answer.reply);
@@ -1495,6 +1576,7 @@ fn import(
                     generation: answer.generation.clone(),
                     answer: answer.token.clone(),
                     text,
+                    managed: answer.managed,
                 },
             ));
         }
@@ -1512,19 +1594,19 @@ fn import(
             ));
         }
     }
-    for (card, modified, replied) in live_questions(source, id) {
-        let Some(generation) = generation_of(&card) else {
+    for (card, modified, replied) in live_questions(&files) {
+        let Some(generation) = generation_of(card) else {
             continue;
         };
         if replied
-            || !asks(&card)
+            || !asks(card)
             || given
                 .iter()
                 .any(|answer| answer.generation.as_deref() == Some(generation.as_str()))
         {
             continue;
         }
-        let asked = stated_ns(Some(&card))
+        let asked = stated_ns(Some(card))
             .unwrap_or_else(|| nanos(modified))
             .min(now.unix_timestamp_nanos());
         facts.push((
@@ -1534,7 +1616,7 @@ fn import(
             Fact::Asked {
                 generation: Some(generation),
                 answer: None,
-                by: asked_by(Some(&card), source_name),
+                by: asked_by(Some(card), source_name),
                 title: card["title"].as_str().unwrap_or_default().to_owned(),
                 derived: false,
             },
@@ -1589,13 +1671,14 @@ fn record_fact(
             generation,
             answer,
             text,
+            managed,
         } => {
             if log.timeline.round_of(&answer).is_some() {
                 return Ok(());
             }
             let target = log.answer_target(generation.as_deref(), &answer);
             (
-                trace::steps::answered(generation.as_deref(), &answer, &text, at, true),
+                trace::steps::answered(generation.as_deref(), &answer, &text, at, managed, true),
                 target,
             )
         }
@@ -1695,37 +1778,40 @@ pub(super) fn answer_text(card: Option<&serde_json::Value>, reply: &str) -> Stri
 /// Whether the thread `id` of `source` keeps its old rounds past [`ANSWERED_KEEP`]: a step
 /// was recorded on it since `oldest`, an answer still owes its receipt, its live card's
 /// work still goes on, or its live card asks a question that can still be answered and
-/// was not.
+/// was not; and whenever its files or timeline can't all be read, so nothing is dropped on
+/// a guess.
 pub(super) fn keeps(source: &Path, id: &str, oldest: i64, now: OffsetDateTime) -> bool {
     if !is_card_name(id) {
         return false;
     }
-    if trace::read(source, id)
-        .newest()
-        .is_some_and(|at| at > oldest)
+    let timeline = trace::read(source, id);
+    if !timeline.whole()
+        || timeline.newest().is_some_and(|at| at > oldest)
         || receipts::has_unresolved(source, id)
     {
         return true;
     }
-    let source_name = source
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or_default();
-    live_questions(source, id)
-        .iter()
-        .any(|(card, modified, replied)| {
-            work_going(card, Some(seconds(*modified)), oldest)
-                || (answerable(card, now.unix_timestamp())
-                    && !replied
-                    && !generation_of(card).is_some_and(|generation| {
-                        receipts::answers(source, source_name, id)
-                            .iter()
-                            .any(|answer| answer.generation == generation)
-                            || kept_answers(source, id)
+    let Ok(files) = files(source, id) else {
+        return true;
+    };
+    files.records.damaged
+        || live_questions(&files)
+            .into_iter()
+            .any(|(card, modified, replied)| {
+                work_going(card, Some(seconds(modified)), oldest)
+                    || (answerable(card, now.unix_timestamp())
+                        && !replied
+                        && !generation_of(card).is_some_and(|generation| {
+                            files
+                                .records
+                                .answered
                                 .iter()
-                                .any(|kept| kept.generation.as_deref() == Some(generation.as_str()))
-                    }))
-        })
+                                .any(|answer| answer.generation == generation)
+                                || files.kept.iter().any(|kept| {
+                                    kept.generation.as_deref() == Some(generation.as_str())
+                                })
+                        }))
+            })
 }
 
 /// Whether a card's work still goes on: it is not done, or it ended since `oldest` (by its
@@ -1747,13 +1833,11 @@ fn work_going(card: &serde_json::Value, modified: Option<i64>, oldest: i64) -> b
             .is_some_and(|ended| ended > oldest)
 }
 
-/// Whether anything of the thread `id` of `source` is kept: its live card or question, an
-/// answer herdr keeps (one this herdr can't read included), or its timeline.
-pub(super) fn exists(source: &Path, id: &str, timeline: &trace::Timeline) -> bool {
-    live_files(source, id)
-        || receipts::has_records(source, id)
-        || !kept_answers(source, id).is_empty()
-        || !timeline.is_empty()
+/// Whether anything of the thread is kept: its live card or question, a managed answer
+/// (one this herdr can't read included), an answer kept the old way (as every reader takes
+/// one, [`super::load_kept`]), or its timeline.
+pub(super) fn exists(files: &Files, timeline: &trace::Timeline) -> bool {
+    files.live || !files.records.tokens.is_empty() || !files.kept.is_empty() || !timeline.is_empty()
 }
 
 /// A round of the thread, for binding a step to it: its generation and answer.
@@ -1770,8 +1854,7 @@ pub(super) struct RoundRef {
 /// last.
 pub(super) fn resolve_round(
     log: &trace::Log<'_>,
-    source: &Path,
-    id: &str,
+    files: &Files,
     answer: Option<&str>,
     generation: Option<&str>,
 ) -> Result<(RoundRef, trace::Target), ErrorBody> {
@@ -1812,33 +1895,23 @@ pub(super) fn resolve_round(
         let round = timeline.newest_of(generation).ok_or_else(not_found)?;
         return Ok(bound(Some(round)));
     }
-    let waiting = receipts::waiting_dir(source).join(format!("{id}.json"));
-    if let Some(card) = named_exactly(&waiting)
-        .then(|| read_capped(&waiting).ok())
-        .flatten()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-    {
-        if let Some(generation) = generation_of(&card) {
+    if let Some((card, _)) = &files.waiting {
+        if let Some(generation) = generation_of(card) {
             return Ok(bound(timeline.newest_of(&generation)));
         }
     }
-    if let Some((reply, _)) = live_reply(source, id).filter(|(reply, _)| reply.applies) {
+    if let Some(reply) = files.reply.as_ref().filter(|reply| reply.applies) {
         return Ok(bound(
             timeline.round_of(&reply_token(&reply.text, reply.generation.as_deref())),
         ));
     }
-    let public = source.join(format!("{id}.json"));
-    if let Some(card) = named_exactly(&public)
-        .then(|| read_capped(&public).ok())
-        .flatten()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-    {
+    if let Some((card, _)) = &files.card {
         if let Some(round) =
-            generation_of(&card).and_then(|generation| timeline.newest_of(&generation))
+            generation_of(card).and_then(|generation| timeline.newest_of(&generation))
         {
             return Ok(bound(Some(round)));
         }
-        if asks(&card) {
+        if asks(card) {
             return Ok(bound(None));
         }
     }
@@ -1856,85 +1929,102 @@ pub(super) struct KeptAnswer {
     pub(super) reply: String,
 }
 
-/// The answers herdr kept of exactly `id` the old way ([`super::load_kept`]).
-pub(super) fn kept_answers(source: &Path, id: &str) -> Vec<KeptAnswer> {
+/// The answers herdr kept of exactly `id` the old way ([`super::load_kept`]) this herdr can
+/// read, and every one's answer by its files' names; an error when one can't be read.
+fn kept_answers(source: &Path, id: &str) -> std::io::Result<(Vec<KeptAnswer>, Vec<String>)> {
     let state = source.join(STATE_DIR);
-    names(&state)
-        .into_iter()
-        .filter_map(|file| {
-            let (answer, rest) = file.split_once('@')?;
-            if rest.strip_suffix(".json")? != id {
-                return None;
-            }
-            let archive = super::load_kept(&state, answer, id)?;
-            Some(KeptAnswer {
+    let mut kept = Vec::new();
+    let mut tokens = Vec::new();
+    for file in try_names(&state)? {
+        let Some((answer, rest)) = file.split_once('@') else {
+            continue;
+        };
+        let card = rest
+            .strip_suffix(".json")
+            .filter(|_| !rest.ends_with(REPLY_SUFFIX));
+        let of = rest.strip_suffix(REPLY_SUFFIX).or(card);
+        if of != Some(id) {
+            continue;
+        }
+        if !tokens.iter().any(|token| token == answer) {
+            tokens.push(answer.to_owned());
+        }
+        if card.is_none() {
+            continue;
+        }
+        if let Some(archive) = super::try_load_kept(&state, answer, id)? {
+            kept.push(KeptAnswer {
                 answer: answer.to_owned(),
                 generation: generation_of(&archive.card),
                 at_ns: super::answered_ns(&archive.reply, answer),
                 card: archive.card,
                 reply: archive.reply,
-            })
-        })
-        .collect()
+            });
+        }
+    }
+    Ok((kept, tokens))
 }
 
-/// Under each thread's lock: drops the rounds of its timeline nothing else is kept of (no
-/// answer kept, not the live question's) with no step since `oldest`, and the whole
-/// timeline of a thread with nothing else left (no live card or question, no kept answer,
-/// readable or not) and no step since `oldest`. A step still pending is never dropped.
+/// Under each thread's lock: compacts away the steps taken back, then drops the rounds of
+/// its timeline nothing else is kept of (no answer kept, not the live question's, not the
+/// newest) with no step since `oldest`, and the whole timeline of a thread with nothing
+/// else left (no live card or question, no answer kept, readable or not) and no step since
+/// `oldest`. Only on whole evidence: a thread whose files or timeline can't all be read
+/// ([`Files`], [`trace::Timeline::whole`]) loses nothing.
 pub(super) fn prune_traces(source: &Path, oldest: i64) {
-    for (id, _) in trace::ids(source) {
+    let ids = match trace::ids(source) {
+        Ok(ids) => ids,
+        Err(err) => {
+            tracing::warn!(error = %err, "feed: couldn't list the timelines to prune");
+            return;
+        }
+    };
+    for (id, _) in ids {
         let pruned = trace::locked(source, &id, |log| {
+            let files = files(source, &id)?;
+            log.compact();
             let timeline = &log.timeline;
-            // Every answer herdr keeps of the thread, by its files' names, read or not.
-            let kept: std::collections::HashSet<String> = receipts::record_tokens(source, &id)
-                .into_iter()
-                .chain(kept_tokens(source, &id))
-                .chain(
-                    live_reply(source, &id)
-                        .map(|(reply, _)| reply_token(&reply.text, reply.generation.as_deref())),
-                )
-                .collect();
+            if !timeline.whole() || files.records.damaged {
+                return Ok(());
+            }
+            let kept = files.tokens();
             let segments = timeline.segments();
-            let gone = timeline.newest().is_none_or(|at| at <= oldest)
-                && !live_files(source, &id)
+            if timeline.newest().is_none_or(|at| at <= oldest)
+                && !files.live
+                && kept.is_empty()
                 && !receipts::has_records(source, &id)
-                && kept.is_empty();
-            if gone
-                && segments
-                    .iter()
-                    .all(|&segment| timeline.settled(segment, oldest))
             {
                 log.remove_rounds(&segments);
                 return Ok(());
             }
-            let live: Vec<u64> = live_questions(source, &id)
-                .iter()
+            let live: Vec<u64> = live_questions(&files)
+                .into_iter()
                 .filter_map(|(card, _, _)| generation_of(card))
                 .filter_map(|generation| timeline.newest_of(&generation))
                 .map(|round| round.segment)
                 .collect();
             let rounds = timeline.rounds();
             let newest = rounds.last().map(|round| round.segment);
-            let mut stale: Vec<u64> = rounds
+            // A segment that is no round (what is on it is on none) goes as a round would; one
+            // with a step naming an answer kept stays with it.
+            let stale: Vec<u64> = segments
                 .iter()
-                .filter(|round| {
-                    Some(round.segment) != newest
-                        && !live.contains(&round.segment)
-                        && !round.answers.iter().any(|answer| kept.contains(answer))
-                        && timeline.settled(round.segment, oldest)
+                .copied()
+                .filter(|&segment| {
+                    segment > 0
+                        && Some(segment) != newest
+                        && !live.contains(&segment)
+                        && !timeline.steps.iter().any(|step| {
+                            step.segment == segment
+                                && step
+                                    .event
+                                    .answer
+                                    .as_ref()
+                                    .is_some_and(|answer| kept.contains(answer))
+                        })
+                        && timeline.settled(segment, oldest)
                 })
-                .map(|round| round.segment)
                 .collect();
-            // A segment holding only steps that were taken back holds nothing.
-            stale.extend(
-                segments
-                    .iter()
-                    .copied()
-                    .filter(|&segment| segment > 0 && timeline.aborted_only(segment)),
-            );
-            stale.sort_unstable();
-            stale.dedup();
             if !stale.is_empty() {
                 log.remove_rounds(&stale);
             }
@@ -1944,20 +2034,6 @@ pub(super) fn prune_traces(source: &Path, oldest: i64) {
             tracing::warn!(error = %err, "feed: couldn't prune a timeline");
         }
     }
-}
-
-/// The answers herdr kept of exactly `id` the old way, by their files' names.
-fn kept_tokens(source: &Path, id: &str) -> Vec<String> {
-    names(&source.join(STATE_DIR))
-        .into_iter()
-        .filter_map(|file| {
-            let (answer, rest) = file.split_once('@')?;
-            let of = rest
-                .strip_suffix(REPLY_SUFFIX)
-                .or_else(|| rest.strip_suffix(".json"))?;
-            (of == id).then(|| answer.to_owned())
-        })
-        .collect()
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 use super::*;
 use crate::api::schema::{FeedActParams, FeedCardRef, FeedReceiptStatus, FeedTraceParams};
 use serde_json::json;
+use std::io::Write as _;
 use std::time::Duration;
 
 const DAY: u64 = 24 * 60 * 60;
@@ -709,7 +710,10 @@ fn a_going_thread_keeps_its_old_rounds_and_a_finished_one_ages_out() {
         .iter()
         .any(|card| card.id.starts_with("ws/")));
     assert!(
-        receipts::answers(&fleet, "fleet", "ws").is_empty(),
+        receipts::records(&fleet, "fleet", "ws")
+            .unwrap()
+            .answered
+            .is_empty(),
         "the tick dropped it"
     );
 }
@@ -999,7 +1003,11 @@ fn a_read_mark_is_for_the_round_read() {
             .trim()
             .to_owned()
     };
-    assert_eq!(marks(ROUNDS_READ_FILE), r#"{"generation":"g1","id":"q"}"#);
+    // The round's mark, and which round the bare mark an older herdr reads stands for.
+    assert_eq!(
+        marks(ROUNDS_READ_FILE),
+        "{\"generation\":\"g1\",\"id\":\"q\"}\n{\"bare\":true,\"generation\":\"g1\",\"id\":\"q\"}"
+    );
     assert_eq!(
         marks(READ_FILE),
         r#""q""#,
@@ -1011,32 +1019,63 @@ fn a_read_mark_is_for_the_round_read() {
     assert!(read("q"));
     std::fs::write(state.join(READ_FILE), "\"other\"\n").unwrap();
     assert!(read("q"));
-    // A new round is unread at once, with no push scan in between.
+    std::fs::write(state.join(READ_FILE), "\"q\"\n").unwrap();
+    // A new round is unread at once, with no push scan in between: the bare mark stands
+    // for the round it was written for.
     write(&fleet.join("q.json"), question("Ship the fix?", Some("g2")));
     assert!(!read("q"));
-    // A mark for the round the owner read leaves a newer one unread.
+    // A mark for the round the owner read, arriving after a newer one was asked, leaves the
+    // newer one unread, and the bare mark standing for the round it stood for.
     mark_read(Some("g1"));
     assert!(!read("q"));
+    assert!(marks(ROUNDS_READ_FILE).contains("{\"bare\":true,\"generation\":\"g1\",\"id\":\"q\"}"));
     mark_read(Some("g2"));
     assert!(read("q"));
 
-    // A mark an older herdr wrote names no round: it counts until one that does is there,
-    // and the push scan drops it for a new round, never a mark that names one.
-    std::fs::remove_file(state.join(ROUNDS_READ_FILE)).unwrap();
-    std::fs::write(state.join(READ_FILE), "\"q\"\n").unwrap();
-    assert!(read("q"));
+    // Asked again, the push scan drops the bare mark that stood for an earlier round; one an
+    // older herdr writes then (naming no round) is for the round live, whatever a mark
+    // naming an earlier one says.
     let seen = dir.join("pushed");
     new_cards(dir, &seen, now());
     write(&fleet.join("q.json"), question("Ship it now?", Some("g3")));
-    mark_read(Some("g3"));
-    assert_eq!(marks(READ_FILE), r#""q""#);
     new_cards(dir, &seen, now());
-    assert!(
-        read("q"),
-        "the owner read this round before the scan saw it"
-    );
     assert_eq!(marks(READ_FILE), "");
-    assert_eq!(marks(ROUNDS_READ_FILE), r#"{"generation":"g3","id":"q"}"#);
+    assert!(!read("q"));
+    std::fs::write(state.join(READ_FILE), "\"q\"\n").unwrap();
+    assert!(read("q"), "an older herdr's mark for the round live now");
+    // The owner read the round before the scan saw it: it stays read.
+    write(
+        &fleet.join("q.json"),
+        question("Ship it today?", Some("g4")),
+    );
+    mark_read(Some("g4"));
+    new_cards(dir, &seen, now());
+    assert!(read("q"));
+    assert_eq!(marks(READ_FILE), r#""q""#);
+
+    // An older herdr took the bare mark away: what said it stood for goes with it, so the
+    // mark that herdr writes again stands for the round live.
+    std::fs::write(state.join(READ_FILE), "").unwrap();
+    write(
+        &fleet.join("q.json"),
+        question("Ship it, final?", Some("g5")),
+    );
+    new_cards(dir, &seen, now());
+    assert!(!marks(ROUNDS_READ_FILE).contains("\"bare\""));
+    std::fs::write(state.join(READ_FILE), "\"q\"\n").unwrap();
+    assert!(read("q"));
+    new_cards(dir, &seen, now());
+    assert!(marks(ROUNDS_READ_FILE).contains(r#"{"bare":true,"generation":"g5","id":"q"}"#));
+    // Asked again and recorded by a step before any scan saw it: the bare mark standing for
+    // the round before goes all the same.
+    write(
+        &fleet.join("q.json"),
+        question("Ship it, really?", Some("g6")),
+    );
+    trace_step(dir, &step("fleet/q", "note", "asked again"), now()).unwrap();
+    new_cards(dir, &seen, now());
+    assert_eq!(marks(READ_FILE), "");
+    assert!(!read("q"));
 }
 
 #[test]
@@ -1064,9 +1103,9 @@ fn every_reader_takes_a_kept_answer_the_same_way() {
     kept(huge, "huge", &question("Huge?", None).to_string());
     let listed: Vec<String> = list(dir, now()).into_iter().map(|card| card.id).collect();
     assert_eq!(listed, [format!("ok/{good}")]);
-    assert_eq!(kept_answers(&kg, "ok").len(), 1);
-    assert!(kept_answers(&kg, "cut").is_empty());
-    assert!(kept_answers(&kg, "huge").is_empty());
+    assert_eq!(kept_answers(&kg, "ok").unwrap().0.len(), 1);
+    assert!(kept_answers(&kg, "cut").unwrap().0.is_empty());
+    assert!(kept_answers(&kg, "huge").unwrap().0.is_empty());
     assert_eq!(
         trace_step(dir, &step("kg/cut", "note", "x"), now())
             .unwrap_err()
@@ -1314,10 +1353,10 @@ fn what_this_herdr_cannot_read_and_what_ended_long_ago_are_judged_apart() {
         &state.join(format!("{token}@a@b{REPLY_SUFFIX}")),
         json!({"action": "yes"}),
     );
-    assert!(kept_answers(&kg, "b").is_empty());
+    assert!(kept_answers(&kg, "b").unwrap().0.is_empty());
     // One staged and never published is no answer.
     write(&state.join(format!("{token}@c.json")), question("x", None));
-    assert!(kept_answers(&kg, "c").is_empty());
+    assert!(kept_answers(&kg, "c").unwrap().0.is_empty());
 }
 
 #[cfg(unix)]
@@ -1560,7 +1599,7 @@ fn every_receipt_taken_is_a_step_and_herdrs_keys_are_its_own() {
         .events()
         .into_iter()
         .filter(|event| event.kind == "receipt")
-        .map(|event| event.text)
+        .map(|event| format!("{}: {}", event.meta["status"], event.text))
         .collect();
     assert_eq!(
         receipts,
@@ -1875,11 +1914,11 @@ fn a_receipt_an_older_herdr_wrote_is_recorded_and_done_always_goes() {
     )
     .unwrap();
     let thread = thread_of(dir, "fleet", "q", now()).unwrap();
-    let receipts: Vec<&str> = thread
+    let receipts: Vec<String> = thread
         .events
         .iter()
         .filter(|event| event.kind == "receipt")
-        .map(|event| event.text.as_str())
+        .map(|event| format!("{}: {}", event.meta["status"], event.text))
         .collect();
     assert_eq!(receipts, ["failed: tests red", "done: shipped"]);
 
@@ -1985,7 +2024,8 @@ fn retention_keeps_what_this_herdr_cannot_read_or_another_version_wrote() {
     let rounds = trace::read(&fleet, "q").rounds();
     assert_eq!(rounds.len(), 2, "{rounds:?}");
 
-    // History another version wrote is never dropped; the same round without it is.
+    // While a line of another version is on a thread, nothing of it is dropped (what that
+    // line says can't be told); without it, the old rounds no file keeps go.
     let kg = plain(dir, "kg");
     let t = now() - secs(40 * DAY);
     for generation in ["p1", "p2", "p3"] {
@@ -2000,6 +2040,7 @@ fn retention_keeps_what_this_herdr_cannot_read_or_another_version_wrote() {
     }
     let rounds = trace::read(&kg, "p").rounds();
     let first = trace::folder(&kg, "p").join(format!("{}.jsonl", rounds[0].segment));
+    let whole = std::fs::read(&first).unwrap();
     std::fs::OpenOptions::new()
         .append(true)
         .open(&first)
@@ -2007,13 +2048,20 @@ fn retention_keeps_what_this_herdr_cannot_read_or_another_version_wrote() {
         .write_all(b"{\"v\":3,\"seq\":99}\n")
         .unwrap();
     age_all(&kg, secs(40 * DAY));
-    prune_traces(&kg, now().unix_timestamp() - (30 * DAY) as i64);
-    let left: Vec<u64> = trace::read(&kg, "p")
-        .rounds()
-        .iter()
-        .map(|round| round.segment)
-        .collect();
-    assert_eq!(left, [rounds[0].segment, rounds[2].segment]);
+    let oldest = now().unix_timestamp() - (30 * DAY) as i64;
+    let left = || -> Vec<u64> {
+        trace::read(&kg, "p")
+            .rounds()
+            .iter()
+            .map(|round| round.segment)
+            .collect()
+    };
+    prune_traces(&kg, oldest);
+    assert_eq!(left().len(), 3);
+    std::fs::write(&first, whole).unwrap();
+    age_all(&kg, secs(40 * DAY));
+    prune_traces(&kg, oldest);
+    assert_eq!(left(), [rounds[2].segment]);
 }
 
 #[test]
@@ -2082,7 +2130,7 @@ fn an_answer_being_finished_stays_on_its_round_and_a_withdrawn_one_is_named_by_n
     // A handler still running on the answer: its step is pending, its lock held.
     let held = trace::locked(&kg, "q", |log| {
         let held = log.hold(log.next_seq())?;
-        let step = trace::steps::answered(Some("g1"), &token, "Yes", now(), false);
+        let step = trace::steps::answered(Some("g1"), &token, "Yes", now(), true, false);
         let target = log.answer_target(Some("g1"), &token);
         let pending = trace::Pending {
             observe: vec![trace::Observed::file(&kg, &reply_path, &reply)],
@@ -2096,7 +2144,9 @@ fn an_answer_being_finished_stays_on_its_round_and_a_withdrawn_one_is_named_by_n
     let thread = thread_of(dir, "kg", "q", now()).unwrap();
     assert_eq!(thread.rounds.len(), 1, "{:?}", thread.rounds);
     assert_eq!(thread.rounds[0].answer.as_deref(), Some(token.as_str()));
-    let (note, _) = trace_step(dir, &step("kg/q", "note", "on it"), now()).unwrap();
+    let mut keyed = step("kg/q", "note", "on it");
+    keyed.key = Some("w12:on-it".into());
+    let (note, _) = trace_step(dir, &keyed, now()).unwrap();
     assert_eq!(note.answer.as_deref(), Some(token.as_str()));
     // The handler refused it: the reply goes, and the answer never stood.
     std::fs::remove_file(&reply_path).unwrap();
@@ -2105,6 +2155,27 @@ fn an_answer_being_finished_stays_on_its_round_and_a_withdrawn_one_is_named_by_n
     assert_eq!(kinds(&thread), ["asked", "note"]);
     assert_eq!(thread.rounds.len(), 1);
     assert_eq!(thread.events[1].answer, None);
+    // Sent again, the step is the one recorded, as every response shows it.
+    let (again, duplicate) = trace_step(dir, &keyed, now()).unwrap();
+    assert!(duplicate);
+    assert_eq!(again.answer, None);
+    // Compacted away, the answer taken back stays named by nothing.
+    prune_traces(&kg, now().unix_timestamp() - (30 * DAY) as i64);
+    let lines: String = names(&trace::folder(&kg, "q"))
+        .iter()
+        .filter(|file| file.ends_with(".jsonl"))
+        .map(|file| std::fs::read_to_string(trace::folder(&kg, "q").join(file)).unwrap())
+        .collect();
+    assert!(
+        !lines.contains("\"abort\"") && !lines.contains(&token),
+        "{lines}"
+    );
+    let thread = thread_of(dir, "kg", "q", now()).unwrap();
+    assert_eq!(kinds(&thread), ["asked", "note"]);
+    assert_eq!(thread.events[1].answer, None);
+    let (again, duplicate) = trace_step(dir, &keyed, now()).unwrap();
+    assert!(duplicate);
+    assert_eq!(again.answer, None);
 }
 
 #[test]
@@ -2154,6 +2225,11 @@ fn a_question_with_no_generation_is_asked_with_its_answer_and_a_first_scan_recor
     assert_eq!(kinds(&thread), ["asked", "answered"]);
     assert!(thread.events.iter().all(|event| !event.derived));
     assert_eq!(thread.events[0].answer.as_deref(), Some(token.as_str()));
+    // One round: the answer is on the round asked with it.
+    let rounds = trace::read(&kg, "q").rounds();
+    assert_eq!(rounds.len(), 1, "{rounds:?}");
+    assert_eq!(rounds[0].answers, std::slice::from_ref(&token));
+    assert_eq!(thread.events[0].round, thread.events[1].round);
 
     // The first push scan pushes nothing, but records what it saw asked.
     write(&kg.join("p.json"), question("First?", Some("p1")));
@@ -2268,4 +2344,329 @@ fn a_source_with_any_name_feed_list_lists_takes_every_thread_operation() {
         ["note"]
     );
     order_cards(dir, &source, &["q".to_owned()], now()).unwrap();
+}
+
+/// Takes every permission off `path`; false when that doesn't keep this process out (it
+/// runs as root), so a test has nothing to show.
+#[cfg(unix)]
+fn shut(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if path.is_dir() {
+        std::fs::read_dir(path).is_err()
+    } else {
+        std::fs::File::open(path).is_err()
+    }
+}
+
+#[cfg(unix)]
+fn open_up(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn nothing_is_dropped_or_recorded_on_part_of_what_is_kept() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let kg = plain(dir, "kg");
+    let t = now() - secs(40 * DAY);
+    for generation in ["p1", "p2", "p3"] {
+        write(&kg.join("p.json"), question("Add?", Some(generation)));
+        answer(dir, "kg", "p", t);
+        std::fs::remove_file(kg.join(format!("p{REPLY_SUFFIX}"))).unwrap();
+    }
+    let state = kg.join(STATE_DIR);
+    for file in names(&state) {
+        if file.contains("@p.") {
+            std::fs::remove_file(state.join(file)).unwrap();
+        }
+    }
+    let oldest = now().unix_timestamp() - (30 * DAY) as i64;
+    let rounds = || trace::read(&kg, "p").rounds().len();
+    let first = trace::folder(&kg, "p").join(format!(
+        "{}.jsonl",
+        trace::read(&kg, "p").rounds()[0].segment
+    ));
+    age_all(&trace::folder(&kg, "p"), secs(40 * DAY));
+
+    // A folder of what herdr keeps can't be listed: nothing goes, nothing is recorded.
+    let store = state.join("receipts");
+    std::fs::create_dir_all(&store).unwrap();
+    if !shut(&store) {
+        return;
+    }
+    prune_traces(&kg, oldest);
+    assert_eq!(rounds(), 3);
+    assert_eq!(
+        trace_step(dir, &step("kg/p", "note", "x"), now())
+            .unwrap_err()
+            .code,
+        "feed_write_failed"
+    );
+    open_up(&store);
+
+    // A line that can't be read (a damaged control line too) may be what kept a round.
+    let whole = std::fs::read(&first).unwrap();
+    for damaged in [&b"{\"v\":2,\"seq\":"[..], b"{\"v\":2,\"commit\":\"x\"}"] {
+        let mut bytes = whole.clone();
+        bytes.extend_from_slice(damaged);
+        bytes.push(b'\n');
+        std::fs::write(&first, bytes).unwrap();
+        age_all(&trace::folder(&kg, "p"), secs(40 * DAY));
+        prune_traces(&kg, oldest);
+        assert_eq!(rounds(), 3, "{}", String::from_utf8_lossy(damaged));
+    }
+    std::fs::write(&first, &whole).unwrap();
+    age_all(&trace::folder(&kg, "p"), secs(40 * DAY));
+    prune_traces(&kg, oldest);
+    assert_eq!(rounds(), 1);
+
+    // A record of an answer that can't be read: nothing is recorded on its thread.
+    let fleet = managed(dir, "fleet");
+    write(&fleet.join("q.json"), question("Ship?", Some("g1")));
+    let token = answer(dir, "fleet", "q", now());
+    let record = fleet
+        .join(STATE_DIR)
+        .join("receipts")
+        .join(format!("{token}@q.json"));
+    assert!(shut(&record));
+    assert_eq!(
+        trace_step(dir, &step("fleet/q", "note", "x"), now())
+            .unwrap_err()
+            .code,
+        "feed_write_failed"
+    );
+    open_up(&record);
+    trace_step(dir, &step("fleet/q", "note", "x"), now()).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_step_whose_fate_cannot_be_told_holds_everything_after_it() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let kg = plain(dir, "kg");
+    write(&kg.join("q.json"), question("Ship?", Some("g1")));
+    list(dir, now());
+    let token = format!("{}-00000000000000ab", now().unix_timestamp());
+    let reply_path = kg.join(format!("q{REPLY_SUFFIX}"));
+    let seq = trace::locked(&kg, "q", |log| {
+        let seq = log.next_seq();
+        let _held = log.hold(seq)?;
+        let step = trace::steps::answered(Some("g1"), &token, "Yes", now(), false, false);
+        let target = log.answer_target(Some("g1"), &token);
+        let pending = trace::Pending {
+            observe: vec![trace::Observed::file(&kg, &reply_path, b"{}")],
+            inflight: true,
+        };
+        log.prepare(step, target, pending, now()).unwrap();
+        Ok(seq)
+    })
+    .unwrap();
+    // Its writer's lock can't be looked at: whether it still runs can't be told.
+    let lock = trace::folder(&kg, "q")
+        .join("inflight")
+        .join(format!("{seq}.lock"));
+    if !shut(&lock) {
+        return;
+    }
+    assert_eq!(
+        trace_step(dir, &step("kg/q", "note", "x"), now())
+            .unwrap_err()
+            .code,
+        "feed_write_failed"
+    );
+    open_up(&lock);
+    // Now it can: no writer, no reply, so it never stood, and the step goes after it.
+    let (note, _) = trace_step(dir, &step("kg/q", "note", "x"), now()).unwrap();
+    assert_eq!(note.answer, None);
+}
+
+#[test]
+fn every_answer_is_admitted_as_things_stand_under_the_lock() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let fleet = managed(dir, "fleet");
+    let act_on = |source: &str| {
+        let dir = dir.to_path_buf();
+        let source = source.to_owned();
+        std::thread::spawn(move || {
+            act(
+                &dir,
+                &FeedActParams {
+                    source,
+                    id: "q".into(),
+                    generation: Some("g1".into()),
+                    action: Some("yes".into()),
+                    text: None,
+                },
+                HANDLER_TIMEOUT,
+                now(),
+            )
+        })
+    };
+    // A managed answer waiting for the lock while a reply that answers it is written.
+    write(&fleet.join("q.json"), question("Ship?", Some("g1")));
+    list(dir, now());
+    let waiting = trace::locked(&fleet, "q", |_| {
+        let act = act_on("fleet");
+        std::thread::sleep(Duration::from_millis(500));
+        std::fs::write(
+            fleet.join(format!("q{REPLY_SUFFIX}")),
+            br#"{"action":"no"}"#,
+        )
+        .unwrap();
+        Ok(act)
+    })
+    .unwrap();
+    assert_eq!(
+        waiting.join().unwrap().unwrap_err().code,
+        "feed_already_answered"
+    );
+    assert!(receipts::records(&fleet, "fleet", "q")
+        .unwrap()
+        .tokens
+        .is_empty());
+
+    // An answer written beside its card, waiting while a managed answer to its question is
+    // recorded.
+    let kg = managed(dir, "kg");
+    write(&kg.join("q.json"), question("Ship?", Some("g1")));
+    let token = answer(dir, "kg", "q", now());
+    let record = kg
+        .join(STATE_DIR)
+        .join("receipts")
+        .join(format!("{token}@q.json"));
+    let bytes = std::fs::read(&record).unwrap();
+    std::fs::remove_file(&record).unwrap();
+    std::fs::remove_file(kg.join(".receipt-mode")).unwrap();
+    let waiting = trace::locked(&kg, "q", |_| {
+        let act = act_on("kg");
+        std::thread::sleep(Duration::from_millis(500));
+        std::fs::write(&record, &bytes).unwrap();
+        Ok(act)
+    })
+    .unwrap();
+    assert_eq!(
+        waiting.join().unwrap().unwrap_err().code,
+        "feed_already_answered"
+    );
+    assert!(!kg.join(format!("q{REPLY_SUFFIX}")).exists());
+}
+
+#[test]
+fn a_reply_is_read_one_way_for_the_round_it_answers() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let fleet = managed(dir, "fleet");
+    write(&fleet.join("q.json"), question("Ship?", Some("g1")));
+    let token = answer(dir, "fleet", "q", now());
+    write(&fleet.join("q.json"), question("Ship again?", Some("g2")));
+    // A stray reply to the first round, which its managed answer answered: nobody's answer,
+    // with the second round live.
+    std::fs::write(
+        fleet.join(format!("q{REPLY_SUFFIX}")),
+        br#"{"action":"no","receipt_generation":"g1"}"#,
+    )
+    .unwrap();
+    list(dir, now());
+    let answered: Vec<Option<String>> = trace::read(&fleet, "q")
+        .events()
+        .into_iter()
+        .filter(|event| event.kind == "answered")
+        .map(|event| event.answer)
+        .collect();
+    assert_eq!(answered, [Some(token)]);
+
+    // A reply that says nothing of when: given when it was written.
+    let kg = plain(dir, "kg");
+    write(&kg.join("q.json"), question("Ship?", Some("g1")));
+    let reply = kg.join(format!("q{REPLY_SUFFIX}"));
+    std::fs::write(&reply, br#"{"action":"yes"}"#).unwrap();
+    age(&reply, secs(2 * DAY));
+    list(dir, now());
+    let at = trace::read(&kg, "q")
+        .events()
+        .into_iter()
+        .find(|event| event.kind == "answered")
+        .map(|event| OffsetDateTime::parse(&event.at, &Rfc3339).unwrap())
+        .unwrap();
+    let written = now() - secs(2 * DAY);
+    assert!((at - written).abs() < time::Duration::minutes(1), "{at}");
+}
+
+#[test]
+fn a_question_is_recorded_whichever_herdr_pushed_it() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let kg = plain(dir, "kg");
+    write(&kg.join("p.json"), question("First?", Some("p1")));
+    let seen = dir.join("pushed");
+    std::fs::write(&seen, "kg/p/p1\n").unwrap();
+    new_cards(dir, &seen, now());
+    assert!(trace::read(&kg, "p").newest_of("p1").is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_answer_to_a_question_with_no_generation_taken_back_leaves_no_round() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let kg = plain(dir, "kg");
+    write(&kg.join("q.json"), question("Ship?", None));
+    std::fs::write(kg.join("on-reply"), "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(kg.join("on-reply"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let refused = act(
+        dir,
+        &FeedActParams {
+            source: "kg".into(),
+            id: "q".into(),
+            generation: None,
+            action: Some("yes".into()),
+            text: None,
+        },
+        HANDLER_TIMEOUT,
+        now(),
+    )
+    .unwrap_err();
+    assert_eq!(refused.code, "feed_handler_failed");
+    assert!(trace::read(&kg, "q").rounds().is_empty());
+}
+
+#[test]
+fn herdrs_own_lines_take_none_of_a_publishers_room() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let kg = plain(dir, "kg");
+    write(&kg.join("q.json"), question("Ship?", Some("g1")));
+    let token = answer(dir, "kg", "q", now());
+    let segment = trace::read(&kg, "q").round_of(&token).unwrap().segment;
+    let file = trace::folder(&kg, "q").join(format!("{segment}.jsonl"));
+    // A megabyte of herdr's own steps on the round (receipts it took).
+    let text = "x".repeat(8000);
+    let mut lines = String::new();
+    for n in 0..140 {
+        lines.push_str(
+            &json!({
+                "v": 2, "seq": 1000 + n, "at": stamp(now()), "recorded_at": stamp(now()),
+                "kind": "receipt", "by": "w1", "text": text, "answer": token,
+                "meta": {"status": "failed"}
+            })
+            .to_string(),
+        );
+        lines.push('\n');
+    }
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&file)
+        .unwrap()
+        .write_all(lines.as_bytes())
+        .unwrap();
+    assert!(std::fs::metadata(&file).unwrap().len() > 1024 * 1024);
+    let mut note = step("kg/q", "note", "still room");
+    note.answer = Some(token);
+    trace_step(dir, &note, now()).unwrap();
 }

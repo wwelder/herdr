@@ -56,6 +56,9 @@ pub(super) const RESERVED: [&str; 6] = [
     "delivered",
 ];
 
+/// The meta key of an answered step that says how it was answered (`managed`).
+pub(super) const MODE: &str = "mode";
+
 /// The meta key of a receipt step that names the receipt it records ([`receipt_id`]).
 pub(super) const RECEIPT_ID: &str = "receipt";
 
@@ -212,6 +215,9 @@ pub(super) struct Timeline {
     sizes: BTreeMap<u64, u64>,
     /// When each segment was last written, in Unix seconds.
     modified: BTreeMap<u64, i64>,
+    /// The bytes of each segment's publisher steps and lines this herdr can't read: what a
+    /// publisher's room is measured by (herdr's own steps and controls take none of it).
+    room_used: BTreeMap<u64, u64>,
     /// Segments with lines another version of herdr wrote: never dropped by this one.
     foreign: std::collections::BTreeSet<u64>,
     /// Something of the thread could not be read (its folder, its id, a segment): nothing
@@ -241,12 +247,25 @@ impl Timeline {
         self.rounds_where(Recorded::stands)
     }
 
+    /// A round is a segment with a question or answer on it (`asked`, `answered`,
+    /// `reopened`) that `keep` takes: a segment left with only what followed from steps
+    /// taken back is no round, and what is on it is on none.
     fn rounds_where(&self, keep: fn(&Recorded) -> bool) -> Vec<Round> {
+        let opens = |step: &&Recorded| {
+            matches!(step.event.kind.as_str(), "asked" | "answered" | "reopened")
+        };
+        let segments: std::collections::BTreeSet<u64> = self
+            .steps
+            .iter()
+            .filter(|step| keep(step) && step.segment > 0)
+            .filter(opens)
+            .map(|step| step.segment)
+            .collect();
         let mut rounds: BTreeMap<u64, Round> = BTreeMap::new();
         for step in self
             .steps
             .iter()
-            .filter(|step| keep(step) && step.segment > 0)
+            .filter(|step| keep(step) && segments.contains(&step.segment))
         {
             let round = rounds.entry(step.segment).or_insert_with(|| Round {
                 segment: step.segment,
@@ -273,6 +292,31 @@ impl Timeline {
             }
         }
         rounds.into_values().collect()
+    }
+
+    /// `event` as every response shows it: an answer it names that was taken back (aborted,
+    /// never standing) is named by nothing.
+    pub(super) fn projected(&self, event: &FeedTraceEvent) -> FeedTraceEvent {
+        project(event, &self.withdrawn())
+    }
+
+    /// The answers taken back: answered only by steps that were aborted.
+    pub(super) fn withdrawn(&self) -> std::collections::HashSet<&str> {
+        let answered = |aborted: bool| -> std::collections::HashSet<&str> {
+            self.steps
+                .iter()
+                .filter(|step| {
+                    step.event.kind == "answered"
+                        && matches!(step.standing, Standing::Aborted) == aborted
+                })
+                .filter_map(|step| step.event.answer.as_deref())
+                .collect()
+        };
+        let counting = answered(false);
+        answered(true)
+            .into_iter()
+            .filter(|answer| !counting.contains(answer))
+            .collect()
     }
 
     /// The newest round asked or answered under `generation`.
@@ -366,37 +410,27 @@ impl Timeline {
         segments
     }
 
-    /// Whether segment `segment` may be dropped as of `oldest`: no step pending in it, no
-    /// line of another version, and nothing in it since (by its lines, and by when the
-    /// file was written when a line can't be read).
-    pub(super) fn settled(&self, segment: u64, oldest: i64) -> bool {
-        let steps = || self.steps.iter().filter(|step| step.segment == segment);
-        if self.failed
-            || self.foreign.contains(&segment)
-            || steps().any(|step| matches!(step.standing, Standing::Pending(_)))
-        {
-            return false;
-        }
-        let damaged = self.unread_in.get(&segment).copied().unwrap_or(0) > 0;
-        let newest = steps()
-            .filter(|step| step.counts())
-            .map(|step| recorded_at(step).unwrap_or(i64::MAX))
-            .max();
-        let written = self.modified.get(&segment).copied();
-        newest.is_none_or(|at| at <= oldest) && (!damaged || written.is_some_and(|at| at <= oldest))
+    /// Whether all of the timeline was read and is decided: nothing failed, no line this
+    /// herdr can't read or of another version, none cut short, no step pending. Nothing is
+    /// dropped from a timeline that is not whole, so no step is dropped on a guess about
+    /// what a line it can't read said.
+    pub(super) fn whole(&self) -> bool {
+        !self.failed
+            && self.unreadable == 0
+            && self.foreign.is_empty()
+            && self.torn.is_empty()
+            && !self
+                .steps
+                .iter()
+                .any(|step| matches!(step.standing, Standing::Pending(_)))
     }
 
-    /// Whether every step of segment `segment` was aborted: it holds nothing.
-    pub(super) fn aborted_only(&self, segment: u64) -> bool {
-        let mut steps = self
-            .steps
+    /// Whether nothing on segment `segment` was recorded since `oldest`.
+    pub(super) fn settled(&self, segment: u64, oldest: i64) -> bool {
+        self.steps
             .iter()
-            .filter(|step| step.segment == segment)
-            .peekable();
-        steps.peek().is_some()
-            && steps.all(|step| matches!(step.standing, Standing::Aborted))
-            && self.unread_in.get(&segment).copied().unwrap_or(0) == 0
-            && !self.foreign.contains(&segment)
+            .filter(|step| step.segment == segment && step.counts())
+            .all(|step| recorded_at(step).is_some_and(|at| at <= oldest))
     }
 }
 
@@ -449,15 +483,15 @@ pub(super) fn path(source: &Path, id: &str) -> PathBuf {
 }
 
 /// The threads with a timeline in `source`, by id, with their folders.
-pub(super) fn ids(source: &Path) -> Vec<(String, PathBuf)> {
-    names(&dir(source))
+pub(super) fn ids(source: &Path) -> std::io::Result<Vec<(String, PathBuf)>> {
+    Ok(try_names(&dir(source))?
         .into_iter()
         .filter_map(|key| {
             let folder = dir(source).join(key);
             let id = std::fs::read_to_string(folder.join(ID_FILE)).ok()?;
             (thread_dir(source, &id) == folder).then_some((id, folder))
         })
-        .collect()
+        .collect())
 }
 
 /// The timeline of the thread `id` of `source`, without a lock: only committed steps are
@@ -475,35 +509,22 @@ pub(super) fn read(source: &Path, id: &str) -> Timeline {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             // A folder with no id holds nothing written (the id goes first), unless it
             // can't be listed or holds lines anyway.
-            return match std::fs::read_dir(&folder) {
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Timeline::default(),
-                Ok(entries) => {
-                    let lines = entries
-                        .flatten()
-                        .any(|entry| entry.file_name().to_string_lossy().ends_with(SUFFIX));
-                    if lines {
-                        failed()
-                    } else {
-                        Timeline::default()
-                    }
+            return match listed(&folder) {
+                Ok(None) => Timeline::default(),
+                Ok(Some(files)) if !files.iter().any(|file| file.ends_with(SUFFIX)) => {
+                    Timeline::default()
                 }
-                Err(_) => failed(),
+                _ => failed(),
             };
         }
         Err(_) => return failed(),
     }
     let mut timeline = Timeline::default();
     let mut controls: Vec<(u64, bool)> = Vec::new();
-    let files = match std::fs::read_dir(&folder) {
-        Ok(entries) => {
-            let mut files: Vec<String> = entries
-                .flatten()
-                .filter_map(|entry| entry.file_name().into_string().ok())
-                .collect();
-            files.sort();
-            files
-        }
-        Err(_) => return failed(),
+    let files = match listed(&folder) {
+        Ok(Some(files)) => files,
+        // Gone since its id was read, or not listed whole: it can't be told.
+        _ => return failed(),
     };
     for file in files {
         let Some(segment) = file
@@ -535,12 +556,17 @@ pub(super) fn read(source: &Path, id: &str) -> Timeline {
             if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-            let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) else {
+            let size = line.len() as u64 + 1;
+            let unread = |timeline: &mut Timeline| {
                 timeline.unread(segment);
+                *timeline.room_used.entry(segment).or_default() += size;
+            };
+            let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) else {
+                unread(&mut timeline);
                 continue;
             };
             if value["v"] != VERSION {
-                timeline.unread(segment);
+                unread(&mut timeline);
                 if value.get("v").is_some_and(|version| version.is_u64()) {
                     timeline.foreign.insert(segment);
                 }
@@ -554,16 +580,19 @@ pub(super) fn read(source: &Path, id: &str) -> Timeline {
                     Ok(Control {
                         abort: Some(seq), ..
                     }) => controls.push((seq, false)),
-                    _ => timeline.unreadable += 1,
+                    _ => unread(&mut timeline),
                 }
                 continue;
             }
             match serde_json::from_value::<Line>(value) {
                 Ok(parsed) => {
                     timeline.last_seq = timeline.last_seq.max(parsed.seq);
+                    if !RESERVED.contains(&parsed.kind.as_str()) {
+                        *timeline.room_used.entry(segment).or_default() += size;
+                    }
                     timeline.steps.push(recorded(parsed, segment));
                 }
-                Err(_) => timeline.unread(segment),
+                Err(_) => unread(&mut timeline),
             }
         }
     }
@@ -590,6 +619,60 @@ pub(super) fn read(source: &Path, id: &str) -> Timeline {
     }
     timeline.steps.sort_by_key(|step| step.event.seq);
     timeline
+}
+
+/// `event` with no answer named when it names one `withdrawn` ([`Timeline::withdrawn`]).
+pub(super) fn project(
+    event: &FeedTraceEvent,
+    withdrawn: &std::collections::HashSet<&str>,
+) -> FeedTraceEvent {
+    let mut event = event.clone();
+    if event
+        .answer
+        .as_deref()
+        .is_some_and(|answer| withdrawn.contains(answer))
+    {
+        event.answer = None;
+    }
+    event
+}
+
+/// Every entry name of `folder`, sorted, hidden ones too; none when it is not there, an
+/// error when it can't be listed whole.
+fn listed(folder: &Path) -> std::io::Result<Option<Vec<String>>> {
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        files.push(entry?.file_name().to_string_lossy().into_owned());
+    }
+    files.sort();
+    Ok(Some(files))
+}
+
+/// The line that records `event` as standing.
+fn line_of(event: &FeedTraceEvent) -> Line {
+    Line {
+        v: VERSION,
+        seq: event.seq.unwrap_or_default(),
+        at: event.at.clone(),
+        recorded_at: event
+            .recorded_at
+            .clone()
+            .unwrap_or_else(|| event.at.clone()),
+        kind: event.kind.clone(),
+        by: event.by.clone(),
+        text: event.text.clone(),
+        generation: event.generation.clone(),
+        answer: event.answer.clone(),
+        meta: event.meta.clone(),
+        key: event.key.clone(),
+        derived: event.derived,
+        pending: None,
+    }
 }
 
 /// When a step was recorded, in Unix seconds.
@@ -657,7 +740,13 @@ pub(super) fn locked<T>(
             folder: thread_dir(source, id),
             timeline,
         };
-        log.recover();
+        // Nothing goes after a step whose fate can't be told yet.
+        if !log.recover() {
+            return Err(std::io::Error::other(
+                "a step on the card's timeline can't be decided yet; nothing is recorded on it \
+                 until it can",
+            ));
+        }
         f(&mut log)
     })
 }
@@ -674,7 +763,7 @@ pub(super) enum Room {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Prepared {
     pub(super) seq: u64,
-    segment: u64,
+    pub(super) segment: u64,
 }
 
 impl Log<'_> {
@@ -720,7 +809,7 @@ impl Log<'_> {
     ) -> Result<(FeedTraceEvent, bool), ErrorBody> {
         if let Some(key) = &step.key {
             if let Some(found) = self.timeline.keyed(key) {
-                return Ok((found.event.clone(), true));
+                return Ok((self.timeline.projected(&found.event), true));
             }
         }
         let seq = self.next_seq();
@@ -754,8 +843,8 @@ impl Log<'_> {
                 .filter(|step| step.segment == segment && step.publisher())
                 .count()
                 + self.timeline.unread_in.get(&segment).copied().unwrap_or(0);
-            let size = self.timeline.sizes.get(&segment).copied().unwrap_or(0);
-            if lines >= MAX_LINES || size + bytes.len() as u64 + 1 > MAX_BYTES {
+            let used = self.timeline.room_used.get(&segment).copied().unwrap_or(0);
+            if lines >= MAX_LINES || used + bytes.len() as u64 + 1 > MAX_BYTES {
                 return Err(error(
                     "feed_trace_full",
                     format!("this round's timeline is full ({MAX_LINES} steps or 1 MiB)"),
@@ -764,6 +853,9 @@ impl Log<'_> {
         }
         self.write_line(segment, &bytes).map_err(Self::failed)?;
         *self.timeline.sizes.entry(segment).or_default() += bytes.len() as u64 + 1;
+        if !RESERVED.contains(&line.kind.as_str()) {
+            *self.timeline.room_used.entry(segment).or_default() += bytes.len() as u64 + 1;
+        }
         self.timeline.last_seq = seq;
         // The counter outlives a segment pruned; a write lost here is made up by the lines.
         let _ = write_private(&self.folder.join(SEQ_FILE), seq.to_string().as_bytes());
@@ -814,13 +906,14 @@ impl Log<'_> {
         Ok(lock)
     }
 
-    fn control(&mut self, prepared: Prepared, commit: bool) {
+    /// Writes whether the pending step `prepared` stands; returns whether that was written.
+    fn control(&mut self, prepared: Prepared, commit: bool) -> bool {
         let line = if commit {
             serde_json::json!({"v": VERSION, "commit": prepared.seq})
         } else {
             serde_json::json!({"v": VERSION, "abort": prepared.seq})
         };
-        match self.write_line(prepared.segment, line.to_string().as_bytes()) {
+        let written = match self.write_line(prepared.segment, line.to_string().as_bytes()) {
             Ok(()) => {
                 if let Some(step) = self
                     .timeline
@@ -834,34 +927,148 @@ impl Log<'_> {
                         Standing::Aborted
                     };
                 }
+                true
             }
             // The next lock holder decides it by its file.
-            Err(err) => tracing::warn!(
-                id = %self.id,
-                error = %err,
-                "feed: couldn't finish a step; the next look decides it"
-            ),
-        }
+            Err(err) => {
+                tracing::warn!(
+                    id = %self.id,
+                    error = %err,
+                    "feed: couldn't finish a step; the next look decides it"
+                );
+                false
+            }
+        };
         let _ = std::fs::remove_file(
             self.folder
                 .join(INFLIGHT)
                 .join(format!("{}.lock", prepared.seq)),
         );
+        written
     }
 
     /// The write the pending step stands for is done: it stands.
     pub(super) fn commit(&mut self, prepared: Prepared) {
-        self.control(prepared, true);
+        let _ = self.control(prepared, true);
     }
 
     /// The write the pending step stands for did not happen: it is never read.
     pub(super) fn abort(&mut self, prepared: Prepared) {
-        self.control(prepared, false);
+        let _ = self.control(prepared, false);
+    }
+
+    /// Rewrites the segments holding steps taken back without them (and without the lines
+    /// that decided its steps): what is left stands as it did, and is shown as it was
+    /// ([`project`]): a step naming an answer taken back is written naming none, before the
+    /// step that answer was is dropped, so no answer taken back is ever shown again. Only
+    /// when every segment to rewrite was read whole and holds nothing pending; a segment left
+    /// with nothing goes.
+    pub(super) fn compact(&mut self) {
+        let withdrawn: std::collections::HashSet<String> = self
+            .timeline
+            .withdrawn()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let withdrawn_ref: std::collections::HashSet<&str> =
+            withdrawn.iter().map(String::as_str).collect();
+        let steps = &self.timeline.steps;
+        let in_segment = |segment: u64| steps.iter().filter(move |step| step.segment == segment);
+        let aborted: Vec<u64> = self
+            .timeline
+            .segments()
+            .into_iter()
+            .filter(|&segment| {
+                in_segment(segment).any(|step| matches!(step.standing, Standing::Aborted))
+            })
+            .collect();
+        // Named by a step that stands: rewritten first, so it is shown as withdrawn still.
+        let naming: Vec<u64> = self
+            .timeline
+            .segments()
+            .into_iter()
+            .filter(|segment| !aborted.contains(segment))
+            .filter(|&segment| {
+                in_segment(segment).any(|step| {
+                    step.stands()
+                        && step
+                            .event
+                            .answer
+                            .as_deref()
+                            .is_some_and(|answer| withdrawn_ref.contains(answer))
+                })
+            })
+            .collect();
+        if aborted.is_empty() {
+            return;
+        }
+        let whole = |segment: &u64| {
+            !in_segment(*segment).any(|step| matches!(step.standing, Standing::Pending(_)))
+                && self.timeline.unread_in.get(segment).copied().unwrap_or(0) == 0
+                && !self.timeline.foreign.contains(segment)
+                && !self.timeline.torn.contains(segment)
+        };
+        if !naming.iter().chain(&aborted).all(whole) {
+            return;
+        }
+        // The counter first: a sequence number dropped with its step is never used again.
+        if let Err(err) = write_private(
+            &self.folder.join(SEQ_FILE),
+            self.timeline.last_seq.to_string().as_bytes(),
+        ) {
+            tracing::warn!(id = %self.id, error = %err, "feed: couldn't compact a timeline");
+            return;
+        }
+        for segment in naming.into_iter().chain(aborted) {
+            let mut text = Vec::new();
+            let mut kept = 0;
+            for step in self
+                .timeline
+                .steps
+                .iter()
+                .filter(|step| step.segment == segment && step.stands())
+            {
+                let event = project(&step.event, &withdrawn_ref);
+                let Ok(line) = serde_json::to_vec(&line_of(&event)) else {
+                    return;
+                };
+                text.extend_from_slice(&line);
+                text.push(b'\n');
+                kept += 1;
+            }
+            let file = self.folder.join(format!("{segment}{SUFFIX}"));
+            let done = if kept == 0 {
+                std::fs::remove_file(&file)
+            } else {
+                write_private(&file, &text)
+            };
+            if let Err(err) = done {
+                tracing::warn!(id = %self.id, error = %err, "feed: couldn't compact a timeline");
+                return;
+            }
+            for step in self.timeline.steps.iter_mut() {
+                if step.segment == segment {
+                    step.event = project(&step.event, &withdrawn_ref);
+                }
+            }
+            self.timeline
+                .steps
+                .retain(|step| step.segment != segment || step.stands());
+            if kept == 0 {
+                self.timeline.sizes.remove(&segment);
+            } else {
+                self.timeline.sizes.insert(segment, text.len() as u64);
+            }
+        }
     }
 
     /// Decides each step a writer left pending and no longer finishes: committed when a
     /// file its write makes is there, aborted when none is.
-    fn recover(&mut self) {
+    ///
+    /// Returns whether every step was decided or is still held by its writer: when a file or
+    /// lock can't be looked at, or a decision can't be written, it is not.
+    fn recover(&mut self) -> bool {
+        let mut conclusive = true;
         let left: Vec<(Prepared, Pending)> = self
             .timeline
             .steps
@@ -878,33 +1085,47 @@ impl Log<'_> {
             })
             .collect();
         for (prepared, pending) in left {
-            if pending.inflight && self.in_flight(prepared.seq) {
-                continue;
+            if pending.inflight {
+                match self.in_flight(prepared.seq) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(_) => {
+                        conclusive = false;
+                        continue;
+                    }
+                }
             }
             let looked: Vec<std::io::Result<bool>> = pending
                 .observe
                 .iter()
                 .map(|observed| observed.there(self.source))
                 .collect();
-            if looked.iter().any(|there| matches!(there, Ok(true))) {
-                self.control(prepared, true);
+            let decided = if looked.iter().any(|there| matches!(there, Ok(true))) {
+                self.control(prepared, true)
             } else if looked.iter().all(Result::is_ok) {
-                self.control(prepared, false);
-            }
-            // Otherwise a file could not be looked at: it stays pending until it can.
+                self.control(prepared, false)
+            } else {
+                // A file could not be looked at: it stays pending until it can.
+                false
+            };
+            conclusive &= decided;
         }
+        conclusive
     }
 
     /// Whether a writer still holds the pending step `seq`.
-    fn in_flight(&self, seq: u64) -> bool {
+    fn in_flight(&self, seq: u64) -> std::io::Result<bool> {
         let path = self.folder.join(INFLIGHT).join(format!("{seq}.lock"));
         let lock = match std::fs::OpenOptions::new().write(true).open(path) {
             Ok(lock) => lock,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
-            // Can't tell: taken as held, so it is never decided early.
-            Err(_) => return true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err),
         };
-        !matches!(lock.try_lock(), Ok(()))
+        match lock.try_lock() {
+            Ok(()) => Ok(false),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+            Err(std::fs::TryLockError::Error(err)) => Err(err),
+        }
     }
 
     /// The round an answer to `generation` goes on: the round asked for it by name, else
@@ -1016,12 +1237,14 @@ pub(super) mod steps {
         }
     }
 
-    /// The owner's answer `answer`, given at `at`.
+    /// The owner's answer `answer`, given at `at`: a managed one (its asker owes a receipt,
+    /// `meta.mode` `managed`) or one written beside its card.
     pub(in crate::api::feed) fn answered(
         generation: Option<&str>,
         answer: &str,
         text: &str,
         at: OffsetDateTime,
+        managed: bool,
         derived: bool,
     ) -> NewStep {
         NewStep {
@@ -1031,7 +1254,11 @@ pub(super) mod steps {
             text: text.chars().take(TEXT_MAX).collect(),
             generation: generation.map(str::to_owned),
             answer: Some(answer.to_owned()),
-            meta: BTreeMap::new(),
+            meta: if managed {
+                BTreeMap::from([(MODE.to_owned(), "managed".to_owned())])
+            } else {
+                BTreeMap::new()
+            },
             key: Some(format!("{OWN_KEY}answered:{answer}")),
             derived,
         }
@@ -1054,10 +1281,9 @@ pub(super) mod steps {
             at: Some(at),
             kind: "receipt".to_owned(),
             by: receipt.by.chars().take(BY_MAX).collect(),
-            text: format!("{status}: {}", receipt.text)
-                .chars()
-                .take(TEXT_MAX)
-                .collect(),
+            // Its words whole (a receipt takes no more than a step does); its status in
+            // `meta.status`.
+            text: receipt.text.clone(),
             generation: generation.map(str::to_owned),
             answer: Some(answer.to_owned()),
             meta: BTreeMap::from([

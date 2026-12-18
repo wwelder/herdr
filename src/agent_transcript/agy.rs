@@ -2003,9 +2003,7 @@ fn render_step(
     }
 }
 
-/// Accept the complete system message agy stores, or its bare content.
-/// An arbitrary task result can quote either marker without becoming a call.
-fn parse_voice_call(message: &str) -> Option<(String, Vec<VoiceLine>)> {
+fn voice_message_content(message: &str) -> Option<&str> {
     use time::format_description::well_known::Rfc3339;
 
     let message = message.trim();
@@ -2017,9 +2015,24 @@ fn parse_voice_call(message: &str) -> Option<(String, Vec<VoiceLine>)> {
     } else {
         message
     };
-    let context = content
-        .strip_prefix(VOICE_CALL_CONTEXT)?
-        .strip_suffix("</voice_call_context>")?;
+    content.strip_prefix(VOICE_CALL_CONTEXT)
+}
+
+/// Previous servers sent these envelopes as ordinary system notices. Their
+/// note length limit could cut a spoken exchange before its closing tag.
+pub(crate) fn is_legacy_voice_body(body: &str) -> bool {
+    parse_voice_call(body).is_some()
+        || (body.ends_with('…')
+            && body.chars().count() == NOTE_BODY_MAX_CHARS + 1
+            && voice_message_content(body).is_some())
+}
+
+/// Accept the complete system message agy stores, or its bare content.
+/// An arbitrary task result can quote either marker without becoming a call.
+fn parse_voice_call(message: &str) -> Option<(String, Vec<VoiceLine>)> {
+    use time::format_description::well_known::Rfc3339;
+
+    let context = voice_message_content(message)?.strip_suffix("</voice_call_context>")?;
     if context.contains(VOICE_CALL_CONTEXT) || context.contains("</voice_call_context>") {
         return None;
     }
@@ -5553,7 +5566,15 @@ mod tests {
             r#"<voice_call_context>[2026-12-17T19:00:00Z] user: ""</voice_call_context>"#.into(),
         ] {
             assert!(parse_voice_call(&invalid).is_none());
+            assert!(!is_legacy_voice_body(&invalid));
         }
+        assert!(is_legacy_voice_body(real));
+        let truncated = truncate_chars(
+            &real.replace("</voice_call_context>", &"x".repeat(NOTE_BODY_MAX_CHARS)),
+            NOTE_BODY_MAX_CHARS,
+        );
+        assert!(is_legacy_voice_body(&truncated));
+        assert!(!is_legacy_voice_body(&format!("task: {truncated}")));
     }
 
     #[test]

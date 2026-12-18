@@ -43,21 +43,7 @@ pub(super) fn non_owner(id: &str, line: String) -> String {
         };
     };
     let count = entries.len();
-    entries.retain(|entry| {
-        // Earlier peers used a dedicated source, or exposed the raw agy
-        // envelope as a system notice before they knew about voice lines.
-        let raw = entry["body"].as_str().is_some_and(|body| {
-            let body = body.trim_start();
-            body.starts_with("<voice_call_context>")
-                || (body.starts_with("[Message] timestamp=")
-                    && body.contains(
-                        " sender=system priority=MESSAGE_PRIORITY_LOW content=<voice_call_context>",
-                    ))
-        });
-        entry["voice_lines"].is_null()
-            && entry["source"] != "voice_call"
-            && !(entry["kind"] == "note" && raw)
-    });
+    entries.retain(|entry| !is_voice_note(entry));
     let mut changed = entries.len() != count;
     if page.get("resent").is_some_and(|ids| !ids.is_null()) {
         let mut resent = page["resent"].take();
@@ -82,6 +68,24 @@ pub(super) fn non_owner(id: &str, line: String) -> String {
     }
 }
 
+fn is_voice_note(entry: &Value) -> bool {
+    if !entry["voice_lines"].is_null() || entry["source"] == "voice_call" {
+        return true;
+    }
+    if entry["kind"] != "note" {
+        return false;
+    }
+    let Some(body) = entry["body"].as_str() else {
+        return false;
+    };
+    // An older relay can drop the optional voice_lines while re-encoding
+    // the readable fallback. Older origins also sent raw system notices.
+    (entry["source"] == "other"
+        && entry["title"] == "Voice call"
+        && (body.starts_with("You: ") || body.starts_with("Talker: ")))
+        || crate::agent_transcript::agy::is_legacy_voice_body(body)
+}
+
 #[cfg(test)]
 pub(super) fn voice_page(id: &str) -> String {
     serde_json::json!({"id":id,"result":{
@@ -89,10 +93,12 @@ pub(super) fn voice_page(id: &str) -> String {
         "entries":[
             {"kind":"note","source":"other","id":"call","ts_ms":1,"title":"Voice call","body":"private body","voice_lines":[{"role":"user","at":"now","text":"private speech"}]},
             {"kind":"note","source":"voice_call","id":"old","ts_ms":2,"title":"Voice call","body":"private legacy body"},
-            {"kind":"note","source":"other","id":"raw","ts_ms":3,"title":"System notice","body":"<voice_call_context>private audio</voice_call_context>"},
+            {"kind":"note","source":"other","id":"raw","ts_ms":3,"title":"System notice","body":r#"<voice_call_context>[2026-12-17T19:00:00Z] user: "private audio"</voice_call_context>"#},
+            {"kind":"note","source":"other","id":"fallback","ts_ms":3,"title":"Voice call","body":"Talker: private fallback"},
             {"kind":"note","source":"other","id":"ordinary","ts_ms":4,"title":"Job","body":"result","future_field":true},
+            {"kind":"note","source":"other","id":"malformed","ts_ms":4,"title":"System notice","body":"<voice_call_context>broken</voice_call_context>"},
             {"kind":"relay","id":"relay","ts_ms":5,"direction":"to_topic","from":"a","text":"unchanged"}
-        ], "relay_entries":true,"resent":["call","old","raw","ordinary","relay","absent"],
+        ], "relay_entries":true,"resent":["call","old","raw","fallback","ordinary","relay","absent"],
         "before":null,"after":"next","pending_ask":null,"working":null
     }}).to_string()
 }
@@ -104,7 +110,7 @@ pub(super) fn check_public_page(page: Value) {
     let result = &page["result"];
     assert_eq!(
         result["entries"].as_array().unwrap(),
-        &original["result"]["entries"].as_array().unwrap()[3..]
+        &original["result"]["entries"].as_array().unwrap()[4..]
     );
     assert_eq!(result["resent"], serde_json::json!(["ordinary", "relay"]));
     assert_eq!(result["after"], "next");

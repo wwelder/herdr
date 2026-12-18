@@ -70,6 +70,7 @@ mod peer_channel_tests;
 mod stream_read;
 #[cfg(test)]
 mod subscription_socket_tests;
+mod transcript;
 #[cfg(unix)]
 mod voice;
 
@@ -1755,12 +1756,13 @@ fn handle_principal_connection(
     // owner connections are checked, and only while a fence can exist: with the
     // fence off and no fenced pane alive this costs one atomic load.
     let mut fenced_stream_namespace = None;
+    let mut caller_fence = crate::platform::FencePeer::Unfenced;
     if matches!(principal, ConnectionPrincipal::Owner) && crate::fence::api_gate_active() {
-        let peer = match &stream {
+        caller_fence = match &stream {
             ApiStream::Local(local) => crate::platform::local_stream_fence_peer(local),
             ApiStream::Tcp(_) => crate::platform::FencePeer::Unfenced,
         };
-        match fence_gate(&mut request, peer, federation_peers) {
+        match fence_gate(&mut request, caller_fence, federation_peers) {
             FenceGate::Pass => {}
             FenceGate::Stream(mount_namespace) => fenced_stream_namespace = Some(mount_namespace),
             FenceGate::Refuse(message) => {
@@ -2157,6 +2159,11 @@ fn handle_principal_connection(
                 stop_caller,
                 Some(response_write_rx),
             );
+            let response = if method == "agent.transcript" {
+                transcript::for_caller(&request_id, response, &principal, caller_fence)
+            } else {
+                response
+            };
             let result = write_text_line_allow_disconnect(&mut stream, &response);
             let _ = response_write_tx.send(());
             match &result {
@@ -2574,7 +2581,10 @@ fn maybe_route_to_peer(
     let response = if matches!(method, "workspace.get" | "tab.get" | "tab.list") {
         qualify_routed_response(&alias, &peer_target.presentation(&alias), response)
     } else if method == "agent.transcript" {
-        unknown_transcript_as_unsupported(&alias, response)
+        transcript::non_owner(
+            request_id,
+            unknown_transcript_as_unsupported(&alias, response),
+        )
     } else if method == "agent.prompt_into_empty_box" {
         unknown_empty_box_prompt_as_unread(&alias, response)
     } else {
@@ -9487,6 +9497,33 @@ mod federation_tests {
         );
         let value: serde_json::Value = serde_json::from_str(&response).unwrap();
         assert_eq!(value["error"]["code"], "invalid_request");
+    }
+
+    #[test]
+    fn voice_transcript_observe_peer_cannot_read_voice_notes_even_without_a_proxy() {
+        let mut fed = start_federation(one_peer("obs", CapabilityTier::Observe));
+        let mut stream = raw_hello(fed.addr, "obs");
+        send_request(&mut stream, "t", fence_request(r#"{"id":"t","method":"agent.transcript","params":{"target":"a","after":"prev","relay_entries":true}}"#).method);
+        let message = fed.api_rx.blocking_recv().unwrap();
+        message
+            .respond_to
+            .send(transcript::voice_page("t"))
+            .unwrap();
+        transcript::check_public_page(read_json_line(&stream));
+    }
+
+    #[test]
+    fn voice_transcript_proxy_filters_relayed_pages_from_older_peers() {
+        let (_peer, route) =
+            polled_rename_peer(default_capabilities().unwrap(), transcript::voice_page("t"));
+        let mut home = drive_home_routes(HashMap::from([("remote".to_string(), route)]));
+        let line = home_roundtrip(
+            &mut home,
+            serde_json::json!({
+                "id":"t","method":"agent.transcript","params":{"target":"remote/a","after":"prev","relay_entries":true}
+            }),
+        );
+        transcript::check_public_page(serde_json::from_str(&line).unwrap());
     }
 
     #[test]

@@ -903,6 +903,7 @@ fn serve_request(
                 }),
             };
             let response = dispatch_to_app_with_timeout(request, api_tx, None);
+            let response = super::transcript::non_owner(&id, response);
             write_text_line_allow_disconnect(
                 stream,
                 &guest_reply(&id, &response, project_transcript),

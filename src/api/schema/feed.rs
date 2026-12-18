@@ -47,6 +47,184 @@ pub struct FeedCardInfo {
     /// leaves the field out.
     #[serde(default)]
     pub images: Vec<FeedCardImage>,
+    /// The card's thread: the rounds asked under its id, the steps recorded on it and the
+    /// bucket it sorts into. Always sent by a server that keeps threads, so a client can
+    /// tell it from an older one, which leaves the field out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<FeedThreadSummary>,
+}
+
+/// Where a card's thread sorts in the owner's Feed, first match wins: an open question
+/// (or work blocked on the owner), then work blocked on someone or something else (or an
+/// answer whose asker owes a receipt), then work moving, then everything settled.
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedBucket {
+    NeedsYou,
+    Blocked,
+    Moving,
+    #[default]
+    Settled,
+}
+
+/// The publisher's claim about the work a card stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedWorkState {
+    Moving,
+    Blocked,
+    Done,
+}
+
+/// A card's `work` block as herdr read it: the fields of the right type, the others
+/// dropped. Times are RFC 3339; `eta` is display text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedWork {
+    pub state: FeedWorkState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<serde_json::Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_on: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_since: Option<String>,
+    /// A scheduled wait: blocked until then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eta: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<String>,
+    /// The owner order (`feed.order`) this `priority` already reflects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_at: Option<String>,
+}
+
+/// One step on a card's timeline: recorded with `feed.trace`, or by herdr when a round is
+/// asked (`asked`), answered (`answered`) or receipted (`receipt`). History herdr finds in
+/// the files and its timeline has not got yet (answers from before timelines, or written
+/// by an older herdr) is recorded when herdr first looks at the thread, after what was
+/// recorded before: `derived`, with `at` saying when the files say it happened. A `receipt`
+/// step's `text` is the receipt's words, its `meta.status` `done` or `failed`; an `answered`
+/// step's `meta.mode` is `managed` when its asker owes a receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedTraceEvent {
+    /// Its place in the thread's order of record, 1 first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+    pub at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_at: Option<String>,
+    pub kind: String,
+    pub by: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub meta: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub derived: bool,
+}
+
+/// What `feed.list` says of a card's thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedThreadSummary {
+    /// The question id the thread is kept under (a kept answer's `id` without `/<answer>`).
+    pub id: String,
+    /// Whether this card stands for the thread now: its live card, or with none, its
+    /// newest round. A client shows heads and folds the other rounds into them.
+    pub head: bool,
+    /// This card's round, 1 first; 0 when it asks nothing and answered nothing.
+    pub round: u32,
+    pub rounds: u32,
+    /// Steps recorded on the thread, herdr's own included.
+    pub events: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    /// The step recorded last, herdr's own included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<FeedTraceEvent>,
+    /// A `closed` step came, in the timeline's order, after the newest round was seen
+    /// asked, asked again or answered.
+    #[serde(default)]
+    pub closed: bool,
+    pub bucket: FeedBucket,
+    /// Since when the thread is in its bucket: asked, blocked, last progress or last
+    /// activity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    /// The order inside buckets 1-3, 1 first: the work's priority, or the owner's newer
+    /// order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<serde_json::Number>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<FeedWork>,
+    /// Why (part of) the card's `work` block was not taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_error: Option<String>,
+}
+
+/// One round of a thread: a question asked under the card's id and what became of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedRound {
+    pub round: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<String>,
+    /// The card's id as `feed.list` lists it (`<id>` or `<id>/<answer>`).
+    pub card_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    pub state: FeedState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<FeedReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_at: Option<String>,
+}
+
+/// A card's whole thread, for `feed.thread`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedThread {
+    pub source: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<FeedCardInfo>,
+    pub bucket: FeedBucket,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work: Option<FeedWork>,
+    pub rounds: Vec<FeedRound>,
+    /// Every step in its order of record (`seq`); nothing is ordered by time.
+    pub events: Vec<FeedTraceEvent>,
+    /// Trace lines this herdr could not read (another format, or damaged); kept as they are.
+    #[serde(default)]
+    pub unreadable: u32,
+    /// Older rounds or steps were left out.
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// One image of a card's question, as `feed.list` lists it ([`FeedCardInfo::images`]).
@@ -137,10 +315,15 @@ pub struct FeedReceipt {
 pub struct FeedCardRef {
     pub source: String,
     pub id: String,
+    /// The generation (`receipt_generation`) of the question the owner read, so a newer
+    /// question under the same id stays unread. Without it, the question live now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<String>,
 }
 
 /// Parameters for `feed.mark` — the owner has read `cards`, or with `read: false` has not.
-/// Marks are shared by all devices. Send at most 1000 references per request (each name
+/// A mark is for one round: a question asked again under the same id is unread until it
+/// is marked. Marks are shared by all devices. Send at most 1000 references per request (each name
 /// at most 256 bytes), in several requests for more. A missing card is not an error. Kept
 /// answers (`<id>/<answer>`) are always read and need no mark.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -263,4 +446,45 @@ pub struct FeedReceiptParams {
     pub status: FeedReceiptStatus,
     pub text: String,
     pub by: String,
+}
+
+/// Parameters for `feed.trace`: record a step on card `card` (`SOURCE/ID`), asked, answered,
+/// done or with its card file gone. `kind` is a short lowercase word (`progress`, `merged`,
+/// `deployed`, `validated`, `failed`, `blocked`, `note`, `closed`, ...); `asked`, `answered`,
+/// `receipt`, `reopened`, `followup` and `delivered` are herdr's own and refused. The step
+/// belongs to the round of `answer`, else of `generation`, else the round its card is on
+/// now, else the round answered last. The timeline keeps the order herdr recorded steps
+/// in; `at` is shown, not sorted on. A round takes at most 1000 steps from publishers. A
+/// `key` makes the call idempotent; keys starting with `herdr:` are herdr's own and refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedTraceParams {
+    pub card: String,
+    pub kind: String,
+    pub text: String,
+    pub by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub meta: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+}
+
+/// Parameters for `feed.thread`: card `id` of `source` (a kept answer's `<id>/<answer>` is
+/// taken as its question's id).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedThreadParams {
+    pub source: String,
+    pub id: String,
+}
+
+/// Parameters for `feed.order`: the order the owner wants `source`'s cards in, top first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedOrderParams {
+    pub source: String,
+    pub order: Vec<String>,
 }

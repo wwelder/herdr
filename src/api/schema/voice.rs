@@ -3,8 +3,13 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct VoiceCallStartParams {
-    /// A local public pane id or agent name.
+    /// A local pane id or agent name. The foreground agy must have an empty, readable input box.
     pub target: String,
+    // Set only by the server after the host has bound its sockets.
+    #[cfg(unix)]
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub(crate) ready: Option<(VoiceTarget, u32)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -52,6 +57,7 @@ pub struct VoiceCallInfo {
     pub pid: u32,
     pub state: String,
     pub attached: bool,
+    /// The call host sends silence to the microphone while locally muted.
     pub muted: bool,
     pub started_unix_ms: u64,
     pub ended_unix_ms: Option<u64>,
@@ -73,24 +79,4 @@ pub struct AgyPin {
     pub pid: u32,
     pub start: u64,
     pub executable: String,
-}
-
-#[cfg(unix)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VoiceAction {
-    Snapshot,
-    Start,
-    Stop,
-    Mute,
-    Unmute,
-}
-
-#[cfg(unix)]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VoicePaneParams {
-    pub call_id: String,
-    pub deadline_unix_ms: u64,
-    pub target: VoiceTarget,
-    pub action: VoiceAction,
 }

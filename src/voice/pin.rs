@@ -14,25 +14,38 @@ impl AgyPin {
                 platform::process_executable(pid)?,
             ))
         })?;
-        pin.matches(Some(shell)).then_some(pin)
+        let group = platform::live_pane_process_group(shell, pin.pid, pin.start)?;
+        (group == job.process_group_id
+            && platform::foreground_process_group_id(shell) == Some(group))
+        .then_some(pin)
     }
 
     fn select(
         members: impl Iterator<Item = u32>,
         identity: impl Fn(u32) -> Option<(u64, String)>,
     ) -> Option<Self> {
-        let mut candidates = members.filter_map(|pid| {
+        let mut pin = None;
+        for pid in members {
+            // An unreadable member could be a second agy. Require evidence
+            // for uniqueness before submitting anything to this foreground job.
             let (start, executable) = identity(pid)?;
             let path = Path::new(&executable);
-            (path.is_absolute() && path.file_name()? == "agy").then_some(Self {
+            if !path.is_absolute() {
+                return None;
+            }
+            if !crate::detect::is_antigravity_executable(path.file_name()?.to_str()?) {
+                continue;
+            }
+            if pin.is_some() {
+                return None;
+            }
+            pin = Some(Self {
                 pid,
                 start,
                 executable,
-            })
-        });
-        let pin = candidates.next()?;
-        // Multiple agy processes in the same foreground group are ambiguous.
-        candidates.next().is_none().then_some(pin)
+            });
+        }
+        pin
     }
 
     pub(crate) fn matches(&self, shell: Option<u32>) -> bool {
@@ -40,15 +53,14 @@ impl AgyPin {
         if shell.is_none() {
             return self.pid == 0 && self.start == 0 && self.executable == "/test/agy";
         }
-        let Some(shell) = shell else { return false };
-        let Some(group) = platform::live_pane_process_group(shell, self.pid, self.start) else {
-            return false;
-        };
-        platform::foreground_process_group_id(shell) == Some(group)
-            && Path::new(&self.executable)
-                .file_name()
-                .is_some_and(|name| name == "agy")
-            && platform::process_executable(self.pid).as_ref() == Some(&self.executable)
+        // Resolve again: a second agy in the same foreground group makes
+        // the terminal ambiguous even while the original pid is still alive.
+        shell.and_then(Self::resolve).as_ref() == Some(self)
+    }
+
+    pub(crate) fn alive(&self) -> bool {
+        platform::process_executable(self.pid).as_ref() == Some(&self.executable)
+            && platform::process_start_token(self.pid) == Some(self.start)
     }
 }
 
@@ -73,8 +85,17 @@ mod tests {
         assert_ne!(Some(&pin), group(22, 12, "/opt/agy").as_ref());
         assert_ne!(Some(&pin), group(21, 12, "/opt/agy").as_ref());
         assert_ne!(Some(&pin), group(21, 11, "/other/agy").as_ref());
-        assert!(group(21, 11, "/opt/agy-wrapper").is_none());
+        for name in ["antigravity", "antigravity-cli"] {
+            assert!(group(21, 11, &format!("/opt/{name}")).is_some());
+        }
+        for path in ["/opt/agy-wrapper", "/bin/agy.js", "agy", "/bin/sh"] {
+            assert!(group(21, 11, path).is_none());
+        }
         assert!(AgyPin::select([20].into_iter(), |_| None).is_none());
+        assert!(AgyPin::select([20, 21].into_iter(), |pid| {
+            (pid == 20).then_some((10, "/bin/agy".into()))
+        })
+        .is_none());
         assert!(AgyPin::select([20, 21].into_iter(), |_| Some((10, "/bin/agy".into()))).is_none());
     }
 

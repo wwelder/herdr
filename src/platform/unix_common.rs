@@ -439,21 +439,14 @@ pub(crate) fn local_stream_peer_lineage(stream: &crate::ipc::LocalStream) -> Vec
 /// check still holds after an intermediate parent exits. `None` when the
 /// process tree cannot be read.
 pub(crate) fn current_process_descends_from(ancestor_pid: u32) -> Option<bool> {
-    process_descends_from(std::process::id(), ancestor_pid, Some(false))
-}
-
-pub(super) fn process_descends_from(
-    mut pid: u32,
-    ancestor_pid: u32,
-    on_depth_limit: Option<bool>,
-) -> Option<bool> {
     const MAX_DEPTH: usize = 1024;
 
+    let mut pid = std::process::id();
     if pid == ancestor_pid {
         return Some(true);
     }
     // SAFETY: plain process query.
-    let session = unsafe { libc::getsid(pid as libc::pid_t) };
+    let session = unsafe { libc::getsid(0) };
     if session > 0 && session as u32 == ancestor_pid {
         return Some(true);
     }
@@ -467,7 +460,7 @@ pub(super) fn process_descends_from(
         }
         pid = parent;
     }
-    on_depth_limit
+    Some(false)
 }
 
 pub(crate) fn voice_termination_signal() -> std::io::Result<tokio::signal::unix::Signal> {

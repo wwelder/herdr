@@ -35,25 +35,12 @@ pub(in crate::platform) fn peer_pid(
         })
     })?;
     let target = std::path::PathBuf::from(format!("socket:[{inode}]"));
-    let owns_socket = |pid: u32| {
-        std::fs::read_dir(format!("/proc/{pid}/fd")).is_ok_and(|fds| {
-            fds.flatten()
-                .any(|entry| std::fs::read_link(entry.path()).is_ok_and(|link| link == target))
-        })
-    };
-    // agy normally opens both sockets itself. Avoid a full procfs walk
-    // on the latency-sensitive path, retaining the lookup for helpers.
-    if owns_socket(agent_pid) {
-        return Some(agent_pid);
-    }
-    if owns_socket(std::process::id()) {
-        return Some(std::process::id());
-    }
-    std::fs::read_dir("/proc")
+    // No ancestry walk: only the pinned process may own this client socket.
+    std::fs::read_dir(format!("/proc/{agent_pid}/fd"))
         .ok()?
         .flatten()
-        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
-        .find(|pid| owns_socket(*pid))
+        .any(|entry| std::fs::read_link(entry.path()).is_ok_and(|link| link == target))
+        .then_some(agent_pid)
 }
 
 #[cfg(test)]
@@ -70,13 +57,14 @@ mod tests {
             peer_pid(peer, addr, std::process::id()),
             Some(std::process::id())
         );
-        assert_eq!(
-            crate::platform::voice_peer_in_pane(peer, addr, std::process::id()),
-            Some(true)
-        );
-        assert_eq!(
-            crate::platform::voice_peer_in_pane(peer, addr, u32::MAX),
-            Some(false)
-        );
+        assert!(crate::platform::voice_peer_matches(
+            peer,
+            addr,
+            std::process::id()
+        ));
+        assert!(!crate::platform::voice_peer_matches(peer, addr, u32::MAX));
+        // This socket belongs to a descendant of the parent, never the parent.
+        let (_, parent) = super::super::process_name_and_parent(std::process::id()).unwrap();
+        assert!(!crate::platform::voice_peer_matches(peer, addr, parent));
     }
 }

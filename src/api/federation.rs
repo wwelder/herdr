@@ -287,7 +287,7 @@ mod tests {
             "voice.call.start",
             "voice.call.stop",
             "voice.call.status",
-            "voice.call.pane",
+            "voice.call.snapshot",
         ] {
             let policy = federation_method_policy(method);
             assert_eq!(policy.access, FederationAccess::Denied, "{method}");

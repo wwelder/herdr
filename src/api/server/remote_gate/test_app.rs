@@ -132,6 +132,17 @@ pub(in crate::api::server) fn start(tag: &str) -> Harness {
                 }
             }
             match api_rx.try_recv() {
+                Ok(ApiRequestMessage {
+                    request:
+                        crate::api::schema::Request {
+                            id,
+                            method: Method::VoiceCallStart(params),
+                        },
+                    respond_to,
+                    ..
+                }) => {
+                    app.handle_voice_call_start(id, params, respond_to);
+                }
                 Ok(message) if message.request.method.as_agent_prompt().is_some() => {
                     app.handle_deferred_agent_api_request(message.request, message.respond_to);
                 }

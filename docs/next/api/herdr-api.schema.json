@@ -7251,7 +7251,7 @@
         "VoiceCallStartParams": {
           "properties": {
             "target": {
-              "description": "A local public pane id or agent name.",
+              "description": "A local pane id or agent name. The foreground agy must have an empty, readable input box.",
               "type": "string"
             }
           },
@@ -24152,6 +24152,7 @@
               ]
             },
             "muted": {
+              "description": "The call host sends silence to the microphone while locally muted.",
               "type": "boolean"
             },
             "pane_id": {

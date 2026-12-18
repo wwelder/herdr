@@ -16,6 +16,7 @@ mod state;
 
 pub(crate) use attach::run as run_attach;
 pub(crate) use host::run as run_host;
+#[cfg(test)]
 pub(crate) use pane::Snapshot;
 
 pub(crate) fn voice_dir() -> io::Result<PathBuf> {
@@ -147,23 +148,4 @@ pub(crate) fn send_hangup(dir: &Path, call_id: &str) -> io::Result<()> {
     let mut stream = std::os::unix::net::UnixStream::connect(path)?;
     stream.set_write_timeout(Some(std::time::Duration::from_millis(250)))?;
     stream.write_all(&frames::encode(b'C', br#"{"op":"hangup"}"#)?)
-}
-
-impl crate::api::schema::VoicePaneParams {
-    /// The host and server are on the same machine. A relative timeout would
-    /// start over at every queue. Never trust the host to supply the registry.
-    pub(crate) fn remaining(&self, dir: &Path) -> Option<std::time::Duration> {
-        if self.deadline_unix_ms <= state::unix_ms() {
-            return None;
-        }
-        let status = read_status(dir, &self.call_id).ok()?;
-        if status.ended_unix_ms.is_some()
-            || status.state == "ended"
-            || locked_call(dir).ok()?? != self.call_id
-        {
-            return None;
-        }
-        let ms = self.deadline_unix_ms.checked_sub(state::unix_ms())?;
-        (ms > 0).then(|| std::time::Duration::from_millis(ms))
-    }
 }

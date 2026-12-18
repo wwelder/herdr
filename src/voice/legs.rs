@@ -1,29 +1,28 @@
 //! Accept and run agy's independent connections without blocking the phone.
-use super::pane::Pane;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::time::{timeout_at, Instant};
 
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
+use tokio::time::timeout;
 
 use super::micwire::{self, Leg, Mic};
+use super::pane::Pane;
 use super::state::State;
 
 pub(super) struct VerifiedLeg {
     stream: TcpStream,
     leg: Leg,
-    acknowledged: bool,
 }
 
 pub(super) struct Legs {
     pub pending: JoinSet<io::Result<VerifiedLeg>>,
     pub running: JoinSet<io::Result<()>>,
     pub audio: mpsc::Receiver<Vec<u8>>,
-    speaker: mpsc::Sender<Vec<u8>>,
+    speaker: Option<mpsc::Sender<Vec<u8>>>,
     pub mic: Mic,
 }
 
@@ -34,87 +33,64 @@ impl Legs {
             pending: JoinSet::new(),
             running: JoinSet::new(),
             mic: Mic::default(),
-            speaker,
+            speaker: Some(speaker),
             audio,
         }
     }
 
-    pub fn accept(&mut self, mut stream: TcpStream, pane: Arc<dyn Pane>, state: &State) {
-        let mic_busy = state.mic_connected;
-        let speaker_busy = state.speaker_rate.is_some();
+    pub fn accept(&mut self, mut stream: TcpStream, pane: Arc<dyn Pane>) {
         self.pending.spawn(async move {
             stream.set_nodelay(true)?;
             let peer = stream.peer_addr()?;
             let local = stream.local_addr()?;
-            let deadline = Instant::now() + Duration::from_secs(1);
             let lookup = tokio::task::spawn_blocking(move || pane.verify_peer(peer, local));
-            let leg = micwire::classify(&mut stream).await?;
-            if matches!(leg, Leg::Mic) && mic_busy || matches!(leg, Leg::Speaker(_)) && speaker_busy
-            {
-                micwire::reject(&mut stream, "busy").await;
-                return Err(io::Error::other("duplicate voice leg"));
-            }
-
-            // Keep agy's handshake clock independent of procfs/lsof. Until
-            // verification succeeds, a mic has its own permanently empty queue
-            // and speaker data stays in the socket.
-            let acknowledged = matches!(leg, Leg::Speaker(_)) && !lookup.is_finished();
-            if acknowledged {
-                stream.write_all(micwire::OK).await?;
-            }
-            let silence = Mic::default();
-            let verified = tokio::select! {
-                result = timeout_at(deadline, lookup) => matches!(result, Ok(Ok(true))),
-                result = silence.stream(&mut stream), if leg == Leg::Mic => {
-                    result?;
-                    false
-                }
-            };
-            if !verified {
-                micwire::reject(&mut stream, "unverified").await;
+            // Classify concurrently with procfs/lsof. Neither an OK nor even
+            // silence goes to a peer until both checks have succeeded.
+            let (leg, verified) = tokio::join!(
+                micwire::classify(&mut stream),
+                timeout(Duration::from_secs(1), lookup)
+            );
+            if !matches!(verified, Ok(Ok(true))) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "unverified voice peer",
                 ));
             }
-            Ok(VerifiedLeg {
-                stream,
-                leg,
-                acknowledged,
-            })
+            Ok(VerifiedLeg { stream, leg: leg? })
         });
     }
 
     pub async fn start(&mut self, state: &mut State, verified: VerifiedLeg) -> io::Result<()> {
-        let VerifiedLeg {
-            mut stream,
-            leg,
-            acknowledged,
-        } = verified;
+        let VerifiedLeg { mut stream, leg } = verified;
         match leg {
             Leg::Mic if !state.mic_connected => {
                 let mic = self.mic.clone();
                 self.running.spawn(async move { mic.stream(stream).await });
                 state.mic_connected = true;
             }
-            Leg::Speaker(rate) if state.speaker_rate.is_none() => {
-                if !acknowledged {
-                    stream.write_all(micwire::OK).await?;
+            Leg::Speaker(rate) => {
+                let Some(speaker) = self.speaker.take() else {
+                    micwire::reject(&mut stream, "busy").await;
+                    return Ok(());
+                };
+                if let Err(err) = stream.write_all(micwire::OK).await {
+                    self.speaker = Some(speaker);
+                    return Err(err);
                 }
                 state.speaker_rate = Some(rate);
-                let speaker = self.speaker.clone();
+                // The reader is the only sender. Receiver EOF therefore
+                // follows every complete frame, even when the mic ends first.
                 self.running.spawn(async move {
                     loop {
-                        // A completed frame must never be held across an await:
-                        // shutdown drains the channel after stopping this reader.
-                        let Ok(slot) = speaker.reserve().await else {
+                        let bytes = micwire::audio(&mut stream).await?;
+                        if speaker.send(bytes).await.is_err() {
                             return Ok(());
-                        };
-                        slot.send(micwire::audio(&mut stream).await?);
+                        }
                     }
                 });
             }
-            _ => micwire::reject(&mut stream, "busy").await,
+            Leg::Unsupported => micwire::reject(&mut stream, "unsupported").await,
+            Leg::Mic => micwire::reject(&mut stream, "busy").await,
         }
         Ok(())
     }

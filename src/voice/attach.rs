@@ -101,7 +101,31 @@ impl Phone {
         self.output.try_send(frame).is_ok()
     }
 
-    pub async fn finish(self, frame: Vec<u8>, tail: Option<&mut mpsc::Receiver<Vec<u8>>>) {
+    /// Wait for the reader to reach EOF while the phone consumes its tail.
+    /// The host bounds this wait and continues to listen for API hangups.
+    pub async fn drain(&mut self, audio: &mut mpsc::Receiver<Vec<u8>>) -> bool {
+        tokio::select! {
+            hangup = async {
+                while let Some(input) = self.input.recv().await {
+                    if matches!(input, frames::Input::Control(frames::Control::Hangup)) {
+                        return true;
+                    }
+                }
+                false
+            } => hangup,
+            _ = async {
+                while let Some(pcm) = audio.recv().await {
+                    let Ok(bytes) = frames::encode(b'A', &pcm) else { break };
+                    if self.output.send(bytes).await.is_err() { break; }
+                }
+                // Stay in the interruptible drain until the writer has
+                // picked up the whole queue, including the last audio frame.
+                let _ = self.output.reserve_many(self.output.max_capacity()).await;
+            } => false,
+        }
+    }
+
+    pub async fn finish(self, frame: Vec<u8>) {
         let Self {
             output,
             mut tasks,
@@ -109,23 +133,7 @@ impl Phone {
             ..
         } = self;
         reader.abort();
-        let limit = if tail.is_some() {
-            Duration::from_secs(2)
-        } else {
-            Duration::from_millis(200)
-        };
-        let _ = tokio::time::timeout(limit, async {
-            if let Some(audio) = tail {
-                while let Ok(pcm) = audio.try_recv() {
-                    // micwire already checked the frame length on receipt.
-                    let Ok(bytes) = frames::encode(b'A', &pcm) else {
-                        continue;
-                    };
-                    if output.send(bytes).await.is_err() {
-                        return;
-                    }
-                }
-            }
+        let _ = tokio::time::timeout(Duration::from_millis(200), async {
             let _ = output.send(frame).await;
             drop(output);
             while tasks.join_next().await.is_some() {}

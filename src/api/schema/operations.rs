@@ -111,7 +111,7 @@ mod tests {
     const SCHEMA_HIDDEN_OPERATIONS: &[&str] = &[
         "guest.agent_probe",
         "voice.call.probe",
-        "voice.call.pane",
+        "voice.call.snapshot",
         "fence.scoped",
         "pane.stream",
         "pane.stream.open",

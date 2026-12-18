@@ -120,7 +120,6 @@ impl State {
             &serde_json::json!({
                 "v": s.v, "call_id": s.call_id, "pane_id": s.pane_id, "agent": s.agent,
                 "state": s.state, "muted": s.muted, "reason": reason,
-                "agy_muted": self.screen.muted,
                 "user_caption": self.screen.user_caption, "agent_caption": self.screen.agent_caption,
                 "elapsed_ms": self.started.elapsed().as_millis() as u64,
                 "mic_rate": 16000, "speaker_rate": self.speaker_rate.unwrap_or(24000),

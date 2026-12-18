@@ -573,7 +573,7 @@ mod tests {
         ] {
             for (glyph_line, expected) in [
                 (">", InputBoxReading::Empty),
-                ("> /voice stop", InputBoxReading::HasText),
+                ("> draft", InputBoxReading::HasText),
             ] {
                 let text = [
                     "  ⎿  🎤 Started voice chat · 7:36PM",

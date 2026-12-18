@@ -1830,6 +1830,10 @@ impl App {
             Method::GramRelayStatus(_) => return self.handle_gram_relay_status(request.id),
             Method::FenceScoped(params) => return self.handle_fence_scoped(request.id, params),
             #[cfg(unix)]
+            Method::VoiceCallSnapshot(target) => {
+                return self.handle_voice_snapshot(request.id, target);
+            }
+            #[cfg(unix)]
             Method::VoiceCallProbe(params) => {
                 return self.handle_voice_call_probe(request.id, &params.target);
             }

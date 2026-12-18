@@ -3059,7 +3059,7 @@ fn handle_request(
     }
 
     // Owner-only, local to this host. Keep the startup and hangup waits
-    // on the connection thread, so the detached host can use the API itself.
+    // on the connection thread. The app thread owns the guarded start prompt.
     if matches!(
         request.method,
         Method::VoiceCallStart(_) | Method::VoiceCallStop(_) | Method::VoiceCallStatus(_)
@@ -3615,22 +3615,6 @@ fn dispatch_to_app(
     response_write_complete: Option<std::sync::mpsc::Receiver<()>>,
     timeout_response: Option<(&str, &str)>,
 ) -> String {
-    #[cfg(unix)]
-    let timeout = if let Method::VoiceCallPane(params) = &request.method {
-        let Some(remaining) = crate::voice::voice_dir()
-            .ok()
-            .and_then(|dir| params.remaining(&dir))
-        else {
-            return error_response_json(
-                request.id,
-                "voice_call_expired",
-                "voice call ended or action expired".into(),
-            );
-        };
-        Some(timeout.unwrap_or(APP_RESPONSE_TIMEOUT).min(remaining))
-    } else {
-        timeout
-    };
     let request_id = request.id.clone();
     let (respond_to, response_rx) = std::sync::mpsc::channel();
     if let Err(err) = api_tx.send(ApiRequestMessage {
@@ -5834,7 +5818,7 @@ mod federation_tests {
             #[cfg(unix)]
             ("voice.call.probe", Denied),
             #[cfg(unix)]
-            ("voice.call.pane", Denied),
+            ("voice.call.snapshot", Denied),
             ("guest.invite.create", Denied),
             ("guest.list", Denied),
             ("guest.revoke", Denied),

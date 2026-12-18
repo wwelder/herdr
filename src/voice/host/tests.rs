@@ -23,49 +23,31 @@ fn timing() -> Timing {
     Timing {
         connect: Duration::from_secs(2),
         grace: GRACE,
-        stop: Duration::from_millis(80),
         poll: Duration::from_millis(30),
     }
 }
 
 #[derive(Default)]
 struct FakePane {
-    prompts: Mutex<Vec<VoiceAction>>,
     changed: AtomicBool,
     deny_peer: AtomicBool,
     lookup_delay: Duration,
-    ignore_toggles: AtomicBool,
-    toggles: AtomicUsize,
     screen: Mutex<Snapshot>,
-    refused: bool,
 }
 
 impl Pane for FakePane {
     fn verify_peer(&self, peer: std::net::SocketAddr, local: std::net::SocketAddr) -> bool {
         std::thread::sleep(self.lookup_delay);
         !self.deny_peer.load(Ordering::Relaxed)
-            && crate::platform::voice_peer_in_pane(peer, local, std::process::id()) == Some(true)
+            && crate::platform::voice_peer_matches(peer, local, std::process::id())
     }
 
-    fn command(&self, action: VoiceAction) -> io::Result<()> {
-        if matches!(action, VoiceAction::Mute | VoiceAction::Unmute) {
-            self.toggles.fetch_add(1, Ordering::Relaxed);
-            if !self.ignore_toggles.load(Ordering::Relaxed) {
-                self.screen.lock().unwrap().muted = Some(action == VoiceAction::Mute);
-            }
-            return Ok(());
-        }
-        self.prompts.lock().unwrap().push(action);
-        if self.refused {
-            return Err(io::Error::other("input_box_not_empty"));
-        }
-        Ok(())
+    fn alive(&self) -> bool {
+        !self.changed.load(Ordering::Relaxed)
     }
 
     fn snapshot(&self) -> io::Result<Snapshot> {
-        if self.changed.load(Ordering::Relaxed) {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "agent_changed"));
-        }
+        // A stale successful screen cannot mask process exit on the heartbeat.
         Ok(self.screen.lock().unwrap().clone())
     }
 }
@@ -176,7 +158,7 @@ impl Host {
         (mic, speaker)
     }
 
-    async fn ended(self, reason: &str, stop: bool) {
+    async fn ended(self, reason: &str) {
         assert_eq!(timeout(WAIT, self.task).await.unwrap().unwrap().unwrap(), 0);
         let status = read_status(&self.dir.0, call_id(&self.dir.0)).unwrap();
         assert_eq!(status.reason.as_deref(), Some(reason));
@@ -189,11 +171,6 @@ impl Host {
             .unwrap()
             .try_lock()
             .unwrap();
-        let mut expected = vec![VoiceAction::Start];
-        if stop {
-            expected.push(VoiceAction::Stop);
-        }
-        assert_eq!(*self.api.prompts.lock().unwrap(), expected);
     }
 }
 
@@ -295,7 +272,7 @@ async fn duplex_call_keeps_mic_alive_across_reconnect_then_expires() {
     assert_eq!(phone_frame(&mut phone, b'P').await, br#"{"t":12345}"#);
     drop(phone);
     wait_status(&host.dir.0, "reconnecting").await;
-    host.ended("connection_lost", true).await;
+    host.ended("connection_lost").await;
 }
 
 #[tokio::test]
@@ -314,7 +291,6 @@ async fn newest_attach_mute_caption_and_phone_hangup() {
         .unwrap()
         .unwrap();
 
-    host.api.screen.lock().unwrap().muted = Some(false);
     for _ in 0..2 {
         control(&mut phone, json!({"op":"mute"})).await;
     }
@@ -326,16 +302,15 @@ async fn newest_attach_mute_caption_and_phone_hangup() {
     for _ in 0..4 {
         assert_eq!(chunk(&mut mic).await, [0; 640]);
     }
-    assert_eq!(host.api.toggles.load(Ordering::Relaxed), 1);
     control(&mut phone, json!({"op":"unmute"})).await;
-    phone_state(&mut phone, "listening").await;
-    timeout(WAIT, async {
-        while host.api.toggles.load(Ordering::Relaxed) < 2 {
-            sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+    assert_eq!(phone_state(&mut phone, "listening").await["muted"], false);
+    phone
+        .write_all(&frames::encode(b'M', &[5; 640]).unwrap())
+        .await
+        .unwrap();
+    timeout(WAIT, async { while chunk(&mut mic).await != [5; 640] {} })
+        .await
+        .unwrap();
     *host.api.screen.lock().unwrap() = Snapshot {
         working: true,
         live: true,
@@ -346,10 +321,9 @@ async fn newest_attach_mute_caption_and_phone_hangup() {
     let status = phone_state(&mut phone, "thinking").await;
     assert_eq!(status["user_caption"], "hi");
     assert_eq!(status["agent_caption"], "hello");
-    assert_eq!(host.api.toggles.load(Ordering::Relaxed), 2);
     control(&mut phone, json!({"op":"hangup"})).await;
     assert_eq!(phone_state(&mut phone, "ended").await["reason"], "hangup");
-    host.ended("hangup", true).await;
+    host.ended("hangup").await;
 }
 
 #[tokio::test]
@@ -384,11 +358,11 @@ async fn busy_lock_duplicate_leg_and_registry_stop() {
     assert_eq!(reply, b"\nJETSKI-AUDIO/1 ERR busy\n");
     send_hangup(&host.dir.0, call_id(&host.dir.0)).unwrap();
     assert_eq!(phone_state(&mut phone, "ended").await["reason"], "hangup");
-    host.ended("hangup", true).await;
+    host.ended("hangup").await;
 }
 
 #[tokio::test]
-async fn agy_disconnect_or_stop_row_does_not_submit_stop() {
+async fn agy_disconnect_or_stop_row_ends_the_call() {
     for cause in ["mic", "speaker", "row"] {
         let host = Host::start().await;
         let mut phone = host.attach().await;
@@ -397,13 +371,21 @@ async fn agy_disconnect_or_stop_row_does_not_submit_stop() {
         match cause {
             "mic" => drop(mic),
             "speaker" => drop(speaker),
-            _ => host.api.screen.lock().unwrap().stopped = true,
+            _ => {
+                *host.api.screen.lock().unwrap() = Snapshot {
+                    live: true,
+                    working: true,
+                    ..Snapshot::default()
+                };
+                phone_state(&mut phone, "thinking").await;
+                host.api.screen.lock().unwrap().stopped = true;
+            }
         }
         assert_eq!(
             phone_state(&mut phone, "ended").await["reason"],
             "agy_ended"
         );
-        host.ended("agy_ended", false).await;
+        host.ended("agy_ended").await;
     }
 }
 
@@ -421,27 +403,12 @@ async fn bind_refusal_and_startup_failures_are_terminal() {
     .await
     .unwrap();
     assert_eq!(code, 4);
-    assert!(api.prompts.lock().unwrap().is_empty());
     assert_eq!(
         read_status(&dir.0, call_id(&dir.0))
             .unwrap()
             .reason
             .as_deref(),
         Some("port_in_use")
-    );
-    let draft = Arc::new(FakePane {
-        refused: true,
-        ..FakePane::default()
-    });
-    assert_eq!(
-        serve(&dir.0, state("draft", 0), draft, timing())
-            .await
-            .unwrap(),
-        1
-    );
-    assert_eq!(
-        read_status(&dir.0, "draft").unwrap().reason.as_deref(),
-        Some("error:input_box_not_empty")
     );
     let short = Timing {
         connect: Duration::from_millis(80),
@@ -478,7 +445,7 @@ async fn oversized_phone_frame_only_drops_the_attachment() {
     let heartbeat = phone_state(&mut replacement, "listening").await;
     assert!(heartbeat["elapsed_ms"].as_u64().unwrap() > 0);
     control(&mut replacement, json!({"op":"hangup"})).await;
-    host.ended("hangup", true).await;
+    host.ended("hangup").await;
 }
 
 #[tokio::test]
@@ -494,7 +461,7 @@ async fn reconnect_cannot_displace_a_pending_control_hangup() {
     phone_state(&mut phone, "listening").await;
     stop.write_all(b"\0\0\0{\"op\":\"hangup\"}").await.unwrap();
     assert_eq!(phone_state(&mut phone, "ended").await["reason"], "hangup");
-    host.ended("hangup", true).await;
+    host.ended("hangup").await;
 }
 
 #[tokio::test]
@@ -508,7 +475,7 @@ async fn agent_change_ends_without_prompting_the_new_occupant() {
         phone_state(&mut phone, "ended").await["reason"],
         "agent_changed"
     );
-    host.ended("agent_changed", false).await;
+    host.ended("agent_changed").await;
 }
 
 #[tokio::test]
@@ -522,18 +489,19 @@ async fn unverified_and_timed_out_legs_never_exchange_audio() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let addr = listener.local_addr().unwrap();
         let mut legs = Legs::new();
-        let call = state("test", 0);
         legs.mic.push(&[42; 640]);
         let mut mic = TcpStream::connect(addr).await.unwrap();
-        legs.accept(listener.accept().await.unwrap().0, pane.clone(), &call);
+        legs.accept(listener.accept().await.unwrap().0, pane.clone());
         let mut speaker = TcpStream::connect(addr).await.unwrap();
-        legs.accept(listener.accept().await.unwrap().0, pane, &call);
+        legs.accept(listener.accept().await.unwrap().0, pane.clone());
+        let mut malformed = TcpStream::connect(addr).await.unwrap();
+        legs.accept(listener.accept().await.unwrap().0, pane);
+        malformed.write_all(b"other\n").await.unwrap();
         speaker
             .write_all(b"JETSKI-AUDIO/1 speaker rate=24000\nA\x02\0\0\0xx")
             .await
             .unwrap();
-        assert_eq!(chunk(&mut mic).await, [0; 640]);
-        for _ in 0..2 {
+        for _ in 0..3 {
             let result = timeout(WAIT, legs.pending.join_next())
                 .await
                 .unwrap()
@@ -543,135 +511,38 @@ async fn unverified_and_timed_out_legs_never_exchange_audio() {
         }
         let mut bytes = Vec::new();
         mic.read_to_end(&mut bytes).await.unwrap();
-        let prefix = bytes
-            .strip_suffix(b"\nJETSKI-AUDIO/1 ERR unverified\n")
-            .unwrap();
-        assert!(prefix.iter().all(|b| *b == 0));
+        assert!(bytes.is_empty());
+        // The unverified speaker has queued data, so close can also reset it.
+        let _ = speaker.read_to_end(&mut bytes).await;
+        assert!(bytes.is_empty());
+        malformed.read_to_end(&mut bytes).await.unwrap();
+        assert!(bytes.is_empty());
         assert_eq!(legs.mic.next(), [42; 640]);
         assert!(legs.running.is_empty());
         assert!(legs.audio.try_recv().is_err());
     }
 }
 
-#[test]
-fn mute_waits_for_consistent_live_evidence_and_bounds_retries() {
-    let mut gate = Mute {
-        desired: true,
-        ..Mute::default()
-    };
-    let now = Instant::now();
-    for row in [
-        "starting",
-        "● Live 00:01 · listening",
-        "● Live 00:01 · muted · f6 mute · esc hang up",
-        "● Live 00:01 · listening · f6 unmute · f7 hang up",
-    ] {
-        assert_eq!(gate.observe(&Snapshot::parse(row), now), None);
-    }
-    let live = Snapshot::parse("● Live 00:06 · listening · You: hello · f6 mute · f7 hang up");
-    let muted = Snapshot::parse("● Live 00:35 · muted · f6 unmute · esc hang up");
-    assert_eq!(gate.observe(&live, now), Some(VoiceAction::Mute));
-    assert_eq!(gate.observe(&live, now + Mute::RETRY), None, "frozen row");
-    gate.rearm(true);
-    assert_eq!(
-        gate.observe(&live, now + Mute::RETRY),
-        Some(VoiceAction::Mute)
-    );
-    assert_eq!(gate.observe(&muted, now + Mute::RETRY), None);
-
-    let mut unmute = Mute::default();
-    assert_eq!(unmute.observe(&live, now), None);
-    for attempt in 0..8 {
-        let mut stale = muted.clone();
-        stale.live_clock = Some(format!("00:{attempt:02}"));
-        let at = now + Mute::RETRY * attempt;
-        assert_eq!(unmute.observe(&stale, at), Some(VoiceAction::Unmute));
-        stale.live_clock = Some("changed".into());
-        assert_eq!(
-            unmute.observe(&stale, at + Duration::from_millis(1499)),
-            None
-        );
-    }
-    assert_eq!(unmute.observe(&live, now + Mute::RETRY * 8), None);
-}
-
-#[tokio::test]
-async fn voice_unmute_mismatch_is_visible_and_recovers_after_ignored_retries() {
-    let host = Host::start().await;
-    let mut phone = host.attach().await;
-    let (_mic, _speaker) = host.agy().await;
-    let initial = phone_state(&mut phone, "listening").await;
-    assert!(initial["agy_muted"].is_null());
-    host.api.ignore_toggles.store(true, Ordering::Relaxed);
-    *host.api.screen.lock().unwrap() =
-        Snapshot::parse("● Live 00:35 · muted · f6 unmute · esc hang up");
-    let mismatch = phone_state(&mut phone, "listening").await;
-    assert_eq!(mismatch["muted"], false);
-    assert_eq!(mismatch["agy_muted"], true);
-    timeout(WAIT, async {
-        while host.api.toggles.load(Ordering::Relaxed) == 0 {
-            sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
-    // Same intent and frozen row. A new attachment can request a retry.
-    host.api.ignore_toggles.store(false, Ordering::Relaxed);
-    let mut phone = host.attach().await;
-    assert_eq!(
-        phone_state(&mut phone, "listening").await["agy_muted"],
-        true
-    );
-    timeout(WAIT, async {
-        while phone_state(&mut phone, "listening").await["agy_muted"] != false {}
-    })
-    .await
-    .unwrap();
-    assert_eq!(host.api.toggles.load(Ordering::Relaxed), 2);
-    control(&mut phone, json!({"op":"hangup"})).await;
-    host.ended("hangup", true).await;
-}
-
-#[tokio::test]
-async fn ignored_mute_then_unmute_does_not_toggle_an_unmuted_agent() {
-    let host = Host::start().await;
-    let mut phone = host.attach().await;
-    let (mut mic, _speaker) = host.agy().await;
-    phone_state(&mut phone, "listening").await;
-    host.api.ignore_toggles.store(true, Ordering::Relaxed);
-    control(&mut phone, json!({"op":"mute"})).await;
-    phone_state(&mut phone, "muted").await;
-    phone
-        .write_all(&frames::encode(b'M', &[7; 640]).unwrap())
-        .await
-        .unwrap();
-    assert_eq!(chunk(&mut mic).await, [0; 640]);
-    assert_eq!(host.api.toggles.load(Ordering::Relaxed), 0);
-    host.api.screen.lock().unwrap().muted = Some(false);
-    timeout(WAIT, async {
-        while host.api.toggles.load(Ordering::Relaxed) < 1 {
-            sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
-    control(&mut phone, json!({"op":"unmute"})).await;
-    phone_state(&mut phone, "listening").await;
-    sleep(Duration::from_millis(100)).await;
-    assert_eq!(host.api.toggles.load(Ordering::Relaxed), 1);
-    control(&mut phone, json!({"op":"hangup"})).await;
-    host.ended("hangup", true).await;
-}
-
 #[tokio::test]
 async fn voice_speaker_fin_drains_every_accepted_frame_before_ended() {
+    drain_speaker(false).await;
+    drain_speaker(true).await;
+}
+
+async fn drain_speaker(mic_first: bool) {
     let host = Host::start().await;
     let mut phone = host.attach().await;
-    let (_mic, mut speaker) = host.agy().await;
+    let (mic, mut speaker) = host.agy().await;
     phone_state(&mut phone, "listening").await;
     let mut burst = Vec::new();
-    for n in 1..=4 {
+    for n in 1..=6 {
         burst.extend(frames::encode(b'A', &[n; 8640]).unwrap());
+    }
+    // More than the four-slot queue. Mic EOF must leave the speaker reader
+    // alive until it drains the socket, including the final frame.
+    if mic_first {
+        drop(mic);
+        sleep(Duration::from_millis(50)).await;
     }
     speaker.write_all(&burst).await.unwrap();
     speaker.shutdown().await.unwrap();
@@ -687,7 +558,7 @@ async fn voice_speaker_fin_drains_every_accepted_frame_before_ended() {
                 let frame: Value = serde_json::from_slice(&payload).unwrap();
                 if frame["state"] == "ended" {
                     assert_eq!(frame["reason"], "agy_ended");
-                    assert_eq!(next, 5);
+                    assert_eq!(next, 7);
                     break;
                 }
             }
@@ -695,19 +566,23 @@ async fn voice_speaker_fin_drains_every_accepted_frame_before_ended() {
     })
     .await
     .unwrap();
-    host.ended("agy_ended", false).await;
+    host.ended("agy_ended").await;
 }
 
 #[tokio::test]
 async fn voice_natural_drain_respects_existing_phone_queue_and_hangup_skips_tail() {
     for natural in [true, false] {
         let (local, mut peer) = UnixStream::pair().unwrap();
-        let phone = Phone::new(local);
+        let mut phone = Phone::new(local);
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         assert!(phone.send(frames::encode(b'A', b"first").unwrap()));
         tx.try_send(b"last".to_vec()).unwrap();
         let end = frames::json(b'S', &json!({"state":"ended"})).unwrap();
-        phone.finish(end, natural.then_some(&mut rx)).await;
+        drop(tx);
+        if natural {
+            assert!(!phone.drain(&mut rx).await);
+        }
+        phone.finish(end).await;
         assert_eq!(
             frames::read(&mut peer, false).await.unwrap(),
             (b'A', b"first".to_vec())
@@ -719,5 +594,27 @@ async fn voice_natural_drain_respects_existing_phone_queue_and_hangup_skips_tail
             );
         }
         assert_eq!(frames::read(&mut peer, false).await.unwrap().0, b'S');
+    }
+}
+
+#[tokio::test]
+async fn voice_hangup_interrupts_a_natural_drain() {
+    for api in [false, true] {
+        let host = Host::start().await;
+        let mut phone = host.attach().await;
+        let (mic, _speaker) = host.agy().await;
+        phone_state(&mut phone, "listening").await;
+        drop(mic);
+        sleep(Duration::from_millis(50)).await;
+        if api {
+            send_hangup(&host.dir.0, call_id(&host.dir.0)).unwrap();
+        } else {
+            control(&mut phone, json!({"op":"hangup"})).await;
+        }
+        let end = timeout(Duration::from_secs(1), phone_state(&mut phone, "ended"))
+            .await
+            .unwrap();
+        assert_eq!(end["reason"], "hangup");
+        host.ended("hangup").await;
     }
 }

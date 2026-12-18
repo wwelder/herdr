@@ -1988,23 +1988,7 @@ impl PaneRuntimeIo {
                 input_ledger.note_queued();
                 let (reply_tx, reply_rx) = std::sync::mpsc::channel();
                 std::thread::spawn(move || {
-                    #[cfg(unix)]
-                    let withheld = !text.is_empty()
-                        && guard
-                            .as_ref()
-                            .is_some_and(|g| g.check_text && !(g.occupant_unchanged)());
-                    #[cfg(not(unix))]
-                    let withheld = false;
-                    let result = if withheld {
-                        if let Some(watch) = guard.as_ref().and_then(|g| g.watch.as_ref()) {
-                            watch
-                                .abandoned
-                                .store(true, std::sync::atomic::Ordering::SeqCst);
-                        }
-                        Err(crate::pty::actor::submission_text_unwritten(
-                            &std::io::Error::other("submission withheld"),
-                        ))
-                    } else if text.is_empty() {
+                    let result = if text.is_empty() {
                         Ok(())
                     } else {
                         sender.try_send(text).map_err(|err| {

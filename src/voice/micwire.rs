@@ -20,6 +20,7 @@ pub(super) const OK: &[u8] = b"\nJETSKI-AUDIO/1 OK\n";
 pub(super) enum Leg {
     Mic,
     Speaker(u32),
+    Unsupported,
 }
 
 pub(super) async fn reject(stream: &mut (impl AsyncWrite + Unpin), reason: &str) {
@@ -29,9 +30,7 @@ pub(super) async fn reject(stream: &mut (impl AsyncWrite + Unpin), reason: &str)
     let _ = stream.shutdown().await;
 }
 
-pub(super) async fn classify(
-    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
-) -> io::Result<Leg> {
+pub(super) async fn classify(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Leg> {
     // Do not read beyond the LF. An incomplete hello is never a silent mic.
     let mut line = Vec::new();
     let result = timeout(HELLO_WAIT, async {
@@ -66,11 +65,7 @@ pub(super) async fn classify(
         _ => {}
     }
     tracing::warn!(bytes = line.len(), "unsupported voice hello or rate");
-    reject(stream, "unsupported").await;
-    Err(io::Error::new(
-        io::ErrorKind::InvalidData,
-        "unsupported voice hello",
-    ))
+    Ok(Leg::Unsupported)
 }
 
 pub(super) async fn audio(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>> {
@@ -171,7 +166,8 @@ mod tests {
         for hello in ["JETSKI-AUDIO/1 speaker rate=0\n", "other\n", "JETSKI"] {
             let (mut agy, mut host) = duplex(128);
             agy.write_all(hello.as_bytes()).await.unwrap();
-            assert!(classify(&mut host).await.is_err());
+            assert_eq!(classify(&mut host).await.unwrap(), Leg::Unsupported);
+            reject(&mut host, "unsupported").await;
             let mut reply = Vec::new();
             agy.read_to_end(&mut reply).await.unwrap();
             assert_eq!(reply, b"\nJETSKI-AUDIO/1 ERR unsupported\n");

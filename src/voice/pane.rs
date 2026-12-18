@@ -1,86 +1,60 @@
-//! The host is a local JSON API client. It never interacts with a PTY directly.
+//! Read-only captions for the pinned terminal. Process and socket identity
+//! come from the kernel independently of the snapshot API.
 use std::io;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::api::client::{ApiClient, ConnectionTarget};
-use crate::api::schema::{Method, Request, VoiceAction, VoicePaneParams, VoiceTarget};
-use serde_json::Value;
-use std::net::SocketAddr;
+use crate::api::schema::{Method, Request, VoiceTarget};
 
 pub(super) trait Pane: Send + Sync + 'static {
+    fn alive(&self) -> bool;
     fn verify_peer(&self, peer: SocketAddr, local: SocketAddr) -> bool;
-    fn command(&self, action: VoiceAction) -> io::Result<()>;
     fn snapshot(&self) -> io::Result<Snapshot>;
 }
 
 pub(super) struct LocalPane {
-    call_id: String,
     client: ApiClient,
     target: VoiceTarget,
 }
 
 impl LocalPane {
-    pub fn new(call_id: String, target: VoiceTarget, socket: Option<PathBuf>) -> Self {
+    pub fn new(target: VoiceTarget, socket: Option<PathBuf>) -> Self {
         let client = socket.map_or_else(ApiClient::local, |path| {
             ApiClient::for_target(ConnectionTarget::SocketPath(path))
         });
-        Self {
-            call_id,
-            client,
-            target,
-        }
-    }
-
-    fn request(&self, action: VoiceAction) -> io::Result<Value> {
-        let timeout = match action {
-            VoiceAction::Start => Duration::from_secs(2),
-            VoiceAction::Stop => Duration::from_millis(750),
-            _ => Duration::from_millis(400),
-        };
-        let request = Request {
-            id: "voice-call-host".into(),
-            method: Method::VoiceCallPane(VoicePaneParams {
-                call_id: self.call_id.clone(),
-                deadline_unix_ms: super::state::unix_ms()
-                    .saturating_add(timeout.as_millis() as u64),
-                target: self.target.clone(),
-                action,
-            }),
-        };
-        let mut response = self
-            .client
-            .request_value_bounded(&request, 1024 * 1024, timeout, None)
-            .map_err(io::Error::other)?;
-        if let Some(error) = response.get("error") {
-            if error["code"] == "agent_changed" {
-                return Err(io::Error::new(io::ErrorKind::NotFound, "agent_changed"));
-            }
-            return Err(io::Error::other(
-                error["code"].as_str().unwrap_or("api_error").to_owned(),
-            ));
-        }
-        response
-            .get_mut("result")
-            .map(Value::take)
-            .ok_or_else(|| io::Error::other("missing API result"))
+        Self { client, target }
     }
 }
 
 impl Pane for LocalPane {
-    fn verify_peer(&self, peer: SocketAddr, local: SocketAddr) -> bool {
-        // Reconfirm occupancy after OS lookup. Only the pinned agy (or its
-        // descendant), still in front of the original terminal, may stream.
-        crate::platform::voice_peer_in_pane(peer, local, self.target.pin.pid) == Some(true)
-            && self.snapshot().is_ok()
+    fn alive(&self) -> bool {
+        self.target.pin.alive()
     }
 
-    fn command(&self, action: VoiceAction) -> io::Result<()> {
-        self.request(action).map(|_| ())
+    fn verify_peer(&self, peer: SocketAddr, local: SocketAddr) -> bool {
+        crate::platform::voice_peer_matches(peer, local, self.target.pin.pid)
     }
 
     fn snapshot(&self) -> io::Result<Snapshot> {
-        let screen = self.request(VoiceAction::Snapshot)?;
+        if !self.alive() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "agent_changed"));
+        }
+        let request = Request {
+            id: "voice-call-host".into(),
+            method: Method::VoiceCallSnapshot(self.target.clone()),
+        };
+        let response = self
+            .client
+            .request_value_bounded(&request, 1024 * 1024, Duration::from_millis(400), None)
+            .map_err(io::Error::other)?;
+        if let Some(error) = response.get("error") {
+            return Err(io::Error::other(
+                error["code"].as_str().unwrap_or("api_error").to_owned(),
+            ));
+        }
+        let screen = &response["result"];
         let mut snapshot = Snapshot::parse(
             screen["text"]
                 .as_str()
@@ -100,9 +74,6 @@ impl Pane for LocalPane {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Snapshot {
     pub pane_id: Option<String>,
-    /// A consistent pair of live state and F6 label confirms agy's gate.
-    pub muted: Option<bool>,
-    pub live_clock: Option<String>,
     pub live: bool,
     pub stopped: bool,
     pub working: bool,
@@ -124,22 +95,7 @@ impl Snapshot {
                 .is_some_and(crate::terminal::is_live_voice_row)
             {
                 snapshot.live = true;
-                snapshot.live_clock = line.split_once(" · ").map(|(clock, _)| clock.to_owned());
-                let mut fields = line.split(" · ").skip(1);
-                let state = fields.next();
-                snapshot.speaking = state == Some("speaking");
-                let mut tail = line.rsplit(" · ");
-                let hangup = tail.next();
-                let control = tail.next();
-                if matches!(hangup, Some("esc hang up" | "f7 hang up")) {
-                    snapshot.muted = match (state, control) {
-                        (Some("muted"), Some("f6 unmute")) => Some(true),
-                        (Some("listening" | "speaking" | "thinking"), Some("f6 mute")) => {
-                            Some(false)
-                        }
-                        _ => None,
-                    };
-                }
+                snapshot.speaking = line.split(" · ").nth(1) == Some("speaking");
                 snapshot.user_caption = line
                     .split_once(" · You:")
                     .map(|(_, text)| {
@@ -283,6 +239,27 @@ fn apply_sgr(params: &str, color: &mut Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_start_token_skips_snapshot_even_for_the_same_executable() {
+        let pid = std::process::id();
+        let mut pin = crate::api::schema::AgyPin {
+            pid,
+            start: crate::platform::process_start_token(pid).unwrap(),
+            executable: crate::platform::process_executable(pid).unwrap(),
+        };
+        assert!(pin.alive());
+        pin.start ^= 1;
+        let pane = LocalPane::new(
+            VoiceTarget {
+                terminal_id: "gone".into(),
+                pin,
+            },
+            Some(PathBuf::new()),
+        );
+        assert!(!pane.alive());
+        assert_eq!(pane.snapshot().unwrap_err().to_string(), "agent_changed");
+    }
 
     #[test]
     fn bottom_live_row_supersedes_old_stop_and_skips_draft() {

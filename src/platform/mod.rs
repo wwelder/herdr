@@ -461,23 +461,23 @@ pub(crate) fn unix_stream_peer_pid(stream: &std::os::unix::net::UnixStream) -> O
     socket_peer_pid(stream.as_raw_fd())
 }
 
-/// Admission requires a positive match against the pinned agy process tree.
+/// Admission requires a positive match against the pinned agy pid itself.
 #[cfg(all(unix, any(target_os = "linux", target_os = "macos")))]
-pub(crate) fn voice_peer_in_pane(
+pub(crate) fn voice_peer_matches(
     peer: std::net::SocketAddr,
     local: std::net::SocketAddr,
     agent_pid: u32,
-) -> Option<bool> {
-    unix_common::process_descends_from(voice_peer_pid(peer, local, agent_pid)?, agent_pid, None)
+) -> bool {
+    voice_peer_pid(peer, local, agent_pid) == Some(agent_pid)
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-pub(crate) fn voice_peer_in_pane(
+pub(crate) fn voice_peer_matches(
     _peer: std::net::SocketAddr,
     _local: std::net::SocketAddr,
     _agent_pid: u32,
-) -> Option<bool> {
-    None
+) -> bool {
+    false
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

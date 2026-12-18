@@ -1039,6 +1039,33 @@ impl PtyIoActorRunner {
         };
         if Instant::now() >= *deadline {
             let enter = enter.clone();
+            let occupant_changed = self
+                .active_submission
+                .as_ref()
+                .and_then(|submission| submission.guard.as_ref())
+                .is_some_and(|guard| !(guard.occupant_unchanged)());
+            if occupant_changed {
+                let submission = self.active_submission.take().unwrap();
+                if let Some(watch) = submission
+                    .guard
+                    .as_ref()
+                    .and_then(|guard| guard.watch.as_ref())
+                {
+                    watch
+                        .abandoned
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                tracing::warn!(
+                    event = "pty.submission.withheld",
+                    subsystem = "pty",
+                    "delayed PTY input withheld: pane occupant changed during the submit delay"
+                );
+                let _ = submission.reply.send(Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "pane occupant changed before prompt submission",
+                )));
+                return;
+            }
             if enter.is_empty() {
                 let submission = self.active_submission.take().unwrap();
                 let _ = submission.reply.send(Ok(()));
@@ -1098,27 +1125,6 @@ impl PtyIoActorRunner {
 
     fn flush_pending_writes_once(&mut self) -> std::io::Result<Option<SubmissionBoundary>> {
         while let Some(write) = self.pending_writes.front() {
-            // Scheduling and readiness can be arbitrarily far apart. Check
-            // adjacent to write(2), including after EAGAIN or a partial write.
-            if let Some(boundary) = write.boundary {
-                if self
-                    .active_submission
-                    .as_ref()
-                    .and_then(|s| s.guard.as_ref())
-                    .is_some_and(|guard| {
-                        (guard.check_text || boundary == SubmissionBoundary::Enter)
-                            && !(guard.occupant_unchanged)()
-                    })
-                {
-                    self.pending_writes.pop_front();
-                    self.current_write_offset = 0;
-                    self.fail_active_submission(std::io::Error::new(
-                        std::io::ErrorKind::Interrupted,
-                        "pane occupant changed or submission expired before PTY write",
-                    ));
-                    continue;
-                }
-            }
             let chunk = &write.bytes[self.current_write_offset..];
             match self.file.as_ref().write(chunk) {
                 Ok(0) => {
@@ -1315,68 +1321,6 @@ mod tests {
         assert!(!runner.handle_data_command(PtyIoDataCommand::WriteUserInput(Bytes::new())));
 
         assert!(runner.pending_writes.is_empty());
-    }
-
-    #[test]
-    fn voice_guard_is_checked_at_each_write_and_preserves_unrelated_input() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        for (text, key, allow_text) in [
-            (&b"/voice live"[..], &b"\r"[..], false),
-            (b"/voice stop", b"\r", true),
-            (b"", b"\x1b[17~", false),
-        ] {
-            let (mut runner, mut peer) = actor_runner_for_unit_test();
-            let valid = Arc::new(AtomicBool::new(true));
-            let check = valid.clone();
-            let (reply, done) = std_mpsc::channel();
-            let watch = Arc::new(crate::terminal::PromptSubmitWatch::default());
-            runner.handle_data_command(PtyIoDataCommand::SubmitUserInput {
-                text: Bytes::copy_from_slice(text),
-                enter: Bytes::copy_from_slice(key),
-                delay: Duration::ZERO,
-                guard: Some(crate::pty::SubmissionGuard {
-                    check_text: true,
-                    occupant_unchanged: Arc::new(move || check.load(Ordering::SeqCst)),
-                    watch: Some(watch.clone()),
-                }),
-                reply,
-            });
-            if allow_text {
-                let boundary = runner.flush_pending_writes_once().unwrap().unwrap();
-                runner.complete_submission_boundary(boundary);
-                let mut bytes = vec![0; text.len()];
-                peer.read_exact(&mut bytes).unwrap();
-                assert_eq!(bytes, text);
-            } else if !text.is_empty() {
-                // Make the first authorized text write hit EAGAIN. Free
-                // space before invalidating the call and retrying the write.
-                let mut filled = 0;
-                for chunk in [&[0u8; 8192][..], &[0u8][..]] {
-                    loop {
-                        match runner.file.as_ref().write(chunk) {
-                            Ok(0) => panic!("actor socket closed"),
-                            Ok(n) => filled += n,
-                            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
-                            Err(err) => panic!("filling actor socket: {err}"),
-                        }
-                    }
-                }
-                assert_eq!(runner.flush_pending_writes_once().unwrap(), None);
-                assert!(runner.active_submission.is_some());
-                peer.read_exact(&mut vec![0; filled]).unwrap();
-            }
-            runner.schedule_submission_enter();
-            // Already queued and scheduled, still awaiting fd readiness.
-            valid.store(false, Ordering::SeqCst);
-            runner.enqueue_write(Bytes::from_static(b"next"));
-            assert_eq!(runner.flush_pending_writes_once().unwrap(), None);
-            assert!(done.try_recv().unwrap().is_err());
-            assert!(watch.abandoned.load(Ordering::SeqCst));
-            assert!(!watch.submitted.load(Ordering::SeqCst));
-            let mut bytes = [0; 4];
-            peer.read_exact(&mut bytes).unwrap();
-            assert_eq!(&bytes, b"next");
-        }
     }
 
     #[test]

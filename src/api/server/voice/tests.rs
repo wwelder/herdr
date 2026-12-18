@@ -9,6 +9,8 @@ struct FakeHost {
     app: test_app::Harness,
     mic: Option<Option<String>>,
     verified: bool,
+    replaced: bool,
+    draft: bool,
     lookups: Cell<usize>,
     spawns: Cell<usize>,
     end_reason: Option<&'static str>,
@@ -60,6 +62,8 @@ impl FakeHost {
             app,
             mic: Some(Some(format!("127.0.0.1:{}", voice::voice_port()))),
             verified: true,
+            replaced: false,
+            draft: false,
             lookups: Cell::default(),
             spawns: Cell::default(),
             end_reason: None,
@@ -131,8 +135,8 @@ impl CallHost for FakeHost {
         }
         Ok(Foreground {
             pin: AgyPin {
-                pid: 42,
-                start: 123456,
+                pid: 0,
+                start: u64::from(self.replaced),
                 executable: "/test/agy".into(),
             },
             microphone: self.mic.clone(),
@@ -169,9 +173,9 @@ impl CallHost for FakeHost {
                 "--terminal-id",
                 &terminal_id,
                 "--agent-pid",
-                "42",
+                "0",
                 "--agent-start",
-                "123456",
+                if self.replaced { "1" } else { "0" },
                 "--agent-executable",
                 "/test/agy",
                 "--port",
@@ -196,6 +200,14 @@ impl CallHost for FakeHost {
             call.ended_unix_ms = Some(now_ms());
         } else {
             self.hold(id);
+            // Draw the box only after the server has spawned the host.
+            let draft = if self.draft { "draft" } else { "" };
+            self.app.control.send(Box::new(move |app| {
+                let pane = app.state.workspaces[0].tabs[0].root_pane;
+                let runtime = app.state.runtime_for_pane_in_workspace(&app.terminal_runtimes, 0, pane).unwrap();
+                let rule = "─".repeat(40);
+                runtime.test_process_pty_bytes(format!("{rule}\r\n\x1b[94m>\x1b[39m {draft}\r\n{rule}\r\n? for shortcuts\x1b[2;3H").as_bytes());
+            })).unwrap();
         }
         self.write(&call);
         Ok(call.pid)
@@ -216,6 +228,9 @@ impl CallHost for FakeHost {
     fn terminate(&self, pid: u32, call_id: &str) -> io::Result<()> {
         assert_eq!(pid, std::process::id());
         self.stops.borrow_mut().push("terminate");
+        if self.ignore_stop {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         self.end(call_id);
         Ok(())
     }
@@ -267,6 +282,14 @@ fn unreadable_environment_allows_start_by_pane_and_returns_attach_command() {
     host.mic = None;
     let result = &host.start(&host.app.pane_ids[0])["result"];
     assert_eq!(host.spawns.get(), 1);
+    assert_eq!(
+        host.app.pty_text(0, Duration::from_millis(50)),
+        "/voice live\r"
+    );
+    assert_eq!(
+        host.app.granted_turn_origin(),
+        (Some(crate::terminal::TurnOrigin::Mine), 0)
+    );
     let id = result["call_id"].as_str().unwrap();
     assert_eq!(
         result,
@@ -299,7 +322,7 @@ fn maps_host_start_failures_including_losing_a_concurrent_start() {
     let mut host = FakeHost::new();
     host.end_reason = Some("port_in_use");
     assert_eq!(host.start("llm-opt")["error"]["code"], "voice_port_in_use");
-    host.end_reason = Some("error:input_box_has_text");
+    host.end_reason = Some("error:bind");
     assert_eq!(host.start("llm-opt")["error"]["code"], "voice_start_failed");
     host.end_reason = Some("busy");
     let busy = host.start("llm-opt");
@@ -449,8 +472,30 @@ fn unconfirmed_hangup_reports_timeout() {
     host.ignore_stop = true;
     host.hold("active");
     host.write(&fixture("active", now_ms()));
-    assert!(matches!(
-        stop("active", &host, Duration::ZERO),
-        Err(Failure::Error("timeout", _))
-    ));
+    for socket_error in [false, true] {
+        host.socket_error = socket_error;
+        assert!(matches!(
+            stop("active", &host, Duration::ZERO),
+            Err(Failure::Error("timeout", _))
+        ));
+    }
+    assert_eq!(*host.stops.borrow(), ["hangup", "hangup", "terminate"]);
+}
+
+#[test]
+fn voice_start_cancels_bound_host_and_preserves_prompt_error() {
+    for replaced in [false, true] {
+        let mut host = FakeHost::new();
+        host.replaced = replaced;
+        host.draft = true;
+        let error = host.start("llm-opt");
+        let code = if replaced {
+            "agent_changed"
+        } else {
+            "input_box_has_text"
+        };
+        assert_eq!(error["error"]["code"], code, "{error}");
+        assert_eq!(*host.stops.borrow(), ["hangup"]);
+        assert!(host.app.pty.try_recv().is_err());
+    }
 }

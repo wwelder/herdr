@@ -56,7 +56,7 @@ const TABLE: &[(&str, &str)] = &[
     ("voice.call.stop", "terminal"),
     ("voice.call.status", "terminal"),
     ("voice.call.probe", "-"),
-    ("voice.call.pane", "-"),
+    ("voice.call.snapshot", "-"),
     ("guest.invite.create", "terminal"),
     ("guest.list", "terminal"),
     ("guest.revoke", "terminal"),

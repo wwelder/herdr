@@ -1,5 +1,5 @@
-//! Owner-only calls. Only the target lookup touches the app loop. In particular,
-//! the host needs that loop free to send its own prompt during start and stop.
+//! Owner-only calls. Keep process startup and socket waits off the app
+//! thread. Dispatch the single guarded prompt only after the host is ready.
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use super::{
     dispatch_to_app_with_timeout, error_response_json, ApiRequestSender, APP_RESPONSE_TIMEOUT,
 };
-use crate::api::schema::AgyPin;
+use crate::api::schema::{AgyPin, VoiceTarget};
 use crate::api::schema::{
     Method, Request, ResponseResult, SuccessResponse, VoiceCallInfo, VoiceCallStartParams,
     VoiceCallStartResult, VoiceCallStatusResult, VoiceCallStopResult,
@@ -21,7 +21,7 @@ const POLL: Duration = Duration::from_millis(25);
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
 enum Failure {
-    Probe(String),
+    App(String),
     Error(&'static str, String),
     Busy {
         call_id: Option<String>,
@@ -38,7 +38,7 @@ impl From<io::Error> for Failure {
 impl Failure {
     fn response(self, id: String) -> String {
         match self {
-            Self::Probe(response) => response,
+            Self::App(response) => response,
             Self::Error(code, message) => error_response_json(id, code, message),
             Self::Busy { call_id, pane_id } => serde_json::json!({
                 "id": id,
@@ -84,9 +84,6 @@ impl CallHost for LocalHost {
             .and_then(AgyPin::resolve)
             .ok_or_else(unavailable)?;
         let microphone = crate::platform::process_env_var(pin.pid, crate::voice_env::MIC_ENV);
-        if !pin.matches(shell_pid) {
-            return Err(unavailable());
-        }
         Ok(Foreground { pin, microphone })
     }
 
@@ -157,7 +154,7 @@ fn start(
     let response = dispatch_to_app_with_timeout(
         Request {
             id: id.into(),
-            method: Method::VoiceCallProbe(params),
+            method: Method::VoiceCallProbe(params.clone()),
         },
         api_tx,
         Some(APP_RESPONSE_TIMEOUT),
@@ -173,7 +170,7 @@ fn start(
         ..
     }) = serde_json::from_str(&response)
     else {
-        return Err(Failure::Probe(response));
+        return Err(Failure::App(response));
     };
 
     let port = voice::voice_port();
@@ -262,6 +259,40 @@ fn start(
         }
         std::thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
     }
+    let response = dispatch_to_app_with_timeout(
+        Request {
+            id: id.into(),
+            method: Method::VoiceCallStart(VoiceCallStartParams {
+                ready: Some((
+                    VoiceTarget {
+                        terminal_id,
+                        pin: foreground.pin,
+                    },
+                    pid,
+                )),
+                ..params
+            }),
+        },
+        api_tx,
+        None,
+    );
+    let Ok(SuccessResponse {
+        result: ResponseResult::AgentPrompted {
+            agent: prompted, ..
+        },
+        ..
+    }) = serde_json::from_str(&response)
+    else {
+        // Preserve the original guard error. This is a control socket, so a
+        // reconnecting phone cannot replace the hangup.
+        if let Err(err) = host.hangup(&dir, &call_id) {
+            tracing::warn!(%err, %call_id, "failed to cancel refused voice start");
+            if let Err(err) = host.terminate(pid, &call_id) {
+                tracing::warn!(%err, %call_id, "could not terminate voice host");
+            }
+        }
+        return Err(Failure::App(response));
+    };
     Ok(ResponseResult::VoiceCallStarted(VoiceCallStartResult {
         attach: vec![
             "herdr".into(),
@@ -270,7 +301,7 @@ fn start(
             call_id.clone(),
         ],
         call_id,
-        pane_id,
+        pane_id: prompted.pane_id,
         agent,
         port,
         state: "starting".into(),
@@ -291,7 +322,11 @@ fn stop(call_id: &str, host: &impl CallHost, timeout: Duration) -> Result<Respon
         let deadline = Instant::now() + timeout;
         if let Err(err) = host.hangup(&dir, call_id) {
             tracing::warn!(%err, %call_id, "voice socket hangup failed, trying SIGTERM");
-            host.terminate(call.pid, call_id)?;
+            if let Err(err) = host.terminate(call.pid, call_id) {
+                // The host can still end independently. Only a confirmed
+                // terminal record counts as success before the deadline.
+                tracing::warn!(%err, %call_id, "could not signal voice host");
+            }
         }
         loop {
             call = read_call(&dir, call_id)?;

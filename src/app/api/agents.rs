@@ -11,14 +11,6 @@ use crate::app::App;
 
 use super::responses::{encode_error, encode_error_body, encode_success};
 
-/// A caller with a kernel-verified occupant supplies the already resolved
-/// terminal and its write guard together. Never re-resolve by a mutable name.
-pub(super) struct PinnedPrompt {
-    pub target: crate::app::terminal_targets::TerminalTarget,
-    pub expected: crate::detect::Agent,
-    pub current: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
-}
-
 const AGENT_PROMPT_SUBMIT_DELAY: Duration = Duration::from_millis(300);
 /// Input written to a pane less than this long ago may not show in its agent's
 /// input box yet, so `agent.prompt_into_empty_box` does not read the box until
@@ -100,41 +92,6 @@ impl App {
                     crate::api::default_capabilities(),
                     self.topics_config.usable_omp_binary().is_some(),
                 ),
-            },
-        )
-    }
-
-    /// Resolve one local pane and its current agent atomically. The connection
-    /// thread does the process inspection and waits for the host off the app loop.
-    #[cfg(unix)]
-    pub(super) fn handle_voice_call_probe(&self, id: String, target: &str) -> String {
-        let (ws_idx, pane) = match self.parse_current_public_pane_id(target) {
-            Some(pane) => pane,
-            None => match self.resolve_agent_target(target) {
-                Ok(resolved) => (resolved.ws_idx, resolved.pane_id),
-                Err(err) => return encode_error_body(id, self.agent_target_error_body(err)),
-            },
-        };
-        let Some(pane_id) = self.public_pane_id(ws_idx, pane) else {
-            return agent_not_found(id, target);
-        };
-        let terminal = self.state.workspaces[ws_idx]
-            .terminal_id(pane)
-            .and_then(|terminal_id| self.state.terminals.get(terminal_id));
-        let Some(terminal) = terminal else {
-            return agent_not_found(id, target);
-        };
-        let agent = terminal.agent_name.clone().unwrap_or_else(|| "agy".into());
-        let shell_pid = self
-            .lookup_runtime_sender(ws_idx, pane)
-            .and_then(|runtime| runtime.child_pid());
-        encode_success(
-            id,
-            ResponseResult::VoiceCallProbed {
-                terminal_id: terminal.id.to_string(),
-                pane_id,
-                agent,
-                shell_pid,
             },
         )
     }
@@ -512,19 +469,7 @@ impl App {
             crate::api::schema::Method::AgentPromptIntoEmptyBox(params) => (params, true),
             _ => return false,
         };
-        self.handle_guarded_agent_prompt(request.id, params, into_empty_box, None, respond_to)
-    }
-
-    pub(super) fn handle_guarded_agent_prompt(
-        &mut self,
-        id: String,
-        params: AgentPromptParams,
-        into_empty_box: bool,
-        pin: Option<PinnedPrompt>,
-        respond_to: std::sync::mpsc::Sender<String>,
-    ) -> bool {
-        let validated = match self.validate_agent_prompt(id, &params, into_empty_box, pin.as_ref())
-        {
+        let validated = match self.validate_agent_prompt(request.id, &params, into_empty_box) {
             Ok(validated) => validated,
             Err(response) => {
                 let _ = respond_to.send(response);
@@ -583,7 +528,7 @@ impl App {
             ));
             return true;
         }
-        match self.submit_agent_prompt(validated, &params, pin.map(|pin| pin.current)) {
+        match self.submit_agent_prompt(validated, &params) {
             Ok(submission) => {
                 if let Err(std::sync::mpsc::SendError(submission)) = handoff_tx.send(submission) {
                     // The waiter is gone: nobody will report this submission.
@@ -1299,7 +1244,6 @@ impl App {
         id: String,
         params: &AgentPromptParams,
         into_empty_box: bool,
-        pin: Option<&PinnedPrompt>,
     ) -> Result<ValidatedAgentPrompt, String> {
         if params.text.is_empty() {
             return Err(encode_error(
@@ -1325,13 +1269,9 @@ impl App {
                 }
             }
         }
-        let resolved = if let Some(pin) = pin {
-            pin.target.clone()
-        } else {
-            match self.resolve_agent_target(&params.target) {
-                Ok(resolved) => resolved,
-                Err(err) => return Err(encode_error_body(id, self.agent_target_error_body(err))),
-            }
+        let resolved = match self.resolve_agent_target(&params.target) {
+            Ok(resolved) => resolved,
+            Err(err) => return Err(encode_error_body(id, self.agent_target_error_body(err))),
         };
         let Some(terminal_id) = self
             .state
@@ -1388,10 +1328,7 @@ impl App {
                 ),
             ));
         }
-        let Some(expected_agent) = pin
-            .map(|pin| pin.expected)
-            .or_else(|| terminal.effective_known_agent())
-        else {
+        let Some(expected_agent) = terminal.effective_known_agent() else {
             return Err(agent_not_ready(id, &params.target));
         };
         if into_empty_box {
@@ -1427,7 +1364,7 @@ impl App {
         let Some(runtime) = self.lookup_runtime_sender(resolved.ws_idx, resolved.pane_id) else {
             return Err(agent_not_found(id, &params.target));
         };
-        if pin.is_none() && !super::super::agents::runtime_hosts_agent(runtime, expected_agent) {
+        if !super::super::agents::runtime_hosts_agent(runtime, expected_agent) {
             return Err(encode_error(
                 id,
                 "agent_not_ready",
@@ -1461,11 +1398,7 @@ impl App {
                 return Err(encode_error(id, code, message));
             }
         }
-        let Some(agent) = (if pin.is_some() {
-            self.pane_agent_info(resolved.ws_idx, resolved.pane_id)
-        } else {
-            self.agent_info(resolved.ws_idx, resolved.pane_id)
-        }) else {
+        let Some(agent) = self.agent_info(resolved.ws_idx, resolved.pane_id) else {
             return Err(agent_not_found(id, &params.target));
         };
         if into_empty_box {
@@ -1498,7 +1431,6 @@ impl App {
         &mut self,
         validated: ValidatedAgentPrompt,
         params: &AgentPromptParams,
-        pin: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
     ) -> Result<PromptSubmission, String> {
         let ValidatedAgentPrompt {
             id,
@@ -1549,6 +1481,7 @@ impl App {
         // Bind the occupant baseline HERE, before a single byte is written.
         // Capturing it after the blocking acknowledgement would adopt whatever
         // occupies the pane by then as the expected occupant.
+        let expected_group = super::super::agents::capture_occupant_group(runtime);
         let (text, enter) =
             crate::app::api_helpers::encode_api_submission_parts(runtime, &params.text);
         #[cfg(windows)]
@@ -1561,25 +1494,12 @@ impl App {
         };
         let composer_baseline = runtime.detection_content_seq();
         let submit_watch = std::sync::Arc::new(crate::terminal::PromptSubmitWatch::default());
-        #[cfg(unix)]
-        let check_text = pin.is_some();
-        let occupant_unchanged = if let Some(current) = pin {
-            if !current() {
-                return Err(encode_error(
-                    id,
-                    "agent_changed",
-                    "the original call or agent left before submission",
-                ));
-            }
-            current
-        } else {
-            let group = super::super::agents::capture_occupant_group(runtime);
-            super::super::agents::runtime_agent_guard(runtime, expected_agent, group).into()
-        };
         let guard = crate::pty::actor::SubmissionGuard {
-            occupant_unchanged,
-            #[cfg(unix)]
-            check_text,
+            occupant_unchanged: std::sync::Arc::new(super::super::agents::runtime_agent_guard(
+                runtime,
+                expected_agent,
+                expected_group,
+            )),
             watch: Some(std::sync::Arc::clone(&submit_watch)),
         };
         let completion = runtime
@@ -2010,7 +1930,7 @@ fn agent_not_ready(id: String, target: &str) -> String {
     )
 }
 
-fn agent_not_found(id: String, target: &str) -> String {
+pub(super) fn agent_not_found(id: String, target: &str) -> String {
     encode_error(
         id,
         "agent_not_found",
@@ -3093,8 +3013,6 @@ mod tests {
                 AGENT_PROMPT_SUBMIT_DELAY,
                 None,
                 Some(crate::pty::actor::SubmissionGuard {
-                    #[cfg(unix)]
-                    check_text: false,
                     occupant_unchanged: Arc::new(move || guard_flag.load(Ordering::SeqCst)),
                     watch: Some(Arc::clone(&abandoned)),
                 }),
@@ -3151,8 +3069,6 @@ mod tests {
                 AGENT_PROMPT_SUBMIT_DELAY,
                 None,
                 Some(crate::pty::actor::SubmissionGuard {
-                    #[cfg(unix)]
-                    check_text: false,
                     occupant_unchanged: Arc::new(|| true),
                     watch: Some(Arc::clone(&abandoned)),
                 }),
@@ -3195,8 +3111,6 @@ mod tests {
                 AGENT_PROMPT_SUBMIT_DELAY,
                 None,
                 Some(crate::pty::actor::SubmissionGuard {
-                    #[cfg(unix)]
-                    check_text: false,
                     occupant_unchanged: Arc::new(|| true),
                     watch: Some(Arc::clone(&watch)),
                 }),

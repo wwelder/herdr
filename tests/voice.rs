@@ -1,4 +1,4 @@
-#![cfg(unix)]
+#![cfg(any(target_os = "linux", target_os = "macos"))]
 
 //! Exercise the hidden SSH and host entry points with an isolated JSON API.
 use std::fs;
@@ -36,6 +36,42 @@ async fn response(stream: &mut (impl tokio::io::AsyncRead + Unpin), expected: u8
     }
 }
 
+// Pin the live test process. No terminal, agent or Herdr server is involved.
+#[cfg(target_os = "linux")]
+fn own_start_token() -> u64 {
+    fs::read_to_string("/proc/self/stat")
+        .unwrap()
+        .rsplit_once(')')
+        .unwrap()
+        .1
+        .split_whitespace()
+        .nth(19)
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+#[cfg(target_os = "macos")]
+fn own_start_token() -> u64 {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = std::mem::size_of_val(&info) as libc::c_int;
+    // SAFETY: the kernel writes into the sized buffer for our own process.
+    let info = unsafe {
+        assert_eq!(
+            libc::proc_pidinfo(
+                std::process::id() as _,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size
+            ),
+            size
+        );
+        info.assume_init()
+    };
+    info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
+}
+
 async fn voice_commands(root: &Path) {
     let app = if cfg!(debug_assertions) {
         "herdr-dev"
@@ -48,36 +84,22 @@ async fn voice_commands(root: &Path) {
     let socket = root.join("stub.sock");
     let api = UnixListener::bind(&socket).unwrap();
     let (requests, mut seen) = tokio::sync::mpsc::channel(8);
-    let expected_call = call_id.clone();
+    let pid = std::process::id();
+    let start = own_start_token();
+    let exe = std::env::current_exe().unwrap();
+    let expected = json!({
+        "terminal_id":"t-stable", "pin":{"pid":pid, "start":start, "executable":exe}
+    });
     let stub = tokio::spawn(async move {
         loop {
             let mut stream = BufReader::new(api.accept().await.unwrap().0);
             let mut line = String::new();
             stream.read_line(&mut line).await.unwrap();
             let request: Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(request["method"], "voice.call.pane");
-            assert_eq!(request["params"]["call_id"], expected_call);
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_millis() as u64;
-            let deadline = request["params"]["deadline_unix_ms"].as_u64().unwrap();
-            assert!(deadline > now && deadline <= now + 2000);
-            assert_eq!(
-                request["params"]["target"],
-                json!({
-                    "terminal_id":"t-stable", "pin":{"pid":42, "start":123456, "executable":"/test/agy"}
-                })
-            );
-            let result = match request["params"]["action"].as_str().unwrap() {
-                "snapshot" => {
-                    json!({"pane_id":"w2:p3","text":"● Live 00:01 · listening · You: welcome · f6 mute · f7 hang up","working":true})
-                }
-                action => {
-                    requests.send(json!(action)).await.unwrap();
-                    json!({})
-                }
-            };
+            assert_eq!(request["method"], "voice.call.snapshot");
+            assert_eq!(request["params"], expected);
+            let _ = requests.try_send(());
+            let result = json!({"pane_id":"w2:p3","text":"● Live 00:01 · listening · You: welcome · f6 mute · f7 hang up","working":true});
             let reply = json!({"id": request["id"], "result": result});
             stream
                 .write_all(format!("{reply}\n").as_bytes())
@@ -96,11 +118,11 @@ async fn voice_commands(root: &Path) {
             "--terminal-id",
             "t-stable",
             "--agent-pid",
-            "42",
+            &pid.to_string(),
             "--agent-start",
-            "123456",
+            &start.to_string(),
             "--agent-executable",
-            "/test/agy",
+            exe.to_str().unwrap(),
             "--agent-label",
             "fleet",
             "--port",
@@ -112,7 +134,7 @@ async fn voice_commands(root: &Path) {
         .arg(&socket)
         .spawn()
         .unwrap();
-    assert_eq!(seen.recv().await.unwrap(), "start");
+    seen.recv().await.unwrap();
     // The optional --active lookup uses the host registry. The returned
     // --call command must also work in a fresh SSH environment without it.
     let mut active = command(root)
@@ -142,7 +164,7 @@ async fn voice_commands(root: &Path) {
         initial = response(&mut stdout, b'S').await;
     }
     assert_eq!(initial["user_caption"], "welcome");
-    assert_eq!(initial["agy_muted"], false);
+    assert_eq!(initial["muted"], false);
     assert_eq!(initial["pane_id"], "w2:p3");
     let status: Value =
         serde_json::from_slice(&fs::read(dir.join(format!("{call_id}.json"))).unwrap()).unwrap();
@@ -151,12 +173,11 @@ async fn voice_commands(root: &Path) {
         .write_all(b"C\x0d\0\0\0{\"op\":\"mute\"}")
         .await
         .unwrap();
-    assert_eq!(seen.recv().await.unwrap(), "mute");
+    while response(&mut stdout, b'S').await["muted"] != true {}
     stdin
         .write_all(b"C\x0f\0\0\0{\"op\":\"hangup\"}")
         .await
         .unwrap();
-    assert_eq!(seen.recv().await.unwrap(), "stop");
     loop {
         let state = response(&mut stdout, b'S').await;
         if state["state"] == "ended" {
@@ -167,6 +188,7 @@ async fn voice_commands(root: &Path) {
     assert!(host.wait().await.unwrap().success());
     assert!(phone.wait().await.unwrap().success());
     stub.abort();
+    assert!(stub.await.unwrap_err().is_cancelled());
     assert!(dir.join(format!("{call_id}.log")).is_file());
     for id in [call_id.as_str(), "unknown"] {
         let result = command(root)

@@ -4,7 +4,7 @@ use std::process::Command;
 pub(in crate::platform) fn peer_pid(
     peer: SocketAddr,
     local: SocketAddr,
-    _agent_pid: u32,
+    agent_pid: u32,
 ) -> Option<u32> {
     // Restrict output to this connection's ephemeral port. Both ends can
     // appear, so still require the exact client-to-listener direction.
@@ -12,6 +12,8 @@ pub(in crate::platform) fn peer_pid(
         .args([
             "-nP",
             "-a",
+            "-p",
+            &agent_pid.to_string(),
             &format!("-iTCP:{}", peer.port()),
             "-sTCP:ESTABLISHED",
             "-Fpn",

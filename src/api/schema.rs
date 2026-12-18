@@ -324,9 +324,9 @@ operations::define_operations! {
     VoiceCallStart(VoiceCallStartParams) => "voice.call.start", false, false;
     VoiceCallStop(VoiceCallStopParams) => "voice.call.stop", false, false;
     VoiceCallStatus(VoiceCallStatusParams) => "voice.call.status", false, false;
-    /// Same-install voice host only. The server verifies the process before every operation.
+    /// Read-only styled snapshot for the same-install voice host.
     #[schemars(skip)]
-    VoiceCallPane(VoicePaneParams) => "voice.call.pane", false, false, cfg(unix);
+    VoiceCallSnapshot(VoiceTarget) => "voice.call.snapshot", false, false, cfg(unix);
     /// Internal lookup only. Never accept a client-supplied process id.
     #[serde(skip)]
     #[schemars(skip)]

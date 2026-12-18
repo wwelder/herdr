@@ -345,5 +345,11 @@ mod topic_tests {
             ),
             FencedAccess::Read
         );
+        assert_eq!(
+            access(
+                r#"{"id":"5","method":"events.subscribe","params":{"subscriptions":[{"type":"workspace.created"},{"type":"feed.changed"}]}}"#
+            ),
+            FencedAccess::Denied
+        );
     }
 }

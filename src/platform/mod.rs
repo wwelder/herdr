@@ -309,6 +309,27 @@ pub(crate) fn open_own_file(path: &std::path::Path, write: bool) -> std::io::Res
     }
 }
 
+/// What tells two versions of a file apart besides its size and modified time, so a file
+/// replaced by a rename that keeps both is still told from the one it replaced: on unix its
+/// inode and change time, on Windows its creation time; nothing elsewhere.
+pub(crate) fn file_version(metadata: &std::fs::Metadata) -> (u64, i64, i64) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        (metadata.ino(), metadata.ctime(), metadata.ctime_nsec())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        (metadata.creation_time(), 0, 0)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = metadata;
+        (0, 0, 0)
+    }
+}
+
 /// Whether `path` is a folder of this user's: `false` when nothing is there, `InvalidData` when
 /// something else is, such as a file, a link (or junction) to a folder, or on unix a folder
 /// another user owns. Windows checks no owner, as [`open_own_file`] says.

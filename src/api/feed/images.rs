@@ -48,7 +48,7 @@ const PENDING_KEEP: Duration = Duration::from_secs(60 * 60);
 /// How often the ticker looks for folders whose question is gone.
 const PRUNE_EVERY: Duration = Duration::from_secs(10 * 60);
 const PENDING_PREFIX: &str = ".pending-";
-const IMAGES_DIR: &str = "images";
+pub(super) const IMAGES_DIR: &str = "images";
 
 /// An ask's images, checked and moved out of staging, waiting for the ask's id. Travels
 /// with `feed.ask`/`feed.ask_wait` from the API thread, never over the wire.

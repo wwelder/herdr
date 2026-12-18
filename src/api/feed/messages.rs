@@ -25,11 +25,11 @@
 //! Nothing is removed for any other reason: not whether the card is still there.
 //!
 //! Each source's folder has one lock, `.lock` ([`lock_of`]), made again if it is missing. A
-//! writer (`feed.discuss`, the tick) holds it alone; a reader shares it and reads the folder
-//! whole, so it never sees a change half done. A request waits at most [`LOCK_WAIT`] for it,
-//! all of a listing's sources together; a source still busy then is said, never taken for one
-//! with no messages. The tick makes no store and no folder, and in a folder no more than its
-//! lock.
+//! writer (`feed.discuss`, the tick) opens it to write and holds it alone; a reader opens it
+//! only to read, shares it and reads the folder whole, so it never sees a change half done.
+//! A request waits at most [`LOCK_WAIT`] for it, all of a listing's sources together; a
+//! source still busy then is said, never taken for one with no messages. The tick makes no
+//! store and no folder, and in a folder no more than its lock.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -47,7 +47,7 @@ use super::{
 use crate::api::schema::{ErrorBody, FeedCardInfo, FeedDiscussParams, FeedMessage};
 
 /// A source's folder's lock.
-const LOCK: &str = ".lock";
+pub(super) const LOCK: &str = ".lock";
 const VERSION: u32 = 1;
 /// The longest message, in characters.
 const TEXT_MAX_CHARS: usize = 4000;
@@ -61,9 +61,9 @@ const NAME_MAX_BYTES: usize = 1024;
 /// The largest record read back: the text and names fit well within it.
 const RECORD_MAX_BYTES: u64 = 64 * 1024;
 /// How long a message is kept after it was sent: 90 days.
-const KEEP_SECS: i64 = 90 * 24 * 60 * 60;
+pub(super) const KEEP_SECS: i64 = 90 * 24 * 60 * 60;
 /// The longest a request waits for sources another holds: then they are said to be busy.
-const LOCK_WAIT: Duration = Duration::from_secs(5);
+pub(super) const LOCK_WAIT: Duration = Duration::from_secs(5);
 
 /// One message as herdr keeps it, written once.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,12 +113,12 @@ fn token_time(token: &str) -> Option<i64> {
 }
 
 /// Whether message `token` was sent [`KEEP_SECS`] before `now` or longer.
-fn expired(token: &str, now: OffsetDateTime) -> bool {
+pub(super) fn expired(token: &str, now: OffsetDateTime) -> bool {
     token_time(token).is_some_and(|at| now.unix_timestamp().saturating_sub(at) >= KEEP_SECS)
 }
 
 /// A name `feed.list` can list a source by: a visible folder name.
-fn is_source(name: &str) -> bool {
+pub(super) fn is_source(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= NAME_MAX_BYTES
         && !name.starts_with('.')
@@ -133,7 +133,7 @@ fn is_card_id(id: &str) -> bool {
 
 /// What names a source or card in the store: 32 lowercase hex digits of the SHA-256 of
 /// `name`, so a file name is short and plain whatever the name. The record says the names.
-fn key(name: &str) -> String {
+pub(super) fn key(name: &str) -> String {
     Sha256::digest(name.as_bytes())[..16]
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -294,7 +294,7 @@ fn info(record: Record) -> FeedMessage {
 }
 
 /// Waits until `deadline` for `take` to lock, trying at least once.
-fn lock_by(
+pub(super) fn lock_by(
     deadline: Instant,
     take: impl Fn() -> Result<(), std::fs::TryLockError>,
 ) -> std::io::Result<()> {
@@ -305,7 +305,7 @@ fn lock_by(
             Err(std::fs::TryLockError::WouldBlock) if Instant::now() >= deadline => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
-                    "busy: another holds its messages",
+                    "busy: another holds its lock",
                 ))
             }
             Err(std::fs::TryLockError::WouldBlock) => {
@@ -329,7 +329,7 @@ fn records(
         // No message has been kept for it.
         return Ok(Vec::new());
     };
-    let lock = lock_of(&folder)?;
+    let lock = lock_of(&folder, false)?;
     lock_by(deadline, || lock.try_lock_shared())?;
     locked_records(&folder, source, wanted, now)
 }
@@ -348,15 +348,16 @@ fn source_folder(store: &Path, source_key: &str) -> std::io::Result<Option<PathB
 /// The lock of a source's `folder`, made for the owner alone if it isn't there (a folder
 /// restored without it, say), and opened only as a regular file of the owner's: never through
 /// a link, nor waited on as a FIFO ([`crate::platform::open_own_file`]). Every reader and
-/// writer takes it here.
-fn lock_of(folder: &Path) -> std::io::Result<File> {
+/// writer takes it here. A writer, who locks it alone, opens it to `write` too, as an
+/// exclusive lock on an NFS mount needs; a reader only reads it, so a lock restored read-only
+/// still lets messages be read.
+pub(super) fn lock_of(folder: &Path, write: bool) -> std::io::Result<File> {
     let path = folder.join(LOCK);
     match create_private(&path, b"") {
         Err(err) if err.kind() != std::io::ErrorKind::AlreadyExists => return Err(err),
         _ => {}
     }
-    // Read and write: an exclusive lock on an NFS mount needs both.
-    crate::platform::open_own_file(&path, true).map_err(|err| {
+    crate::platform::open_own_file(&path, write).map_err(|err| {
         if err.kind() == std::io::ErrorKind::InvalidData {
             std::io::Error::new(err.kind(), format!("its lock is {err}"))
         } else {
@@ -432,11 +433,12 @@ fn unreadable(errors: &[String]) -> String {
 
 /// The messages at `now` about the cards `feed.list` lists (an entry's card is its `id` up
 /// to any `/`), each card's newest [`LIST_PER_CARD`], oldest first, and why any source's
-/// can't be listed. Always some: this host keeps messages.
+/// can't be listed, its sources read by `deadline`. Always some: this host keeps messages.
 pub(super) fn listed(
     store: &Path,
     cards: &[FeedCardInfo],
     now: OffsetDateTime,
+    deadline: Instant,
 ) -> (Option<Vec<FeedMessage>>, Option<String>) {
     let wanted: HashSet<(&str, &str)> = cards
         .iter()
@@ -448,7 +450,6 @@ pub(super) fn listed(
             (card.source.as_str(), id)
         })
         .collect();
-    let deadline = Instant::now() + LOCK_WAIT;
     let (messages, errors) = gather(store, &wanted, now, deadline, LIST_PER_CARD);
     (
         Some(messages),
@@ -517,7 +518,11 @@ fn kind(path: &Path) -> std::io::Result<Option<bool>> {
 /// Whether `folder` holds an entry `matches` takes that is a folder (`is_folder`) or a
 /// regular file, each found by its exact name as listed: on a filesystem that ignores case,
 /// `Q.json` is not `q.json`.
-fn holds(folder: &Path, matches: &dyn Fn(&str) -> bool, is_folder: bool) -> std::io::Result<bool> {
+pub(super) fn holds(
+    folder: &Path,
+    matches: &dyn Fn(&str) -> bool,
+    is_folder: bool,
+) -> std::io::Result<bool> {
     for name in names(folder)? {
         if matches(&name) && kind(&folder.join(&name))? == Some(is_folder) {
             return Ok(true);
@@ -564,17 +569,16 @@ fn card_known(feeds: &Path, source: &str, id: &str) -> std::io::Result<bool> {
     Ok(false)
 }
 
-/// The folder of `source` in `store`, made private (with the store) if it isn't there, and
-/// its lock, taken alone by `deadline`.
-fn take(store: &Path, source: &str, deadline: Instant) -> std::io::Result<(PathBuf, File)> {
+/// Makes `store` a folder for the owner alone, with the folders above it, if it isn't there;
+/// one that is no folder of the owner's, or a link, is neither followed nor changed, and is
+/// `gone`. Every writer to one of herdr's stores of the owner's words comes through here.
+pub(super) fn own_store(store: &Path, gone: &str) -> std::io::Result<()> {
     if let Some(parent) = store.parent() {
         std::fs::create_dir_all(parent)?;
     }
     private_dir(store)?;
-    // A store that is no folder of the owner's, or a link, is neither followed nor changed.
-    let gone = || std::io::Error::new(std::io::ErrorKind::NotFound, "the message store is gone");
     if !crate::platform::own_folder(store)? {
-        return Err(gone());
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, gone));
     }
     // A store made otherwise is made the owner's alone.
     #[cfg(unix)]
@@ -582,10 +586,19 @@ fn take(store: &Path, source: &str, deadline: Instant) -> std::io::Result<(PathB
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(store, std::fs::Permissions::from_mode(0o700))?;
     }
+    Ok(())
+}
+
+/// The folder of `source` in `store`, made private (with the store) if it isn't there, and
+/// its lock, taken alone by `deadline`.
+fn take(store: &Path, source: &str, deadline: Instant) -> std::io::Result<(PathBuf, File)> {
+    const GONE: &str = "the message store is gone";
+    let gone = || std::io::Error::new(std::io::ErrorKind::NotFound, GONE);
+    own_store(store, GONE)?;
     let source_key = key(source);
     private_dir(&store.join(&source_key))?;
     let folder = source_folder(store, &source_key)?.ok_or_else(gone)?;
-    let lock = lock_of(&folder)?;
+    let lock = lock_of(&folder, true)?;
     lock_by(deadline, || lock.try_lock())?;
     Ok((folder, lock))
 }
@@ -718,7 +731,7 @@ pub(super) fn tick(store: &Path, now: OffsetDateTime) {
 
 /// [`tick`]'s work on one source's folder.
 fn tidy(folder: &Path, now: OffsetDateTime) -> std::io::Result<()> {
-    let lock = lock_of(folder)?;
+    let lock = lock_of(folder, true)?;
     match lock.try_lock() {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => return Ok(()),

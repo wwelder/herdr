@@ -212,6 +212,9 @@ operations::define_operations! {
     /// The owner says something about a card without answering it.
     FeedDiscuss(FeedDiscussParams) => "feed.discuss", false, false;
     FeedMessages(FeedMessagesParams) => "feed.messages", false, false;
+    /// The owner opens a request for a source to take on ("+ New Card").
+    FeedCreate(FeedCreateParams) => "feed.create", false, false;
+    FeedRequests(EmptyParams) => "feed.requests", false, false;
     PaneSplit(PaneSplitParams) => "pane.split", true, true;
     PaneSwap(PaneSwapParams) => "pane.swap", true, true;
     PaneMove(PaneMoveParams) => "pane.move", true, false;

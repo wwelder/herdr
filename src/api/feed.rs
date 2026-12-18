@@ -30,12 +30,20 @@
 //!
 //! What the owner says about a card without answering it (`feed.discuss`) is not the
 //! source's: herdr keeps it in its own state folder, never in a source's, see [`messages`].
+//! So is what the owner asks a source to take on (`feed.create`), see [`requests`].
+//!
+//! A `feed.changed` event tells the owner's devices when anything the Feed shows changed,
+//! see [`changes`].
 
+mod changes;
 mod history;
 mod images;
 mod messages;
 mod receipts;
+mod requests;
 
+use changes::announce;
+pub(crate) use changes::event as changed_event;
 pub(crate) use images::PendingImages;
 pub(crate) use messages::is_token as is_answer_token;
 
@@ -52,10 +60,12 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 use crate::api::schema::{
-    ErrorBody, ErrorResponse, FeedActParams, FeedAskWaitParams, FeedCardInfo, FeedDiscussParams,
-    FeedImageParams, FeedMarkParams, FeedMessagesParams, FeedReceiptParams, FeedRecoverParams,
-    FeedReplyParams, FeedWake, ResponseResult, SuccessResponse,
+    ErrorBody, ErrorResponse, FeedActParams, FeedAskWaitParams, FeedCardInfo, FeedChangeKind,
+    FeedCreateParams, FeedDiscussParams, FeedImageParams, FeedMarkParams, FeedMessagesParams,
+    FeedReceiptParams, FeedRecoverParams, FeedReplyParams, FeedWake, ResponseResult,
+    SuccessResponse,
 };
+use crate::api::EventHub;
 
 /// A card is served whole, up to this size; a larger one is listed with an error.
 const CARD_MAX_BYTES: u64 = 256 * 1024;
@@ -97,19 +107,28 @@ pub(crate) fn messages_dir() -> PathBuf {
     crate::config::state_dir().join("feed-messages")
 }
 
+/// herdr's own folder for the owner's requests ([`requests`]): in its state folder, never a
+/// source's.
+pub(crate) fn requests_dir() -> PathBuf {
+    crate::config::state_dir().join("feed-requests")
+}
+
 /// Starts the Feed host's background work on this server: every [`TICK`], retention and
 /// the `on-reply` wakes that are due ([`receipts::tick`]). Every server sharing the feeds
-/// folder runs it; each answer's lock keeps two from waking it at once.
-pub(crate) fn start_ticker() {
+/// folder runs it; each answer's lock keeps two from waking it at once. Its watcher
+/// announces on `hub` what changed ([`changes`]).
+pub(crate) fn start_ticker(hub: EventHub) {
     let spawned = crate::thread_spawn::spawn_named("herdr-feed", || loop {
         receipts::tick(&feeds_dir(), OffsetDateTime::now_utc());
         messages::tick(&messages_dir(), OffsetDateTime::now_utc());
+        requests::tick(&requests_dir(), OffsetDateTime::now_utc());
         images::prune_now_and_then(&feeds_dir());
         std::thread::sleep(TICK);
     });
     if let Err(err) = spawned {
         tracing::warn!(error = %err, "failed to start the feed ticker");
     }
+    changes::start(hub);
 }
 
 /// `feed.list`: every `<source>/<id>.json` under `dir`, most recently written first, with
@@ -368,8 +387,10 @@ fn mark_of(line: &str) -> Option<String> {
 /// source is only ever one of the folders that are there, so a name is never made into a
 /// path of its own; an id is only compared with the ids listed. A mark for a source that is
 /// not there is dropped, and so is one for a kept answer (`<id>/<answer>`), which is read
-/// (a client need not send those).
-pub(crate) fn mark(dir: &Path, params: &FeedMarkParams) -> Result<(), ErrorBody> {
+/// (a client need not send those). A source whose marked cards stay the same is not written,
+/// however its request names them: marking a card already marked leaves the marks, and when
+/// they were made, as they are. Returns the sources whose marked cards it changed.
+pub(crate) fn mark(dir: &Path, params: &FeedMarkParams) -> Result<Vec<String>, ErrorBody> {
     let name_bytes: usize = params
         .cards
         .iter()
@@ -409,34 +430,48 @@ pub(crate) fn mark(dir: &Path, params: &FeedMarkParams) -> Result<(), ErrorBody>
             by_source.insert(source, ids);
         }
     }
+    let mut changed = Vec::new();
     for (source, ids) in by_source {
         let state = dir.join(&source).join(STATE_DIR);
-        private_dir(&state)
+        let wrote = private_dir(&state)
             .and_then(|()| {
                 with_lock(&state.join(".lock"), || {
                     let path = state.join(READ_FILE);
-                    let mut marks: Vec<String> = match std::fs::read_to_string(&path) {
+                    let was: Vec<String> = match std::fs::read_to_string(&path) {
                         Ok(text) => text.lines().filter_map(mark_of).collect(),
                         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
                         Err(err) => return Err(err),
                     };
+                    let mut marks = was.clone();
                     marks.retain(|mark| !ids.contains(mark.as_str()));
                     if params.read {
                         marks.extend(ids.iter().map(|id| (*id).to_owned()));
                     }
                     let excess = marks.len().saturating_sub(READ_MARKS_MAX);
                     marks.drain(..excess);
+                    // The same cards marked, in whatever order, is no change: their order is
+                    // only which go first past `READ_MARKS_MAX`, and `feed.list` never shows it.
+                    let same = |a: &[String], b: &[String]| {
+                        a.iter().collect::<std::collections::HashSet<_>>()
+                            == b.iter().collect::<std::collections::HashSet<_>>()
+                    };
+                    if same(&marks, &was) {
+                        return Ok(false);
+                    }
                     let mut text = String::new();
                     for id in &marks {
                         text.push_str(&serde_json::json!(id).to_string());
                         text.push('\n');
                     }
-                    write_private(&path, text.as_bytes())
+                    write_private(&path, text.as_bytes()).map(|()| true)
                 })
             })
             .map_err(|write| error("feed_write_failed", write.to_string()))?;
+        if wrote {
+            changed.push(source);
+        }
     }
-    Ok(())
+    Ok(changed)
 }
 
 /// What herdr keeps of one answer (see [`list`]), in the source's [`STATE_DIR`] under the
@@ -679,18 +714,26 @@ fn with_lock<T>(path: &Path, operation: impl FnOnce() -> std::io::Result<T>) -> 
 }
 
 /// `feed.act`, answered on the API connection thread so a slow handler never holds up
-/// the app loop.
-pub(crate) fn act_response(request_id: String, params: &FeedActParams) -> String {
+/// the app loop. Each Feed write below that succeeds is announced on `hub` ([`changes`]).
+pub(crate) fn act_response(request_id: String, params: &FeedActParams, hub: &EventHub) -> String {
     match act(
         &feeds_dir(),
         params,
         HANDLER_TIMEOUT,
         OffsetDateTime::now_utc(),
     ) {
-        Ok(output) => serde_json::to_string(&SuccessResponse {
-            id: request_id,
-            result: ResponseResult::FeedAct { output },
-        }),
+        Ok(output) => {
+            announce(
+                hub,
+                &params.source,
+                Some(&params.id),
+                FeedChangeKind::Answer,
+            );
+            serde_json::to_string(&SuccessResponse {
+                id: request_id,
+                result: ResponseResult::FeedAct { output },
+            })
+        }
         Err(error) => serde_json::to_string(&ErrorResponse {
             id: request_id,
             error,
@@ -701,12 +744,17 @@ pub(crate) fn act_response(request_id: String, params: &FeedActParams) -> String
 
 /// `feed.mark` and `feed.pending`, answered on the API connection thread like `feed.act`:
 /// they read and write files, which the app loop should not wait for.
-pub(crate) fn mark_response(request_id: String, params: &FeedMarkParams) -> String {
+pub(crate) fn mark_response(request_id: String, params: &FeedMarkParams, hub: &EventHub) -> String {
     match mark(&feeds_dir(), params) {
-        Ok(()) => serde_json::to_string(&SuccessResponse {
-            id: request_id,
-            result: ResponseResult::FeedMarked {},
-        }),
+        Ok(changed) => {
+            for source in changed {
+                announce(hub, &source, None, FeedChangeKind::Read);
+            }
+            serde_json::to_string(&SuccessResponse {
+                id: request_id,
+                result: ResponseResult::FeedMarked {},
+            })
+        }
         Err(error) => serde_json::to_string(&ErrorResponse {
             id: request_id,
             error,
@@ -758,17 +806,29 @@ pub(crate) fn image_response(request_id: String, params: &FeedImageParams) -> St
 
 /// `feed.discuss`, on the API connection thread like `feed.act`: keeps the message
 /// ([`messages`]).
-pub(crate) fn discuss_response(request_id: String, params: &FeedDiscussParams) -> String {
+pub(crate) fn discuss_response(
+    request_id: String,
+    params: &FeedDiscussParams,
+    hub: &EventHub,
+) -> String {
     match messages::discuss(
         &feeds_dir(),
         &messages_dir(),
         params,
         OffsetDateTime::now_utc(),
     ) {
-        Ok(message) => serde_json::to_string(&SuccessResponse {
-            id: request_id,
-            result: ResponseResult::FeedDiscussed { message },
-        }),
+        Ok(message) => {
+            announce(
+                hub,
+                &message.source,
+                Some(&message.id),
+                FeedChangeKind::Message,
+            );
+            serde_json::to_string(&SuccessResponse {
+                id: request_id,
+                result: ResponseResult::FeedDiscussed { message },
+            })
+        }
         Err(error) => serde_json::to_string(&ErrorResponse {
             id: request_id,
             error,
@@ -803,16 +863,69 @@ pub(crate) fn list_response(request_id: String) -> String {
     let dir = feeds_dir();
     let now = OffsetDateTime::now_utc();
     let cards = list(&dir, now);
-    let (messages, messages_error) = messages::listed(&messages_dir(), &cards, now);
+    // One wait, a few seconds, for all the owner's words the listing carries.
+    let deadline = Instant::now() + messages::LOCK_WAIT;
+    let (messages, messages_error) = messages::listed(&messages_dir(), &cards, now, deadline);
+    let (requests, requests_error) = requests::listed(&requests_dir(), now, deadline);
     serde_json::to_string(&SuccessResponse {
         id: request_id,
         result: ResponseResult::FeedList {
             cards,
             messages,
             messages_error,
+            requests,
+            requests_error,
         },
     })
     .expect("feed.list response serializes")
+}
+
+/// `feed.create`, on the API connection thread like `feed.discuss`: keeps the owner's request
+/// ([`requests`]).
+pub(crate) fn create_response(
+    request_id: String,
+    params: &FeedCreateParams,
+    hub: &EventHub,
+) -> String {
+    match requests::create(
+        &feeds_dir(),
+        &requests_dir(),
+        params,
+        OffsetDateTime::now_utc(),
+    ) {
+        Ok(request) => {
+            announce(
+                hub,
+                changes::OWNER,
+                Some(&request.request),
+                FeedChangeKind::Request,
+            );
+            serde_json::to_string(&SuccessResponse {
+                id: request_id,
+                result: ResponseResult::FeedCreated { request },
+            })
+        }
+        Err(error) => serde_json::to_string(&ErrorResponse {
+            id: request_id,
+            error,
+        }),
+    }
+    .expect("feed.create response serializes")
+}
+
+/// `feed.requests`: every request the owner opened that herdr keeps ([`requests`]).
+pub(crate) fn requests_response(request_id: String) -> String {
+    match requests::all(&requests_dir(), OffsetDateTime::now_utc()) {
+        Ok(requests) => serde_json::to_string(&SuccessResponse {
+            id: request_id,
+            result: ResponseResult::FeedRequests { requests },
+        }),
+        Err(error) => serde_json::to_string(&ErrorResponse {
+            id: request_id,
+            error,
+        }),
+    }
+    .expect("feed.requests response serializes")
 }
 
 /// Takes the staged uploads a `feed.ask_images` names ([`images::claim`]).
@@ -840,8 +953,19 @@ pub(crate) fn reply_response(request_id: String, params: &FeedReplyParams) -> St
     .expect("feed.reply response serializes")
 }
 
-pub(crate) fn receipt_response(request_id: String, params: &FeedReceiptParams) -> String {
-    match record_receipt(
+/// Announces on `hub` that the answer of card `reference` (`SOURCE/ID`) changed.
+fn announce_receipt(hub: &EventHub, reference: &str) {
+    if let Some((source, id)) = reference.split_once('/') {
+        announce(hub, source, Some(id), FeedChangeKind::Receipt);
+    }
+}
+
+pub(crate) fn receipt_response(
+    request_id: String,
+    params: &FeedReceiptParams,
+    hub: &EventHub,
+) -> String {
+    match receipts::record_changed(
         &feeds_dir(),
         &params.card,
         &params.answer,
@@ -850,14 +974,20 @@ pub(crate) fn receipt_response(request_id: String, params: &FeedReceiptParams) -
         &params.by,
         OffsetDateTime::now_utc(),
     ) {
-        Ok(receipt) => serde_json::to_string(&SuccessResponse {
-            id: request_id,
-            result: ResponseResult::FeedReceipt {
-                card: params.card.clone(),
-                answer: params.answer.clone(),
-                receipt,
-            },
-        }),
+        Ok((receipt, changed)) => {
+            // The same receipt again is kept as it was: nothing to announce.
+            if changed {
+                announce_receipt(hub, &params.card);
+            }
+            serde_json::to_string(&SuccessResponse {
+                id: request_id,
+                result: ResponseResult::FeedReceipt {
+                    card: params.card.clone(),
+                    answer: params.answer.clone(),
+                    receipt,
+                },
+            })
+        }
         Err(error) => serde_json::to_string(&ErrorResponse {
             id: request_id,
             error,
@@ -875,17 +1005,24 @@ pub(crate) fn recover_wake(
     receipts::recover(dir, &params.card, &params.answer, HANDLER_TIMEOUT, now)
 }
 
-pub(crate) fn recover_response(request_id: String, params: &FeedRecoverParams) -> String {
+pub(crate) fn recover_response(
+    request_id: String,
+    params: &FeedRecoverParams,
+    hub: &EventHub,
+) -> String {
     match recover_wake(&feeds_dir(), params, OffsetDateTime::now_utc()) {
-        Ok((wake, output)) => serde_json::to_string(&SuccessResponse {
-            id: request_id,
-            result: ResponseResult::FeedRecovered {
-                card: params.card.clone(),
-                answer: params.answer.clone(),
-                wake,
-                output,
-            },
-        }),
+        Ok((wake, output)) => {
+            announce_receipt(hub, &params.card);
+            serde_json::to_string(&SuccessResponse {
+                id: request_id,
+                result: ResponseResult::FeedRecovered {
+                    card: params.card.clone(),
+                    answer: params.answer.clone(),
+                    wake,
+                    output,
+                },
+            })
+        }
         Err(error) => serde_json::to_string(&ErrorResponse {
             id: request_id,
             error,
@@ -894,7 +1031,11 @@ pub(crate) fn recover_response(request_id: String, params: &FeedRecoverParams) -
     .expect("feed.recover response serializes")
 }
 
-pub(crate) fn ask_wait_response(request_id: String, params: FeedAskWaitParams) -> String {
+pub(crate) fn ask_wait_response(
+    request_id: String,
+    params: FeedAskWaitParams,
+    hub: &EventHub,
+) -> String {
     let source = params.source.unwrap_or_else(|| "agents".to_owned());
     match ask_with_images(
         &feeds_dir(),
@@ -905,10 +1046,13 @@ pub(crate) fn ask_wait_response(request_id: String, params: FeedAskWaitParams) -
         true,
         params.pending_images,
     ) {
-        Ok(id) => serde_json::to_string(&SuccessResponse {
-            id: request_id,
-            result: ResponseResult::FeedAsked { source, id },
-        }),
+        Ok(id) => {
+            announce(hub, &source, Some(&id), FeedChangeKind::Card);
+            serde_json::to_string(&SuccessResponse {
+                id: request_id,
+                result: ResponseResult::FeedAsked { source, id },
+            })
+        }
         Err(error) => serde_json::to_string(&ErrorResponse {
             id: request_id,
             error,
@@ -1793,10 +1937,44 @@ mod tests {
         };
         assert_eq!(read(&dir), vec!["asked"], "answered is read, unasked");
 
-        mark(&dir, &cards(&["news", "more", "news"], true)).unwrap();
+        assert_eq!(
+            mark(&dir, &cards(&["news", "more", "news"], true)).unwrap(),
+            ["kg"]
+        );
         assert_eq!(read(&dir), vec!["asked", "more", "news"]);
-        mark(&dir, &cards(&["more", "gone"], false)).unwrap();
+        // Marking again what is marked, newest last, writes nothing and says nothing changed.
+        let written = std::fs::metadata(kg.join(".herdr/read"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(
+            mark(&dir, &cards(&["more", "news"], true)).unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            std::fs::metadata(kg.join(".herdr/read"))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            written
+        );
+        // Nor does marking an older one again, which would only reorder them: which cards
+        // are marked is what counts.
+        assert_eq!(
+            mark(&dir, &cards(&["more"], true)).unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(read(&dir), vec!["asked", "more", "news"]);
+        assert_eq!(
+            mark(&dir, &cards(&["more", "gone"], false)).unwrap(),
+            ["kg"]
+        );
         assert_eq!(read(&dir), vec!["asked", "news"]);
+        assert_eq!(
+            mark(&dir, &cards(&["more", "gone"], false)).unwrap(),
+            Vec::<String>::new()
+        );
         let kept = || std::fs::read_to_string(kg.join(".herdr/read")).unwrap();
         assert_eq!(
             kept(),

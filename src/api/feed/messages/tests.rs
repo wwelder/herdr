@@ -43,7 +43,12 @@ impl Feed {
 
     /// What `feed.list` says of messages at `at`.
     fn listing(&self, at: OffsetDateTime) -> (Option<Vec<FeedMessage>>, Option<String>) {
-        listed(&self.store, &list(&self.feeds, at), at)
+        listed(
+            &self.store,
+            &list(&self.feeds, at),
+            at,
+            Instant::now() + LOCK_WAIT,
+        )
     }
 
     fn tick(&self, at: OffsetDateTime) {
@@ -531,7 +536,7 @@ fn only_the_listed_cards_messages_are_listed() {
     feed.say("kg", "r", "about r", later(1));
     feed.say("fleet", "q", "about fleet's q", later(2));
     let cards = list(&feed.feeds, now());
-    let (messages, error) = listed(&feed.store, &cards, now());
+    let (messages, error) = listed(&feed.store, &cards, now(), Instant::now() + LOCK_WAIT);
     assert_eq!(error, None);
     assert_eq!(
         texts(&messages.unwrap()),
@@ -545,7 +550,11 @@ fn only_the_listed_cards_messages_are_listed() {
         .unwrap();
     only.id = "q/1800000000-00000000000000ab".to_owned();
     assert_eq!(
-        texts(&listed(&feed.store, &[only], now()).0.unwrap()),
+        texts(
+            &listed(&feed.store, &[only], now(), Instant::now() + LOCK_WAIT)
+                .0
+                .unwrap()
+        ),
         ["about q"]
     );
 }
@@ -832,7 +841,7 @@ fn any_card_feed_list_lists_takes_messages_however_long_its_id() {
         assert_eq!((message.source.as_str(), message.id.as_str()), (source, id));
         assert_eq!(texts(&feed.about(source, id, now()).unwrap()), ["about it"]);
     }
-    let (messages, error) = listed(&feed.store, &cards, now());
+    let (messages, error) = listed(&feed.store, &cards, now(), Instant::now() + LOCK_WAIT);
     assert_eq!(error, None);
     assert_eq!(messages.unwrap().len(), 2);
     // Each name in the store is short whatever the source or card.
@@ -1049,7 +1058,10 @@ fn only_a_regular_file_of_the_owners_is_opened_as_a_record() {
 #[test]
 fn a_host_that_keeps_messages_always_says_so_in_the_listing() {
     let feed = Feed::new();
-    assert_eq!(listed(&feed.store, &[], now()), (Some(Vec::new()), None));
+    assert_eq!(
+        listed(&feed.store, &[], now(), Instant::now() + LOCK_WAIT),
+        (Some(Vec::new()), None)
+    );
     legacy(&feed, "kg");
     assert_eq!(feed.listing(now()), (Some(Vec::new()), None));
 }
@@ -1228,4 +1240,27 @@ fn a_missing_lock_is_made_again_and_one_that_is_no_file_is_said() {
         feed.tick(now());
         assert!(started.elapsed() < LOCK_WAIT);
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_lock_restored_read_only_still_lets_messages_be_read() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let feed = Feed::new();
+    legacy(&feed, "kg");
+    feed.say("kg", "q", "kept", now());
+    let lock = feed.kept("kg", LOCK);
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o400)).unwrap();
+    // Readers only read the lock and share it.
+    assert_eq!(texts(&feed.about("kg", "q", now()).unwrap()), ["kept"]);
+    let (messages, error) = feed.listing(now());
+    assert_eq!(texts(&messages.unwrap()), ["kept"]);
+    assert_eq!(error, None);
+    // A writer opens it to write as well, and says it can't rather than keep a message
+    // unlocked: unless the test runs as root, which writes any file.
+    // SAFETY: geteuid takes no pointers and has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        assert_eq!(feed.refused(&params("kg", "q", "hi")), "feed_write_failed");
+    }
+    assert_eq!(texts(&feed.about("kg", "q", now()).unwrap()), ["kept"]);
 }

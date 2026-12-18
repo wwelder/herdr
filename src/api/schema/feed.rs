@@ -98,8 +98,8 @@ pub struct FeedHistoryStep {
 /// without answering it, on a card still open (a discussion) or one answered or done (a
 /// follow-up). The card, its answer and its state stay as they are, and herdr runs nothing.
 /// `id` is the card's id as `feed.list` lists it, up to any `/`: herdr must know the card (its
-/// file, its waiting question, or an answer herdr kept for it), or it is
-/// `feed_card_not_found`. `text` is at most 4000 characters; `generation` is the question the
+/// file, its waiting question, an answer herdr kept for it, or the card as herdr kept it with
+/// an answer), or it is `feed_card_not_found`. `text` is at most 4000 characters; `generation` is the question the
 /// owner saw, when the card has one. A card keeps its newest 200 messages: the 201st takes
 /// the oldest's place, and one sent with the clock behind 200 newer ones is refused
 /// (`feed_write_failed`), as is one whose store is busy for more than a few seconds. herdr
@@ -140,6 +140,79 @@ pub struct FeedMessage {
     /// The question the owner saw, when the card had one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<String>,
+}
+
+/// Parameters for `feed.create` ("+ New Card"): the owner asks source `source` to take
+/// something on, the way one opens a ticket. herdr keeps the request once, in its own state
+/// folder, never a source's, and runs and wakes nothing: the source learns of it from
+/// `feed.requests` (or `feed.list`, or a `feed.changed` event) and takes it on by publishing a
+/// card of its own whose `from` is `owner/<request>`. `source` must be a source this machine's
+/// Feed has, or it is `feed_source_not_found`; `title` is required, at most 200 characters, and
+/// `body` at most 4000. herdr keeps the newest 200 requests sent in the last 90 days: one sent
+/// with the clock behind 200 newer ones is refused (`feed_write_failed`), as is one whose store
+/// is busy for more than a few seconds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedCreateParams {
+    pub source: String,
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+}
+
+/// One request the owner opened with `feed.create`, as herdr keeps it: written once and never
+/// changed. Its reference is `owner/<request>`, which the card a source publishes for it
+/// carries as its `from`; herdr serves that card as it serves any other and decides nothing
+/// from `from`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedRequest {
+    /// The request's token, unique to it.
+    pub request: String,
+    /// The source asked to take it on.
+    pub source: String,
+    pub title: String,
+    /// Empty when the owner wrote only a title.
+    #[serde(default)]
+    pub body: String,
+    /// When the owner sent it (RFC 3339, UTC).
+    pub at: String,
+}
+
+/// What a `feed.changed` event says changed. A client refreshes what it shows on any of them,
+/// and on a kind it does not know. What herdr writes itself is said as it writes it, with the
+/// card's `id`; what its watcher sees on disk is said by the folder it changed, mostly
+/// without one. What time alone changes (a question expiring, an answer overdue, a card aging
+/// out) is not said, nor a file of herdr's own rewritten in place by someone else: a client
+/// still refreshes now and then while it shows the Feed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FeedChangeKind {
+    /// A card's file was written, rewritten or removed, by its publisher or by herdr.
+    Card,
+    /// The owner answered a card (`feed.act`).
+    Answer,
+    /// The owner said something about a card (`feed.discuss`); without `id`, the source's
+    /// messages changed on disk.
+    Message,
+    /// An answer's receipt was recorded, or its source woken again (`feed.receipt`,
+    /// `feed.recover`).
+    Receipt,
+    /// The owner marked cards read (`feed.mark`).
+    Read,
+    /// The owner opened a request (`feed.create`), with `id` the request's token as a card's
+    /// `from` names it (`owner/<request>`); without `id`, the requests changed on disk. Its
+    /// `source` is always `owner`, which here names the owner's requests, never a source.
+    Request,
+    /// What herdr keeps in the source's folder changed on disk: its answers, receipts, read
+    /// marks or question images, or the source's receipt-mode marker, whether this server,
+    /// another sharing the Feed, or herdr's upkeep wrote them.
+    State,
+    /// Anything in the Feed may have changed: refresh all of it. `source` is `*` and there is
+    /// no `id`. Said once a server starts watching the Feed, and in place of more changes
+    /// than one look names.
+    All,
+    /// A kind this build does not know, from a newer server: refresh everything.
+    #[serde(other)]
+    Unknown,
 }
 
 /// One image of a card's question, as `feed.list` lists it ([`FeedCardInfo::images`]).

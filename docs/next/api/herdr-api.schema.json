@@ -1084,6 +1084,35 @@
                 "revision"
               ],
               "type": "object"
+            },
+            {
+              "description": "Something the Feed shows changed (`feed.changed`): a hint to refresh, never a count.\nOne change may be announced more than once, and changes close together as one.",
+              "properties": {
+                "id": {
+                  "description": "The card that changed, or the request's token; absent when it is not known, or\nwhen many changed at once.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "kind": {
+                  "$ref": "#/schemas/event/$defs/FeedChangeKind"
+                },
+                "source": {
+                  "description": "The source that changed; `owner` for a request, `*` for the whole Feed (`all`).",
+                  "type": "string"
+                },
+                "type": {
+                  "const": "feed_changed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "source",
+                "kind"
+              ],
+              "type": "object"
             }
           ]
         },
@@ -1117,9 +1146,60 @@
             "pane_turn_completed",
             "layout_updated",
             "agent_topics_changed",
-            "prompt_log_changed"
+            "prompt_log_changed",
+            "feed_changed"
           ],
           "type": "string"
+        },
+        "FeedChangeKind": {
+          "description": "What a `feed.changed` event says changed. A client refreshes what it shows on any of them,\nand on a kind it does not know. What herdr writes itself is said as it writes it, with the\ncard's `id`; what its watcher sees on disk is said by the folder it changed, mostly\nwithout one. What time alone changes (a question expiring, an answer overdue, a card aging\nout) is not said, nor a file of herdr's own rewritten in place by someone else: a client\nstill refreshes now and then while it shows the Feed.",
+          "oneOf": [
+            {
+              "const": "card",
+              "description": "A card's file was written, rewritten or removed, by its publisher or by herdr.",
+              "type": "string"
+            },
+            {
+              "const": "answer",
+              "description": "The owner answered a card (`feed.act`).",
+              "type": "string"
+            },
+            {
+              "const": "message",
+              "description": "The owner said something about a card (`feed.discuss`); without `id`, the source's\nmessages changed on disk.",
+              "type": "string"
+            },
+            {
+              "const": "receipt",
+              "description": "An answer's receipt was recorded, or its source woken again (`feed.receipt`,\n`feed.recover`).",
+              "type": "string"
+            },
+            {
+              "const": "read",
+              "description": "The owner marked cards read (`feed.mark`).",
+              "type": "string"
+            },
+            {
+              "const": "request",
+              "description": "The owner opened a request (`feed.create`), with `id` the request's token as a card's\n`from` names it (`owner/<request>`); without `id`, the requests changed on disk. Its\n`source` is always `owner`, which here names the owner's requests, never a source.",
+              "type": "string"
+            },
+            {
+              "const": "state",
+              "description": "What herdr keeps in the source's folder changed on disk: its answers, receipts, read\nmarks or question images, or the source's receipt-mode marker, whether this server,\nanother sharing the Feed, or herdr's upkeep wrote them.",
+              "type": "string"
+            },
+            {
+              "const": "all",
+              "description": "Anything in the Feed may have changed: refresh all of it. `source` is `*` and there is\nno `id`. Said once a server starts watching the Feed, and in place of more changes\nthan one look names.",
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "description": "A kind this build does not know, from a newer server: refresh everything.",
+              "type": "string"
+            }
+          ]
         },
         "InputPromptKind": {
           "description": "Best-effort classification of a live agent-owned input prompt.",
@@ -3525,8 +3605,28 @@
           ],
           "type": "object"
         },
+        "FeedCreateParams": {
+          "description": "Parameters for `feed.create` (\"+ New Card\"): the owner asks source `source` to take\nsomething on, the way one opens a ticket. herdr keeps the request once, in its own state\nfolder, never a source's, and runs and wakes nothing: the source learns of it from\n`feed.requests` (or `feed.list`, or a `feed.changed` event) and takes it on by publishing a\ncard of its own whose `from` is `owner/<request>`. `source` must be a source this machine's\nFeed has, or it is `feed_source_not_found`; `title` is required, at most 200 characters, and\n`body` at most 4000. herdr keeps the newest 200 requests sent in the last 90 days: one sent\nwith the clock behind 200 newer ones is refused (`feed_write_failed`), as is one whose store\nis busy for more than a few seconds.",
+          "properties": {
+            "body": {
+              "default": "",
+              "type": "string"
+            },
+            "source": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "source",
+            "title"
+          ],
+          "type": "object"
+        },
         "FeedDiscussParams": {
-          "description": "Parameters for `feed.discuss`: the owner says something about card `id` of `source`\nwithout answering it, on a card still open (a discussion) or one answered or done (a\nfollow-up). The card, its answer and its state stay as they are, and herdr runs nothing.\n`id` is the card's id as `feed.list` lists it, up to any `/`: herdr must know the card (its\nfile, its waiting question, or an answer herdr kept for it), or it is\n`feed_card_not_found`. `text` is at most 4000 characters; `generation` is the question the\nowner saw, when the card has one. A card keeps its newest 200 messages: the 201st takes\nthe oldest's place, and one sent with the clock behind 200 newer ones is refused\n(`feed_write_failed`), as is one whose store is busy for more than a few seconds. herdr\nkeeps messages in its own state folder, never a source's.",
+          "description": "Parameters for `feed.discuss`: the owner says something about card `id` of `source`\nwithout answering it, on a card still open (a discussion) or one answered or done (a\nfollow-up). The card, its answer and its state stay as they are, and herdr runs nothing.\n`id` is the card's id as `feed.list` lists it, up to any `/`: herdr must know the card (its\nfile, its waiting question, an answer herdr kept for it, or the card as herdr kept it with\nan answer), or it is `feed_card_not_found`. `text` is at most 4000 characters; `generation` is the question the\nowner saw, when the card has one. A card keeps its newest 200 messages: the 201st takes\nthe oldest's place, and one sent with the clock behind 200 newer ones is refused\n(`feed_write_failed`), as is one whose store is busy for more than a few seconds. herdr\nkeeps messages in its own state folder, never a source's.",
           "properties": {
             "generation": {
               "type": [
@@ -7195,6 +7295,19 @@
                 "type"
               ],
               "type": "object"
+            },
+            {
+              "description": "Something the Feed shows changed (servers listing `requests` in `feed.list`).\nOwner-only, like `prompt_log.changed`.",
+              "properties": {
+                "type": {
+                  "const": "feed.changed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
             }
           ]
         },
@@ -9584,6 +9697,39 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/FeedMessagesParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The owner opens a request for a source to take on (\"+ New Card\").",
+          "properties": {
+            "method": {
+              "const": "feed.create",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/FeedCreateParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "feed.requests",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/EmptyParams"
             }
           },
           "required": [
@@ -12602,6 +12748,35 @@
                 "revision"
               ],
               "type": "object"
+            },
+            {
+              "description": "Something the Feed shows changed (`feed.changed`): a hint to refresh, never a count.\nOne change may be announced more than once, and changes close together as one.",
+              "properties": {
+                "id": {
+                  "description": "The card that changed, or the request's token; absent when it is not known, or\nwhen many changed at once.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "kind": {
+                  "$ref": "#/schemas/subscription_stream_event/$defs/FeedChangeKind"
+                },
+                "source": {
+                  "description": "The source that changed; `owner` for a request, `*` for the whole Feed (`all`).",
+                  "type": "string"
+                },
+                "type": {
+                  "const": "feed_changed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "source",
+                "kind"
+              ],
+              "type": "object"
             }
           ]
         },
@@ -12650,9 +12825,60 @@
             "pane_turn_completed",
             "layout_updated",
             "agent_topics_changed",
-            "prompt_log_changed"
+            "prompt_log_changed",
+            "feed_changed"
           ],
           "type": "string"
+        },
+        "FeedChangeKind": {
+          "description": "What a `feed.changed` event says changed. A client refreshes what it shows on any of them,\nand on a kind it does not know. What herdr writes itself is said as it writes it, with the\ncard's `id`; what its watcher sees on disk is said by the folder it changed, mostly\nwithout one. What time alone changes (a question expiring, an answer overdue, a card aging\nout) is not said, nor a file of herdr's own rewritten in place by someone else: a client\nstill refreshes now and then while it shows the Feed.",
+          "oneOf": [
+            {
+              "const": "card",
+              "description": "A card's file was written, rewritten or removed, by its publisher or by herdr.",
+              "type": "string"
+            },
+            {
+              "const": "answer",
+              "description": "The owner answered a card (`feed.act`).",
+              "type": "string"
+            },
+            {
+              "const": "message",
+              "description": "The owner said something about a card (`feed.discuss`); without `id`, the source's\nmessages changed on disk.",
+              "type": "string"
+            },
+            {
+              "const": "receipt",
+              "description": "An answer's receipt was recorded, or its source woken again (`feed.receipt`,\n`feed.recover`).",
+              "type": "string"
+            },
+            {
+              "const": "read",
+              "description": "The owner marked cards read (`feed.mark`).",
+              "type": "string"
+            },
+            {
+              "const": "request",
+              "description": "The owner opened a request (`feed.create`), with `id` the request's token as a card's\n`from` names it (`owner/<request>`); without `id`, the requests changed on disk. Its\n`source` is always `owner`, which here names the owner's requests, never a source.",
+              "type": "string"
+            },
+            {
+              "const": "state",
+              "description": "What herdr keeps in the source's folder changed on disk: its answers, receipts, read\nmarks or question images, or the source's receipt-mode marker, whether this server,\nanother sharing the Feed, or herdr's upkeep wrote them.",
+              "type": "string"
+            },
+            {
+              "const": "all",
+              "description": "Anything in the Feed may have changed: refresh all of it. `source` is `*` and there is\nno `id`. Said once a server starts watching the Feed, and in place of more changes\nthan one look names.",
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "description": "A kind this build does not know, from a newer server: refresh everything.",
+              "type": "string"
+            }
+          ]
         },
         "InputPromptKind": {
           "description": "Best-effort classification of a live agent-owned input prompt.",
@@ -16114,6 +16340,35 @@
                 "revision"
               ],
               "type": "object"
+            },
+            {
+              "description": "Something the Feed shows changed (`feed.changed`): a hint to refresh, never a count.\nOne change may be announced more than once, and changes close together as one.",
+              "properties": {
+                "id": {
+                  "description": "The card that changed, or the request's token; absent when it is not known, or\nwhen many changed at once.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "kind": {
+                  "$ref": "#/schemas/success_response/$defs/FeedChangeKind"
+                },
+                "source": {
+                  "description": "The source that changed; `owner` for a request, `*` for the whole Feed (`all`).",
+                  "type": "string"
+                },
+                "type": {
+                  "const": "feed_changed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "source",
+                "kind"
+              ],
+              "type": "object"
             }
           ]
         },
@@ -16162,7 +16417,8 @@
             "pane_turn_completed",
             "layout_updated",
             "agent_topics_changed",
-            "prompt_log_changed"
+            "prompt_log_changed",
+            "feed_changed"
           ],
           "type": "string"
         },
@@ -16306,6 +16562,56 @@
           ],
           "type": "object"
         },
+        "FeedChangeKind": {
+          "description": "What a `feed.changed` event says changed. A client refreshes what it shows on any of them,\nand on a kind it does not know. What herdr writes itself is said as it writes it, with the\ncard's `id`; what its watcher sees on disk is said by the folder it changed, mostly\nwithout one. What time alone changes (a question expiring, an answer overdue, a card aging\nout) is not said, nor a file of herdr's own rewritten in place by someone else: a client\nstill refreshes now and then while it shows the Feed.",
+          "oneOf": [
+            {
+              "const": "card",
+              "description": "A card's file was written, rewritten or removed, by its publisher or by herdr.",
+              "type": "string"
+            },
+            {
+              "const": "answer",
+              "description": "The owner answered a card (`feed.act`).",
+              "type": "string"
+            },
+            {
+              "const": "message",
+              "description": "The owner said something about a card (`feed.discuss`); without `id`, the source's\nmessages changed on disk.",
+              "type": "string"
+            },
+            {
+              "const": "receipt",
+              "description": "An answer's receipt was recorded, or its source woken again (`feed.receipt`,\n`feed.recover`).",
+              "type": "string"
+            },
+            {
+              "const": "read",
+              "description": "The owner marked cards read (`feed.mark`).",
+              "type": "string"
+            },
+            {
+              "const": "request",
+              "description": "The owner opened a request (`feed.create`), with `id` the request's token as a card's\n`from` names it (`owner/<request>`); without `id`, the requests changed on disk. Its\n`source` is always `owner`, which here names the owner's requests, never a source.",
+              "type": "string"
+            },
+            {
+              "const": "state",
+              "description": "What herdr keeps in the source's folder changed on disk: its answers, receipts, read\nmarks or question images, or the source's receipt-mode marker, whether this server,\nanother sharing the Feed, or herdr's upkeep wrote them.",
+              "type": "string"
+            },
+            {
+              "const": "all",
+              "description": "Anything in the Feed may have changed: refresh all of it. `source` is `*` and there is\nno `id`. Said once a server starts watching the Feed, and in place of more changes\nthan one look names.",
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "description": "A kind this build does not know, from a newer server: refresh everything.",
+              "type": "string"
+            }
+          ]
+        },
         "FeedHistoryStep": {
           "description": "One step of a card's history, as its publisher wrote it in the card's optional\n`history` list: `{\"at\", \"kind\", \"text\"?, \"by\"?, \"generation\"?, \"re\"?}`; other fields are\nignored. A step that doesn't fit this is left out, and `history_error` says so. The\npublisher keeps its list short: a card larger than 256 KiB is not served at all.",
           "properties": {
@@ -16440,6 +16746,38 @@
             "failed"
           ],
           "type": "string"
+        },
+        "FeedRequest": {
+          "description": "One request the owner opened with `feed.create`, as herdr keeps it: written once and never\nchanged. Its reference is `owner/<request>`, which the card a source publishes for it\ncarries as its `from`; herdr serves that card as it serves any other and decides nothing\nfrom `from`.",
+          "properties": {
+            "at": {
+              "description": "When the owner sent it (RFC 3339, UTC).",
+              "type": "string"
+            },
+            "body": {
+              "default": "",
+              "description": "Empty when the owner wrote only a title.",
+              "type": "string"
+            },
+            "request": {
+              "description": "The request's token, unique to it.",
+              "type": "string"
+            },
+            "source": {
+              "description": "The source asked to take it on.",
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "request",
+            "source",
+            "title",
+            "at"
+          ],
+          "type": "object"
         },
         "FeedState": {
           "description": "Lifecycle independent of the owner's read mark. Only Unanswered counts as pending.",
@@ -20315,6 +20653,23 @@
                     "null"
                   ]
                 },
+                "requests": {
+                  "description": "The requests the owner opened (`feed.create`), the newest 50 kept, newest first;\n`feed.requests` serves all kept. Sent, empty or not, by a server that keeps them,\nwhich also serves `feed.create`, `feed.requests` and the `feed.changed`\nsubscription: a client offers them only then. Absent from an older server.",
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/FeedRequest"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
+                "requests_error": {
+                  "description": "Why `requests` is empty, when they can't be read or are busy past the listing's\nfew seconds of waiting; absent when they are listed.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "type": {
                   "const": "feed_list",
                   "type": "string"
@@ -20323,6 +20678,43 @@
               "required": [
                 "type",
                 "cards"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`feed.create`: the request as kept.",
+              "properties": {
+                "request": {
+                  "$ref": "#/schemas/success_response/$defs/FeedRequest"
+                },
+                "type": {
+                  "const": "feed_created",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "request"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`feed.requests`: every request kept, newest first.",
+              "properties": {
+                "requests": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/FeedRequest"
+                  },
+                  "type": "array"
+                },
+                "type": {
+                  "const": "feed_requests",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "requests"
               ],
               "type": "object"
             },

@@ -277,6 +277,26 @@ fn subscriptions_drain_retained_bursts_without_per_event_poll_delay() {
 }
 
 #[test]
+fn the_owner_subscribed_to_feed_changes_hears_them_and_nothing_else() {
+    let mut test = SocketTest::new();
+    let mut client = test.connect();
+    client.subscribe("feed", json!([{"type": "feed.changed"}]));
+    client.assert_started("feed");
+    test.hub.push(renamed_event(0));
+    test.hub.push(crate::api::feed::changed_event(
+        "fleet",
+        Some("q"),
+        crate::api::schema::FeedChangeKind::Card,
+    ));
+    let event = client.response();
+    assert_eq!(event["event"], "feed_changed", "{event}");
+    assert_eq!(
+        event["data"],
+        json!({"type": "feed_changed", "source": "fleet", "id": "q", "kind": "card"})
+    );
+}
+
+#[test]
 fn subscriptions_report_history_loss_before_sending_a_partial_stream() {
     assert_subscription_history_loss(false);
 }

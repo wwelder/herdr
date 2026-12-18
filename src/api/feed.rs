@@ -30,6 +30,7 @@
 
 mod history;
 mod images;
+mod messages;
 mod receipts;
 
 pub(crate) use images::PendingImages;
@@ -47,9 +48,9 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 use crate::api::schema::{
-    ErrorBody, ErrorResponse, FeedActParams, FeedAskWaitParams, FeedCardInfo, FeedImageParams,
-    FeedMarkParams, FeedReceiptParams, FeedRecoverParams, FeedReplyParams, FeedWake,
-    ResponseResult, SuccessResponse,
+    ErrorBody, ErrorResponse, FeedActParams, FeedAskWaitParams, FeedCardInfo, FeedDiscussParams,
+    FeedImageParams, FeedMarkParams, FeedMessage, FeedMessagesParams, FeedReceiptParams,
+    FeedRecoverParams, FeedReplyParams, FeedWake, ResponseResult, SuccessResponse,
 };
 
 /// A card is served whole, up to this size; a larger one is listed with an error.
@@ -92,6 +93,7 @@ pub(crate) fn feeds_dir() -> PathBuf {
 pub(crate) fn start_ticker() {
     let spawned = crate::thread_spawn::spawn_named("herdr-feed", || loop {
         receipts::tick(&feeds_dir(), OffsetDateTime::now_utc());
+        messages::tick(&feeds_dir(), OffsetDateTime::now_utc());
         images::prune_now_and_then(&feeds_dir());
         std::thread::sleep(TICK);
     });
@@ -708,6 +710,7 @@ pub(crate) fn image_response(request_id: String, params: &FeedImageParams) -> St
         &feeds_dir(),
         &params.source,
         &params.id,
+        params.message.as_deref(),
         &params.sha256,
         params.offset,
     ) {
@@ -731,6 +734,73 @@ pub(crate) fn image_response(request_id: String, params: &FeedImageParams) -> St
         })
         .expect("feed.image error serializes"),
     }
+}
+
+/// `feed.discuss`, on the API connection thread like `feed.act`: takes the images it names
+/// ([`images::claim`]), keeps the message and wakes `on-message` ([`messages`]).
+pub(crate) fn discuss_response(request_id: String, params: &FeedDiscussParams) -> String {
+    let dir = feeds_dir();
+    let discussed = (|| {
+        let pending = if params.images.is_empty() {
+            None
+        } else {
+            if !is_name(&params.source) {
+                return Err(error("invalid_params", "source must be a plain file name"));
+            }
+            // Only for a card that is there: claiming makes the source's folders.
+            if !dir.join(&params.source).is_dir() {
+                return Err(error(
+                    "feed_card_not_found",
+                    format!("no card {}/{} on this machine", params.source, params.id),
+                ));
+            }
+            Some(images::claim(&dir, &params.source, &params.images)?)
+        };
+        let discussed = messages::discuss(
+            &dir,
+            params,
+            pending.as_ref(),
+            HANDLER_TIMEOUT,
+            OffsetDateTime::now_utc(),
+        );
+        if discussed.is_err() {
+            if let Some(pending) = &pending {
+                pending.discard();
+            }
+        }
+        discussed
+    })();
+    match discussed {
+        Ok((message, output)) => serde_json::to_string(&SuccessResponse {
+            id: request_id,
+            result: ResponseResult::FeedDiscussed { message, output },
+        }),
+        Err(error) => serde_json::to_string(&ErrorResponse {
+            id: request_id,
+            error,
+        }),
+    }
+    .expect("feed.discuss response serializes")
+}
+
+/// `feed.messages`: what the owner said about one card ([`messages`]).
+pub(crate) fn messages_response(request_id: String, params: &FeedMessagesParams) -> String {
+    match messages::about(&feeds_dir(), &params.source, &params.id) {
+        Ok(messages) => serde_json::to_string(&SuccessResponse {
+            id: request_id,
+            result: ResponseResult::FeedMessages { messages },
+        }),
+        Err(error) => serde_json::to_string(&ErrorResponse {
+            id: request_id,
+            error,
+        }),
+    }
+    .expect("feed.messages response serializes")
+}
+
+/// The owner's messages about the `cards` `feed.list` lists ([`messages`]).
+pub(crate) fn list_messages(dir: &Path, cards: &[FeedCardInfo]) -> Vec<FeedMessage> {
+    messages::listed(dir, cards)
 }
 
 /// Takes the staged uploads a `feed.ask_images` names ([`images::claim`]).
@@ -1401,14 +1471,27 @@ fn run_handler(
     reply: &[u8],
     timeout: Duration,
 ) -> Result<Option<String>, String> {
+    run_hook(handler, "on-reply", card, reply, timeout)
+}
+
+/// Runs a source's program `name` (`handler`) with `arg` as its argument and `input` on
+/// stdin, for at most `timeout`: what it printed when it exits 0, or why it failed.
+fn run_hook(
+    handler: &Path,
+    name: &str,
+    arg: &Path,
+    input: &[u8],
+    timeout: Duration,
+) -> Result<Option<String>, String> {
+    let reply = input;
     let mut child = Command::new(handler)
-        .arg(card)
+        .arg(arg)
         .current_dir(handler.parent().unwrap_or(Path::new("/")))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|spawn| format!("on-reply didn't start: {spawn}"))?;
+        .map_err(|spawn| format!("{name} didn't start: {spawn}"))?;
     if let Some(mut stdin) = child.stdin.take() {
         let reply = reply.to_vec();
         // Ends when the handler reads it all, exits or is stopped.
@@ -1427,7 +1510,7 @@ fn run_handler(
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!(
-                    "on-reply ran longer than {} s and was stopped",
+                    "{name} ran longer than {} s and was stopped",
                     timeout.as_secs()
                 ));
             }
@@ -1449,7 +1532,7 @@ fn run_handler(
     } else {
         &stderr
     };
-    Err(format!("on-reply failed ({status}): {}", tail(said)))
+    Err(format!("{name} failed ({status}): {}", tail(said)))
 }
 
 /// Reads a pipe to its end (at most 1 MiB) on its own thread, so a chatty handler never

@@ -67,7 +67,7 @@ pub struct FeedCardInfo {
 }
 
 /// One step of a card's history, as its publisher wrote it in the card's optional
-/// `history` list: `{"at", "kind", "text"?, "by"?, "generation"?}`; other fields are
+/// `history` list: `{"at", "kind", "text"?, "by"?, "generation"?, "re"?}`; other fields are
 /// ignored. A step that doesn't fit this is left out, and `history_error` says so. The
 /// publisher keeps its list short: a card larger than 256 KiB is not served at all.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -81,12 +81,66 @@ pub struct FeedHistoryStep {
     /// What happened, for the owner; at most 2000 characters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    /// Who did it, as the publisher names it; at most 64 characters.
+    /// Who did it, as the publisher names it; at most 64 characters, not only spaces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
     /// The `receipt_generation` of the question the step is about, when it says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<String>,
+    /// The owner's message (its `FeedMessage::message` token) this step answers, when it
+    /// says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub re: Option<String>,
+}
+
+/// Parameters for `feed.discuss`: the owner says something about card `id` of `source`
+/// without answering it, on a card still open (a discussion) or one answered or done (a
+/// follow-up). The card, its answer and its state stay as they are. `generation` is the
+/// question the owner saw, when the card has one; `images` are `gram.upload_chunk`
+/// uploads, at most four PNG or JPEG images of at most 5 MiB each.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedDiscussParams {
+    pub source: String,
+    pub id: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<FeedImageUpload>,
+}
+
+/// Parameters for `feed.messages`: the owner's messages about card `id` of `source`,
+/// oldest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedMessagesParams {
+    pub source: String,
+    pub id: String,
+}
+
+/// One thing the owner said about a card with `feed.discuss`, as herdr keeps it: written
+/// once, never changed, and never an answer. A publisher's reply to it is a step in its
+/// card's `history` whose `re` is `message`. herdr keeps a card's messages while anything
+/// of the card is kept, and at least 30 days.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedMessage {
+    pub source: String,
+    /// The card's own id (`id` in `feed.list`, up to any `/`).
+    pub id: String,
+    /// The message's token, unique to it.
+    pub message: String,
+    /// When the owner sent it (RFC 3339, UTC).
+    pub at: String,
+    pub text: String,
+    /// The question the owner saw, when the card had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<String>,
+    /// Its images, for `feed.image` with `message`.
+    #[serde(default)]
+    pub images: Vec<FeedCardImage>,
+    /// How waking the source's `on-message` program with it went; absent when the source
+    /// has none (its publisher reads messages with `feed.messages`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake: Option<FeedWake>,
 }
 
 /// One image of a card's question, as `feed.list` lists it ([`FeedCardInfo::images`]).
@@ -269,6 +323,10 @@ pub struct FeedImageParams {
     pub sha256: String,
     #[serde(default)]
     pub offset: u64,
+    /// An image of this message of the card (`FeedMessage::message`), rather than of the
+    /// card's question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 /// One image for `feed.ask_images`: a `gram.upload_chunk` upload and the file's name.

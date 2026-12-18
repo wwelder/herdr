@@ -3503,11 +3503,50 @@
           ],
           "type": "object"
         },
+        "FeedDiscussParams": {
+          "description": "Parameters for `feed.discuss`: the owner says something about card `id` of `source`\nwithout answering it, on a card still open (a discussion) or one answered or done (a\nfollow-up). The card, its answer and its state stay as they are. `generation` is the\nquestion the owner saw, when the card has one; `images` are `gram.upload_chunk`\nuploads, at most four PNG or JPEG images of at most 5 MiB each.",
+          "properties": {
+            "generation": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "images": {
+              "items": {
+                "$ref": "#/schemas/request/$defs/FeedImageUpload"
+              },
+              "type": "array"
+            },
+            "source": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "source",
+            "id",
+            "text"
+          ],
+          "type": "object"
+        },
         "FeedImageParams": {
           "description": "Parameters for `feed.image`: an image of the question `id` of `source`, by the sha256\nits card lists, and where to start.",
           "properties": {
             "id": {
               "type": "string"
+            },
+            "message": {
+              "description": "An image of this message of the card (`FeedMessage::message`), rather than of the\ncard's question.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "offset": {
               "default": 0,
@@ -3561,6 +3600,22 @@
           "required": [
             "cards",
             "read"
+          ],
+          "type": "object"
+        },
+        "FeedMessagesParams": {
+          "description": "Parameters for `feed.messages`: the owner's messages about card `id` of `source`,\noldest first.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "source": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "source",
+            "id"
           ],
           "type": "object"
         },
@@ -9445,6 +9500,39 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/FeedRecoverParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The owner says something about a card without answering it.",
+          "properties": {
+            "method": {
+              "const": "feed.discuss",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/FeedDiscussParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "feed.messages",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/FeedMessagesParams"
             }
           },
           "required": [
@@ -16101,14 +16189,14 @@
           "type": "object"
         },
         "FeedHistoryStep": {
-          "description": "One step of a card's history, as its publisher wrote it in the card's optional\n`history` list: `{\"at\", \"kind\", \"text\"?, \"by\"?, \"generation\"?}`; other fields are\nignored. A step that doesn't fit this is left out, and `history_error` says so. The\npublisher keeps its list short: a card larger than 256 KiB is not served at all.",
+          "description": "One step of a card's history, as its publisher wrote it in the card's optional\n`history` list: `{\"at\", \"kind\", \"text\"?, \"by\"?, \"generation\"?, \"re\"?}`; other fields are\nignored. A step that doesn't fit this is left out, and `history_error` says so. The\npublisher keeps its list short: a card larger than 256 KiB is not served at all.",
           "properties": {
             "at": {
               "description": "When it happened, by the publisher's account: its RFC 3339 time, to the second, in\nUTC.",
               "type": "string"
             },
             "by": {
-              "description": "Who did it, as the publisher names it; at most 64 characters.",
+              "description": "Who did it, as the publisher names it; at most 64 characters, not only spaces.",
               "type": [
                 "string",
                 "null"
@@ -16125,6 +16213,13 @@
               "description": "What kind of step: a lowercase word of at most 32 letters, digits, `_` or `-`\n(`progress`, `merged`, `deployed`, `validated`, `failed`, `blocked`, `note`, ...).",
               "type": "string"
             },
+            "re": {
+              "description": "The owner's message (its `FeedMessage::message` token) this step answers, when it\nsays.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "text": {
               "description": "What happened, for the owner; at most 2000 characters.",
               "type": [
@@ -16136,6 +16231,63 @@
           "required": [
             "at",
             "kind"
+          ],
+          "type": "object"
+        },
+        "FeedMessage": {
+          "description": "One thing the owner said about a card with `feed.discuss`, as herdr keeps it: written\nonce, never changed, and never an answer. A publisher's reply to it is a step in its\ncard's `history` whose `re` is `message`. herdr keeps a card's messages while anything\nof the card is kept, and at least 30 days.",
+          "properties": {
+            "at": {
+              "description": "When the owner sent it (RFC 3339, UTC).",
+              "type": "string"
+            },
+            "generation": {
+              "description": "The question the owner saw, when the card had one.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "description": "The card's own id (`id` in `feed.list`, up to any `/`).",
+              "type": "string"
+            },
+            "images": {
+              "default": [],
+              "description": "Its images, for `feed.image` with `message`.",
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/FeedCardImage"
+              },
+              "type": "array"
+            },
+            "message": {
+              "description": "The message's token, unique to it.",
+              "type": "string"
+            },
+            "source": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "wake": {
+              "anyOf": [
+                {
+                  "$ref": "#/schemas/success_response/$defs/FeedWake"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "How waking the source's `on-message` program with it went; absent when the source\nhas none (its publisher reads messages with `feed.messages`)."
+            }
+          },
+          "required": [
+            "source",
+            "id",
+            "message",
+            "at",
+            "text"
           ],
           "type": "object"
         },
@@ -20047,6 +20199,14 @@
                   },
                   "type": "array"
                 },
+                "messages": {
+                  "default": [],
+                  "description": "The owner's messages about the listed cards (`feed.discuss`), oldest first. Always\nsent, so a client can tell a server that keeps them from an older one.",
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/FeedMessage"
+                  },
+                  "type": "array"
+                },
                 "type": {
                   "const": "feed_list",
                   "type": "string"
@@ -20055,6 +20215,48 @@
               "required": [
                 "type",
                 "cards"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`feed.discuss`: the message as kept, and what `on-message` printed if it ran.",
+              "properties": {
+                "message": {
+                  "$ref": "#/schemas/success_response/$defs/FeedMessage"
+                },
+                "output": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "type": {
+                  "const": "feed_discussed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "message"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "messages": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/FeedMessage"
+                  },
+                  "type": "array"
+                },
+                "type": {
+                  "const": "feed_messages",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "messages"
               ],
               "type": "object"
             },

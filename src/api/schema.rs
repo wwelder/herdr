@@ -207,6 +207,9 @@ operations::define_operations! {
     FeedImage(FeedImageParams) => "feed.image", false, false;
     FeedReceipt(FeedReceiptParams) => "feed.receipt", false, false;
     FeedRecover(FeedRecoverParams) => "feed.recover", false, false;
+    /// The owner says something about a card without answering it.
+    FeedDiscuss(FeedDiscussParams) => "feed.discuss", false, false;
+    FeedMessages(FeedMessagesParams) => "feed.messages", false, false;
     PaneSplit(PaneSplitParams) => "pane.split", true, true;
     PaneSwap(PaneSwapParams) => "pane.swap", true, true;
     PaneMove(PaneMoveParams) => "pane.move", true, false;

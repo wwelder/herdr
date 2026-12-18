@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use super::agents::{AgentAnswerStatus, AgentInfo, AgentPromptDelivery};
 use super::common::{ClientWindowTitleReason, NotificationShowReason, NotificationsStatusState};
 use super::events::EventEnvelope;
-use super::feed::{FeedCardInfo, FeedReceipt, FeedWake};
+use super::feed::{FeedCardInfo, FeedMessage, FeedReceipt, FeedWake};
 use super::gram::GramMessageInfo;
 use super::integrations::{
     IntegrationInstallResult, IntegrationTarget, IntegrationUninstallResult,
@@ -181,6 +181,19 @@ pub enum ResponseResult {
     },
     FeedList {
         cards: Vec<FeedCardInfo>,
+        /// The owner's messages about the listed cards (`feed.discuss`), oldest first. Always
+        /// sent, so a client can tell a server that keeps them from an older one.
+        #[serde(default)]
+        messages: Vec<FeedMessage>,
+    },
+    /// `feed.discuss`: the message as kept, and what `on-message` printed if it ran.
+    FeedDiscussed {
+        message: FeedMessage,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
+    },
+    FeedMessages {
+        messages: Vec<FeedMessage>,
     },
     FeedAct {
         /// What the source's `on-reply` handler printed, trimmed, if it ran.

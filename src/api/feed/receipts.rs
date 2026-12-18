@@ -37,7 +37,7 @@ const OVERDUE_TRIES: u32 = 5;
 /// The wait before waking `on-reply` again after its nth failed attempt; the last repeats.
 const WAKE_BACKOFF_SECS: [u64; 5] = [60, 120, 300, 600, 1800];
 /// No automatic wake this long after the answer; `feed.recover` still wakes it.
-const WAKE_GIVE_UP_SECS: i64 = 24 * 60 * 60;
+pub(super) const WAKE_GIVE_UP_SECS: i64 = 24 * 60 * 60;
 const TEXT_MAX: usize = 8 * 1024;
 const BY_MAX: usize = 256;
 pub(super) const MISSING_GENERATION: &str = "This card can't be answered: its source is in receipt mode and the card has no receipt_generation (a plain identifier of up to 128 bytes, new for each question).";
@@ -524,7 +524,7 @@ fn commit(source: &Path, new: NewAnswer<'_>, now: OffsetDateTime) -> Result<Save
     .map_err(write_failed)?
 }
 
-fn first_wake(now: OffsetDateTime) -> FeedWake {
+pub(super) fn first_wake(now: OffsetDateTime) -> FeedWake {
     FeedWake {
         status: FeedWakeStatus::Pending,
         attempts: 0,
@@ -557,7 +557,7 @@ fn write_wake(source: &Path, saved: &Saved, wake: &FeedWake) -> std::io::Result<
     )
 }
 
-fn backoff(attempts: u32) -> Duration {
+pub(super) fn backoff(attempts: u32) -> Duration {
     let index = (attempts.max(1) as usize - 1).min(WAKE_BACKOFF_SECS.len() - 1);
     Duration::from_secs(WAKE_BACKOFF_SECS[index])
 }
@@ -756,7 +756,7 @@ pub(crate) fn tick(dir: &Path, now: OffsetDateTime) {
     }
 }
 
-fn parse_stamp(at: &str) -> Option<i64> {
+pub(super) fn parse_stamp(at: &str) -> Option<i64> {
     Some(OffsetDateTime::parse(at, &Rfc3339).ok()?.unix_timestamp())
 }
 

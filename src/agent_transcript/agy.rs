@@ -2499,33 +2499,34 @@ fn read_child_db_summary(child_path: &Path) -> Option<ChildDbSummary> {
     let mut stmt = conn
         .prepare(
             "SELECT idx, step_type, status, metadata, error_details, step_payload \
-             FROM steps WHERE step_format = 0 ORDER BY idx DESC LIMIT 16",
+             FROM steps WHERE step_format = 0 AND step_type IN (?1, ?2, ?3) \
+             ORDER BY idx DESC LIMIT 16",
         )
         .ok()?;
     let rows = stmt
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, Option<Vec<u8>>>(3)?,
-                row.get::<_, Option<Vec<u8>>>(4)?,
-                row.get::<_, Option<Vec<u8>>>(5)?,
-            ))
-        })
+        .query_map(
+            [
+                STEP_TYPE_USER_INPUT,
+                STEP_TYPE_PLANNER_RESPONSE,
+                STEP_TYPE_GENERIC,
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<Vec<u8>>>(3)?,
+                    row.get::<_, Option<Vec<u8>>>(4)?,
+                    row.get::<_, Option<Vec<u8>>>(5)?,
+                ))
+            },
+        )
         .ok()?;
     let mut tail = Vec::new();
     for row in rows.flatten() {
         let Ok(idx) = u32::try_from(row.0) else {
             continue;
         };
-        // Child summaries only inspect conversation turns, never system messages.
-        if !matches!(
-            row.1,
-            STEP_TYPE_USER_INPUT | STEP_TYPE_PLANNER_RESPONSE | STEP_TYPE_GENERIC
-        ) {
-            continue;
-        }
         tail.push(decode_step_row(
             idx,
             row.1,

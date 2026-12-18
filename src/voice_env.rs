@@ -10,7 +10,7 @@ pub(crate) fn mic_address() -> String {
 }
 
 /// The voice port from `HERDR_VOICE_PORT`, or 47130 when it is unset or not a
-/// nonzero TCP port. Panes, `agent.start` and the call host all use this.
+/// nonzero TCP port. Panes and the call host all use this.
 pub(crate) fn configured_port() -> u16 {
     voice_port(std::env::var(PORT_ENV).ok().as_deref())
 }

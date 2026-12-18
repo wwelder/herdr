@@ -1231,7 +1231,7 @@ impl App {
         // Resolve an optional credential/config-home account for this agent. The
         // pane's shell already exists, so the account env is prepended to the
         // typed command as an `env VAR=value ...` prefix (the value is a config
-        // dir PATH, never a credential).
+        // dir PATH, never a credential). No account keeps the argv byte-identical.
         let account_env = match params.account.as_deref() {
             Some(account_id) => {
                 let env = self
@@ -1242,19 +1242,11 @@ impl App {
             None => None,
         };
 
-        let account = account_env.as_ref().map(|(_, env)| env);
-        let executable = crate::detect::interactive_agent_executable(kind);
-        #[cfg(unix)]
-        let argv = if executable == "agy" && !respawn_shell {
-            let mic = runtime
-                .child_pid()
-                .and_then(|pid| crate::platform::process_env_var(pid, crate::voice_env::MIC_ENV));
-            agy_launch_argv(account, params.args, &shell_name, mic)
-        } else {
-            agent_launch_argv(account, executable, params.args)
-        };
-        #[cfg(not(unix))]
-        let argv = agent_launch_argv(account, executable, params.args);
+        let argv = agent_launch_argv(
+            account_env.as_ref().map(|(_, env)| env),
+            crate::detect::interactive_agent_executable(kind),
+            params.args,
+        );
         let command = crate::platform::interactive_shell_command(&argv, &shell_name)
             .ok_or(AgentStartError::InvalidArgument)?;
         let timeout = Duration::from_millis(
@@ -1706,37 +1698,6 @@ fn agent_launch_argv(
     argv
 }
 
-/// Fresh shells already inherit the microphone address. Only inject a
-/// default into an older shell with a known missing variable. Preserve an
-/// explicit address and the ordinary command on inspection failure.
-#[cfg(unix)]
-fn agy_launch_argv(
-    account: Option<&crate::config::AccountLaunchEnv>,
-    args: Vec<String>,
-    shell: &str,
-    mic: Option<Option<String>>,
-) -> Vec<String> {
-    let key = crate::voice_env::MIC_ENV;
-    if mic != Some(None) || account.is_some_and(|env| env.vars.iter().any(|(k, _)| k == key)) {
-        return agent_launch_argv(account, "agy", args);
-    }
-    let address = crate::voice_env::mic_address();
-    if let Some(account) = account.filter(|env| !env.is_empty()) {
-        // An account already requires env, including any -u options.
-        let mut env = account.clone();
-        env.vars.push((key.into(), address));
-        return agent_launch_argv(Some(&env), "agy", args);
-    }
-    let mut argv = Vec::new();
-    if !crate::platform::shell_supports_inline_assignment(shell) {
-        argv.push("env".into());
-    }
-    argv.push(format!("{key}={address}"));
-    argv.push("agy".into());
-    argv.extend(args);
-    argv
-}
-
 pub(super) fn runtime_hosts_agent(
     runtime: &crate::terminal::TerminalRuntime,
     expected: crate::detect::Agent,
@@ -2067,81 +2028,6 @@ mod tests {
         ));
     }
     use super::{agent_launch_argv, valid_agent_name};
-
-    #[test]
-    fn agy_without_voice_launches_the_executable_directly() {
-        assert_eq!(
-            agent_launch_argv(None, "agy", vec!["--conversation".into(), "abc".into()]),
-            ["agy", "--conversation", "abc"]
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn voice_launch_preserves_shell_resolution_and_only_fills_missing_mic() {
-        let address = crate::voice_env::mic_address();
-        for shell in [
-            "sh", "bash", "zsh", "fish", "dash", "ksh", "mksh", "csh", "tcsh", "-zsh",
-        ] {
-            let command = |mic| {
-                let argv = super::agy_launch_argv(
-                    None,
-                    vec!["--conversation".into(), "a b".into()],
-                    shell,
-                    mic,
-                );
-                crate::platform::interactive_shell_command(&argv, shell).unwrap()
-            };
-            let direct = "agy --conversation 'a b'";
-            for mic in [
-                None,
-                Some(Some(address.clone())),
-                Some(Some("explicit:1234".into())),
-            ] {
-                assert_eq!(command(mic), direct, "{shell}");
-            }
-            let prefix = if matches!(shell, "csh" | "tcsh") {
-                "env "
-            } else {
-                ""
-            };
-            assert_eq!(
-                command(Some(None)),
-                format!("{prefix}ANTIGRAVITY_MIC={address} {direct}"),
-                "{shell}"
-            );
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn voice_launch_preserves_account_environment_and_clears() {
-        let mic = format!("ANTIGRAVITY_MIC={}", crate::voice_env::mic_address());
-        let mut env = crate::config::AccountLaunchEnv {
-            vars: vec![("CONFIG_HOME".into(), "work".into())],
-            clear_vars: vec!["TOKEN".into()],
-        };
-        let launch = |env: &crate::config::AccountLaunchEnv| {
-            super::agy_launch_argv(Some(env), vec![], "bash", Some(None))
-        };
-        assert_eq!(
-            launch(&env),
-            ["env", "-u", "TOKEN", "CONFIG_HOME=work", &mic, "agy"]
-        );
-        env.vars
-            .push(("ANTIGRAVITY_MIC".into(), "explicit:1234".into()));
-        assert_eq!(
-            launch(&env),
-            [
-                "env",
-                "-u",
-                "TOKEN",
-                "CONFIG_HOME=work",
-                "ANTIGRAVITY_MIC=explicit:1234",
-                "agy"
-            ]
-        );
-    }
 
     #[test]
     fn agent_launch_argv_prefixes_account_env() {

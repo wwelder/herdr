@@ -3,6 +3,28 @@ use std::collections::HashMap;
 use super::*;
 
 #[test]
+fn agent_transcript_view_round_trips_and_rejects_unknown_values() {
+    use serde_json::json;
+    let mut wire = json!({"id":"t","method":"agent.transcript","params":{"target":"agent"}});
+    for view in [None, Some("full"), Some("conversation")] {
+        if let Some(view) = view {
+            wire["params"]["view"] = json!(view);
+        }
+        let request: Request = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(request).unwrap(), wire);
+    }
+    for invalid in [
+        json!("private"),
+        json!(null),
+        json!(true),
+        json!({"full":null}),
+    ] {
+        wire["params"]["view"] = invalid;
+        assert!(serde_json::from_value::<Request>(wire.clone()).is_err());
+    }
+}
+
+#[test]
 fn agent_list_params_preserve_aggregate_default_and_local_only_wire_shape() {
     let legacy: Request = serde_json::from_value(serde_json::json!({
         "id": "list",
@@ -172,6 +194,7 @@ fn voice_call_is_optional_and_the_process_probe_is_private() {
     let legacy: ServerCapabilities =
         serde_json::from_value(serde_json::json!({"live_handoff": false})).unwrap();
     assert!(!legacy.voice_call);
+    assert!(!legacy.transcript_view);
     assert!(serde_json::from_value::<Request>(serde_json::json!({
         "id": "probe", "method": "voice.call.probe", "params": {"target": "fleet"}
     }))
@@ -1358,6 +1381,7 @@ fn success_response_round_trips() {
                 pair_add_key: false,
                 transcript_relay_entries: false,
                 transcript_agy: false,
+                transcript_view: false,
                 prompt_log: false,
                 agent_prompt_into_empty_box: false,
                 agent_prompt_into_empty_box_agents: Vec::new(),

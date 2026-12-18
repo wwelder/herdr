@@ -287,6 +287,7 @@ pub(crate) fn default_capabilities() -> Option<ServerCapabilities> {
         pair_add_key: cfg!(unix),
         transcript_relay_entries: true,
         transcript_agy: true,
+        transcript_view: true,
         prompt_log: true,
         agent_prompt_into_empty_box: true,
         agent_prompt_into_empty_box_agents: crate::terminal::INPUT_BOX_AGENTS
@@ -1708,8 +1709,7 @@ fn handle_principal_connection(
         ConnectionPrincipal::Federation(peer) => Some(peer),
         _ => None,
     };
-    // `input_source: "app"` speaks for the owner, so only the owner's own
-    // connection may claim it.
+    // Even an Admin peer is a non-owner for input and transcript privacy.
     if federation.is_some() {
         request.method.restrict_non_owner();
     }
@@ -2339,7 +2339,7 @@ fn fence_gate<T>(
         FencePeer::Fenced { mount_namespace } => mount_namespace,
     };
     let name = api_method_name(&request.method);
-    // `input_source: "app"` speaks for the owner.
+    // Restrict both local reads and requests that will leave this server.
     request.method.restrict_non_owner();
     let remote = {
         let mut probe = request.method.clone();
@@ -2385,6 +2385,7 @@ fn maybe_route_to_peer(
     if peers.is_empty() {
         return None;
     }
+    let restricted = request.method.requires_transcript_view();
     let target = routable_target_mut(&mut request.method)?;
     // Decide from owned copies so the mutable borrow is free for the rewrite.
     let (alias, rest) = {
@@ -2392,6 +2393,18 @@ fn maybe_route_to_peer(
         (alias.to_string(), rest.to_string())
     };
     let peer_route = peers.get(&alias)?.clone();
+    // Take the stamp before checking the poll. A boot change invalidates
+    // both the capability and the pending forward.
+    let stamp = peer_route.stamp();
+    if restricted && !peer_route.transcript_view() {
+        let response = peer_cannot_restrict(request_id, &alias);
+        let result = write_text_line_allow_disconnect(stream, &response);
+        match &result {
+            Ok(()) => log_api_response_completed(request_id, method, &response, changes_ui),
+            Err(err) => crate::logging::api_request_failed(request_id, method, &err.to_string()),
+        }
+        return Some(result);
+    }
     if !peer_route.identity_validated() {
         let response = federation_identity_unverified_error(request_id.to_owned(), &alias);
         let result = write_json_line_allow_disconnect(stream, &response);
@@ -2569,8 +2582,7 @@ fn maybe_route_to_peer(
         return Some(result);
     }
 
-    let stamp = peer_target.stamp();
-    let response = proxy_federated_response(&peer_target, &stamp, request, running);
+    let response = proxy_federated_response(&alias, &peer_target, &stamp, request, running);
     let response = if matches!(method, "workspace.get" | "tab.get" | "tab.list") {
         qualify_routed_response(&alias, &peer_target.presentation(&alias), response)
     } else if method == "agent.transcript" {
@@ -2596,13 +2608,52 @@ fn maybe_route_to_peer(
     Some(result)
 }
 
+fn peer_cannot_restrict(id: &str, alias: &str) -> String {
+    error_response_json(
+        id.to_owned(),
+        "peer_cannot_restrict",
+        format!("machine {alias} has not advertised transcript_view and cannot serve a restricted transcript"),
+    )
+}
+
+/// The daemon can change between agent.list polls, and the poll might have
+/// used a different transport. Confirm support on the chosen path, including
+/// when a busy channel falls back to the per-request SSH bridge.
+fn transport_supports_view(
+    route: &PeerRoute,
+    lease: Option<&crate::api::peer_channel::ChannelLease>,
+    running: &Arc<AtomicBool>,
+) -> bool {
+    let pong = if let Some(lease) = lease {
+        lease.ping(running).ok()
+    } else {
+        let ping = Request {
+            id: "federation:transcript-view".into(),
+            method: Method::Ping(Default::default()),
+        };
+        ApiClient::for_target(route.target().clone())
+            .request_value_bounded(
+                &ping,
+                FEDERATION_MAX_RESPONSE_BYTES,
+                FEDERATION_POLL_REQUEST_TIMEOUT,
+                Some(running),
+            )
+            .ok()
+            .filter(|reply| reply["id"] == ping.id)
+    };
+    pong.is_some_and(|reply| {
+        reply["result"]["type"] == "pong"
+            && reply["result"]["capabilities"]["transcript_view"] == true
+    })
+}
+
 /// Forward `request` to the peer reached by `client` and return the response LINE
 /// to write back to the originating client.
 ///
 /// Verdict truth: on success the peer's real response is passed through verbatim —
 /// the peer's `AgentPrompted { delivery }`, its `Ok {}`, or a `forbidden` it
 /// raised from its OWN capability allowlist all reach the caller unchanged; the
-/// home applies no capability logic of its own. Failure is classified by phase:
+/// home checks required features before forwarding. Failure is classified by phase:
 ///
 /// - a connect/write failure (the request never left the home) → `peer_unreachable`;
 /// - a response-read failure AFTER the write (EOF, timeout, oversized, empty) →
@@ -2614,6 +2665,7 @@ fn maybe_route_to_peer(
 /// classification: a request no byte of which reached the channel is
 /// `peer_unreachable`, anything after that is `delivery_unknown`.
 fn proxy_federated_response(
+    alias: &str,
     route: &PeerRoute,
     stamp: &PeerRouteStamp,
     request: &Request,
@@ -2622,6 +2674,11 @@ fn proxy_federated_response(
     let lease = route
         .peer_channel()
         .and_then(|channel| channel.lease(&request.method, Some(running)));
+    if request.method.requires_transcript_view()
+        && (!transport_supports_view(route, lease.as_ref(), running) || !route.transcript_view())
+    {
+        return peer_cannot_restrict(&request.id, alias);
+    }
     let result = if let Some(lease) = lease {
         let Some(sent) = route.with_current(stamp, || lease.send(request)) else {
             return stale_peer_generation_response(request.id.clone(), stamp);
@@ -4273,6 +4330,7 @@ mod tests {
                 pair_add_key: false,
                 transcript_relay_entries: false,
                 transcript_agy: false,
+                transcript_view: false,
                 prompt_log: false,
                 agent_prompt_into_empty_box: false,
                 agent_prompt_into_empty_box_agents: Vec::new(),
@@ -5203,6 +5261,7 @@ mod tests {
         );
         assert_eq!(value["result"]["capabilities"]["pair_add_key"], cfg!(unix));
         assert_eq!(value["result"]["capabilities"]["transcript_agy"], true);
+        assert_eq!(value["result"]["capabilities"]["transcript_view"], true);
     }
 
     /// A daemon refuses a method it does not list before anything reaches the
@@ -8420,7 +8479,7 @@ mod federation_tests {
             token: Some("t".into()),
         });
         let stamp = unreachable.stamp();
-        let line = proxy_federated_response(&unreachable, &stamp, &request, &running);
+        let line = proxy_federated_response("remote", &unreachable, &stamp, &request, &running);
         let value: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(value["id"], "u1");
         assert_eq!(value["error"]["code"], "peer_unreachable");
@@ -8451,7 +8510,7 @@ mod federation_tests {
             token: Some("t".into()),
         });
         let stamp = dropper.stamp();
-        let line = proxy_federated_response(&dropper, &stamp, &request, &running);
+        let line = proxy_federated_response("remote", &dropper, &stamp, &request, &running);
         let value: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(value["id"], "u1");
         assert_eq!(value["error"]["code"], "delivery_unknown");
@@ -8500,7 +8559,13 @@ mod federation_tests {
         let running = Arc::new(AtomicBool::new(true));
         let request_running = Arc::clone(&running);
         let request_thread = std::thread::spawn(move || {
-            proxy_federated_response(&request_route, &request_stamp, &request, &request_running)
+            proxy_federated_response(
+                "remote",
+                &request_route,
+                &request_stamp,
+                &request,
+                &request_running,
+            )
         });
         request_seen_rx
             .recv_timeout(Duration::from_secs(2))
@@ -8767,9 +8832,8 @@ mod federation_tests {
         assert_eq!(peer.seen.lock().expect("seen lock").len(), 1);
     }
 
-    /// A route to a peer whose `agent.list` poll reported `capabilities`, and
-    /// the requests the peer saw. The peer answers every other request with
-    /// `reply`.
+    /// A route to a peer advertising `capabilities` on agent.list and ping,
+    /// and the requests it saw. It answers every other request with `reply`.
     fn polled_rename_peer(
         capabilities: ServerCapabilities,
         reply: String,
@@ -8790,6 +8854,11 @@ mod federation_tests {
                     },
                 })
                 .expect("encode agent.list response")
+            } else if parsed["method"] == "ping" {
+                serde_json::json!({
+                    "id":parsed["id"], "result":{"type":"pong","capabilities":capabilities}
+                })
+                .to_string()
             } else {
                 reply.clone()
             };
@@ -9479,7 +9548,7 @@ mod federation_tests {
 
     #[cfg(unix)]
     #[test]
-    fn fenced_and_observe_transcript_reads_exclude_local_agy_system_steps_and_ids() {
+    fn fenced_guest_and_observe_transcript_reads_exclude_local_agy_system_steps_and_ids() {
         use serde_json::{json, Value};
         let app = remote_gate::test_app::start("transcript-agy");
         let stores = app.dir.0.join("conversations");
@@ -9495,7 +9564,7 @@ mod federation_tests {
         });
         let read = |request| dispatch_to_app_with_timeout(request, &app.api_tx, None);
         let mut request: Request = serde_json::from_value(json!({
-            "id":"t","method":"agent.transcript","params":{"target":app.pane_ids[0]}
+            "id":"t","method":"agent.transcript","params":{"target":app.pane_ids[0], "view":"full"}
         }))
         .unwrap();
         let empty: Value = serde_json::from_str(&read(request.clone())).unwrap();
@@ -9512,10 +9581,11 @@ mod federation_tests {
         fs::write(&db, include_bytes!("../agent_transcript/agy_fixture.db")).unwrap();
         // Replace the fixture's normally hidden reminder with a visible type-101
         // note (protobuf field 114, body field 1), keeping its id step-n7.
+        // Put it last so a full read would also encode its id in the cursor.
         rusqlite::Connection::open(db)
             .unwrap()
             .execute(
-                "UPDATE steps SET step_payload = ?1 WHERE step_type = 101",
+                "UPDATE steps SET idx = 10, step_payload = ?1 WHERE step_type = 101",
                 [b"\x92\x07\x09\x0a\x07private".as_slice()],
             )
             .unwrap();
@@ -9529,11 +9599,30 @@ mod federation_tests {
         );
         public.retain(|e| e["id"] != "step-n7");
         assert!(!public.is_empty());
-        let check = |page: Value| {
-            assert_eq!(page["result"]["entries"], json!(public));
+        let mut conversation = request.clone();
+        if let Method::AgentTranscript(params) = &mut conversation.method {
+            params.view = Some(crate::api::schema::TranscriptView::Conversation);
+        }
+        let restricted: Value = serde_json::from_str(&read(conversation)).unwrap();
+        let cursor = restricted["result"]["after"].as_str().unwrap();
+        assert_ne!(cursor, owner["result"]["after"].as_str().unwrap());
+        let check = |page: &Value| {
+            assert_eq!(page["result"]["after"], cursor);
             assert_eq!(page["result"]["resent"], json!([]));
             assert!(!page.to_string().contains("step-n7"));
+            assert!(!page.to_string().contains("private"));
         };
+        check(&restricted);
+        assert_eq!(restricted["result"]["entries"], json!(public));
+
+        let guest = app.admit_with(0, false);
+        let replies = app.call(&guest, serde_json::to_value(&request).unwrap());
+        let page = &replies[0];
+        assert_eq!(page["result"]["type"], "agent_transcript", "{page}");
+        assert!(!page["result"]["entries"].as_array().unwrap().is_empty());
+        // Guest grants also omit notes. The cursor proves the underlying
+        // read itself excluded the private step before guest projection.
+        check(page);
 
         let mut fenced = request.clone();
         let peer = crate::platform::FencePeer::Fenced { mount_namespace: 3 };
@@ -9541,14 +9630,88 @@ mod federation_tests {
             fence_gate(&mut fenced, peer, &HashMap::<String, ()>::new()),
             FenceGate::Pass
         ));
-        check(serde_json::from_str(&read(fenced)).unwrap());
+        let page: Value = serde_json::from_str(&read(fenced)).unwrap();
+        assert_eq!(page["result"]["entries"], json!(public));
+        check(&page);
 
         let mut fed = start_federation(one_peer("obs", CapabilityTier::Observe));
         let mut stream = raw_hello(fed.addr, "obs");
         send_request(&mut stream, "t", request.method);
         let message = fed.api_rx.blocking_recv().unwrap();
         message.respond_to.send(read(message.request)).unwrap();
-        check(read_json_line(&stream));
+        let page = read_json_line(&stream);
+        assert_eq!(page["result"]["entries"], json!(public));
+        check(&page);
+    }
+
+    /// Apply the actual pane fence, then drive the home router. Loopback
+    /// cannot itself supply a local peer's mount namespace.
+    pub(super) fn routed_transcript(
+        route: &PeerRoute,
+        fenced: bool,
+        view: Option<&str>,
+    ) -> serde_json::Value {
+        use serde_json::json;
+        let routes = HashMap::from([("remote".to_string(), route.clone())]);
+        let mut wire = json!({"id":"t","method":"agent.transcript","params":{"target":"remote/a","after":"prev"}});
+        if let Some(view) = view {
+            wire["params"]["view"] = json!(view);
+        }
+        let mut request: Request = serde_json::from_value(wire).unwrap();
+        if fenced {
+            let peer = crate::platform::FencePeer::Fenced { mount_namespace: 3 };
+            assert!(matches!(
+                fence_gate(&mut request, peer, &routes),
+                FenceGate::Pass
+            ));
+        }
+        let mut home = drive_home_routes(routes);
+        let line = home_roundtrip(&mut home, serde_json::to_value(request).unwrap());
+        assert!(home.api_rx.try_recv().is_err());
+        serde_json::from_str(&line).unwrap()
+    }
+
+    #[test]
+    fn federation_transcript_view_is_forwarded_only_when_advertised() {
+        use serde_json::{json, Value};
+        let reply = json!({"id":"t","result":{"type":"agent_transcript","entries":[{"kind":"note","id":"n"}],"resent":["n"]}});
+        let (peer, route) = polled_rename_peer(default_capabilities().unwrap(), reply.to_string());
+        for (fenced, view, sent) in [
+            (true, Some("full"), Some("conversation")),
+            (false, Some("conversation"), Some("conversation")),
+            (false, None, None),
+            (false, Some("full"), Some("full")),
+        ] {
+            assert_eq!(routed_transcript(&route, fenced, view), reply);
+            let seen = peer.seen.lock().unwrap();
+            let wire: Value = serde_json::from_str(seen.last().unwrap()).unwrap();
+            assert_eq!(wire["method"], "agent.transcript");
+            assert_eq!(wire["params"]["target"], "a");
+            assert_eq!(wire["params"]["after"], "prev");
+            assert_eq!(wire["params"].get("view").cloned(), sent.map(Value::from));
+        }
+        // Restart, legacy advertisement, and a completely unknown peer.
+        route.observe_remote_boot(Some("new-boot"));
+        let legacy = ServerCapabilities {
+            transcript_view: false,
+            ..default_capabilities().unwrap()
+        };
+        assert!(!route.transcript_view());
+        for caps in [None, Some(&legacy)] {
+            route.observe_capabilities(caps);
+            assert!(!route.transcript_view());
+            for fenced in [true, false] {
+                let error = routed_transcript(&route, fenced, Some("conversation"));
+                assert_eq!(error["error"]["code"], "peer_cannot_restrict");
+                assert!(error["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("remote"));
+            }
+        }
+        // Only the two restricted requests needed pings. Refusals sent nothing.
+        assert_eq!(peer.seen.lock().unwrap().len(), 7); // poll + two pings + four reads
+        assert_eq!(routed_transcript(&route, false, None), reply);
     }
 
     #[test]

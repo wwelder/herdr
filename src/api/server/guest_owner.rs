@@ -76,7 +76,7 @@ fn route_to_saved_machine(
         .unwrap_or_default();
     }
     let stamp = route.stamp();
-    let response = proxy_federated_response(route, &stamp, request, running);
+    let response = proxy_federated_response(alias, route, &stamp, request, running);
     if route.is_current(&stamp) {
         response
     } else {

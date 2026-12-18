@@ -8,7 +8,9 @@ use std::sync::mpsc::Sender;
 
 use crate::agent_transcript::harness::Harness;
 use crate::agent_transcript::{self, PageRequest};
-use crate::api::schema::{AgentTranscriptParams, ErrorBody, Method, Request, ResponseResult};
+use crate::api::schema::{
+    AgentTranscriptParams, ErrorBody, Method, Request, ResponseResult, TranscriptView,
+};
 use crate::app::App;
 
 use super::responses::{encode_error, encode_error_body, encode_success};
@@ -264,7 +266,8 @@ fn transcript_response(
     params: AgentTranscriptParams,
 ) -> String {
     let request = PageRequest {
-        agy_turns_only: params.agy_turns_only && matches!(source.kind, TranscriptKind::Agy { .. }),
+        agy_turns_only: params.view == Some(TranscriptView::Conversation)
+            && matches!(source.kind, TranscriptKind::Agy { .. }),
         other_prompts: source.other_prompts.clone(),
         before: params.before,
         after: params.after,
@@ -314,7 +317,7 @@ mod tests {
 
     fn respond(source: &TranscriptSource, after: Option<&str>) -> Value {
         let params = AgentTranscriptParams {
-            agy_turns_only: false,
+            view: Some(TranscriptView::Full),
             target: source.agent.clone(),
             before: None,
             after: after.map(str::to_owned),
@@ -382,7 +385,7 @@ mod tests {
             let owner = respond(&source, None);
             let mut params: AgentTranscriptParams =
                 serde_json::from_value(json!({"target":"agy"})).unwrap();
-            params.agy_turns_only = true;
+            params.view = Some(TranscriptView::Conversation);
             let page: Value =
                 serde_json::from_str(&transcript_response("t".into(), &source, params)).unwrap();
             let entries = &page["result"]["entries"];

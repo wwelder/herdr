@@ -2535,6 +2535,10 @@
                 "string",
                 "null"
               ]
+            },
+            "view": {
+              "$ref": "#/schemas/request/$defs/TranscriptView",
+              "description": "Defaults to full for owners. Guests, fenced callers and federation\npeers always get conversation. Only send a restricted request to\nservers advertising `capabilities.transcript_view`."
             }
           },
           "required": [
@@ -7245,6 +7249,14 @@
             "top-right",
             "bottom-left",
             "bottom-right"
+          ],
+          "type": "string"
+        },
+        "TranscriptView": {
+          "description": "The transcript reader omits agent-private system steps in the conversation view.",
+          "enum": [
+            "full",
+            "conversation"
           ],
           "type": "string"
         },
@@ -22874,6 +22886,11 @@
             "transcript_relay_entries": {
               "default": false,
               "description": "`agent.transcript` honours `relay_entries`: with it, the messages omp\nhands between an agent's Inbox and its topics are `relay` entries.\nOlder servers ignore the field and send them as `user`/`note`.",
+              "type": "boolean"
+            },
+            "transcript_view": {
+              "default": false,
+              "description": "Honours `agent.transcript`'s `view`, including across peer routes.\nOlder servers silently ignore the restriction.",
               "type": "boolean"
             },
             "turn_origin": {

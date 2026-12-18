@@ -6,14 +6,34 @@ use serde::{Deserialize, Serialize};
 use crate::cli::agent::bindings;
 use crate::cli::projection::{cli_params, Field};
 
+/// The transcript reader omits agent-private system steps in the conversation view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptView {
+    Full,
+    Conversation,
+}
+
+// Keep omission distinct from explicit full when forwarding. A supplied
+// value must be a view, never a null that silently restores the default.
+fn deserialize_view<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<TranscriptView>, D::Error> {
+    use serde::de::IntoDeserializer;
+    let value = String::deserialize(deserializer)?;
+    TranscriptView::deserialize(value.into_deserializer()).map(Some)
+}
+
 cli_params! {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
     pub struct AgentTranscriptParams => AgentTranscriptProjection {
-        // Set by the connection gate. A request on the wire cannot claim ownership.
-        #[serde(skip)]
-        #[schemars(skip)]
-        pub(crate) agy_turns_only: bool => Field::new(false),
         pub target: String => Field::new(String::new()).input(bindings::target()),
+        /// Defaults to full for owners. Guests, fenced callers and federation
+        /// peers always get conversation. Only send a restricted request to
+        /// servers advertising `capabilities.transcript_view`.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_view")]
+        #[schemars(with = "TranscriptView")]
+        pub view: Option<TranscriptView> => Field::new(None::<TranscriptView>),
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub before: Option<String> => Field::new(None).input(bindings::transcript_before()),
         #[serde(default, skip_serializing_if = "Option::is_none")]

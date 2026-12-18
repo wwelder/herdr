@@ -380,12 +380,16 @@ impl Method {
 
     /// Apply the same restrictions at guest, fence and federation ingress.
     /// Only owners can attribute input to themselves or read agy system steps.
-    /// A proxy never sends this internal flag or rewrites the returned page.
+    /// Keep the restriction on the wire even when a bridge connects as owner.
     pub(crate) fn restrict_non_owner(&mut self) {
         self.set_input_source(None);
         if let Self::AgentTranscript(params) = self {
-            params.agy_turns_only = true;
+            params.view = Some(TranscriptView::Conversation);
         }
+    }
+
+    pub(crate) fn requires_transcript_view(&self) -> bool {
+        matches!(self, Self::AgentTranscript(params) if params.view == Some(TranscriptView::Conversation))
     }
 
     /// Replace the request's `input_source` claim on every write that

@@ -639,15 +639,23 @@ When agy saves a spoken exchange, `agent.transcript` returns a `note` with
 `voice_lines` field. It lists `{"role":"user","at":"2026-12-17T17:59:13-08:00","text":"Hello"}`
 objects in order. Roles are `user` and `talker`. The timestamp retains its
 original offset.
-For agy transcripts, guests, fenced readers and federation peers receive
-only user, assistant and tool turns. System notes (type 101) and their IDs
-in `resent` are owner-only. Restricted pages still reflect subagent
-completions and aborts after a server restart.
 
-The server that reads the transcript enforces these rules. Relays forward
-the entire page unchanged, including notes, resent IDs and paging cursors.
-Older servers keep their existing behavior. Update the server that hosts
-the agy session to apply these restrictions.
+`agent.transcript` accepts an optional `view` of `"full"` (the owner default)
+or `"conversation"`. Other values are rejected. The server forces
+`"conversation"` for guests, fenced clients and inbound federation peers
+(including Observe), even when they request `"full"`. For agy this view
+returns only user, assistant and tool turns. The reader excludes system
+steps (type 101), including voice notes and their IDs in `resent`, before
+paging. It still derives subagent completion and restart aborts privately.
+Both views return the same entries for OMP, Claude Code and Codex.
+Guest grants keep their additional access limits.
+
+Check `ping` for `capabilities.transcript_view` before requesting the
+conversation view. Older servers can ignore the field. Over federation
+and saved SSH routes, Herdr forwards a conversation request only when
+the destination advertises support. Otherwise it returns
+`peer_cannot_restrict` with the peer's name. Full reads need no such
+capability. Relays forward pages unchanged.
 
 ## Agent view queries
 

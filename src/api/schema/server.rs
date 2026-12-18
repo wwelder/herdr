@@ -229,6 +229,10 @@ pub struct ServerCapabilities {
     /// when this is true.
     #[serde(default)]
     pub transcript_agy: bool,
+    /// Honours `agent.transcript`'s `view`, including across peer routes.
+    /// Older servers silently ignore the restriction.
+    #[serde(default)]
+    pub transcript_view: bool,
     /// Serves `prompt_log.list`, `prompt_log.mark_read`, and the
     /// `prompt_log.changed` subscription event.
     #[serde(default)]

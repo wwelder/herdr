@@ -286,6 +286,21 @@ struct WireRequest<'a> {
 }
 
 impl ChannelLease {
+    /// The bridge opens a new socket per request and can outlive a daemon
+    /// update. Check the current daemon on this lease before a private read.
+    pub(crate) fn ping(&self, running: &AtomicBool) -> io::Result<serde_json::Value> {
+        let id = self.channel.next_channel_id();
+        let pong = self.connection.verify(&id, &|| {
+            self.channel.closed.load(Ordering::Acquire) || !running.load(Ordering::Relaxed)
+        });
+        // Unlike a failed opening handshake, a cancelled or timed-out ping
+        // leaves a shared connection alive. Discard its late reply.
+        if pong.is_err() {
+            self.connection.shared.unregister(&id);
+        }
+        pong
+    }
+
     /// Write `request` under a channel-unique id. [`ProxyError::Connect`]
     /// means no byte of it reached the channel.
     pub(crate) fn send(self, request: &Request) -> Result<PendingReply, ProxyError> {
@@ -546,7 +561,11 @@ impl Connection {
     /// Ping through the new channel and require `api_bridge_multi` in the
     /// answer, proving the remote binary runs `api-bridge --multi` for the
     /// selected session.
-    fn verify(&self, handshake_id: &str, abort: &dyn Fn() -> bool) -> io::Result<()> {
+    fn verify(
+        &self,
+        handshake_id: &str,
+        abort: &dyn Fn() -> bool,
+    ) -> io::Result<serde_json::Value> {
         let mut line = serde_json::to_vec(&Request {
             id: handshake_id.to_owned(),
             method: Method::Ping(PingParams::default()),
@@ -594,7 +613,7 @@ impl Connection {
                 .and_then(serde_json::Value::as_bool)
                 == Some(true);
         if multi {
-            Ok(())
+            Ok(pong)
         } else {
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,

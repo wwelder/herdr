@@ -333,7 +333,7 @@ fn project_pong(result: ResponseResult) -> Option<serde_json::Value> {
         "type": "pong",
         "version": version,
         "protocol": protocol,
-        "capabilities": {"agent_transcript": true, "agent_avatar": true, "gram_thumbnails": true, "ask_form": true, "ask_dismiss": true, "agent_topics": true, "agent_transcript_topic": true, "agent_topic_suggestions": true, "transcript_relay_entries": true, "transcript_agy": true, "agent_prompt_into_empty_box": true, "agent_prompt_into_empty_box_agents": empty_box_agents},
+        "capabilities": {"agent_transcript": true, "agent_avatar": true, "gram_thumbnails": true, "ask_form": true, "ask_dismiss": true, "agent_topics": true, "agent_transcript_topic": true, "agent_topic_suggestions": true, "transcript_relay_entries": true, "transcript_agy": true, "transcript_view": true, "agent_prompt_into_empty_box": true, "agent_prompt_into_empty_box_agents": empty_box_agents},
     }))
 }
 
@@ -2130,7 +2130,11 @@ pub(super) mod tests {
         /// One request; every response line until the server closes. The
         /// connection would serve another request, so after the reply the
         /// client hangs up, as a guest that has nothing more to ask.
-        fn call(&self, guest: &GuestPrincipal, request: Value) -> Vec<Value> {
+        pub(in crate::api::server) fn call(
+            &self,
+            guest: &GuestPrincipal,
+            request: Value,
+        ) -> Vec<Value> {
             let (mut reader, handle) = self.open(guest, request);
             let mut lines = Vec::new();
             if let Some(first) = read_reply(&mut reader) {
@@ -4023,7 +4027,7 @@ pub(super) mod tests {
                 id: "o".into(),
                 method: Method::AgentTranscript(AgentTranscriptParams {
                     target: harness.pane_ids[0].clone(),
-                    agy_turns_only: false,
+                    view: None,
                     before: None,
                     after: None,
                     limit: None,
@@ -4744,7 +4748,7 @@ pub(super) mod tests {
         );
         assert_eq!(
             pong[0]["result"]["capabilities"],
-            json!({"agent_transcript": true, "agent_avatar": true, "gram_thumbnails": true, "ask_form": true, "ask_dismiss": true, "agent_topics": true, "agent_transcript_topic": true, "agent_topic_suggestions": true, "transcript_relay_entries": true, "transcript_agy": true, "agent_prompt_into_empty_box": true, "agent_prompt_into_empty_box_agents": ["claude", "codex", "agy"]}),
+            json!({"agent_transcript": true, "agent_avatar": true, "gram_thumbnails": true, "ask_form": true, "ask_dismiss": true, "agent_topics": true, "agent_transcript_topic": true, "agent_topic_suggestions": true, "transcript_relay_entries": true, "transcript_agy": true, "transcript_view": true, "agent_prompt_into_empty_box": true, "agent_prompt_into_empty_box_agents": ["claude", "codex", "agy"]}),
             "only what the gate serves"
         );
 

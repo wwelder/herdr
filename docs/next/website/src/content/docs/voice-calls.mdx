@@ -16,7 +16,10 @@ conversation. Live captions are provisional. When `agy` saves a spoken
 exchange at a handoff or hangup, it appears as a **Voice call** note in the
 transcript.
 Clients recognize these notes by the optional `voice_lines` field. The source remains `other`.
-Only the owner sees these notes.
+Only owners using the full transcript view see voice notes. Guests, fenced
+clients and inbound federation peers always use the conversation view.
+If a remote server cannot confirm support for that view, Herdr refuses
+the restricted read with `peer_cannot_restrict`. Update the named peer and retry.
 
 **Mute** works locally. The call host sends silence to the microphone
 connection, so the mute indicator in `agy` stays unchanged. **End** closes

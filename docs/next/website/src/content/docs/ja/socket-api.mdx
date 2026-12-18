@@ -103,6 +103,7 @@ herdr pane read w1:p2 --source recent --lines 50
 | ポップアップ | `popup.close` |
 | レイアウト | `layout.export`、`layout.apply`、`layout.set_split_ratio` |
 | エージェント | `agent.list`、`agent.get`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.start`、`agent.transfer_session` |
+| 音声通話 | `voice.call.start`、`voice.call.stop`、`voice.call.status` |
 | イベント | `events.subscribe`、`events.wait` |
 | インテグレーション | `integration.install`、`integration.uninstall` |
 | プラグイン | `plugin.link`、`plugin.list`、`plugin.unlink`、`plugin.enable`、`plugin.disable`、`plugin.action.list`、`plugin.action.invoke`、`plugin.log.list`、`plugin.pane.open`、`plugin.pane.focus`、`plugin.pane.close` |
@@ -319,6 +320,99 @@ Worktree メソッドは Git チェックアウトを Herdr ワークスペー�
 worktree コマンドはライフサイクルイベントも発行します。`worktree.create` は `workspace.created`、`tab.created`、`pane.created`、`worktree.created` を発行します。`worktree.open` は `worktree.opened` を発行し、新しい Herdr ワークスペースを開いた場合はワークスペース/タブ/ペインの作成イベントも発行します。`worktree.remove` は `worktree.removed` を発行し、リンクされたワークスペースがまだ開いている場合は `workspace.closed` も発行します。
 
 リンクされた worktree ワークスペースが開いている親ワークスペースを `workspace.close` で閉じるには、params に `"close_group": true` が必要です。明示的なグループクローズ指定がない場合は `workspace_group_close_required` を返します。明示的なグループクローズは、閉じた各ワークスペースについて `workspace.closed` イベントを 1 件ずつ発行します。
+
+## 音声通話
+
+`ping` で `capabilities.voice_call: true` を確認してください。このホストの通話は
+オーナーだけが操作できます。ゲスト、フェンスで制限されたクライアント、フェデレーション
+のピアからは操作できません。設定とトラブル対処については [音声通話](/ja/docs/voice-calls/)
+を参照してください。
+
+### 通話の制御
+
+| メソッド | パラメーター | 結果の例 |
+| --- | --- | --- |
+| `voice.call.start` | `{"target":"fleet"}` にペイン ID またはエージェント名を指定します。 | `{"call_id":"c1","pane_id":"w1:p2","agent":"fleet","port":47130,"state":"starting","attach":["herdr","voice-attach","--call","c1"]}` |
+| `voice.call.stop` | `{"call_id":"c1"}` | `{"call_id":"c1","state":"ended"}` |
+| `voice.call.status` | `{}` または 1 件に絞る場合は `{"call_id":"c1"}`。 | 記録がないときは `{"calls":[],"port":47130}`。 |
+
+`voice.call.start` は対象を確認し、独立した通話プロセスを起動します。`starting` に
+なるか起動に失敗するまで、最大 2 秒待ちます。成功したらすぐに接続してください。
+通話プロセスは入力欄が空のときだけ `/voice live` を送信し、agy の音声接続が
+2 本そろうまで最大 10 秒待ちます。
+
+| 開始時のエラー | 意味 |
+| --- | --- |
+| `agent_not_found` | 指定した対象に一致するペインが見つかりません。 |
+| `voice_not_agy` | 検出したエージェントが `agy` ではありません。 |
+| `voice_needs_restart` | 実行中のエージェントで `ANTIGRAVITY_MIC` が未設定か `127.0.0.1:<port>` と異なります。Herdr が環境を読み取れない場合は開始を試みます。 |
+| `voice_busy` | ホストで別の通話が進行中です。エラーデータには `active_call_id` と `active_pane_id` が含まれます。同時起動による `busy` もこのコードになります。 |
+| `voice_port_in_use` | 通話プロセスがループバックポートにバインドできませんでした（`port_in_use`）。 |
+
+`voice.call.stop` は切断を要求し、`ended` になるまで最大 4 秒待ちます。終了済みの
+通話にも繰り返し呼び出せます。`voice.call.status` は進行中の通話と過去 24 時間に
+終了した通話を新しい順に返します。記録が通話中のままプロセスが消えた場合は
+`ended` と `reason: "host_died"` を返します。`calls` の各項目は次の形式です。
+
+```json
+{
+  "v": 1, "call_id": "c1", "pane_id": "w1:p2", "agent": "fleet",
+  "port": 47130, "pid": 1234, "state": "listening", "attached": true,
+  "muted": false, "started_unix_ms": 1797552000000,
+  "ended_unix_ms": null, "reason": null
+}
+```
+
+### 音声と制御フレーム
+
+返された `attach` コマンド（`herdr voice-attach --call <call_id>`）を同じホストで
+PTY なしの SSH exec チャンネル経由で実行します。`--active` で現在の通話を選択
+できます。フレームを stdin に書き込み、stdout から読み取ります。形式は
+`[type: u8][length: u32 little-endian][payload]` です。型は ASCII 1 バイトで、
+長さはペイロードのバイト数です。長さが 1 MiB を超えると接続を閉じます。
+JSON は UTF-8、PCM は符号付き 16 ビットのリトルエンディアン、モノラルです。
+
+| 方向 | 型 | ペイロード |
+| --- | --- | --- |
+| クライアントからホスト | `M` | 16,000 Hz のマイク PCM。1 フレーム最大 64 KiB、通常は 640 バイト（20 ミリ秒）。 |
+| クライアントからホスト | `C` | `{"op":"hello","client":"herdrup/<ver>"}`、`{"op":"mute"}`、`{"op":"unmute"}`、`{"op":"hangup"}` または `{"op":"ping","t":1234}`（ミリ秒）。 |
+| ホストからクライアント | `A` | agy からのスピーカー PCM をそのまま転送。サンプルレートは `speaker_rate`（通常 24,000 Hz）。 |
+| ホストからクライアント | `S` | 接続時、状態が変わるたび、および少なくとも毎秒 1 回送られる状態。 |
+| ホストからクライアント | `P` | Pong `{"t":1234}` は ping のタイムスタンプをそのまま返します。 |
+
+通常の `S` フレームには次のフィールドが含まれます。
+
+```json
+{
+  "v": 1, "call_id": "c1", "pane_id": "w1:p2", "agent": "fleet",
+  "state": "listening", "muted": false, "user_caption": null,
+  "agent_caption": null, "elapsed_ms": 1234, "mic_rate": 16000,
+  "speaker_rate": 24000, "reason": null
+}
+```
+
+`state` は `starting`、`listening`、`speaking`、`thinking`、`muted`、
+`reconnecting`、`ended` のいずれかです。字幕は取得できれば文字列、なければ
+`null` です。`reason` は `null`、`hangup`、`agy_ended`、`connection_lost`、
+`agy_did_not_connect`、`port_in_use` または `error:<text>` です。不明な通話や
+終了済みの通話に接続すると、`S` フレーム
+`{"v":1,"call_id":"c1","state":"ended","reason":"no_such_call"}` を 1 件だけ書き込み、
+終了コード 2 で終了します。
+
+ホストはスピーカーの音声フレームを受信してから 400 ミリ秒間は `speaking` を
+返します。それ以外は毎秒 2 回 agy の状態を確認し、エージェントが作業中なら
+`thinking` を返します。ユーザーの字幕はライブ状態行から取得します。エージェント
+の字幕には、取得できれば入力欄の上の会話履歴で最後の空でない行を使います。
+
+新しい接続が既存の接続を置き換えます。切断中は状態が `reconnecting` になります。
+20 秒以内に同じ通話 ID で再接続しないと、`connection_lost` で通話が終了します。
+
+agy が音声のやり取りを保存すると、`agent.transcript` は `source: "voice_call"`、
+`title: "Voice call"` と読みやすい `body` を持つ `note` を返します。
+任意の `voice_lines` には
+`{"role":"user","at":"2026-12-17T17:59:13-08:00","text":"Hello"}` のような
+オブジェクトが発話順に並びます。ロールは `user` と `talker` で、タイムスタンプは
+元の時差を保持します。
 
 ## エージェントビューのクエリ
 

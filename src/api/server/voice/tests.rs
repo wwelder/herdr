@@ -151,7 +151,7 @@ impl CallHost for FakeHost {
         self.spawns.set(self.spawns.get() + 1);
         assert_eq!(
             command.get_program(),
-            crate::platform::launch_executable().unwrap().as_os_str()
+            std::env::current_exe().unwrap().as_os_str()
         );
         let args: Vec<_> = command
             .get_args()
@@ -287,6 +287,38 @@ fn checks_target_and_agent_before_environment_then_busy_before_spawn() {
 }
 
 #[test]
+fn voice_executable_prefers_the_serving_update_over_a_stale_install() {
+    let dir = crate::guest::store::tests::TempDir::new("voice-update");
+    let build = dir.0.join("updates/2026-12-17-0123456789ab");
+    fs::create_dir_all(&build).unwrap();
+    let serving = build.join("herdr");
+    let installed = dir.0.join("herdr");
+    fs::write(&serving, b"voice").unwrap();
+    fs::write(&installed, b"pre-voice").unwrap();
+    assert_eq!(
+        voice_executable(serving.clone(), || Ok(installed)).unwrap(),
+        serving
+    );
+}
+
+#[test]
+fn voice_executable_uses_the_replacement_for_a_deleted_image() {
+    let dir = crate::guest::store::tests::TempDir::new("voice-replaced");
+    fs::create_dir_all(&dir.0).unwrap();
+    let installed = dir.0.join("herdr");
+    fs::write(&installed, b"replacement").unwrap();
+    for gone in [
+        dir.0.join("updates/old/herdr"),
+        dir.0.join("herdr (deleted)"),
+    ] {
+        assert_eq!(
+            voice_executable(gone, || Ok(installed.clone())).unwrap(),
+            installed
+        );
+    }
+}
+
+#[test]
 fn unreadable_environment_allows_start_by_pane_and_returns_attach_command() {
     let mut host = FakeHost::new();
     host.mic = None;
@@ -306,7 +338,7 @@ fn unreadable_environment_allows_start_by_pane_and_returns_attach_command() {
         &json!({
             "type":"voice_call_started", "call_id":id, "pane_id":host.app.pane_ids[0],
             "agent":"llm-opt", "state":"starting", "port":voice::voice_port(),
-            "attach":[crate::platform::launch_executable().unwrap(),"voice-attach","--call",id]
+            "attach":[std::env::current_exe().unwrap(),"voice-attach","--call",id]
         })
     );
 }

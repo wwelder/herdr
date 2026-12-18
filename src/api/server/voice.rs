@@ -145,6 +145,25 @@ fn handle_with(request: Request, api_tx: &ApiRequestSender, host: &impl CallHost
     }
 }
 
+/// After a live update the installed binary can still be the previous
+/// build (UpdatedDiskStale) and lack both voice commands. Only look for a
+/// replacement if the serving image has disappeared.
+fn voice_executable(
+    serving: PathBuf,
+    replacement: impl FnOnce() -> io::Result<PathBuf>,
+) -> io::Result<PathBuf> {
+    if !serving
+        .as_os_str()
+        .as_encoded_bytes()
+        .ends_with(b" (deleted)")
+        && serving.is_file()
+    {
+        Ok(serving)
+    } else {
+        replacement()
+    }
+}
+
 fn start(
     id: &str,
     params: VoiceCallStartParams,
@@ -193,9 +212,9 @@ fn start(
     let mut bytes = [0; 16];
     getrandom::getrandom(&mut bytes).map_err(io::Error::other)?;
     let call_id = format!("{:032x}", u128::from_be_bytes(bytes));
-    // The daemon may outlive an atomic update of the installation. Both
-    // commands must run the executable that is still available to children.
-    let executable = crate::platform::launch_executable()?;
+    // Resolve once for both the host and the advertised attach command.
+    let executable =
+        voice_executable(std::env::current_exe()?, crate::platform::launch_executable)?;
     let mut command = Command::new(&executable);
     command
         .arg("voice-call-host")

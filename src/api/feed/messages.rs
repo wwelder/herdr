@@ -229,7 +229,7 @@ fn read(
 ) -> std::io::Result<Option<Record>> {
     use std::io::Read as _;
     let mut bytes = Vec::new();
-    match crate::platform::open_own_file(path) {
+    match crate::platform::open_own_file(path, false) {
         Ok(file) => file.take(RECORD_MAX_BYTES + 1).read_to_end(&mut bytes)?,
         Err(err)
             if matches!(
@@ -355,7 +355,8 @@ fn lock_of(folder: &Path) -> std::io::Result<File> {
         Err(err) if err.kind() != std::io::ErrorKind::AlreadyExists => return Err(err),
         _ => {}
     }
-    crate::platform::open_own_file(&path).map_err(|err| {
+    // Read and write: an exclusive lock on an NFS mount needs both.
+    crate::platform::open_own_file(&path, true).map_err(|err| {
         if err.kind() == std::io::ErrorKind::InvalidData {
             std::io::Error::new(err.kind(), format!("its lock is {err}"))
         } else {
@@ -530,7 +531,7 @@ fn holds(folder: &Path, matches: &dyn Fn(&str) -> bool, is_folder: bool) -> std:
 type Lookup<'a> = (PathBuf, &'a dyn Fn(&str) -> bool, bool);
 
 /// Whether herdr knows card `id` of `source` under the Feed's folder `feeds`: the card's
-/// file, its waiting question, an answer kept for it, a receipt of it or the card's snapshot
+/// file, its waiting question, an answer kept for it (old-style or in receipt mode) or the card's snapshot
 /// (`<token>@<id>.json`, `<token>@<id>`). Which cards take messages. Only reads; an error is
 /// said, not taken for either.
 fn card_known(feeds: &Path, source: &str, id: &str) -> std::io::Result<bool> {

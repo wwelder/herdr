@@ -263,23 +263,25 @@ pub(crate) use unix_common::{
     classify_child_exit, poll_fd_readable, process_alive, read_fd, shared_ssh_control_path,
 };
 
-/// Opens `path` to read when it is a regular file of this user's: a link is not followed and a
-/// FIFO is not waited on, and on unix a file another user owns is refused. Anything else is
+/// Opens `path` to read, and to write too when `write` (an exclusive lock on an NFS mount
+/// needs it), when it is a regular file of this user's: a link is not followed and a FIFO is
+/// not waited on, and on unix a file another user owns is refused. Anything else is
 /// `InvalidData`.
 ///
 /// Windows checks no owner: an elevated process's files are owned by Administrators, not the
 /// account, so the owner can't tell this user's files from others'. Keep such files in a
 /// folder only this user can change ([`create_remote_private_dir`]).
-pub(crate) fn open_own_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_own_file(path: &std::path::Path, write: bool) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     {
-        unix_common::open_own_file(path)
+        unix_common::open_own_file(path, write)
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt as _;
         let file = std::fs::OpenOptions::new()
             .read(true)
+            .write(write)
             .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
         let kind = file.metadata()?.file_type();
@@ -293,7 +295,10 @@ pub(crate) fn open_own_file(path: &std::path::Path) -> std::io::Result<std::fs::
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let file = std::fs::File::open(path)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(write)
+            .open(path)?;
         if !file.metadata()?.is_file() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,

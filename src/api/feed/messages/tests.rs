@@ -1030,13 +1030,15 @@ fn only_a_regular_file_of_the_owners_is_opened_as_a_record() {
     // Neither waited on nor followed.
     for path in [&fifo, &link, &feed.store] {
         assert_eq!(
-            crate::platform::open_own_file(path).unwrap_err().kind(),
+            crate::platform::open_own_file(path, false)
+                .unwrap_err()
+                .kind(),
             std::io::ErrorKind::InvalidData,
             "{}",
             path.display()
         );
     }
-    assert!(crate::platform::open_own_file(&file).is_ok());
+    assert!(crate::platform::open_own_file(&file, true).is_ok());
     assert!(
         read(&fifo, &|_| true, &key("q"), "1800000000-00000000000000ab")
             .unwrap()

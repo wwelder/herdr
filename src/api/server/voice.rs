@@ -233,6 +233,10 @@ fn start(
                     Some("port_in_use") => {
                         Failure::Error("voice_port_in_use", format!("{expected} is already in use"))
                     }
+                    Some("agent_changed") => Failure::Error(
+                        "agent_changed",
+                        "the original agy exited or changed during startup".into(),
+                    ),
                     Some("busy") => active_call(&dir)?.unwrap_or(Failure::Busy {
                         call_id: None,
                         pane_id: None,

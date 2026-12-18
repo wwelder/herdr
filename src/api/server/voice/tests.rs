@@ -324,6 +324,9 @@ fn maps_host_start_failures_including_losing_a_concurrent_start() {
     assert_eq!(host.start("llm-opt")["error"]["code"], "voice_port_in_use");
     host.end_reason = Some("error:bind");
     assert_eq!(host.start("llm-opt")["error"]["code"], "voice_start_failed");
+    host.end_reason = Some("agent_changed");
+    assert_eq!(host.start("llm-opt")["error"]["code"], "agent_changed");
+    assert!(host.app.pty.try_recv().is_err());
     host.end_reason = Some("busy");
     let busy = host.start("llm-opt");
     assert_eq!(busy["error"]["code"], "voice_busy");
@@ -331,7 +334,7 @@ fn maps_host_start_failures_including_losing_a_concurrent_start() {
         busy["error"]["data"],
         json!({"active_call_id":"winner","active_pane_id":"w2:p1"})
     );
-    assert_eq!(host.spawns.get(), 3);
+    assert_eq!(host.spawns.get(), 4);
 }
 
 #[test]

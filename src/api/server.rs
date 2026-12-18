@@ -2385,7 +2385,6 @@ fn maybe_route_to_peer(
     if peers.is_empty() {
         return None;
     }
-    let restricted = request.method.requires_transcript_view();
     let target = routable_target_mut(&mut request.method)?;
     // Decide from owned copies so the mutable borrow is free for the rewrite.
     let (alias, rest) = {
@@ -2393,18 +2392,6 @@ fn maybe_route_to_peer(
         (alias.to_string(), rest.to_string())
     };
     let peer_route = peers.get(&alias)?.clone();
-    // Take the stamp before checking the poll. A boot change invalidates
-    // both the capability and the pending forward.
-    let stamp = peer_route.stamp();
-    if restricted && !peer_route.transcript_view() {
-        let response = peer_cannot_restrict(request_id, &alias);
-        let result = write_text_line_allow_disconnect(stream, &response);
-        match &result {
-            Ok(()) => log_api_response_completed(request_id, method, &response, changes_ui),
-            Err(err) => crate::logging::api_request_failed(request_id, method, &err.to_string()),
-        }
-        return Some(result);
-    }
     if !peer_route.identity_validated() {
         let response = federation_identity_unverified_error(request_id.to_owned(), &alias);
         let result = write_json_line_allow_disconnect(stream, &response);
@@ -2582,6 +2569,7 @@ fn maybe_route_to_peer(
         return Some(result);
     }
 
+    let stamp = peer_target.stamp();
     let response = proxy_federated_response(&alias, &peer_target, &stamp, request, running);
     let response = if matches!(method, "workspace.get" | "tab.get" | "tab.list") {
         qualify_routed_response(&alias, &peer_target.presentation(&alias), response)
@@ -2608,43 +2596,39 @@ fn maybe_route_to_peer(
     Some(result)
 }
 
-fn peer_cannot_restrict(id: &str, alias: &str) -> String {
-    error_response_json(
-        id.to_owned(),
-        "peer_cannot_restrict",
-        format!("machine {alias} has not advertised transcript_view and cannot serve a restricted transcript"),
-    )
-}
+/// Check only the envelope and the reader's own metadata. The bridge can
+/// outlive the daemon, so even a fresh ping cannot vouch for this page.
+/// Deserialize just these fields so future entry kinds pass through intact.
+fn confirmed_conversation_reply(id: &str, line: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Reply {
+        id: String,
+        result: Option<Page>,
+        error: Option<ErrorBody>,
+        // Flatten requires an object. Serde otherwise accepts positional
+        // arrays for structs, even when there is no named view field.
+        #[serde(flatten)]
+        _other: serde::de::IgnoredAny,
+    }
 
-/// The daemon can change between agent.list polls, and the poll might have
-/// used a different transport. Confirm support on the chosen path, including
-/// when a busy channel falls back to the per-request SSH bridge.
-fn transport_supports_view(
-    route: &PeerRoute,
-    lease: Option<&crate::api::peer_channel::ChannelLease>,
-    running: &Arc<AtomicBool>,
-) -> bool {
-    let pong = if let Some(lease) = lease {
-        lease.ping(running).ok()
-    } else {
-        let ping = Request {
-            id: "federation:transcript-view".into(),
-            method: Method::Ping(Default::default()),
-        };
-        ApiClient::for_target(route.target().clone())
-            .request_value_bounded(
-                &ping,
-                FEDERATION_MAX_RESPONSE_BYTES,
-                FEDERATION_POLL_REQUEST_TIMEOUT,
-                Some(running),
-            )
-            .ok()
-            .filter(|reply| reply["id"] == ping.id)
+    #[derive(serde::Deserialize)]
+    struct Page {
+        #[serde(rename = "type")]
+        kind: String,
+        view: String,
+        #[serde(flatten)]
+        _other: serde::de::IgnoredAny,
+    }
+
+    let Ok(reply) = serde_json::from_str::<Reply>(line) else {
+        return false;
     };
-    pong.is_some_and(|reply| {
-        reply["result"]["type"] == "pong"
-            && reply["result"]["capabilities"]["transcript_view"] == true
-    })
+    reply.id == id
+        && match (reply.result, reply.error) {
+            (Some(page), None) => page.kind == "agent_transcript" && page.view == "conversation",
+            (None, Some(_)) => true,
+            _ => false,
+        }
 }
 
 /// Forward `request` to the peer reached by `client` and return the response LINE
@@ -2653,7 +2637,7 @@ fn transport_supports_view(
 /// Verdict truth: on success the peer's real response is passed through verbatim —
 /// the peer's `AgentPrompted { delivery }`, its `Ok {}`, or a `forbidden` it
 /// raised from its OWN capability allowlist all reach the caller unchanged; the
-/// home checks required features before forwarding. Failure is classified by phase:
+/// home refuses unconfirmed conversation pages. Failure is classified by phase:
 ///
 /// - a connect/write failure (the request never left the home) → `peer_unreachable`;
 /// - a response-read failure AFTER the write (EOF, timeout, oversized, empty) →
@@ -2674,11 +2658,6 @@ fn proxy_federated_response(
     let lease = route
         .peer_channel()
         .and_then(|channel| channel.lease(&request.method, Some(running)));
-    if request.method.requires_transcript_view()
-        && (!transport_supports_view(route, lease.as_ref(), running) || !route.transcript_view())
-    {
-        return peer_cannot_restrict(&request.id, alias);
-    }
     let result = if let Some(lease) = lease {
         let Some(sent) = route.with_current(stamp, || lease.send(request)) else {
             return stale_peer_generation_response(request.id.clone(), stamp);
@@ -2706,8 +2685,22 @@ fn proxy_federated_response(
         })
     };
     match result {
-        Ok(line) if route.is_current(stamp) => line,
-        Ok(_) => stale_peer_generation_response(request.id.clone(), stamp),
+        Ok(_) if !route.is_current(stamp) => {
+            stale_peer_generation_response(request.id.clone(), stamp)
+        }
+        Ok(line)
+            if request.method.requires_transcript_view()
+                && !confirmed_conversation_reply(&request.id, &line) =>
+        {
+            error_response_json(
+                request.id.clone(),
+                "peer_cannot_restrict",
+                format!(
+                    "machine {alias} did not confirm the conversation view for this transcript"
+                ),
+            )
+        }
+        Ok(line) => line,
         Err(ProxyError::Connect(err)) => {
             warn!(id = %request.id, err = %err, "federation proxy could not reach peer");
             error_response_json(
@@ -8832,8 +8825,9 @@ mod federation_tests {
         assert_eq!(peer.seen.lock().expect("seen lock").len(), 1);
     }
 
-    /// A route to a peer advertising `capabilities` on agent.list and ping,
-    /// and the requests it saw. It answers every other request with `reply`.
+    /// A route to a peer whose `agent.list` poll reported `capabilities`, and
+    /// the requests the peer saw. The peer answers every other request with
+    /// `reply`.
     fn polled_rename_peer(
         capabilities: ServerCapabilities,
         reply: String,
@@ -8854,11 +8848,6 @@ mod federation_tests {
                     },
                 })
                 .expect("encode agent.list response")
-            } else if parsed["method"] == "ping" {
-                serde_json::json!({
-                    "id":parsed["id"], "result":{"type":"pong","capabilities":capabilities}
-                })
-                .to_string()
             } else {
                 reply.clone()
             };
@@ -9606,7 +9595,9 @@ mod federation_tests {
         let restricted: Value = serde_json::from_str(&read(conversation)).unwrap();
         let cursor = restricted["result"]["after"].as_str().unwrap();
         assert_ne!(cursor, owner["result"]["after"].as_str().unwrap());
+        assert_eq!(owner["result"]["view"], "full");
         let check = |page: &Value| {
+            assert_eq!(page["result"]["view"], "conversation");
             assert_eq!(page["result"]["after"], cursor);
             assert_eq!(page["result"]["resent"], json!([]));
             assert!(!page.to_string().contains("step-n7"));
@@ -9671,47 +9662,82 @@ mod federation_tests {
         serde_json::from_str(&line).unwrap()
     }
 
+    pub(super) fn assert_unconfirmed_transcript(reply: &serde_json::Value) {
+        assert_eq!(reply["id"], "t");
+        assert_eq!(reply["error"]["code"], "peer_cannot_restrict", "{reply}");
+        assert!(reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("remote"));
+        assert!(reply.get("result").is_none());
+        assert!(!reply.to_string().contains("private"));
+    }
+
     #[test]
-    fn federation_transcript_view_is_forwarded_only_when_advertised() {
+    fn federation_tcp_checks_the_transcript_view_on_each_reply() {
         use serde_json::{json, Value};
-        let reply = json!({"id":"t","result":{"type":"agent_transcript","entries":[{"kind":"note","id":"n"}],"resent":["n"]}});
-        let (peer, route) = polled_rename_peer(default_capabilities().unwrap(), reply.to_string());
-        for (fenced, view, sent) in [
-            (true, Some("full"), Some("conversation")),
-            (false, Some("conversation"), Some("conversation")),
-            (false, None, None),
-            (false, Some("full"), Some("full")),
-        ] {
-            assert_eq!(routed_transcript(&route, fenced, view), reply);
-            let seen = peer.seen.lock().unwrap();
-            let wire: Value = serde_json::from_str(seen.last().unwrap()).unwrap();
+        let confirmed = json!({"id":"t","result":{"type":"agent_transcript","view":"conversation",
+            "entries":[{"kind":"note","id":"n"},{"kind":"future"}],"resent":["n"],"extra":42}});
+        let legacy = json!({"id":"t","result":{"type":"agent_transcript",
+            "entries":[{"kind":"note","id":"private"}],"resent":["private"]}});
+        let reply = Arc::new(Mutex::new(confirmed.clone()));
+        let daemon = Arc::clone(&reply);
+        let peer = start_proxy_peer(move |_, mut socket| {
+            writeln!(socket, "{}", daemon.lock().unwrap()).unwrap();
+        });
+        let route = PeerRoute::for_test(ConnectionTarget::Tcp {
+            addr: peer.addr,
+            token: Some("tok".into()),
+        });
+        // No poll or route change between the good reader and its replacement.
+        for (fenced, view) in [(true, "full"), (false, "conversation")] {
+            *reply.lock().unwrap() = confirmed.clone();
+            assert_eq!(routed_transcript(&route, fenced, Some(view)), confirmed);
+            *reply.lock().unwrap() = legacy.clone();
+            assert_unconfirmed_transcript(&routed_transcript(&route, fenced, Some(view)));
+        }
+        for view in [None, Some("full")] {
+            assert_eq!(routed_transcript(&route, false, view), legacy);
+        }
+        let seen = peer.seen.lock().unwrap();
+        assert_eq!(seen.len(), 6);
+        for (index, line) in seen.iter().enumerate() {
+            let wire: Value = serde_json::from_str(line).unwrap();
             assert_eq!(wire["method"], "agent.transcript");
             assert_eq!(wire["params"]["target"], "a");
             assert_eq!(wire["params"]["after"], "prev");
+            let sent = match index {
+                4 => None,
+                5 => Some("full"),
+                _ => Some("conversation"),
+            };
             assert_eq!(wire["params"].get("view").cloned(), sent.map(Value::from));
         }
-        // Restart, legacy advertisement, and a completely unknown peer.
-        route.observe_remote_boot(Some("new-boot"));
-        let legacy = ServerCapabilities {
-            transcript_view: false,
-            ..default_capabilities().unwrap()
-        };
-        assert!(!route.transcript_view());
-        for caps in [None, Some(&legacy)] {
-            route.observe_capabilities(caps);
-            assert!(!route.transcript_view());
-            for fenced in [true, false] {
-                let error = routed_transcript(&route, fenced, Some("conversation"));
-                assert_eq!(error["error"]["code"], "peer_cannot_restrict");
-                assert!(error["error"]["message"]
-                    .as_str()
-                    .unwrap()
-                    .contains("remote"));
-            }
+    }
+
+    #[test]
+    fn transcript_view_rejects_malformed_or_mismatched_replies_and_preserves_errors() {
+        for line in [
+            r#"["t",{"type":"agent_transcript","view":"conversation"},null]"#,
+            r#"{"id":"t","result":["agent_transcript","conversation"]}"#,
+            r#"{"id":"t","result":{"type":"agent_transcript","view":"full"}}"#,
+            r#"{"id":"t","result":{"type":"agent_transcript","view":{"conversation":null}}}"#,
+            r#"{"id":"t","result":{"type":"agent_transcript","view":"full","view":"conversation"}}"#,
+            r#"{"id":"t","result":{"type":"pong","view":"conversation"}}"#,
+            r#"{"id":"other","result":{"type":"agent_transcript","view":"conversation"}}"#,
+            r#"{"id":"t","result":{"type":"agent_transcript","view":"conversation"},"error":{"code":"e","message":"m"}}"#,
+            r#"{"id":"t","error":{"code":"e","message":"m"},"result":{"type":"agent_transcript"}}"#,
+            r#"{"id":"t"}"#,
+            "malformed",
+        ] {
+            assert!(!confirmed_conversation_reply("t", line), "{line}");
         }
-        // Only the two restricted requests needed pings. Refusals sent nothing.
-        assert_eq!(peer.seen.lock().unwrap().len(), 7); // poll + two pings + four reads
-        assert_eq!(routed_transcript(&route, false, None), reply);
+        let error = r#"{"id":"t","error":{"code":"agent_not_found","message":"missing"}}"#;
+        let (_peer, route) = polled_rename_peer(default_capabilities().unwrap(), error.to_owned());
+        assert_eq!(
+            routed_transcript(&route, true, None),
+            serde_json::from_str::<serde_json::Value>(error).unwrap()
+        );
     }
 
     #[test]

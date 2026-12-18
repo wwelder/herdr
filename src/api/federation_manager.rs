@@ -144,8 +144,6 @@ struct PeerRouteState {
     pane_send_bracketed_text: AtomicBool,
     /// The peer's latest poll advertised `transcript_relay_entries`.
     transcript_relay_entries: AtomicBool,
-    /// The peer's latest agent.list advertised restricted transcript reads.
-    transcript_view: AtomicBool,
 }
 impl PeerRoute {
     pub(crate) fn new(
@@ -175,7 +173,6 @@ impl PeerRoute {
                 pane_send_text_bracketed: AtomicBool::new(false),
                 pane_send_bracketed_text: AtomicBool::new(false),
                 transcript_relay_entries: AtomicBool::new(false),
-                transcript_view: AtomicBool::new(false),
             }),
             presentation: None,
             peer_channel: None,
@@ -255,10 +252,6 @@ impl PeerRoute {
             capabilities.is_some_and(|capabilities| capabilities.transcript_relay_entries),
             Ordering::Release,
         );
-        self.state.transcript_view.store(
-            capabilities.is_some_and(|capabilities| capabilities.transcript_view),
-            Ordering::Release,
-        );
     }
 
     /// Record whether the peer's latest poll advertised `api_bridge_multi`.
@@ -315,10 +308,6 @@ impl PeerRoute {
     /// Whether the peer is known to honour `relay_entries` on `agent.transcript`.
     pub(crate) fn transcript_relay_entries(&self) -> bool {
         self.state.transcript_relay_entries.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn transcript_view(&self) -> bool {
-        self.state.transcript_view.load(Ordering::Acquire)
     }
 
     /// Whether the peer is known to serve `agent.answer_form`. An unpolled
@@ -461,7 +450,6 @@ impl PeerRoute {
                 self.state
                     .transcript_relay_entries
                     .store(false, Ordering::Release);
-                self.state.transcript_view.store(false, Ordering::Release);
             }
             *current = Some(remote_boot_id.to_owned());
             restarted

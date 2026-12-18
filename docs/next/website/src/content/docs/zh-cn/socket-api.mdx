@@ -469,11 +469,15 @@ agy 保存语音对话后，`agent.transcript` 会返回一条 `note`，其中�
 已完成或因重启而中止。两种视图对 OMP、Claude Code 和 Codex 返回相同的条目。
 访客授权的额外限制仍然生效。
 
-旧版服务器可能忽略 `view`，请求对话视图前请检查 `ping` 返回的
-`capabilities.transcript_view`。通过联邦或已保存的 SSH 连接转发对话视图时，
-只有目标服务器声明支持该功能，中继服务器才会转发请求。否则，服务器会返回
-`peer_cannot_restrict` 错误并指明对等端名称。完整视图无需此功能。
-中继服务器会原样转发响应页面。
+当前版本的读取端会在每页成功响应的 `result.view` 中返回实际应用的视图
+（`"full"` 或 `"conversation"`）。旧版可能忽略请求中的视图并省略该字段。
+`ping` 和 `agent.list` 中的 `transcript_view` 仅供参考。使用对话视图时，
+请逐页检查 `result.view`。
+
+通过联邦或已保存的 SSH 连接请求对话视图时，Herdr 仅在本次响应包含
+`"view": "conversation"` 时才原样转发页面。否则，Herdr 会丢弃整页并返回
+`peer_cannot_restrict`，同时指明对等端名称。Herdr 不会改用完整视图重试。
+旧版读取端仍可提供完整视图。
 
 ## 智能体视图查询
 

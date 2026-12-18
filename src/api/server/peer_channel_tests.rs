@@ -138,13 +138,16 @@ reply() {{
     id=$(printf '%s\n' "$1" | sed -n 's/^{{"id":"\([^"]*\)".*/\1/p')
     case "$1" in
     *'"method":"ping"'*)
-        view=false
-        if [ -f '{base}/view' ]; then view=true; fi
-        printf '{{"id":"%s","result":{{"type":"pong","version":"test","protocol":1,"capabilities":{{"api_bridge_multi":{multi},"transcript_view":%s}}}}}}\n' "$id" "$view"
+        printf '{{"id":"%s","result":{{"type":"pong","version":"test","protocol":1,"capabilities":{{"api_bridge_multi":{multi}}}}}}}\n' "$id"
         return ;;
     *'"method":"agent.transcript"'*)
         printf '%s\n' "$1" >> '{base}/transcripts-'$mode
-        ;;
+        if [ -f '{base}/view' ]; then
+            printf '{{"id":"%s","result":{{"type":"agent_transcript","view":"conversation","entries":[{{"kind":"future"}}]}}}}\n' "$id"
+        else
+            printf '{{"id":"%s","result":{{"type":"agent_transcript","entries":[],"resent":["private"]}}}}\n' "$id"
+        fi
+        return ;;
     esac
     target=$(printf '%s\n' "$1" | sed -n 's/.*"target":"\([^"]*\)".*/\1/p')
     case "$target" in
@@ -169,7 +172,7 @@ fn echo(id: &str, target: &str) -> String {
 }
 
 fn check_ssh_transcript_view(multi: bool) {
-    use super::federation_tests::routed_transcript;
+    use super::federation_tests::{assert_unconfirmed_transcript, routed_transcript};
     use serde_json::{json, Value};
 
     let peer = FakePeer::start("0", multi);
@@ -185,59 +188,38 @@ fn check_ssh_transcript_view(multi: bool) {
     } else {
         ("single", "multi")
     };
-    let refused = || {
-        let reply = routed_transcript(&peer.route, true, Some("full"));
-        assert_eq!(reply["error"]["code"], "peer_cannot_restrict", "{reply}");
-        assert!(reply["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("remote"));
-    };
-
-    refused(); // unpolled
-    let mut caps = default_capabilities().unwrap();
-    caps.api_bridge_multi = multi;
-    caps.transcript_view = false;
-    peer.route.observe_capabilities(Some(&caps));
-    refused();
-    assert_eq!(peer.opens(), (0, 0));
-
-    // A legacy endpoint still gets an owner's ordinary full request.
-    assert_eq!(
-        routed_transcript(&peer.route, false, None)["result"]["target"],
-        "a"
-    );
-    assert_eq!(
-        requests(active)[0]["params"],
-        json!({"target":"a","after":"prev"})
-    );
-
-    caps.transcript_view = true;
-    peer.route.observe_capabilities(Some(&caps));
-    // A poll on another transport cannot override this bridge's own pong.
-    refused();
-    assert_eq!(requests(active).len(), 1);
-    std::fs::write(peer.base.join("view"), "").unwrap();
-    for (fenced, view, expected) in [
-        (true, Some("full"), "conversation"),
-        (false, Some("conversation"), "conversation"),
-        (false, Some("full"), "full"),
-    ] {
-        let reply = routed_transcript(&peer.route, fenced, view);
-        assert_eq!(reply["result"]["target"], "a", "{reply}");
-        let lines = requests(active);
-        let wire = lines.last().unwrap();
-        assert_eq!(wire["method"], "agent.transcript");
+    peer.route.observe_api_bridge_multi(multi);
+    for (fenced, view) in [(true, "full"), (false, "conversation")] {
+        std::fs::write(peer.base.join("view"), "").unwrap();
+        let read = || routed_transcript(&peer.route, fenced, Some(view));
+        assert_eq!(
+            read(),
+            json!({"id":"t","result":{"type":"agent_transcript","view":"conversation","entries":[{"kind":"future"}]}})
+        );
+        // Replace only the daemon. The route and any multi channel survive.
+        std::fs::remove_file(peer.base.join("view")).unwrap();
+        assert_unconfirmed_transcript(&read());
+    }
+    for view in [None, Some("full")] {
+        let page = routed_transcript(&peer.route, false, view);
+        assert_eq!(page["result"]["resent"], json!(["private"]));
+        assert!(page["result"].get("view").is_none());
+    }
+    let lines = requests(active);
+    assert_eq!(lines.len(), 6);
+    assert!(requests(other).is_empty());
+    assert_eq!(peer.opens(), if multi { (1, 0) } else { (0, 6) });
+    for wire in &lines[..4] {
         assert_eq!(
             wire["params"],
-            json!({"target":"a","view":expected,"after":"prev"})
+            json!({"target":"a","view":"conversation","after":"prev"})
         );
     }
-    // The daemon can change under a long-lived bridge between polls.
-    std::fs::remove_file(peer.base.join("view")).unwrap();
-    refused();
-    assert_eq!(requests(active).len(), 4);
-    assert!(requests(other).is_empty());
+    assert_eq!(lines[4]["params"], json!({"target":"a","after":"prev"}));
+    assert_eq!(
+        lines[5]["params"],
+        json!({"target":"a","after":"prev","view":"full"})
+    );
 }
 
 #[test]
@@ -584,7 +566,13 @@ impl ScratchState {
             }),
             Method::AgentTranscript(params) => {
                 self.transcript_lines.lock().unwrap().push(line);
-                echo(&request.id, &params.target)
+                let mut result = serde_json::json!({"type":"agent_transcript","entries":[]});
+                if *self.boot.lock().unwrap() == "legacy" {
+                    result["resent"] = serde_json::json!(["private"]);
+                } else {
+                    result["view"] = serde_json::json!(params.view);
+                }
+                serde_json::json!({"id":request.id,"result":result}).to_string()
             }
             Method::AgentGet(AgentTarget { target }) => {
                 self.seen
@@ -765,19 +753,23 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
 
 #[test]
 fn real_api_bridge_delivers_the_transcript_view_to_the_daemon_socket() {
-    use super::federation_tests::routed_transcript;
+    use super::federation_tests::{assert_unconfirmed_transcript, routed_transcript};
     use serde_json::{json, Value};
     let mut peer = LivePeer::start();
     peer.poll(&Arc::new(AtomicBool::new(true)));
-    for fenced in [true, false] {
-        let reply = routed_transcript(&peer.route, fenced, None);
-        assert_eq!(reply["result"]["target"], "a", "{reply}");
-    }
+    let read = |fenced| routed_transcript(&peer.route, fenced, None);
+    assert_eq!(read(true)["result"]["view"], "conversation");
+    peer.server.hand_off_to("legacy");
+    assert_unconfirmed_transcript(&read(true));
+    assert_eq!(read(false)["result"]["resent"], json!(["private"]));
+    assert_eq!(peer.builds(), ["a"]);
     let lines = peer.server.state.transcript_lines.lock().unwrap();
-    assert_eq!(lines.len(), 2);
+    assert_eq!(lines.len(), 3);
     let fenced: Value = serde_json::from_str(&lines[0]).unwrap();
-    let owner: Value = serde_json::from_str(&lines[1]).unwrap();
-    for wire in [&fenced, &owner] {
+    let second: Value = serde_json::from_str(&lines[1]).unwrap();
+    let owner: Value = serde_json::from_str(&lines[2]).unwrap();
+    assert_eq!(fenced["params"], second["params"]);
+    for wire in [&fenced, &second, &owner] {
         assert!(wire["id"]
             .as_str()
             .unwrap()

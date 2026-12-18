@@ -2538,7 +2538,7 @@
             },
             "view": {
               "$ref": "#/schemas/request/$defs/TranscriptView",
-              "description": "Defaults to full for owners. Guests, fenced callers and federation\npeers always get conversation. Only send a restricted request to\nservers advertising `capabilities.transcript_view`."
+              "description": "Defaults to full for owners. Guests, fenced callers and federation\npeers always get conversation. Require the same view in the\nresponse before using a conversation page."
             }
           },
           "required": [
@@ -20764,6 +20764,10 @@
                   "const": "agent_transcript",
                   "type": "string"
                 },
+                "view": {
+                  "$ref": "#/schemas/success_response/$defs/TranscriptView",
+                  "description": "The view applied by the reader. Legacy readers omit this field."
+                },
                 "working": {
                   "anyOf": [
                     {
@@ -22890,7 +22894,7 @@
             },
             "transcript_view": {
               "default": false,
-              "description": "Honours `agent.transcript`'s `view`, including across peer routes.\nOlder servers silently ignore the restriction.",
+              "description": "Advisory support for `agent.transcript`'s `view`. Only the view\nreturned with a page confirms which restriction the reader applied.",
               "type": "boolean"
             },
             "turn_origin": {
@@ -23786,6 +23790,14 @@
             "done",
             "error",
             "aborted"
+          ],
+          "type": "string"
+        },
+        "TranscriptView": {
+          "description": "The transcript reader omits agent-private system steps in the conversation view.",
+          "enum": [
+            "full",
+            "conversation"
           ],
           "type": "string"
         },

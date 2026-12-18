@@ -29,8 +29,8 @@ cli_params! {
     pub struct AgentTranscriptParams => AgentTranscriptProjection {
         pub target: String => Field::new(String::new()).input(bindings::target()),
         /// Defaults to full for owners. Guests, fenced callers and federation
-        /// peers always get conversation. Only send a restricted request to
-        /// servers advertising `capabilities.transcript_view`.
+        /// peers always get conversation. Require the same view in the
+        /// response before using a conversation page.
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_view")]
         #[schemars(with = "TranscriptView")]
         pub view: Option<TranscriptView> => Field::new(None::<TranscriptView>),

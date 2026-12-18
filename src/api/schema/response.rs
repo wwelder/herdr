@@ -23,7 +23,7 @@ use super::tabs::TabInfo;
 use super::topics::{AgentTopicInfo, AgentTopicSendMode, AgentTopicSuggestionInfo};
 use super::transcript::{
     AskFormAnswer, PendingAsk, TranscriptEntry, TranscriptModel, TranscriptPlanItem,
-    TranscriptRecap, TranscriptSubagent, TranscriptWorking,
+    TranscriptRecap, TranscriptSubagent, TranscriptView, TranscriptWorking,
 };
 use super::update::{
     UpdateAttempt, UpdateLatestBuild, UpdateMode, UpdateModeReason, UpdateRunningBuild,
@@ -309,6 +309,10 @@ pub enum ResponseResult {
     /// oldest first. `before` pages older turns and is `null` at the start;
     /// `after` returns what was appended or changed since this page.
     AgentTranscript {
+        /// The view applied by the reader. Legacy readers omit this field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "TranscriptView")]
+        view: Option<TranscriptView>,
         agent: String,
         pane_id: String,
         session_id: String,

@@ -477,6 +477,7 @@ fn project_history(result: ResponseResult) -> Option<serde_json::Value> {
 /// may call `agent.answer*` and `agent.dismiss_ask`).
 fn project_transcript(result: ResponseResult) -> Option<serde_json::Value> {
     let ResponseResult::AgentTranscript {
+        view,
         agent,
         pane_id,
         session_id,
@@ -556,6 +557,7 @@ fn project_transcript(result: ResponseResult) -> Option<serde_json::Value> {
     });
     let mut projected = serde_json::json!({
         "type": "agent_transcript",
+        "view": view?,
         "agent": agent,
         "pane_id": pane_id,
         "session_id": session_id,
@@ -3454,6 +3456,7 @@ pub(super) mod tests {
             by: Some("Ana (via HerdrUp)".into()),
         };
         let projected = project_transcript(ResponseResult::AgentTranscript {
+            view: Some(crate::api::schema::TranscriptView::Conversation),
             agent: "a".into(),
             pane_id: "p".into(),
             session_id: "s".into(),
@@ -3489,6 +3492,7 @@ pub(super) mod tests {
         };
         let to_topic = relay("r1", TranscriptRelayDirection::ToTopic);
         let projected = project_transcript(ResponseResult::AgentTranscript {
+            view: Some(crate::api::schema::TranscriptView::Conversation),
             agent: "a".into(),
             pane_id: "p".into(),
             session_id: "s".into(),
@@ -4042,6 +4046,7 @@ pub(super) mod tests {
             None,
         );
         let owner: Value = serde_json::from_str(&owner).unwrap();
+        assert_eq!(owner["result"]["view"], "full");
         let owner_kinds: Vec<&str> = owner["result"]["entries"]
             .as_array()
             .unwrap_or_else(|| panic!("{owner}"))
@@ -4056,6 +4061,7 @@ pub(super) mod tests {
             let lines = harness.call(&guest, transcript(target));
             let result = &lines[0]["result"];
             assert_eq!(result["type"], "agent_transcript", "{lines:?}");
+            assert_eq!(result["view"], "conversation");
             assert_eq!(result["agent"], owner["result"]["agent"]);
             assert_eq!(result["pane_id"], harness.pane_ids[0]);
             let entries = result["entries"].as_array().unwrap();
@@ -4133,6 +4139,7 @@ pub(super) mod tests {
             }]),
         };
         let page = |resent: Option<Vec<String>>| ResponseResult::AgentTranscript {
+            view: Some(crate::api::schema::TranscriptView::Conversation),
             agent: "a".into(),
             pane_id: "p".into(),
             session_id: "s".into(),

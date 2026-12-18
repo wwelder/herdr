@@ -25,6 +25,22 @@ fn agent_transcript_view_round_trips_and_rejects_unknown_values() {
 }
 
 #[test]
+fn transcript_view_round_trips_without_inventing_an_echo_for_legacy_pages() {
+    use serde_json::json;
+    let mut page = json!({"id":"t","result":{
+        "type":"agent_transcript","agent":"a","pane_id":"p","session_id":"s","entries":[],
+        "before":null,"after":"c","pending_ask":null,"working":null,"now_unix_ms":1
+    }});
+    for view in [None, Some("full"), Some("conversation")] {
+        if let Some(view) = view {
+            page["result"]["view"] = json!(view);
+        }
+        let response: SuccessResponse = serde_json::from_value(page.clone()).unwrap();
+        assert_eq!(serde_json::to_value(response).unwrap(), page);
+    }
+}
+
+#[test]
 fn agent_list_params_preserve_aggregate_default_and_local_only_wire_shape() {
     let legacy: Request = serde_json::from_value(serde_json::json!({
         "id": "list",

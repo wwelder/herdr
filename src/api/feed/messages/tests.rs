@@ -1229,3 +1229,26 @@ fn a_missing_lock_is_made_again_and_one_that_is_no_file_is_said() {
         assert!(started.elapsed() < LOCK_WAIT);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_lock_restored_read_only_still_lets_messages_be_read() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let feed = Feed::new();
+    legacy(&feed, "kg");
+    feed.say("kg", "q", "kept", now());
+    let lock = feed.kept("kg", LOCK);
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o400)).unwrap();
+    // Readers only read the lock and share it.
+    assert_eq!(texts(&feed.about("kg", "q", now()).unwrap()), ["kept"]);
+    let (messages, error) = feed.listing(now());
+    assert_eq!(texts(&messages.unwrap()), ["kept"]);
+    assert_eq!(error, None);
+    // A writer opens it to write as well, and says it can't rather than keep a message
+    // unlocked: unless the test runs as root, which writes any file.
+    // SAFETY: geteuid takes no pointers and has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        assert_eq!(feed.refused(&params("kg", "q", "hi")), "feed_write_failed");
+    }
+    assert_eq!(texts(&feed.about("kg", "q", now()).unwrap()), ["kept"]);
+}

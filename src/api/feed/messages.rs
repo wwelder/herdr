@@ -25,8 +25,8 @@
 //! Nothing is removed for any other reason: not whether the card is still there.
 //!
 //! Each source's folder has one lock, `.lock` ([`lock_of`]), made again if it is missing. A
-//! writer (`feed.discuss`, the tick) holds it alone; a reader shares it and reads the folder
-//! whole, so it never sees a change half done. A request waits at most [`LOCK_WAIT`] for it,
+//! writer (`feed.discuss`, the tick) opens it to write and holds it alone; a reader opens it
+//! only to read, shares it and reads the folder whole, so it never sees a change half done. A request waits at most [`LOCK_WAIT`] for it,
 //! all of a listing's sources together; a source still busy then is said, never taken for one
 //! with no messages. The tick makes no store and no folder, and in a folder no more than its
 //! lock.
@@ -329,7 +329,7 @@ fn records(
         // No message has been kept for it.
         return Ok(Vec::new());
     };
-    let lock = lock_of(&folder)?;
+    let lock = lock_of(&folder, false)?;
     lock_by(deadline, || lock.try_lock_shared())?;
     locked_records(&folder, source, wanted, now)
 }
@@ -348,15 +348,16 @@ fn source_folder(store: &Path, source_key: &str) -> std::io::Result<Option<PathB
 /// The lock of a source's `folder`, made for the owner alone if it isn't there (a folder
 /// restored without it, say), and opened only as a regular file of the owner's: never through
 /// a link, nor waited on as a FIFO ([`crate::platform::open_own_file`]). Every reader and
-/// writer takes it here.
-fn lock_of(folder: &Path) -> std::io::Result<File> {
+/// writer takes it here. A writer, who locks it alone, opens it to `write` too, as an
+/// exclusive lock on an NFS mount needs; a reader only reads it, so a lock restored read-only
+/// still lets messages be read.
+fn lock_of(folder: &Path, write: bool) -> std::io::Result<File> {
     let path = folder.join(LOCK);
     match create_private(&path, b"") {
         Err(err) if err.kind() != std::io::ErrorKind::AlreadyExists => return Err(err),
         _ => {}
     }
-    // Read and write: an exclusive lock on an NFS mount needs both.
-    crate::platform::open_own_file(&path, true).map_err(|err| {
+    crate::platform::open_own_file(&path, write).map_err(|err| {
         if err.kind() == std::io::ErrorKind::InvalidData {
             std::io::Error::new(err.kind(), format!("its lock is {err}"))
         } else {
@@ -585,7 +586,7 @@ fn take(store: &Path, source: &str, deadline: Instant) -> std::io::Result<(PathB
     let source_key = key(source);
     private_dir(&store.join(&source_key))?;
     let folder = source_folder(store, &source_key)?.ok_or_else(gone)?;
-    let lock = lock_of(&folder)?;
+    let lock = lock_of(&folder, true)?;
     lock_by(deadline, || lock.try_lock())?;
     Ok((folder, lock))
 }
@@ -718,7 +719,7 @@ pub(super) fn tick(store: &Path, now: OffsetDateTime) {
 
 /// [`tick`]'s work on one source's folder.
 fn tidy(folder: &Path, now: OffsetDateTime) -> std::io::Result<()> {
-    let lock = lock_of(folder)?;
+    let lock = lock_of(folder, true)?;
     match lock.try_lock() {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => return Ok(()),

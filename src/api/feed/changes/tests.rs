@@ -190,36 +190,76 @@ fn what_herdr_keeps_for_a_source_and_the_requests_are_seen_by_their_folders() {
     );
 }
 
-#[cfg(unix)]
 #[test]
-fn past_the_files_compared_the_folders_own_time_says_the_source_changed() {
+fn every_card_file_is_compared_however_many_there_are() {
     let feed = Feed::new();
     let fleet = feed.source("fleet");
-    for n in 0..FILES_MAX {
+    for n in 0..2500 {
         std::fs::write(fleet.join(format!("a{n:05}.json")), "{}").unwrap();
     }
-    // A folder's time, set an hour back, so that a change is seen whatever the clock's grain.
-    let back = || {
-        std::fs::File::open(&fleet)
-            .unwrap()
-            .set_modified(SystemTime::now() - Duration::from_secs(3600))
-            .unwrap();
+    // The last by name, rewritten where it is: the folder's own time does not change.
+    assert_eq!(
+        feed.changes(|| std::fs::write(fleet.join("a02499.json"), "{\n}").unwrap()),
+        [card("fleet", "a02499")]
+    );
+}
+
+#[test]
+fn a_source_put_in_receipt_mode_or_taken_out_is_a_change() {
+    let feed = Feed::new();
+    let marker = feed.source("fleet").join(MODE_MARKER);
+    assert_eq!(
+        feed.changes(|| std::fs::write(&marker, b"").unwrap()),
+        [whole("fleet", FeedChangeKind::State)]
+    );
+    assert_eq!(
+        feed.changes(|| std::fs::remove_file(&marker).unwrap()),
+        [whole("fleet", FeedChangeKind::State)]
+    );
+}
+
+#[test]
+fn the_first_look_is_one_from_nothing_so_what_came_before_it_is_said() {
+    let feed = Feed::new();
+    std::fs::create_dir(feed.source("sre")).unwrap();
+    let hub = EventHub::default();
+    let mut watcher = Watcher::new();
+    watcher.step(&hub, feed.look());
+    let said = |hub: &EventHub| -> Vec<serde_json::Value> {
+        hub.events_after(0)
+            .into_iter()
+            .map(|(_, event)| serde_json::to_value(event.data).unwrap())
+            .collect()
     };
-    back();
-    // The last by name, past those compared: only the folder's time can say it came.
     assert_eq!(
-        feed.changes(|| {
-            std::fs::write(fleet.join("z.json"), "{}").unwrap();
-        }),
-        [whole("fleet", FeedChangeKind::Card)]
+        said(&hub),
+        [
+            serde_json::json!({"type": "feed_changed", "source": "fleet", "kind": "card"}),
+            serde_json::json!({"type": "feed_changed", "source": "sre", "kind": "card"}),
+        ]
     );
-    back();
-    assert_eq!(feed.changes(|| {}), []);
-    // One of those compared is still named.
+    // Then only what changes.
+    watcher.step(&hub, feed.look());
+    assert_eq!(said(&hub).len(), 2);
+    std::fs::write(feed.source("sre").join("r.json"), "{}").unwrap();
+    watcher.step(&hub, feed.look());
     assert_eq!(
-        feed.changes(|| std::fs::write(fleet.join("a00000.json"), "{\n}").unwrap()),
-        [card("fleet", "a00000")]
+        said(&hub)[2],
+        serde_json::json!({"type": "feed_changed", "source": "sre", "id": "r", "kind": "card"})
     );
+    std::fs::create_dir_all(&feed.requests).unwrap();
+    assert_eq!(
+        changes(&Look::default(), &feed.look()),
+        [
+            whole("fleet", FeedChangeKind::Card),
+            whole("sre", FeedChangeKind::Card),
+            whole(OWNER, FeedChangeKind::Request)
+        ]
+    );
+    // An empty machine says nothing.
+    let empty = Feed::new();
+    std::fs::remove_dir_all(&empty.feeds).unwrap();
+    assert_eq!(changes(&Look::default(), &empty.look()), []);
 }
 
 #[test]
@@ -386,6 +426,12 @@ fn herdrs_own_feed_writes_are_announced_when_they_succeed_and_only_then() {
         .unwrap();
     ok(super::super::receipt_response(
         "10".into(),
+        &receipt(&answer),
+        &hub,
+    ));
+    // The same receipt again is kept as it was, and so is said once.
+    ok(super::super::receipt_response(
+        "11".into(),
         &receipt(&answer),
         &hub,
     ));

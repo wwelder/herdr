@@ -387,8 +387,9 @@ fn mark_of(line: &str) -> Option<String> {
 /// source is only ever one of the folders that are there, so a name is never made into a
 /// path of its own; an id is only compared with the ids listed. A mark for a source that is
 /// not there is dropped, and so is one for a kept answer (`<id>/<answer>`), which is read
-/// (a client need not send those). A source whose marks it would leave as they are is not
-/// written. Returns the sources whose marks it changed.
+/// (a client need not send those). A source whose marked cards stay the same is not written,
+/// however its request names them: marking a card already marked leaves the marks, and when
+/// they were made, as they are. Returns the sources whose marked cards it changed.
 pub(crate) fn mark(dir: &Path, params: &FeedMarkParams) -> Result<Vec<String>, ErrorBody> {
     let name_bytes: usize = params
         .cards
@@ -448,8 +449,13 @@ pub(crate) fn mark(dir: &Path, params: &FeedMarkParams) -> Result<Vec<String>, E
                     }
                     let excess = marks.len().saturating_sub(READ_MARKS_MAX);
                     marks.drain(..excess);
-                    // Marking what is marked already, newest last, changes nothing.
-                    if marks == was {
+                    // The same cards marked, in whatever order, is no change: their order is
+                    // only which go first past `READ_MARKS_MAX`, and `feed.list` never shows it.
+                    let same = |a: &[String], b: &[String]| {
+                        a.iter().collect::<std::collections::HashSet<_>>()
+                            == b.iter().collect::<std::collections::HashSet<_>>()
+                    };
+                    if same(&marks, &was) {
                         return Ok(false);
                     }
                     let mut text = String::new();
@@ -959,7 +965,7 @@ pub(crate) fn receipt_response(
     params: &FeedReceiptParams,
     hub: &EventHub,
 ) -> String {
-    match record_receipt(
+    match receipts::record_changed(
         &feeds_dir(),
         &params.card,
         &params.answer,
@@ -968,8 +974,11 @@ pub(crate) fn receipt_response(
         &params.by,
         OffsetDateTime::now_utc(),
     ) {
-        Ok(receipt) => {
-            announce_receipt(hub, &params.card);
+        Ok((receipt, changed)) => {
+            // The same receipt again is kept as it was: nothing to announce.
+            if changed {
+                announce_receipt(hub, &params.card);
+            }
             serde_json::to_string(&SuccessResponse {
                 id: request_id,
                 result: ResponseResult::FeedReceipt {
@@ -1950,6 +1959,13 @@ mod tests {
                 .unwrap(),
             written
         );
+        // Nor does marking an older one again, which would only reorder them: which cards
+        // are marked is what counts.
+        assert_eq!(
+            mark(&dir, &cards(&["more"], true)).unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(read(&dir), vec!["asked", "more", "news"]);
         assert_eq!(
             mark(&dir, &cards(&["more", "gone"], false)).unwrap(),
             ["kg"]

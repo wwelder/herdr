@@ -28,6 +28,8 @@ pub(super) const STORE: &str = "receipts";
 pub(super) const QUESTIONS: &str = "questions";
 /// Under the store: the answered card as `on-reply` gets it, `<answer>@<id>/<id>.json`.
 pub(super) const CARDS: &str = "cards";
+/// In a source's folder: the marker that puts it in receipt mode.
+pub(super) const MODE_MARKER: &str = ".receipt-mode";
 /// The format of a stored answer. One in another format is listed with an error, refuses
 /// new answers to its id and is never pruned, so nothing it decided is lost or repeated.
 const VERSION: u32 = 1;
@@ -179,7 +181,7 @@ fn state_of(
 }
 
 pub(super) fn mode_enabled(source: &Path) -> bool {
-    source.join(".receipt-mode").is_file()
+    source.join(MODE_MARKER).is_file()
 }
 
 pub(super) fn waiting_dir(source: &Path) -> PathBuf {
@@ -898,6 +900,19 @@ pub(crate) fn record(
     by: &str,
     now: OffsetDateTime,
 ) -> Result<FeedReceipt, ErrorBody> {
+    record_changed(dir, reference, answer, status, text, by, now).map(|(receipt, _)| receipt)
+}
+
+/// [`record`], and whether it wrote the receipt: not when the answer already had the same.
+pub(super) fn record_changed(
+    dir: &Path,
+    reference: &str,
+    answer: &str,
+    status: FeedReceiptStatus,
+    text: &str,
+    by: &str,
+    now: OffsetDateTime,
+) -> Result<(FeedReceipt, bool), ErrorBody> {
     let (source, id) = reference
         .split_once('/')
         .filter(|(source, id)| is_name(source) && is_name(id) && !id.ends_with(".reply"))
@@ -934,7 +949,7 @@ pub(crate) fn record(
                 && previous.text == receipt.text
                 && previous.by == receipt.by
             {
-                return Ok(Ok(previous));
+                return Ok(Ok((previous, false)));
             }
             if previous.status == FeedReceiptStatus::Done {
                 return Ok(Err(error(
@@ -947,7 +962,7 @@ pub(crate) fn record(
             &path(&source_dir, id, answer, ".receipt"),
             &serde_json::to_vec(&receipt)?,
         )?;
-        Ok(Ok(receipt))
+        Ok(Ok((receipt, true)))
     })
     .map_err(write_failed)?
 }

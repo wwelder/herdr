@@ -5,11 +5,13 @@
 //! herdr announces its own writes as they succeed ([`announce`]): an answer, a message, a
 //! receipt, read marks, a request, a card it asked. Everything else is seen by a watcher
 //! ([`start`]) that looks every [`WATCH`] at what each source's folder holds: the name, size,
-//! time and version ([`crate::platform::file_version`]) of each card file there (the first
-//! [`FILES_MAX`] by name; past them, the folder's own time), the times of herdr's folders in
-//! it and of its messages, and the time of the request store. A publisher's write, fleet's
-//! rsync say, is announced within a look; so is what another server sharing the Feed or
-//! herdr's own upkeep wrote. Nothing is read but names and times, and nothing is written.
+//! time and version ([`crate::platform::file_version`]) of every card file there (one look
+//! at each, far less than `feed.list` reads of them each time it lists), of its receipt-mode
+//! marker, of herdr's folders in it and of its messages, and of the request store. A
+//! publisher's write, fleet's rsync say, is announced within a look; so is what another
+//! server sharing the Feed or herdr's own upkeep wrote. Nothing is read but names and times,
+//! and nothing is written. The watcher's first look is announced as one from nothing, every
+//! source changed, so what changed before it is never lost to a client that already listed.
 //!
 //! An event is a hint, never a count: one change may be announced twice (by herdr as it
 //! writes, then by the watcher), and changes close together as one. A look says at most
@@ -20,15 +22,13 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use super::receipts::{CARDS, QUESTIONS, STORE as RECEIPTS};
+use super::receipts::{CARDS, MODE_MARKER, QUESTIONS, STORE as RECEIPTS};
 use super::{messages, names, STATE_DIR};
 use crate::api::schema::{EventData, EventEnvelope, EventKind, FeedChangeKind};
 use crate::api::EventHub;
 
 /// How often the watcher looks.
 pub(super) const WATCH: Duration = Duration::from_secs(2);
-/// The most card files of one source the watcher compares one by one, the first by name.
-const FILES_MAX: usize = 2000;
 /// The most cards of one source announced one by one for a look: past them, the source is.
 const CARDS_MAX: usize = 20;
 /// The most changes one look announces one by one: past them, each source that changed is
@@ -70,11 +70,10 @@ fn stamp(path: &Path) -> Stamp {
 /// What one look saw of a source.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Source {
-    /// Its card files (`<id>.json`, `<id>.reply.json`), the first [`FILES_MAX`] by name.
+    /// Its card files (`<id>.json`, `<id>.reply.json`).
     files: HashMap<String, Stamp>,
-    /// The folder's own time, when it holds more card files than are compared.
-    past: Option<Stamp>,
-    /// herdr's folders in it: its answers, receipts and read marks.
+    /// Its receipt-mode marker and herdr's folders in it: its answers, receipts and read
+    /// marks.
     own: Vec<Stamp>,
     /// Its folder of the owner's messages.
     messages: Stamp,
@@ -104,14 +103,9 @@ pub(super) fn look(feeds: &Path, messages_store: &Path, requests: &Path) -> Look
         if !std::fs::metadata(&folder).is_ok_and(|meta| meta.is_dir()) {
             continue;
         }
-        let cards: Vec<String> = names(&folder)
+        let files = names(&folder)
             .into_iter()
             .filter(|file| card_of(file).is_some())
-            .collect();
-        let past = (cards.len() > FILES_MAX).then(|| stamp(&folder));
-        let files = cards
-            .into_iter()
-            .take(FILES_MAX)
             .map(|file| {
                 let at = stamp(&folder.join(&file));
                 (file, at)
@@ -120,6 +114,7 @@ pub(super) fn look(feeds: &Path, messages_store: &Path, requests: &Path) -> Look
         let state = folder.join(STATE_DIR);
         let receipts = state.join(RECEIPTS);
         let own = vec![
+            stamp(&folder.join(MODE_MARKER)),
             stamp(&state),
             stamp(&receipts),
             stamp(&receipts.join(QUESTIONS)),
@@ -130,7 +125,6 @@ pub(super) fn look(feeds: &Path, messages_store: &Path, requests: &Path) -> Look
             name,
             Source {
                 files,
-                past,
                 own,
                 messages,
             },
@@ -158,7 +152,7 @@ pub(super) fn changes(was: &Look, now: &Look) -> Vec<(String, Option<String>, Fe
             .filter(|file| before.files.get(*file) != after.files.get(*file))
             .filter_map(|file| card_of(file))
             .collect();
-        if cards.len() > CARDS_MAX || (cards.is_empty() && before.past != after.past) {
+        if cards.len() > CARDS_MAX {
             found.push((name.clone(), None, FeedChangeKind::Card));
         } else {
             found.extend(
@@ -199,25 +193,44 @@ pub(super) fn changes(was: &Look, now: &Look) -> Vec<(String, Option<String>, Fe
     found
 }
 
+/// The watcher's memory: what its last look saw.
+#[derive(Default)]
+struct Watcher {
+    was: Look,
+}
+
+impl Watcher {
+    /// A watcher that has not looked yet: its first look is announced as one from nothing
+    /// ([`Look::default`]), since the server served before it and a client may have listed the
+    /// Feed since.
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// Announces on `hub` what changed from the last look to `now`, and keeps `now`.
+    fn step(&mut self, hub: &EventHub, now: Look) {
+        for (source, id, kind) in changes(&self.was, &now) {
+            announce(hub, &source, id.as_deref(), kind);
+        }
+        self.was = now;
+    }
+}
+
 /// Starts the watcher on this server: every [`WATCH`], what changed since its last look is
-/// announced on `hub`. Its first look announces nothing.
+/// announced on `hub` ([`Watcher`]).
 pub(super) fn start(hub: EventHub) {
     let spawned = crate::thread_spawn::spawn_named("herdr-feed-watch", move || {
-        let look_now = || {
-            look(
-                &super::feeds_dir(),
-                &super::messages_dir(),
-                &super::requests_dir(),
-            )
-        };
-        let mut was = look_now();
+        let mut watcher = Watcher::new();
         loop {
+            watcher.step(
+                &hub,
+                look(
+                    &super::feeds_dir(),
+                    &super::messages_dir(),
+                    &super::requests_dir(),
+                ),
+            );
             std::thread::sleep(WATCH);
-            let now = look_now();
-            for (source, id, kind) in changes(&was, &now) {
-                announce(&hub, &source, id.as_deref(), kind);
-            }
-            was = now;
         }
     });
     if let Err(err) = spawned {

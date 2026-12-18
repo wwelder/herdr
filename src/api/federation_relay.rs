@@ -612,6 +612,14 @@ pub(crate) fn qualify_remote_event(
     presentation: &PeerPresentation,
     mut envelope: EventEnvelope,
 ) -> Option<EventEnvelope> {
+    // Owner-only and machine-local, never relayed: by the kind a subscription selects on as
+    // well as by the payload, which a peer sends apart from it.
+    if matches!(
+        envelope.event,
+        EventKind::PromptLogChanged | EventKind::FeedChanged
+    ) {
+        return None;
+    }
     let tab = |tab: &mut crate::api::schema::TabInfo| -> Option<()> {
         *tab = qualify_remote_tab(alias, presentation, tab.clone())?;
         Some(())
@@ -973,6 +981,30 @@ mod tests {
                 }
             }
             _ => {}
+        }
+    }
+
+    #[test]
+    fn an_owner_only_kind_is_never_relayed_whatever_its_payload() {
+        let presentation = PeerPresentation {
+            profile_id: None,
+            label: "Build box".into(),
+        };
+        for owner_only in [EventKind::PromptLogChanged, EventKind::FeedChanged] {
+            // A peer's envelope whose kind is owner-only but whose payload is not.
+            let mut envelope = peer_event(EventKind::LayoutUpdated);
+            envelope.event = owner_only;
+            assert!(
+                qualify_remote_event("box", &presentation, envelope).is_none(),
+                "{owner_only:?}"
+            );
+            // And one whose payload is owner-only under another kind.
+            let mut envelope = peer_event(owner_only);
+            envelope.event = EventKind::LayoutUpdated;
+            assert!(
+                qualify_remote_event("box", &presentation, envelope).is_none(),
+                "{owner_only:?}"
+            );
         }
     }
 

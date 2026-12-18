@@ -431,6 +431,22 @@ fn stop_refuses_unknown_and_invalid_ids_without_signalling_anything() {
 }
 
 #[test]
+fn voice_status_does_not_retire_a_host_publishing_its_final_record() {
+    let host = FakeHost::new();
+    let call = fixture("finishing", now_ms());
+    host.write(&call);
+    let previous = File::open(host.app.dir.0.join("finishing.json")).unwrap();
+    previous.lock().unwrap();
+    assert_eq!(check_host(&host.app.dir.0, call.clone()).unwrap(), call);
+    host.end(&call.call_id);
+    drop(previous);
+    assert_eq!(
+        check_host(&host.app.dir.0, call).unwrap().reason.as_deref(),
+        Some("hangup")
+    );
+}
+
+#[test]
 fn normal_exit_wins_a_race_with_a_live_snapshot_and_a_dead_host_allows_a_new_start() {
     let host = FakeHost::new();
     let mut snapshot = fixture("previous", now_ms());

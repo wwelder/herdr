@@ -160,8 +160,8 @@ async fn serve(
         .truncate(false)
         .write(true)
         .open(dir.join("active.lock"))?;
-    // std::fs::File uses flock on Unix. Keep this descriptor until after
-    // the final status and socket unlink, and never unlink the lock itself.
+    // Keep the descriptor through socket shutdown. Never unlink the lock:
+    // every competing start must contend on the same inode.
     match lock.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => {
@@ -176,6 +176,7 @@ async fn serve(
         Ok(listener) => listener,
         Err(err) => {
             tracing::warn!(%err, "voice bind failed");
+            drop(lock);
             state.end(dir, "port_in_use")?;
             return Ok(4);
         }
@@ -204,7 +205,22 @@ async fn serve(
     tracing::info!(%reason, "voice call ended");
     call.legs.pending.shutdown().await;
     call.legs.running.shutdown().await;
+    // Guard the last live record across unlock + atomic rename. An orphan
+    // check racing this gap must not overwrite the real reason with host_died.
+    // Endpoint setup may have failed before the first record was published.
+    let previous = match fs::File::open(dir.join(format!("{}.json", call.state.status.call_id))) {
+        Ok(file) => {
+            file.lock()?;
+            Some(file)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    drop(lock);
     let saved = call.state.end(dir, &reason);
+    drop(previous);
+    // An ended record is the stop acknowledgement. The port and lock are
+    // already available even if the old phone never reads its final frame.
     if let Some(phone) = call.phone.take() {
         if let Ok(frame) = call.state.frame() {
             phone.finish(frame).await;

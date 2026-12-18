@@ -377,8 +377,15 @@ fn check_host(dir: &Path, mut call: CallStatus) -> io::Result<CallStatus> {
             || call.pid <= 1
             || !crate::platform::process_alive(call.pid))
     {
-        // A normal exit can race our first read. The host publishes its
-        // final record before releasing the lock. Call ids are never reused.
+        // Normal teardown holds the old record locked between releasing
+        // active.lock and replacing the record. Leave it live until the
+        // next poll rather than racing that rename with a host_died save.
+        let previous = std::fs::File::open(dir.join(format!("{}.json", call.call_id)))?;
+        match previous.try_lock_shared() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(call),
+            Err(std::fs::TryLockError::Error(err)) => return Err(err),
+        }
         call = voice::read_status(dir, &call.call_id)?;
         if call.state == "ended" {
             return Ok(call);

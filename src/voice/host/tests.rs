@@ -362,6 +362,61 @@ async fn busy_lock_duplicate_leg_and_registry_stop() {
 }
 
 #[tokio::test]
+async fn voice_control_stop_releases_port_and_lock_before_slow_phone_flush() {
+    let host = Host::start().await;
+    let (_mic, _speaker) = host.agy().await;
+    let mut phone = host.attach().await;
+    phone_state(&mut phone, "listening").await;
+    // Fill the writer with a frame larger than the socket send buffer.
+    // Reading just its header proves the writer started and leaves it blocked.
+    host.api.screen.lock().unwrap().agent_caption = Some("x".repeat(950_000));
+    timeout(WAIT, async {
+        loop {
+            let _kind = phone.read_u8().await.unwrap();
+            let size = phone.read_u32_le().await.unwrap() as usize;
+            if size >= 950_000 {
+                break;
+            }
+            phone.read_exact(&mut vec![0; size]).await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let dir = host.dir.0.clone();
+    send_hangup(&dir, call_id(&dir)).unwrap();
+    let status = wait_status(&dir, "ended").await;
+    assert_eq!(status.reason.as_deref(), Some("hangup"));
+    assert!(!host.task.is_finished());
+    let next = format!("{}-redial", call_id(&dir));
+    let redial = next.clone();
+    let port = host.port;
+    let second = tokio::spawn(async move {
+        serve(
+            &dir,
+            state(&redial, port),
+            Arc::new(FakePane::default()),
+            timing(),
+        )
+        .await
+    });
+    let status = timeout(WAIT, async {
+        loop {
+            if let Ok(status) = read_status(&host.dir.0, &next) {
+                break status;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(status.state, "starting", "{status:?}");
+    send_hangup(&host.dir.0, &next).unwrap();
+    assert_eq!(timeout(WAIT, second).await.unwrap().unwrap().unwrap(), 0);
+    drop(phone);
+    host.ended("hangup").await;
+}
+
+#[tokio::test]
 async fn agy_disconnect_or_stop_row_ends_the_call() {
     for cause in ["mic", "speaker", "row"] {
         let host = Host::start().await;

@@ -977,6 +977,17 @@ fn run_clipboard_command(command: &ClipboardCommand, bytes: &[u8]) -> bool {
     child.wait().map(|status| status.success()).unwrap_or(false)
 }
 
+pub(crate) fn voice_group_members(group: u32) -> Option<Vec<u32>> {
+    let mut members = Vec::new();
+    for pid in process_group_pids(group) {
+        let info = process_bsdinfo(pid)?;
+        if info.pbi_pgid == group && info.pbi_status != libc::SZOMB {
+            members.push(pid);
+        }
+    }
+    Some(members)
+}
+
 pub(crate) fn process_executable(pid: u32) -> Option<String> {
     let pid = libc::c_int::try_from(pid).ok()?;
     let mut path = vec![0u8; 4096];

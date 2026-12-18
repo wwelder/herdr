@@ -30,6 +30,7 @@ fn timing() -> Timing {
 #[derive(Default)]
 struct FakePane {
     changed: AtomicBool,
+    unavailable: AtomicBool,
     deny_peer: AtomicBool,
     lookup_delay: Duration,
     screen: Mutex<Snapshot>,
@@ -42,13 +43,14 @@ impl Pane for FakePane {
             && crate::platform::voice_peer_matches(peer, local, std::process::id())
     }
 
-    fn alive(&self) -> bool {
-        !self.changed.load(Ordering::Relaxed)
-    }
-
-    fn snapshot(&self) -> io::Result<Snapshot> {
-        // A stale successful screen cannot mask process exit on the heartbeat.
-        Ok(self.screen.lock().unwrap().clone())
+    fn checked_snapshot(&self) -> crate::voice::pane::PaneCheck {
+        if self.changed.load(Ordering::Relaxed) {
+            return Err(PaneError::AgentChanged);
+        }
+        Ok(
+            (!self.unavailable.load(Ordering::Relaxed))
+                .then(|| self.screen.lock().unwrap().clone()),
+        )
     }
 }
 
@@ -530,6 +532,75 @@ async fn agent_change_ends_without_prompting_the_new_occupant() {
         phone_state(&mut phone, "ended").await["reason"],
         "agent_changed"
     );
+    host.ended("agent_changed").await;
+}
+
+#[tokio::test]
+async fn voice_heartbeat_checks_terminal_when_caption_poll_is_idle() {
+    let dir = TempDir::new();
+    let path = dir.0.clone();
+    let pane = Arc::new(FakePane::default());
+    let api = pane.clone();
+    let task = tokio::spawn(async move {
+        serve(
+            &path,
+            state(call_id(&path), 0),
+            api,
+            Timing {
+                poll: Duration::from_secs(60),
+                ..timing()
+            },
+        )
+        .await
+    });
+    wait_status(&dir.0, "starting").await;
+    pane.changed.store(true, Ordering::Relaxed);
+    let status = wait_status(&dir.0, "ended").await;
+    assert_eq!(status.reason.as_deref(), Some("agent_changed"));
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn voice_audio_admission_needs_a_positive_terminal_check_in_both_directions() {
+    for changed in [false, true] {
+        let pane = Arc::new(FakePane::default());
+        pane.changed.store(changed, Ordering::Relaxed);
+        pane.unavailable.store(!changed, Ordering::Relaxed);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mut legs = Legs::new();
+        for speaker in [false, true] {
+            let mut stream = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            legs.accept(listener.accept().await.unwrap().0, pane.clone());
+            if speaker {
+                stream
+                    .write_all(b"JETSKI-AUDIO/1 speaker rate=24000\n")
+                    .await
+                    .unwrap();
+            }
+            let (leg, check) = legs.pending.join_next().await.unwrap().unwrap().unwrap();
+            if changed {
+                assert!(matches!(check, Err(PaneError::AgentChanged)));
+            } else {
+                assert!(check.unwrap().is_none());
+            }
+            drop(leg);
+            assert_eq!(stream.read(&mut [0; 1]).await.unwrap(), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn voice_transient_snapshot_outage_keeps_existing_legs_until_identity_loss() {
+    let host = Host::start().await;
+    let mut phone = host.attach().await;
+    let (mut mic, _speaker) = host.agy().await;
+    phone_state(&mut phone, "listening").await;
+    host.api.unavailable.store(true, Ordering::Relaxed);
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(chunk(&mut mic).await, [0; 640]);
+    host.api.changed.store(true, Ordering::Relaxed);
     host.ended("agent_changed").await;
 }
 

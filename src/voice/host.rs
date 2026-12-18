@@ -14,7 +14,7 @@ use tokio::time::{interval, timeout, Instant, MissedTickBehavior};
 use super::attach::Phone;
 use super::frames::{self, Control, Input};
 use super::legs::Legs;
-use super::pane::{LocalPane, Pane};
+use super::pane::{LocalPane, Pane, PaneError};
 use super::state::State;
 use super::{ensure_dir, validate_id, voice_port};
 use crate::api::schema::VoiceTarget;
@@ -239,6 +239,15 @@ struct Call<'a> {
     legs: Legs,
 }
 
+impl PaneError {
+    fn end_reason(self) -> io::Result<&'static str> {
+        match self {
+            Self::AgentChanged => Ok("agent_changed"),
+            Self::Invalid(err) => Err(err),
+        }
+    }
+}
+
 impl Call<'_> {
     fn send(&mut self, frame: Vec<u8>) {
         if self.phone.as_ref().is_some_and(|phone| !phone.send(frame)) {
@@ -281,10 +290,9 @@ impl Call<'_> {
                 }
                 Some(result) = self.legs.pending.join_next() => {
                     match result? {
-                        Ok(leg) => {
-                            // Recheck the start token after lookup and classification,
-                            // immediately before admitting either audio direction.
-                            if !self.api.alive() { return Ok("agent_changed"); }
+                        Ok((_, Err(err))) => return err.end_reason(),
+                        Ok((_, Ok(None))) => tracing::warn!("cannot verify voice terminal for audio admission"),
+                        Ok((leg, Ok(Some(_)))) => {
                             if let Err(err) = self.legs.start(&mut self.state, leg).await {
                                 tracing::warn!(%err, "voice handshake failed");
                             }
@@ -346,11 +354,11 @@ impl Call<'_> {
                 }
                 _ = poll.tick(), if polls.is_empty() => {
                     let api = self.api.clone();
-                    polls.spawn_blocking(move || api.snapshot());
+                    polls.spawn_blocking(move || api.checked_snapshot());
                 }
                 Some(result) = polls.join_next() => {
                     match result? {
-                        Ok(screen) => {
+                        Ok(Some(screen)) => {
                             // Ignore a previous call's stop notice at startup.
                             if screen.stopped && saw_live {
                                 break "agy_ended";
@@ -359,9 +367,8 @@ impl Call<'_> {
                             announce = self.state.screen != screen;
                             self.state.screen = screen;
                         }
-                        Err(err) => {
-                            if !self.api.alive() { return Ok("agent_changed"); }
-                            tracing::debug!(%err, "voice captions temporarily unavailable");
+                        Err(err) => return err.end_reason(),
+                        Ok(None) => {
                             announce = self.state.screen != Default::default();
                             self.state.screen = Default::default();
                         }
@@ -376,7 +383,12 @@ impl Call<'_> {
                     }
                 }
                 _ = heartbeat.tick() => {
-                    if !self.api.alive() { return Ok("agent_changed"); }
+                    // A caption read already in flight is the same authoritative
+                    // terminal check. Keep checking even with no phone attached.
+                    if polls.is_empty() {
+                        let api = self.api.clone();
+                        polls.spawn_blocking(move || api.checked_snapshot());
+                    }
                     announce = true;
                 }
             }
@@ -388,30 +400,43 @@ impl Call<'_> {
         if reason != "agy_ended" {
             return Ok(reason);
         }
-        if !self.api.alive() {
-            return Ok("agent_changed");
-        }
         // A mic FIN or stopped screen can beat the speaker FIN. Keep the
         // reader alive and drain concurrently, including frames still in TCP.
+        // Continue checking identity during the tail as well as at EOF.
         if let Some(phone) = &mut self.phone {
             if self.state.speaker_rate.is_some() {
-                tokio::select! {
-                    done = timeout(Duration::from_secs(2), phone.drain(&mut self.legs.audio)) => {
-                        if matches!(done, Ok(true)) { return Ok("hangup"); }
-                    }
-                    _ = terminate.recv() => return Ok("hangup"),
-                    result = &mut hangup => {
-                        result?;
-                        return Ok("hangup");
+                let drain = timeout(Duration::from_secs(2), phone.drain(&mut self.legs.audio));
+                tokio::pin!(drain);
+                loop {
+                    tokio::select! {
+                        done = &mut drain => {
+                            if matches!(done, Ok(true)) { return Ok("hangup"); }
+                            break;
+                        }
+                        _ = terminate.recv() => return Ok("hangup"),
+                        result = &mut hangup => {
+                            result?;
+                            return Ok("hangup");
+                        }
+                        _ = heartbeat.tick(), if polls.is_empty() => {
+                            let api = self.api.clone();
+                            polls.spawn_blocking(move || api.checked_snapshot());
+                        }
+                        Some(result) = polls.join_next() => {
+                            if let Err(err) = result? { return err.end_reason(); }
+                        }
                     }
                 }
             }
         }
-        Ok(if self.api.alive() {
-            "agy_ended"
-        } else {
-            "agent_changed"
-        })
+        let api = self.api.clone();
+        polls.spawn_blocking(move || api.checked_snapshot());
+        while let Some(result) = polls.join_next().await {
+            if let Err(err) = result? {
+                return err.end_reason();
+            }
+        }
+        Ok("agy_ended")
     }
 }
 

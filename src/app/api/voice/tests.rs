@@ -158,6 +158,29 @@ async fn voice_start_is_one_owner_prompt_and_refuses_drafts_and_unread_boxes() {
 }
 
 #[tokio::test]
+async fn voice_snapshot_rejects_pending_replacement_and_missing_terminal() {
+    let mut f = Fixture::new(&[RULE, ">", RULE, LIVE, RULE]);
+    let terminal = f
+        .app
+        .state
+        .terminals
+        .get_mut(f.target.terminal_id.as_str())
+        .unwrap();
+    terminal.begin_managed_agent(
+        "replacement".into(),
+        Agent::Antigravity,
+        std::time::Instant::now(),
+        Duration::from_millis(100),
+        Duration::from_secs(1),
+    );
+    assert!(terminal.managed_agent_launch_pending());
+    assert_eq!(f.snapshot()["error"]["code"], "agent_changed");
+    assert_eq!(f.start()["error"]["code"], "agent_changed");
+    f.target.terminal_id = "gone".into();
+    assert_eq!(f.snapshot()["error"]["code"], "agent_changed");
+}
+
+#[tokio::test]
 async fn voice_rejects_a_changed_process_before_prompt_or_snapshot() {
     let mut f = Fixture::new(&[RULE, ">", RULE, LIVE, RULE]);
     let original = f.target.pin.clone();

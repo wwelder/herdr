@@ -10,7 +10,7 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use super::micwire::{self, Leg, Mic};
-use super::pane::Pane;
+use super::pane::{Pane, PaneCheck};
 use super::state::State;
 
 pub(super) struct VerifiedLeg {
@@ -19,7 +19,7 @@ pub(super) struct VerifiedLeg {
 }
 
 pub(super) struct Legs {
-    pub pending: JoinSet<io::Result<VerifiedLeg>>,
+    pub pending: JoinSet<io::Result<(VerifiedLeg, PaneCheck)>>,
     pub running: JoinSet<io::Result<()>>,
     pub audio: mpsc::Receiver<Vec<u8>>,
     speaker: Option<mpsc::Sender<Vec<u8>>>,
@@ -43,7 +43,8 @@ impl Legs {
             stream.set_nodelay(true)?;
             let peer = stream.peer_addr()?;
             let local = stream.local_addr()?;
-            let lookup = tokio::task::spawn_blocking(move || pane.verify_peer(peer, local));
+            let owner = pane.clone();
+            let lookup = tokio::task::spawn_blocking(move || owner.verify_peer(peer, local));
             // Classify concurrently with procfs/lsof. Neither an OK nor even
             // silence goes to a peer until both checks have succeeded.
             let (leg, verified) = tokio::join!(
@@ -56,7 +57,11 @@ impl Legs {
                     "unverified voice peer",
                 ));
             }
-            Ok(VerifiedLeg { stream, leg: leg? })
+            let leg = leg?;
+            // Verify terminal identity *after* the potentially slow peer lookup
+            // and hello. Keep the socket here so shutdown can cancel admission.
+            let check = tokio::task::spawn_blocking(move || pane.checked_snapshot()).await?;
+            Ok((VerifiedLeg { stream, leg }, check))
         });
     }
 

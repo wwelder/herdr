@@ -1,17 +1,26 @@
-//! Read-only captions for the pinned terminal. Process and socket identity
-//! come from the kernel independently of the snapshot API.
+//! The app verifies terminal and foreground identity on every snapshot.
+//! Socket ownership is a separate kernel check for each new audio leg.
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::api::client::{ApiClient, ConnectionTarget};
+use crate::api::client::{ApiClient, ApiClientError, ConnectionTarget};
 use crate::api::schema::{Method, Request, VoiceTarget};
 
+#[derive(Debug)]
+pub(super) enum PaneError {
+    AgentChanged,
+    Invalid(io::Error),
+}
+
+/// None means a transient transport failure with the local process still
+/// alive. Existing audio may continue, but no new socket can be admitted.
+pub(super) type PaneCheck = Result<Option<Snapshot>, PaneError>;
+
 pub(super) trait Pane: Send + Sync + 'static {
-    fn alive(&self) -> bool;
     fn verify_peer(&self, peer: SocketAddr, local: SocketAddr) -> bool;
-    fn snapshot(&self) -> io::Result<Snapshot>;
+    fn checked_snapshot(&self) -> PaneCheck;
 }
 
 pub(super) struct LocalPane {
@@ -29,46 +38,75 @@ impl LocalPane {
 }
 
 impl Pane for LocalPane {
-    fn alive(&self) -> bool {
-        self.target.pin.alive()
-    }
-
     fn verify_peer(&self, peer: SocketAddr, local: SocketAddr) -> bool {
         crate::platform::voice_peer_matches(peer, local, self.target.pin.pid)
     }
 
-    fn snapshot(&self) -> io::Result<Snapshot> {
-        if !self.alive() {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "agent_changed"));
+    fn checked_snapshot(&self) -> PaneCheck {
+        if !self.target.pin.alive() {
+            return Err(PaneError::AgentChanged);
         }
         let request = Request {
             id: "voice-call-host".into(),
             method: Method::VoiceCallSnapshot(self.target.clone()),
         };
-        let response = self
-            .client
-            .request_value_bounded(&request, 1024 * 1024, Duration::from_millis(400), None)
-            .map_err(io::Error::other)?;
-        if let Some(error) = response.get("error") {
-            return Err(io::Error::other(
-                error["code"].as_str().unwrap_or("api_error").to_owned(),
-            ));
+        let response = self.client.request_value_bounded(
+            &request,
+            1024 * 1024,
+            Duration::from_millis(400),
+            None,
+        );
+        // A timeout can span an exit or exec. The local check can disprove
+        // identity during an outage, never prove terminal ownership.
+        if !self.target.pin.alive() {
+            return Err(PaneError::AgentChanged);
         }
-        let screen = &response["result"];
-        let mut snapshot = Snapshot::parse(
-            screen["text"]
-                .as_str()
-                .ok_or_else(|| io::Error::other("missing pane read"))?,
-        );
-        snapshot.pane_id = Some(
-            screen["pane_id"]
-                .as_str()
-                .ok_or_else(|| io::Error::other("missing voice pane id"))?
-                .to_owned(),
-        );
-        snapshot.working = screen["working"] == true;
-        Ok(snapshot)
+        parse_check(response)
     }
+}
+
+fn parse_check(response: Result<serde_json::Value, ApiClientError>) -> PaneCheck {
+    let response = match response {
+        Ok(response) => response,
+        Err(ApiClientError::Io(err))
+            if matches!(
+                err.kind(),
+                io::ErrorKind::TimedOut
+                    | io::ErrorKind::WouldBlock
+                    | io::ErrorKind::Interrupted
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::NotFound
+            ) =>
+        {
+            tracing::debug!(%err, "voice snapshot transport temporarily unavailable");
+            return Ok(None);
+        }
+        Err(err) => return Err(PaneError::Invalid(io::Error::other(err))),
+    };
+    if let Some(error) = response.get("error") {
+        return Err(match error["code"].as_str() {
+            Some("agent_changed") => PaneError::AgentChanged,
+            _ => PaneError::Invalid(io::Error::other("voice snapshot refused")),
+        });
+    }
+    let screen = &response["result"];
+    let (Some(text), Some(pane), Some(working)) = (
+        screen["text"].as_str(),
+        screen["pane_id"].as_str(),
+        screen["working"].as_bool(),
+    ) else {
+        return Err(PaneError::Invalid(io::Error::other(
+            "invalid voice snapshot",
+        )));
+    };
+    let mut snapshot = Snapshot::parse(text);
+    snapshot.pane_id = Some(pane.to_owned());
+    snapshot.working = working;
+    Ok(Some(snapshot))
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -257,8 +295,30 @@ mod tests {
             },
             Some(PathBuf::new()),
         );
-        assert!(!pane.alive());
-        assert_eq!(pane.snapshot().unwrap_err().to_string(), "agent_changed");
+        assert!(matches!(
+            pane.checked_snapshot(),
+            Err(PaneError::AgentChanged)
+        ));
+    }
+
+    #[test]
+    fn voice_snapshot_distinguishes_identity_loss_transport_and_protocol_errors() {
+        let error = |code| parse_check(Ok(serde_json::json!({"error":{"code":code}})));
+        assert!(matches!(
+            error("agent_changed"),
+            Err(PaneError::AgentChanged)
+        ));
+        assert!(matches!(error("forbidden"), Err(PaneError::Invalid(_))));
+        assert!(matches!(
+            parse_check(Ok(serde_json::json!({}))),
+            Err(PaneError::Invalid(_))
+        ));
+        let transport = |kind| parse_check(Err(ApiClientError::Io(io::Error::from(kind))));
+        assert_eq!(transport(io::ErrorKind::TimedOut).unwrap(), None);
+        assert!(matches!(
+            transport(io::ErrorKind::InvalidData),
+            Err(PaneError::Invalid(_))
+        ));
     }
 
     #[test]

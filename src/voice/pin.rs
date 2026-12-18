@@ -7,17 +7,17 @@ use crate::platform;
 
 impl AgyPin {
     pub(crate) fn resolve(shell: u32) -> Option<Self> {
-        let job = platform::foreground_job(shell)?;
-        let pin = Self::select(job.processes.iter().map(|p| p.pid), |pid| {
+        let foreground = platform::foreground_process_group_id(shell)?;
+        let members = platform::voice_group_members(foreground)?;
+        let pin = Self::select(members.into_iter(), |pid| {
             Some((
                 platform::process_start_token(pid)?,
                 platform::process_executable(pid)?,
             ))
         })?;
         let group = platform::live_pane_process_group(shell, pin.pid, pin.start)?;
-        (group == job.process_group_id
-            && platform::foreground_process_group_id(shell) == Some(group))
-        .then_some(pin)
+        (group == foreground && platform::foreground_process_group_id(shell) == Some(group))
+            .then_some(pin)
     }
 
     fn select(

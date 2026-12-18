@@ -684,6 +684,27 @@ pub fn foreground_process_group_id_for_tty_fd(fd: RawFd) -> Option<u32> {
     (pgid > 0).then_some(pgid as u32)
 }
 
+pub(crate) fn voice_group_members(group: u32) -> Option<Vec<u32>> {
+    // Detection deliberately bounds its descendant walk. A call needs
+    // proof of uniqueness even for reparented or deeply nested group members.
+    // getpgid avoids reading argv or opening every process's stat file.
+    let mut members = Vec::new();
+    for entry in std::fs::read_dir("/proc").ok()? {
+        let Some(pid) = numeric_file_name(&entry.ok()?) else {
+            continue;
+        };
+        // SAFETY: getpgid takes a numeric process id and no pointers.
+        if unsafe { libc::getpgid(pid as libc::pid_t) } != group as libc::pid_t {
+            continue;
+        }
+        let stat = process_job_stat(pid)?;
+        if stat.pgrp == group as i32 && !matches!(stat.state, 'Z' | 'X') {
+            members.push(pid);
+        }
+    }
+    Some(members)
+}
+
 pub(crate) fn process_executable(pid: u32) -> Option<String> {
     std::fs::read_link(format!("/proc/{pid}/exe"))
         .ok()?

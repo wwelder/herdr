@@ -28,8 +28,9 @@ use time::OffsetDateTime;
 use super::messages::{
     expired, holds, is_source, is_token, lock_by, lock_of, own_store, LOCK_WAIT,
 };
+use super::owner_images::Claimed;
 use super::{answer_id, error, stamp, write_private};
-use crate::api::schema::{ErrorBody, FeedCreateParams, FeedRequest};
+use crate::api::schema::{ErrorBody, FeedCardImage, FeedCreateParams, FeedRequest};
 
 const VERSION: u32 = 1;
 /// The longest title, in characters.
@@ -57,6 +58,9 @@ struct Record {
     /// When it was sent, in nanoseconds since the Unix epoch: the order of requests sent in
     /// the same second.
     sent: i64,
+    /// The images the owner sent with it, kept under its token.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    images: Vec<FeedCardImage>,
 }
 
 impl Record {
@@ -72,6 +76,7 @@ impl Record {
             title: self.title,
             body: self.body,
             at: self.at,
+            images: self.images,
         }
     }
 }
@@ -175,6 +180,7 @@ fn read(path: &Path, token: &str) -> std::io::Result<Option<Record>> {
                 && record.request == token
                 && is_source(&record.source)
                 && refusal(&record.title, &record.body).is_none()
+                && super::owner_images::are_images(&record.images)
         }))
 }
 
@@ -275,6 +281,7 @@ pub(super) fn create(
     feeds: &Path,
     store: &Path,
     params: &FeedCreateParams,
+    images: Option<&Claimed>,
     now: OffsetDateTime,
 ) -> Result<FeedRequest, ErrorBody> {
     let invalid = |message: &str| error("invalid_params", message);
@@ -309,6 +316,9 @@ pub(super) fn create(
         body: params.body.clone(),
         at: stamp(now),
         sent: i64::try_from(now.unix_timestamp_nanos()).unwrap_or(i64::MAX),
+        images: images
+            .map(|claimed| claimed.images.clone())
+            .unwrap_or_default(),
     };
     all.push(record.clone());
     let (_, over) = current(all, now);
@@ -319,7 +329,16 @@ pub(super) fn create(
         ));
     }
     let bytes = serde_json::to_vec(&record).map_err(write_failed)?;
-    write_private(&store.join(record_name(&token)), &bytes).map_err(write_failed)?;
+    // The images are kept first: a record never names images that aren't there.
+    if let Some(claimed) = images {
+        claimed.attach(&token).map_err(write_failed)?;
+    }
+    write_private(&store.join(record_name(&token)), &bytes).map_err(|err| {
+        if let Some(claimed) = images {
+            claimed.detach(&token);
+        }
+        write_failed(err)
+    })?;
     // The newest are kept: the others go only once the new request is there.
     remove(store, &over);
     Ok(record.info())

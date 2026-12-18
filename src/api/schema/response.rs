@@ -3,7 +3,9 @@ use serde::{Deserialize, Serialize};
 use super::agents::{AgentAnswerStatus, AgentInfo, AgentPromptDelivery};
 use super::common::{ClientWindowTitleReason, NotificationShowReason, NotificationsStatusState};
 use super::events::EventEnvelope;
-use super::feed::{FeedCardInfo, FeedMessage, FeedOrder, FeedReceipt, FeedRequest, FeedWake};
+use super::feed::{
+    FeedCardImage, FeedCardInfo, FeedMessage, FeedOrder, FeedReceipt, FeedRequest, FeedWake,
+};
 use super::gram::GramMessageInfo;
 use super::integrations::{
     IntegrationInstallResult, IntegrationTarget, IntegrationUninstallResult,
@@ -247,6 +249,16 @@ pub enum ResponseResult {
     FeedOrders {
         orders: Vec<FeedOrder>,
     },
+    /// `feed.upload_chunk`: the bytes staged for the upload now.
+    FeedUploaded {
+        upload_id: String,
+        size: u64,
+    },
+    /// `feed.upload_discard`: whether there was such an upload.
+    FeedUploadDiscarded {
+        upload_id: String,
+        discarded: bool,
+    },
     /// `feed.discuss`: the message as kept.
     FeedDiscussed {
         message: FeedMessage,
@@ -258,6 +270,11 @@ pub enum ResponseResult {
         /// What the source's `on-reply` handler printed, trimmed, if it ran.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output: Option<String>,
+        /// The owner's images kept with the answer, as its reply lists them; absent when none
+        /// were. A client that sent `images` and gets none back was answered by a server that
+        /// keeps no images (an older one): the answer stands, without them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<FeedCardImage>,
     },
     FeedAsked {
         source: String,

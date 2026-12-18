@@ -45,6 +45,7 @@ mod history;
 mod images;
 mod messages;
 mod orders;
+mod owner_images;
 mod receipts;
 mod requests;
 
@@ -69,7 +70,7 @@ use crate::api::schema::{
     ErrorBody, ErrorResponse, FeedActParams, FeedActShownParams, FeedAskWaitParams, FeedCardInfo,
     FeedChangeKind, FeedCreateParams, FeedDiscussParams, FeedImageParams, FeedMarkParams,
     FeedMessagesParams, FeedOrderParams, FeedReceiptParams, FeedRecoverParams, FeedReplyParams,
-    FeedWake, ResponseResult, SuccessResponse,
+    FeedUploadChunkParams, FeedUploadDiscardParams, FeedWake, ResponseResult, SuccessResponse,
 };
 use crate::api::EventHub;
 
@@ -119,6 +120,18 @@ pub(crate) fn requests_dir() -> PathBuf {
     crate::config::state_dir().join("feed-requests")
 }
 
+/// herdr's own folder for the images the owner is uploading ([`owner_images`]): in its state
+/// folder, never a source's or Gram's.
+pub(crate) fn uploads_dir() -> PathBuf {
+    crate::config::state_dir().join("feed-uploads")
+}
+
+/// herdr's own folder for the images the owner sent with an answer, a message or a request
+/// ([`owner_images`]).
+pub(crate) fn owner_images_dir() -> PathBuf {
+    crate::config::state_dir().join("feed-owner-images")
+}
+
 /// herdr's own folder for the owner's orders of the sources' cards ([`orders`]): in its state
 /// folder, never a source's.
 pub(crate) fn orders_dir() -> PathBuf {
@@ -135,6 +148,16 @@ pub(crate) fn start_ticker(hub: EventHub) {
         messages::tick(&messages_dir(), OffsetDateTime::now_utc());
         requests::tick(&requests_dir(), OffsetDateTime::now_utc());
         orders::tick(&orders_dir());
+        owner_images::tick(
+            &uploads_dir(),
+            &owner_images_dir(),
+            &owner_images::Records {
+                feeds: &feeds_dir(),
+                messages: &messages_dir(),
+                requests: &requests_dir(),
+            },
+            OffsetDateTime::now_utc(),
+        );
         images::prune_now_and_then(&feeds_dir());
         std::thread::sleep(TICK);
     });
@@ -754,25 +777,45 @@ pub(crate) fn act_shown_response(
         generation: Some(params.generation.clone()),
         action: params.action.clone(),
         text: params.text.clone(),
+        images: params.images.clone(),
     };
     answered_response(request_id, &act, Some(&params.revision), hub)
 }
 
-/// The answer to `params`, held to revision `shown` when one is given, announced when kept.
+/// The answer to `params`, held to revision `shown` when one is given, with the owner's
+/// images, announced when kept.
 fn answered_response(
     request_id: String,
     params: &FeedActParams,
     shown: Option<&str>,
     hub: &EventHub,
 ) -> String {
-    match act_with(
-        &feeds_dir(),
-        params,
-        shown,
-        HANDLER_TIMEOUT,
-        OffsetDateTime::now_utc(),
-    ) {
-        Ok(output) => {
+    let of = owner_images::Of {
+        kind: "answer".to_owned(),
+        source: params.source.clone(),
+        id: params.id.clone(),
+    };
+    let answered = owner_images::claim(
+        &uploads_dir(),
+        &owner_images_dir(),
+        &of,
+        params.images.as_deref(),
+    )
+    .and_then(|claimed| {
+        let answered = act_with(
+            &feeds_dir(),
+            params,
+            shown,
+            claimed.as_ref(),
+            HANDLER_TIMEOUT,
+            OffsetDateTime::now_utc(),
+        );
+        settle(claimed.as_ref(), answered.is_ok());
+        let images = claimed.map(|claimed| claimed.images).unwrap_or_default();
+        answered.map(|output| (output, images))
+    });
+    match answered {
+        Ok((output, images)) => {
             announce(
                 hub,
                 &params.source,
@@ -781,7 +824,7 @@ fn answered_response(
             );
             serde_json::to_string(&SuccessResponse {
                 id: request_id,
-                result: ResponseResult::FeedAct { output },
+                result: ResponseResult::FeedAct { output, images },
             })
         }
         Err(error) => serde_json::to_string(&ErrorResponse {
@@ -825,13 +868,24 @@ pub(crate) fn pending_response(request_id: String) -> String {
 
 /// `feed.image`: a chunk of an image a card lists ([`images`]).
 pub(crate) fn image_response(request_id: String, params: &FeedImageParams) -> String {
-    match images::chunk(
-        &feeds_dir(),
-        &params.source,
-        &params.id,
-        &params.sha256,
-        params.offset,
-    ) {
+    let served = match &params.token {
+        Some(token) => owner_images::chunk(
+            &owner_images_dir(),
+            token,
+            &params.source,
+            &params.id,
+            &params.sha256,
+            params.offset,
+        ),
+        None => images::chunk(
+            &feeds_dir(),
+            &params.source,
+            &params.id,
+            &params.sha256,
+            params.offset,
+        ),
+    };
+    match served {
         Ok((mime, size, bytes)) => serde_json::to_string(&SuccessResponse {
             id: request_id,
             result: ResponseResult::FeedImage {
@@ -861,12 +915,29 @@ pub(crate) fn discuss_response(
     params: &FeedDiscussParams,
     hub: &EventHub,
 ) -> String {
-    match messages::discuss(
-        &feeds_dir(),
-        &messages_dir(),
-        params,
-        OffsetDateTime::now_utc(),
-    ) {
+    let of = owner_images::Of {
+        kind: "message".to_owned(),
+        source: params.source.clone(),
+        id: params.id.clone(),
+    };
+    let discussed = owner_images::claim(
+        &uploads_dir(),
+        &owner_images_dir(),
+        &of,
+        params.images.as_deref(),
+    )
+    .and_then(|claimed| {
+        let discussed = messages::discuss(
+            &feeds_dir(),
+            &messages_dir(),
+            params,
+            claimed.as_ref(),
+            OffsetDateTime::now_utc(),
+        );
+        settle(claimed.as_ref(), discussed.is_ok());
+        discussed
+    });
+    match discussed {
         Ok(message) => {
             announce(
                 hub,
@@ -940,12 +1011,29 @@ pub(crate) fn create_response(
     params: &FeedCreateParams,
     hub: &EventHub,
 ) -> String {
-    match requests::create(
-        &feeds_dir(),
-        &requests_dir(),
-        params,
-        OffsetDateTime::now_utc(),
-    ) {
+    let of = owner_images::Of {
+        kind: "request".to_owned(),
+        source: params.source.clone(),
+        id: String::new(),
+    };
+    let created = owner_images::claim(
+        &uploads_dir(),
+        &owner_images_dir(),
+        &of,
+        params.images.as_deref(),
+    )
+    .and_then(|claimed| {
+        let created = requests::create(
+            &feeds_dir(),
+            &requests_dir(),
+            params,
+            claimed.as_ref(),
+            OffsetDateTime::now_utc(),
+        );
+        settle(claimed.as_ref(), created.is_ok());
+        created
+    });
+    match created {
         Ok(request) => {
             announce(
                 hub,
@@ -998,6 +1086,53 @@ pub(crate) fn order_response(
         }),
     }
     .expect("feed.order response serializes")
+}
+
+/// `feed.upload_chunk`: one chunk of an image the owner is uploading ([`owner_images`]).
+pub(crate) fn upload_chunk_response(request_id: String, params: &FeedUploadChunkParams) -> String {
+    let staged = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        &params.data_base64,
+    )
+    .map_err(|err| error("invalid_params", format!("data_base64: {err}")))
+    .and_then(|bytes| {
+        owner_images::append(&uploads_dir(), &params.upload_id, params.offset, &bytes)
+    });
+    match staged {
+        Ok(size) => serde_json::to_string(&SuccessResponse {
+            id: request_id,
+            result: ResponseResult::FeedUploaded {
+                upload_id: params.upload_id.clone(),
+                size,
+            },
+        }),
+        Err(error) => serde_json::to_string(&ErrorResponse {
+            id: request_id,
+            error,
+        }),
+    }
+    .expect("feed.upload_chunk response serializes")
+}
+
+/// `feed.upload_discard`: drops an upload the owner will not send ([`owner_images`]).
+pub(crate) fn upload_discard_response(
+    request_id: String,
+    params: &FeedUploadDiscardParams,
+) -> String {
+    match owner_images::discard(&uploads_dir(), &params.upload_id) {
+        Ok(discarded) => serde_json::to_string(&SuccessResponse {
+            id: request_id,
+            result: ResponseResult::FeedUploadDiscarded {
+                upload_id: params.upload_id.clone(),
+                discarded,
+            },
+        }),
+        Err(error) => serde_json::to_string(&ErrorResponse {
+            id: request_id,
+            error,
+        }),
+    }
+    .expect("feed.upload_discard response serializes")
 }
 
 /// `feed.orders`: every order of the owner's that herdr keeps ([`orders`]).
@@ -1393,6 +1528,43 @@ impl Asker {
     }
 }
 
+/// Once an action that took the owner's images is done: the uploads it took go when it
+/// succeeded; the images go when they were never kept.
+fn settle(claimed: Option<&owner_images::Claimed>, done: bool) {
+    if let Some(claimed) = claimed {
+        if done {
+            claimed.consume(&uploads_dir());
+        } else {
+            claimed.discard();
+        }
+    }
+}
+
+/// Adds the owner's images to an answer's reply, each with where herdr keeps it for an agent on
+/// this machine: `on-reply` and `feed.reply` read them there.
+fn with_images(
+    mut reply: serde_json::Value,
+    claimed: Option<&owner_images::Claimed>,
+    answer: &str,
+) -> serde_json::Value {
+    if let Some(claimed) = claimed {
+        reply["images"] = claimed
+            .images
+            .iter()
+            .map(|image| {
+                serde_json::json!({
+                    "sha256": image.sha256,
+                    "mime": image.mime,
+                    "size": image.size,
+                    "name": image.name,
+                    "path": claimed.path(answer, &image.sha256),
+                })
+            })
+            .collect();
+    }
+    reply
+}
+
 /// [`act_with`] held to no revision.
 #[cfg(test)]
 fn act(
@@ -1401,7 +1573,7 @@ fn act(
     timeout: Duration,
     now: OffsetDateTime,
 ) -> Result<Option<String>, ErrorBody> {
-    act_with(dir, params, None, timeout, now)
+    act_with(dir, params, None, None, timeout, now)
 }
 
 /// Checks the answer against the card, writes `<id>.reply.json` once, then runs
@@ -1412,11 +1584,14 @@ fn act(
 /// Waking is never a receipt. A card posted without receipts keeps the old way. With `shown`,
 /// the card's revision the owner was shown, the card must be that revision, and its answer
 /// one herdr records itself under its lock (receipt mode, or a question it asked): the
-/// record's own check that the card is as read keeps it to that revision.
+/// record's own check that the card is as read keeps it to that revision. The owner's images
+/// (`claimed`) are kept as the answer's before its record or reply file is written, and
+/// removed again when that fails.
 fn act_with(
     dir: &Path,
     params: &FeedActParams,
     shown: Option<&str>,
+    claimed: Option<&owner_images::Claimed>,
     timeout: Duration,
     now: OffsetDateTime,
 ) -> Result<Option<String>, ErrorBody> {
@@ -1500,6 +1675,18 @@ fn act_with(
             ));
         }
     }
+    // The owner's images, like their words: a handler written for the choices alone would
+    // report success and drop them.
+    if claimed.is_some_and(|claimed| !claimed.images.is_empty())
+        && card.input.is_none()
+        && !blocking
+        && is_executable(&handler)
+    {
+        return Err(error(
+            "invalid_params",
+            "this card is answered by a script that takes only its choices, not images",
+        ));
+    }
     if let Some(expires) = &card.expires {
         let expires = OffsetDateTime::parse(expires, &Rfc3339)
             .map_err(|parse| error("feed_card_invalid", format!("expires: {parse}")))?;
@@ -1519,20 +1706,29 @@ fn act_with(
                 "this card's source is in receipt mode: send the generation the card was shown with",
             ));
         }
-        let reply = serde_json::to_vec(&serde_json::json!({
-            "source": params.source,
-            "id": params.id,
-            "action": params.action,
-            "text": text,
-            "at": stamp(now),
-            "answer": answer,
-            "revision": revision(&card_text),
-            "receipt_required": true,
-            "receipt_generation": generation,
-        }))
+        let reply = serde_json::to_vec(&with_images(
+            serde_json::json!({
+                "source": params.source,
+                "id": params.id,
+                "action": params.action,
+                "text": text,
+                "at": stamp(now),
+                "answer": answer,
+                "revision": revision(&card_text),
+                "receipt_required": true,
+                "receipt_generation": generation,
+            }),
+            claimed,
+            &answer,
+        ))
         .expect("reply serializes");
         if reply.len() as u64 > CARD_MAX_BYTES {
             return Err(error("invalid_params", "the reply is larger than 256 KiB"));
+        }
+        if let Some(claimed) = claimed {
+            claimed
+                .attach(&answer)
+                .map_err(|err| error("feed_write_failed", err.to_string()))?;
         }
         return receipts::answer(
             &source_dir,
@@ -1549,20 +1745,39 @@ fn act_with(
             },
             now,
             timeout,
-        );
+        )
+        .inspect_err(|_| {
+            if let Some(claimed) = claimed {
+                claimed.detach(&answer);
+            }
+        });
     }
 
-    let reply = serde_json::to_vec(&serde_json::json!({
-        "action": params.action,
-        "text": text,
-        "at": stamp(now),
-        "answer": answer,
-        "revision": revision(&card_text),
-    }))
+    let reply = serde_json::to_vec(&with_images(
+        serde_json::json!({
+            "action": params.action,
+            "text": text,
+            "at": stamp(now),
+            "answer": answer,
+            "revision": revision(&card_text),
+        }),
+        claimed,
+        &answer,
+    ))
     .expect("reply serializes");
     if let Some(refused) = receipts::refusal(&source_dir, &params.id, card.generation()) {
         return Err(refused);
     }
+    if let Some(claimed) = claimed {
+        claimed
+            .attach(&answer)
+            .map_err(|err| error("feed_write_failed", err.to_string()))?;
+    }
+    let unkeep = || {
+        if let Some(claimed) = claimed {
+            claimed.detach(&answer);
+        }
+    };
     // The answer is recorded either way; without what herdr keeps, the card only leaves the
     // Feed when its script removes it, as it did before.
     let mut kept = Kept::stage(dir, params, &answer, card_text.as_bytes(), &reply, now)
@@ -1573,6 +1788,7 @@ fn act_with(
         if let Some(kept) = &kept {
             kept.discard();
         }
+        unkeep();
         return Err(refused);
     }
     if let Some(unpublished) = kept.take_if(|kept| kept.publish().is_err()) {
@@ -1587,19 +1803,29 @@ fn act_with(
                 kept.discard();
             }
             let _ = std::fs::remove_file(&reply_path);
+            unkeep();
             error("feed_handler_failed", why)
         });
     }
     let Some(asker) = &card.asker else {
         return Ok(None);
     };
-    let prompt = card_prompt(
+    let mut prompt = card_prompt(
         &params.source,
         &params.id,
         &card,
         params.action.as_deref(),
         text,
     );
+    // The asking pane reads the owner's images where herdr keeps them.
+    if let Some(claimed) = claimed.filter(|claimed| !claimed.images.is_empty()) {
+        let paths: Vec<String> = claimed
+            .images
+            .iter()
+            .map(|image| claimed.path(&answer, &image.sha256).display().to_string())
+            .collect();
+        prompt.push_str(&format!("\nImages: {}", paths.join(", ")));
+    }
     match deliver(asker, &prompt, timeout) {
         Ok(()) => Ok(Some(format!("Sent to {}", asker.name()))),
         // The answer stays: the card is closed with why, rather than left asking.
@@ -1911,6 +2137,7 @@ mod tests {
             generation: None,
             action: action.map(str::to_owned),
             text: text.map(str::to_owned),
+            images: None,
         }
     }
 
@@ -2409,6 +2636,7 @@ mod tests {
                     ..params(id, Some("add"), None)
                 },
                 Some(shown),
+                None,
                 HANDLER_TIMEOUT,
                 at(NOW),
             )
@@ -2462,7 +2690,14 @@ mod tests {
                 generation: Some("g1".to_owned()),
                 ..params("q", Some("yes"), None)
             };
-            act_with(&dir, &params, Some(revision), HANDLER_TIMEOUT, at(NOW))
+            act_with(
+                &dir,
+                &params,
+                Some(revision),
+                None,
+                HANDLER_TIMEOUT,
+                at(NOW),
+            )
         };
         assert_eq!(answer(&shown).unwrap_err().code, "feed_card_changed");
         assert!(receipts::all(&dir).saved.is_empty());

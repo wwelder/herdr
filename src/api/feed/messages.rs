@@ -40,11 +40,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use time::OffsetDateTime;
 
+use super::owner_images::Claimed;
 use super::{
     answer_id, create_private, error, is_name, private_dir, receipts, stamp, write_private,
     REPLY_SUFFIX, STATE_DIR,
 };
-use crate::api::schema::{ErrorBody, FeedCardInfo, FeedDiscussParams, FeedMessage};
+use crate::api::schema::{ErrorBody, FeedCardImage, FeedCardInfo, FeedDiscussParams, FeedMessage};
 
 /// A source's folder's lock.
 pub(super) const LOCK: &str = ".lock";
@@ -80,6 +81,9 @@ struct Record {
     text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     generation: Option<String>,
+    /// The images the owner sent with it, kept under its token.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    images: Vec<FeedCardImage>,
 }
 
 impl Record {
@@ -93,6 +97,12 @@ impl Record {
 /// digits. It names exactly one message, or one answer.
 pub(crate) fn is_token(token: &str) -> bool {
     token_time(token).is_some()
+}
+
+/// When `token` was minted, in Unix seconds; none for anything that is not a token as herdr
+/// mints them.
+pub(super) fn minted(token: &str) -> Option<i64> {
+    token_time(token)
 }
 
 /// When the message `token` names was sent, in Unix seconds; none for anything that is not
@@ -253,6 +263,7 @@ fn read(
                 && record.message == token
                 && is_card_id(&record.id)
                 && key(&record.id) == card
+                && super::owner_images::are_images(&record.images)
         }))
 }
 
@@ -290,6 +301,7 @@ fn info(record: Record) -> FeedMessage {
         at: record.at,
         text: record.text,
         generation: record.generation,
+        images: record.images,
     }
 }
 
@@ -622,6 +634,7 @@ pub(super) fn discuss(
     feeds: &Path,
     store: &Path,
     params: &FeedDiscussParams,
+    images: Option<&Claimed>,
     now: OffsetDateTime,
 ) -> Result<FeedMessage, ErrorBody> {
     let invalid = |message: &str| error("invalid_params", message);
@@ -679,6 +692,9 @@ pub(super) fn discuss(
         sent: i64::try_from(now.unix_timestamp_nanos()).unwrap_or(i64::MAX),
         text: params.text.clone(),
         generation: params.generation.clone(),
+        images: images
+            .map(|claimed| claimed.images.clone())
+            .unwrap_or_default(),
     };
     all.push(record.clone());
     let (_, over) = current(all, now, MAX_PER_CARD);
@@ -691,7 +707,16 @@ pub(super) fn discuss(
         ));
     }
     let bytes = serde_json::to_vec(&record).map_err(write_failed)?;
-    write_private(&folder.join(record_name(&token, &card)), &bytes).map_err(write_failed)?;
+    // The images are kept first: a record never names images that aren't there.
+    if let Some(claimed) = images {
+        claimed.attach(&token).map_err(write_failed)?;
+    }
+    write_private(&folder.join(record_name(&token, &card)), &bytes).map_err(|err| {
+        if let Some(claimed) = images {
+            claimed.detach(&token);
+        }
+        write_failed(err)
+    })?;
     // The newest are kept: the others go only once the new message is there.
     remove(&folder, &over);
     Ok(info(record))

@@ -386,6 +386,7 @@ fn herdrs_own_feed_writes_are_announced_when_they_succeed_and_only_then() {
         generation: "g1".into(),
         action: Some("yes".into()),
         text: None,
+        images: None,
     };
     let hub = EventHub::default();
     let said = |hub: &EventHub| -> Vec<(String, Option<String>, FeedChangeKind)> {
@@ -412,17 +413,20 @@ fn herdrs_own_feed_writes_are_announced_when_they_succeed_and_only_then() {
         generation: Some("g1".into()),
         action: Some("yes".into()),
         text: None,
+        images: None,
     };
     let discuss = |id: &str| FeedDiscussParams {
         source: "kg".into(),
         id: id.into(),
         text: "why?".into(),
         generation: None,
+        images: None,
     };
     let create = |source: &str| FeedCreateParams {
         source: source.into(),
         title: "Look at it".into(),
         body: String::new(),
+        images: None,
     };
     let mark = FeedMarkParams {
         cards: vec![FeedCardRef {

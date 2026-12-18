@@ -1161,6 +1161,7 @@ mod tests {
                 generation: generation.map(str::to_owned),
                 action: Some("yes".into()),
                 text: None,
+                images: None,
             },
             HANDLER_TIMEOUT,
             at,

@@ -24,11 +24,18 @@ impl Feed {
     }
 
     fn open(&self, title: &str, at: OffsetDateTime) -> FeedRequest {
-        create(&self.feeds, &self.store, &params("fleet", title, ""), at).unwrap()
+        create(
+            &self.feeds,
+            &self.store,
+            &params("fleet", title, ""),
+            None,
+            at,
+        )
+        .unwrap()
     }
 
     fn refused(&self, params: &FeedCreateParams) -> ErrorBody {
-        create(&self.feeds, &self.store, params, now()).unwrap_err()
+        create(&self.feeds, &self.store, params, None, now()).unwrap_err()
     }
 
     fn listing(&self, at: OffsetDateTime) -> (Option<Vec<FeedRequest>>, Option<String>) {
@@ -98,6 +105,7 @@ fn params(source: &str, title: &str, body: &str) -> FeedCreateParams {
         source: source.to_owned(),
         title: title.to_owned(),
         body: body.to_owned(),
+        images: None,
     }
 }
 
@@ -131,6 +139,7 @@ fn a_request_is_kept_once_in_herdrs_own_folder_never_a_sources() {
         &feed.feeds,
         &feed.store,
         &params("fleet", "Look at the queue", "It is slow."),
+        None,
         now(),
     )
     .unwrap();
@@ -201,6 +210,7 @@ fn what_a_request_must_be() {
             &"é".repeat(TITLE_MAX_CHARS),
             &"é".repeat(BODY_MAX_CHARS),
         ),
+        None,
         now(),
     )
     .unwrap();
@@ -246,6 +256,7 @@ fn the_newest_kept_within_90_days_are_the_requests() {
             &feed.feeds,
             &feed.store,
             &params("fleet", "late", ""),
+            None,
             now()
         )
         .unwrap_err()
@@ -314,6 +325,24 @@ fn only_a_record_herdr_wrote_under_its_name_is_a_request() {
     .unwrap();
     std::fs::write(feed.kept("1800000000-x.json"), b"{}").unwrap();
     std::fs::create_dir(feed.kept(&record_name(&token(8)))).unwrap();
+    // Images not as herdr lists them: too many, a bad name, a type it never takes, too large,
+    // one twice.
+    let image = |sha256: &str, mime: &str, size: u64| serde_json::json!({"sha256": sha256, "mime": mime, "size": size, "name": "x.png"});
+    let a = "a".repeat(64);
+    let bad = [
+        (0..5)
+            .map(|n| image(&n.to_string().repeat(64), "image/png", 10))
+            .collect::<Vec<_>>(),
+        vec![image("ABC", "image/png", 10)],
+        vec![image(&a, "image/gif", 10)],
+        vec![image(&a, "image/png", 5 * 1024 * 1024 + 1)],
+        vec![image(&a, "image/png", 10), image(&a, "image/jpeg", 10)],
+    ];
+    for (n, images) in bad.into_iter().enumerate() {
+        feed.forged(&token(9 + n as u64), &|record| {
+            record["images"] = serde_json::Value::Array(images.clone())
+        });
+    }
     let all = feed.all(now()).unwrap();
     assert_eq!(titles(&all), ["forged"]);
     assert_eq!(all[0].request, token(1));

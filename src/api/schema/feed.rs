@@ -117,6 +117,15 @@ pub struct FeedDiscussParams {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<String>,
+    /// Images the owner sends with it: at most 4 uploads made with `feed.upload_chunk`, each a
+    /// whole PNG or JPEG of at most 5 MiB. herdr keeps them in its own state folder before the
+    /// record that names them is written, and as long as a record names them; the uploads go
+    /// once it is done, and stay staged when it is refused, to be sent again. A client has an
+    /// upload only from a server that answered `feed.upload_chunk`, which an older server
+    /// refuses, so an older server never gets images it would ignore. What was kept is in the
+    /// result, should the server change between the upload and the action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<Vec<FeedImageUpload>>,
 }
 
 /// Parameters for `feed.messages`: the owner's messages about card `id` of `source`,
@@ -146,6 +155,10 @@ pub struct FeedMessage {
     /// The question the owner saw, when the card had one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<String>,
+    /// The images the owner sent with it, for `feed.image` with `token` the message's token;
+    /// absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<FeedCardImage>,
 }
 
 /// Parameters for `feed.create` ("+ New Card"): the owner asks source `source` to take
@@ -163,6 +176,15 @@ pub struct FeedCreateParams {
     pub title: String,
     #[serde(default)]
     pub body: String,
+    /// Images the owner sends with it: at most 4 uploads made with `feed.upload_chunk`, each a
+    /// whole PNG or JPEG of at most 5 MiB. herdr keeps them in its own state folder before the
+    /// record that names them is written, and as long as a record names them; the uploads go
+    /// once it is done, and stay staged when it is refused, to be sent again. A client has an
+    /// upload only from a server that answered `feed.upload_chunk`, which an older server
+    /// refuses, so an older server never gets images it would ignore. What was kept is in the
+    /// result, should the server change between the upload and the action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<Vec<FeedImageUpload>>,
 }
 
 /// One request the owner opened with `feed.create`, as herdr keeps it: written once and never
@@ -181,6 +203,10 @@ pub struct FeedRequest {
     pub body: String,
     /// When the owner sent it (RFC 3339, UTC).
     pub at: String,
+    /// The images the owner sent with it, for `feed.image` with `source` the request's source
+    /// and both `id` and `token` the request's token; absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<FeedCardImage>,
 }
 
 /// Parameters for `feed.order`: the owner's order of the cards of source `source`, top first,
@@ -419,6 +445,20 @@ pub struct FeedActParams {
     pub action: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// Images the owner answers with. The reply (`reply` in `feed.list`, what `on-reply` and
+    /// `feed.reply` get) lists them as `images: [{sha256, mime, size, name, path}]`, `path`
+    /// where herdr keeps each on this machine; `feed.image` serves them with `token` the
+    /// answer's and `id` the card's (or the answer's `<id>/<answer>`). A card answered by a
+    /// script that takes only its choices takes no images (`invalid_params`), as it takes no
+    /// text. At most 4 uploads made with `feed.upload_chunk`, each a
+    /// whole PNG or JPEG of at most 5 MiB. herdr keeps them in its own state folder before the
+    /// record that names them is written, and as long as a record names them; the uploads go
+    /// once it is done, and stay staged when it is refused, to be sent again. A client has an
+    /// upload only from a server that answered `feed.upload_chunk`, which an older server
+    /// refuses, so an older server never gets images it would ignore. What was kept is in the
+    /// result, should the server change between the upload and the action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<Vec<FeedImageUpload>>,
 }
 
 /// Parameters for `feed.act_shown`: `feed.act`, answering only the card the owner was shown,
@@ -455,6 +495,9 @@ pub struct FeedActShownParams {
     pub action: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// As `feed.act`'s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<Vec<FeedImageUpload>>,
 }
 
 /// Wake the source's `on-reply` program with one managed answer again now, on the Feed
@@ -485,9 +528,37 @@ pub struct FeedImageParams {
     pub sha256: String,
     #[serde(default)]
     pub offset: u64,
+    /// For an image the owner sent: the answer's, message's or request's token it came with.
+    /// Without it, an image of the question `id` as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
 }
 
-/// One image for `feed.ask_images`: a `gram.upload_chunk` upload and the file's name.
+/// Parameters for `feed.upload_chunk`: one chunk of an image the owner is uploading, to send
+/// with `feed.act`, `feed.discuss` or `feed.create`. As `gram.upload_chunk`: `upload_id` (a
+/// plain name of `[A-Za-z0-9._-]`, at most 128 bytes) groups the chunks of one image; `offset`
+/// is the size staged so far, so a chunk dropped or sent out of order is refused, and
+/// `offset: 0` starts the upload again; a chunk resent exactly as it was committed is taken
+/// once, so a new image takes a new `upload_id`. A chunk is at most 512 KiB, an image at most
+/// 5 MiB, and all staged at most 64 MiB. An upload left for an hour is removed. herdr stages
+/// it in its own state folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedUploadChunkParams {
+    pub upload_id: String,
+    pub offset: u64,
+    pub data_base64: String,
+}
+
+/// Parameters for `feed.upload_discard`: drop an upload that will not be sent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedUploadDiscardParams {
+    pub upload_id: String,
+}
+
+/// One image an upload names, and the file's name: for `feed.ask_images` a
+/// `gram.upload_chunk` upload; for the owner's images (`feed.act`, `feed.act_shown`,
+/// `feed.discuss`, `feed.create`) a `feed.upload_chunk` upload. The two are staged apart: an
+/// upload of one is no upload of the other.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FeedImageUpload {
     pub upload_id: String,

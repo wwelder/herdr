@@ -81,7 +81,7 @@ pub(crate) fn sniff(bytes: &[u8]) -> Option<&'static str> {
 /// Gram's thumbnail limits. A cut-off or damaged file is refused.
 // ponytail: a full decode on the API thread, bounded by 5 MiB and 50 MP; a render permit
 // if asks with images ever come in bursts.
-fn whole_image(bytes: &[u8]) -> Option<&'static str> {
+pub(super) fn whole_image(bytes: &[u8]) -> Option<&'static str> {
     let mime = sniff(bytes)?;
     let ends = match mime {
         "image/png" => bytes.ends_with(b"\0\0\0\0IEND\xaeB`\x82"),
@@ -91,14 +91,14 @@ fn whole_image(bytes: &[u8]) -> Option<&'static str> {
         .then_some(mime)
 }
 
-fn is_sha256(name: &str) -> bool {
+pub(super) fn is_sha256(name: &str) -> bool {
     name.len() == 64
         && name
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
@@ -107,7 +107,7 @@ fn is_real_dir(path: &Path) -> bool {
 }
 
 /// A file's name without its folder and control characters, at most 200 characters.
-fn plain_name(name: &str) -> String {
+pub(super) fn plain_name(name: &str) -> String {
     name.rsplit(['/', '\\'])
         .next()
         .unwrap_or_default()

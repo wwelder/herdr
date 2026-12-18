@@ -3498,6 +3498,16 @@
             "id": {
               "type": "string"
             },
+            "images": {
+              "description": "Images the owner answers with. The reply (`reply` in `feed.list`, what `on-reply` and\n`feed.reply` get) lists them as `images: [{sha256, mime, size, name, path}]`, `path`\nwhere herdr keeps each on this machine; `feed.image` serves them with `token` the\nanswer's and `id` the card's (or the answer's `<id>/<answer>`). A card answered by a\nscript that takes only its choices takes no images (`invalid_params`), as it takes no\ntext. At most 4 uploads made with `feed.upload_chunk`, each a\nwhole PNG or JPEG of at most 5 MiB. herdr keeps them in its own state folder before the\nrecord that names them is written, and as long as a record names them; the uploads go\nonce it is done, and stay staged when it is refused, to be sent again. A client has an\nupload only from a server that answered `feed.upload_chunk`, which an older server\nrefuses, so an older server never gets images it would ignore. What was kept is in the\nresult, should the server change between the upload and the action.",
+              "items": {
+                "$ref": "#/schemas/request/$defs/FeedImageUpload"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
             "source": {
               "type": "string"
             },
@@ -3529,6 +3539,16 @@
             },
             "id": {
               "type": "string"
+            },
+            "images": {
+              "description": "As `feed.act`'s.",
+              "items": {
+                "$ref": "#/schemas/request/$defs/FeedImageUpload"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
             },
             "revision": {
               "type": "string"
@@ -3654,6 +3674,16 @@
               "default": "",
               "type": "string"
             },
+            "images": {
+              "description": "Images the owner sends with it: at most 4 uploads made with `feed.upload_chunk`, each a\nwhole PNG or JPEG of at most 5 MiB. herdr keeps them in its own state folder before the\nrecord that names them is written, and as long as a record names them; the uploads go\nonce it is done, and stay staged when it is refused, to be sent again. A client has an\nupload only from a server that answered `feed.upload_chunk`, which an older server\nrefuses, so an older server never gets images it would ignore. What was kept is in the\nresult, should the server change between the upload and the action.",
+              "items": {
+                "$ref": "#/schemas/request/$defs/FeedImageUpload"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
             "source": {
               "type": "string"
             },
@@ -3678,6 +3708,16 @@
             },
             "id": {
               "type": "string"
+            },
+            "images": {
+              "description": "Images the owner sends with it: at most 4 uploads made with `feed.upload_chunk`, each a\nwhole PNG or JPEG of at most 5 MiB. herdr keeps them in its own state folder before the\nrecord that names them is written, and as long as a record names them; the uploads go\nonce it is done, and stay staged when it is refused, to be sent again. A client has an\nupload only from a server that answered `feed.upload_chunk`, which an older server\nrefuses, so an older server never gets images it would ignore. What was kept is in the\nresult, should the server change between the upload and the action.",
+              "items": {
+                "$ref": "#/schemas/request/$defs/FeedImageUpload"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
             },
             "source": {
               "type": "string"
@@ -3710,6 +3750,13 @@
             },
             "source": {
               "type": "string"
+            },
+            "token": {
+              "description": "For an image the owner sent: the answer's, message's or request's token it came with.\nWithout it, an image of the question `id` as before.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -3720,7 +3767,7 @@
           "type": "object"
         },
         "FeedImageUpload": {
-          "description": "One image for `feed.ask_images`: a `gram.upload_chunk` upload and the file's name.",
+          "description": "One image an upload names, and the file's name: for `feed.ask_images` a\n`gram.upload_chunk` upload; for the owner's images (`feed.act`, `feed.act_shown`,\n`feed.discuss`, `feed.create`) a `feed.upload_chunk` upload. The two are staged apart: an\nupload of one is no upload of the other.",
           "properties": {
             "name": {
               "default": "",
@@ -3870,6 +3917,40 @@
           "required": [
             "source",
             "id"
+          ],
+          "type": "object"
+        },
+        "FeedUploadChunkParams": {
+          "description": "Parameters for `feed.upload_chunk`: one chunk of an image the owner is uploading, to send\nwith `feed.act`, `feed.discuss` or `feed.create`. As `gram.upload_chunk`: `upload_id` (a\nplain name of `[A-Za-z0-9._-]`, at most 128 bytes) groups the chunks of one image; `offset`\nis the size staged so far, so a chunk dropped or sent out of order is refused, and\n`offset: 0` starts the upload again; a chunk resent exactly as it was committed is taken\nonce, so a new image takes a new `upload_id`. A chunk is at most 512 KiB, an image at most\n5 MiB, and all staged at most 64 MiB. An upload left for an hour is removed. herdr stages\nit in its own state folder.",
+          "properties": {
+            "data_base64": {
+              "type": "string"
+            },
+            "offset": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "upload_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "upload_id",
+            "offset",
+            "data_base64"
+          ],
+          "type": "object"
+        },
+        "FeedUploadDiscardParams": {
+          "description": "Parameters for `feed.upload_discard`: drop an upload that will not be sent.",
+          "properties": {
+            "upload_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "upload_id"
           ],
           "type": "object"
         },
@@ -9850,6 +9931,39 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/EmptyParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The owner uploads an image, in chunks, to send with an answer, message or request.",
+          "properties": {
+            "method": {
+              "const": "feed.upload_chunk",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/FeedUploadChunkParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "feed.upload_discard",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/FeedUploadDiscardParams"
             }
           },
           "required": [
@@ -16813,6 +16927,13 @@
               "description": "The card's own id (`id` in `feed.list`, up to any `/`).",
               "type": "string"
             },
+            "images": {
+              "description": "The images the owner sent with it, for `feed.image` with `token` the message's token;\nabsent when there are none.",
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/FeedCardImage"
+              },
+              "type": "array"
+            },
             "message": {
               "description": "The message's token, unique to it.",
               "type": "string"
@@ -16920,6 +17041,13 @@
               "default": "",
               "description": "Empty when the owner wrote only a title.",
               "type": "string"
+            },
+            "images": {
+              "description": "The images the owner sent with it, for `feed.image` with `source` the request's source\nand both `id` and `token` the request's token; absent when there are none.",
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/FeedCardImage"
+              },
+              "type": "array"
             },
             "request": {
               "description": "The request's token, unique to it.",
@@ -20946,6 +21074,50 @@
               "type": "object"
             },
             {
+              "description": "`feed.upload_chunk`: the bytes staged for the upload now.",
+              "properties": {
+                "size": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": {
+                  "const": "feed_uploaded",
+                  "type": "string"
+                },
+                "upload_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "upload_id",
+                "size"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`feed.upload_discard`: whether there was such an upload.",
+              "properties": {
+                "discarded": {
+                  "type": "boolean"
+                },
+                "type": {
+                  "const": "feed_upload_discarded",
+                  "type": "string"
+                },
+                "upload_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "upload_id",
+                "discarded"
+              ],
+              "type": "object"
+            },
+            {
               "description": "`feed.discuss`: the message as kept.",
               "properties": {
                 "message": {
@@ -20983,6 +21155,13 @@
             },
             {
               "properties": {
+                "images": {
+                  "description": "The owner's images kept with the answer, as its reply lists them; absent when none\nwere. A client that sent `images` and gets none back was answered by a server that\nkeeps no images (an older one): the answer stands, without them.",
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/FeedCardImage"
+                  },
+                  "type": "array"
+                },
                 "output": {
                   "description": "What the source's `on-reply` handler printed, trimmed, if it ran.",
                   "type": [

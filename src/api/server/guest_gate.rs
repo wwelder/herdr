@@ -150,16 +150,22 @@ impl GrantState {
     }
 }
 
+/// The probed terminal runs the agent `guest`'s grant names, and the grant is
+/// not paused (the agent is not archived, remote or in a session transfer).
+fn probe_runs_granted_agent(guest: &GuestPrincipal, probe: &super::remote_gate::Probe) -> bool {
+    probe.running
+        && probe.agent.as_ref().is_some_and(|agent| {
+            grant_matches(&guest.grant, agent) || renamed_since_admitted(guest, agent)
+        })
+}
+
 fn grant_state(guest: &GuestPrincipal, api_tx: &ApiRequestSender) -> GrantState {
     let Ok(probe) = probe_target(api_tx, Some(&guest.grant.terminal_id), None) else {
         return GrantState::Gone;
     };
+    let live = probe_runs_granted_agent(guest, &probe);
     match probe.agent {
-        Some(agent)
-            if probe.running
-                && (grant_matches(&guest.grant, &agent)
-                    || renamed_since_admitted(guest, &agent)) =>
-        {
+        Some(agent) if live => {
             if let Some(session) = &agent.agent_session {
                 note_resumed_session(guest, session);
             }
@@ -1044,7 +1050,9 @@ fn serve_request(
                         None,
                         remaining,
                     ) {
-                        Ok(probe) if probe.running && probe.agent.is_some() => Ok(()),
+                        // Admission's check: a retry must not reach an agent the
+                        // grant no longer names, or one in a session transfer.
+                        Ok(probe) if probe_runs_granted_agent(guest, &probe) => Ok(()),
                         Err(err)
                             if serde_json::from_str::<ErrorResponse>(&err)
                                 .is_ok_and(|e| e.error.code == "server_unavailable") =>
@@ -4894,6 +4902,40 @@ pub(super) mod tests {
             !grant_matches(&kinded, &agent),
             "agent_kind wins over the session"
         );
+    }
+
+    /// A settle retry checks the grant as admission does: an agent that has
+    /// begun a session transfer, or stopped running, pauses the grant.
+    #[test]
+    fn a_retry_probe_pauses_on_a_session_transfer_as_admission_does() {
+        let harness = start("retry-grant");
+        let guest = harness.admit();
+        let agent: AgentInfo = serde_json::from_value(json!({
+            "terminal_id": guest.grant.terminal_id, "name": guest.grant.agent_name,
+            "agent": guest.grant.kind(),
+            "agent_status": "idle", "workspace_id": "w", "tab_id": "t",
+            "pane_id": "w1:p1", "focused": false, "revision": 1
+        }))
+        .unwrap();
+        let probe = |agent: &AgentInfo, running| super::super::remote_gate::Probe {
+            pane_id: "w1:p1".into(),
+            agent: Some(agent.clone()),
+            running,
+            avatar: None,
+        };
+        assert!(probe_runs_granted_agent(&guest, &probe(&agent, true)));
+        assert!(!probe_runs_granted_agent(&guest, &probe(&agent, false)));
+        let mut transferring = agent.clone();
+        transferring.session_transfer = Some(
+            serde_json::from_value(json!({
+                "id": "t1", "source": "claude", "target": "codex", "phase": "preparing"
+            }))
+            .unwrap(),
+        );
+        assert!(!probe_runs_granted_agent(
+            &guest,
+            &probe(&transferring, true)
+        ));
     }
 
     #[test]

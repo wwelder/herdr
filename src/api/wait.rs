@@ -470,11 +470,9 @@ fn prompt_agent_with_effect_timeout(
     let composer_attempt_id = prompted.composer.attempt_id.clone();
     let prompt_state_change_seq = prompted.state_change_seq;
     let until = agent_wait_statuses(wait.until);
-    // Settle retries may have spent part of the caller's budget already.
-    let effect_timeout_ms = remaining_timeout_ms(wait.timeout_ms, wait_started)
-        .map_or(effect_timeout_cap_ms, |timeout_ms| {
-            timeout_ms.min(effect_timeout_cap_ms)
-        });
+    let effect_timeout_ms = wait.timeout_ms.map_or(effect_timeout_cap_ms, |timeout_ms| {
+        timeout_ms.min(effect_timeout_cap_ms)
+    });
     let Some(effect) = observe_prompt_effect(
         &request_id,
         &target,

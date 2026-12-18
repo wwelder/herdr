@@ -1675,47 +1675,92 @@ async fn run_terminal_compression_task(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ResizeObservation {
     pub(crate) at: std::time::Instant,
-    /// `pty_screen_output_seq` right after Ghostty resized and `io.resize`
-    /// queued the PTY resize under `content_write_lock`.
+    /// `pty_screen_output_seq` (child output that drew on the screen) right
+    /// after Ghostty resized and `io.resize` queued the PTY resize under
+    /// `content_write_lock`.
     pub(crate) pty_screen_output_seq: u64,
-    /// True when the terminal width shrank and no screen-modifying child PTY
-    /// output has arrived yet since the shrink (so Ghostty may have truncated
+    /// True when the terminal width shrank and no child PTY output has drawn
+    /// on the screen yet since the shrink (so Ghostty may have truncated
     /// draft text off the right edge of a line).
     pub(crate) unredrawn_shrink: bool,
 }
 
-/// Returns `false` when `bytes` consists solely of non-visual OSC control
-/// sequences (such as window-title `\x1b]0;...\x07`, CWD `\x1b]7;...`, or
-/// progress reports) and bells, which cannot redraw a resized screen.
-fn pty_bytes_may_modify_screen(bytes: &[u8]) -> bool {
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            0x07 => i += 1,
-            0x1b if bytes.get(i + 1) == Some(&b']') => {
-                i += 2;
-                let mut terminated = false;
-                while i < bytes.len() {
-                    if bytes[i] == 0x07 {
-                        i += 1;
-                        terminated = true;
-                        break;
-                    }
-                    if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'\\') {
-                        i += 2;
-                        terminated = true;
-                        break;
-                    }
-                    i += 1;
+/// Tells child output that draws on the screen (prints a character, or erases,
+/// inserts, deletes or repeats cells) from output that only styles, moves or
+/// shows the cursor, sets modes, reports (OSC, DCS, APC) or rings the bell.
+/// Only drawing redraws a resized screen: a lone cursor show or style reset
+/// must not pass for the redraw that would bring back a draft a width shrink
+/// cut off. Keeps escape-sequence state across PTY reads, so a sequence split
+/// between two reads is not taken for printed text.
+#[derive(Debug, Default)]
+struct ScreenDrawScanner {
+    state: DrawScanState,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum DrawScanState {
+    #[default]
+    Ground,
+    Escape,
+    EscapeIntermediate,
+    Csi,
+    /// OSC, DCS, APC, PM or SOS: a string ended by BEL or ST.
+    String,
+    StringEscape,
+}
+
+impl ScreenDrawScanner {
+    /// Whether `bytes` draw on the screen.
+    fn draws(&mut self, bytes: &[u8]) -> bool {
+        let mut draws = false;
+        for &byte in bytes {
+            self.state = match (self.state, byte) {
+                (_, 0x18 | 0x1a) => DrawScanState::Ground,
+                (DrawScanState::String, 0x07) => DrawScanState::Ground,
+                (DrawScanState::String, 0x1b) => DrawScanState::StringEscape,
+                (DrawScanState::String, _) => DrawScanState::String,
+                (DrawScanState::StringEscape, b'\\') => DrawScanState::Ground,
+                (DrawScanState::StringEscape, _) => self.escape(byte, &mut draws),
+                (_, 0x1b) => DrawScanState::Escape,
+                (DrawScanState::Escape, _) => self.escape(byte, &mut draws),
+                (DrawScanState::EscapeIntermediate, 0x20..=0x2f) => {
+                    DrawScanState::EscapeIntermediate
                 }
-                if !terminated {
-                    return false;
+                (DrawScanState::EscapeIntermediate, _) => DrawScanState::Ground,
+                (DrawScanState::Csi, 0x20..=0x3f) => DrawScanState::Csi,
+                (DrawScanState::Csi, 0x40..=0x7e) => {
+                    // ED, EL, ECH, DCH, ICH, IL, DL, SU, SD, REP.
+                    draws |= matches!(
+                        byte,
+                        b'J' | b'K' | b'X' | b'P' | b'@' | b'L' | b'M' | b'S' | b'T' | b'b'
+                    );
+                    DrawScanState::Ground
                 }
+                (DrawScanState::Csi, _) => DrawScanState::Csi,
+                (DrawScanState::Ground, 0x20..=0x7e | 0x80..=0xff) => {
+                    draws = true;
+                    DrawScanState::Ground
+                }
+                (DrawScanState::Ground, _) => DrawScanState::Ground,
+            };
+        }
+        draws
+    }
+
+    /// The state after `byte` follows ESC.
+    fn escape(&self, byte: u8, draws: &mut bool) -> DrawScanState {
+        match byte {
+            b'[' => DrawScanState::Csi,
+            b']' | b'P' | b'X' | b'^' | b'_' => DrawScanState::String,
+            0x20..=0x2f => DrawScanState::EscapeIntermediate,
+            b'c' => {
+                // RIS resets and clears the screen.
+                *draws = true;
+                DrawScanState::Ground
             }
-            _ => return true,
+            _ => DrawScanState::Ground,
         }
     }
-    false
 }
 
 /// PTY runtime for a pane. Owns the terminal, I/O channels, and background tasks.
@@ -2945,6 +2990,7 @@ impl PaneRuntime {
             let compression_wake = compression.notifier();
             let rt = tokio::runtime::Handle::current();
             let delay_rt = rt.clone();
+            let mut screen_draws = ScreenDrawScanner::default();
             let on_read = Box::new(move |bytes: &[u8]| {
                 let _content_write_guard = match content_write_lock.lock() {
                     Ok(guard) => guard,
@@ -2954,7 +3000,7 @@ impl PaneRuntime {
                 let shell_pid = child_pid.load(Ordering::Acquire);
                 let result =
                     terminal.process_pty_bytes(pane_id, shell_pid, bytes, &response_writer);
-                if pty_bytes_may_modify_screen(bytes) {
+                if screen_draws.draws(bytes) {
                     pty_screen_output_seq.fetch_add(1, Ordering::Release);
                 }
                 content_seq.fetch_add(1, Ordering::Release);
@@ -3173,6 +3219,7 @@ impl PaneRuntime {
             let reported_cwd = reported_cwd.clone();
             let compression_wake = compression.notifier();
             let rt = tokio::runtime::Handle::current();
+            let mut screen_draws = ScreenDrawScanner::default();
             let on_read = Box::new(move |bytes: &[u8]| {
                 let _content_write_guard = match content_write_lock.lock() {
                     Ok(guard) => guard,
@@ -3182,7 +3229,7 @@ impl PaneRuntime {
                 let shell_pid = child_pid.load(Ordering::Acquire);
                 let result =
                     terminal.process_pty_bytes(pane_id, shell_pid, bytes, &response_writer);
-                if pty_bytes_may_modify_screen(bytes) {
+                if screen_draws.draws(bytes) {
                     pty_screen_output_seq.fetch_add(1, Ordering::Release);
                 }
                 content_seq.fetch_add(1, Ordering::Release);
@@ -4616,7 +4663,7 @@ impl PaneRuntime {
         self.content_seq.fetch_add(1, Ordering::AcqRel);
         let (tx, _rx) = mpsc::channel(1);
         let result = self.terminal.process_pty_bytes(self.pane_id, 0, bytes, &tx);
-        if pty_bytes_may_modify_screen(bytes) {
+        if ScreenDrawScanner::default().draws(bytes) {
             self.pty_screen_output_seq.fetch_add(1, Ordering::Release);
         }
         self.content_seq.fetch_add(1, Ordering::Release);
@@ -4694,6 +4741,55 @@ impl PaneRuntime {
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+
+    /// Only output that draws counts as a child redraw after a resize; a cursor
+    /// show, a style reset, a cursor move, a title or a mode switch does not,
+    /// even when a read splits its escape sequence.
+    #[test]
+    fn only_output_that_draws_counts_as_a_redraw() {
+        let draws = |chunks: &[&[u8]]| {
+            let mut scanner = ScreenDrawScanner::default();
+            chunks
+                .iter()
+                .map(|chunk| scanner.draws(chunk))
+                .collect::<Vec<_>>()
+        };
+        for quiet in [
+            &b"\x1b[?25h"[..],
+            b"\x1b[?25l",
+            b"\x1b[0m",
+            b"\x1b[38;5;42m",
+            b"\x1b[3;3H",
+            b"\x1b[2A\x1b[5C",
+            b"\r\n\x08\x07",
+            b"\x1b]0;working\x07",
+            b"\x1b]8;;https://example.com\x1b\\",
+            b"\x1b[?2026h\x1b[?2004h\x1b[>4;2m\x1b[=5;1u\x1b[?u",
+            b"\x1b(B\x1b7\x1b8\x1b=",
+            b"\x1b_Gf=100;AAAA\x1b\\",
+        ] {
+            assert_eq!(draws(&[quiet]), [false], "{quiet:?}");
+        }
+        for drawn in [
+            &b"x"[..],
+            "─".as_bytes(),
+            b"\x1b[J",
+            b"\x1b[2J",
+            b"\x1b[2K",
+            b"\x1b[5X",
+            b"\x1bc",
+            b"\x1b[?25l\x1b[8A\x1b[J> draft",
+        ] {
+            assert_eq!(draws(&[drawn]), [true], "{drawn:?}");
+        }
+        // A sequence split across reads is still not text.
+        assert_eq!(draws(&[b"\x1b[", b"?25h"]), [false, false]);
+        assert_eq!(draws(&[b"\x1b]0;wor", b"king\x07ok"]), [false, true]);
+        assert_eq!(
+            draws(&[b"\x1b]0;wor", b"king\x1b", b"\\"]),
+            [false, false, false]
+        );
+    }
 
     #[tokio::test]
     async fn unidentified_text_cache_tracks_runtime_mutations_not_viewport_scroll() {

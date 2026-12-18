@@ -549,6 +549,31 @@ pub(crate) fn create_remote_ssh_config_file(path: &Path) -> std::io::Result<std:
         .open(path)
 }
 
+/// See [`super::open_own_file`].
+pub(crate) fn open_own_file(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let foreign =
+        |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, what.to_owned());
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|err| match err.raw_os_error() {
+            Some(libc::ELOOP) => foreign("a link"),
+            _ => err,
+        })?;
+    let metadata = file.metadata()?;
+    // SAFETY: geteuid takes no pointers and has no preconditions.
+    let owner = unsafe { libc::geteuid() };
+    if !metadata.is_file() {
+        return Err(foreign("not a regular file"));
+    }
+    if metadata.uid() != owner {
+        return Err(foreign("another user's file"));
+    }
+    Ok(file)
+}
+
 pub(crate) fn create_remote_private_dir(path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
 

@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use super::agents::{AgentAnswerStatus, AgentInfo, AgentPromptDelivery};
 use super::common::{ClientWindowTitleReason, NotificationShowReason, NotificationsStatusState};
 use super::events::EventEnvelope;
-use super::feed::{FeedCardInfo, FeedReceipt, FeedWake};
+use super::feed::{FeedCardInfo, FeedMessage, FeedReceipt, FeedWake};
 use super::gram::GramMessageInfo;
 use super::integrations::{
     IntegrationInstallResult, IntegrationTarget, IntegrationUninstallResult,
@@ -197,6 +197,24 @@ pub enum ResponseResult {
     },
     FeedList {
         cards: Vec<FeedCardInfo>,
+        /// The owner's messages about the listed cards (`feed.discuss`), each card's newest
+        /// 20, oldest first; `feed.messages` serves all a card keeps. Sent, empty or not, by a
+        /// server that keeps them: a client offers `feed.discuss` only then. Absent from an
+        /// older server, which keeps none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        messages: Option<Vec<FeedMessage>>,
+        /// Why the messages of some listed cards are not in `messages`, when a source's
+        /// messages can't be read or are busy past the listing's few seconds of waiting;
+        /// absent when all are listed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        messages_error: Option<String>,
+    },
+    /// `feed.discuss`: the message as kept.
+    FeedDiscussed {
+        message: FeedMessage,
+    },
+    FeedMessages {
+        messages: Vec<FeedMessage>,
     },
     FeedAct {
         /// What the source's `on-reply` handler printed, trimmed, if it ran.

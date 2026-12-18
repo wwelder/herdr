@@ -263,6 +263,27 @@ pub(crate) use unix_common::{
     classify_child_exit, poll_fd_readable, process_alive, read_fd, shared_ssh_control_path,
 };
 
+/// Opens `path` to read when it is a regular file of this user's: a link is not followed and a
+/// FIFO is not waited on, and on unix a file another user owns is refused. Anything else is
+/// `InvalidData`.
+pub(crate) fn open_own_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        unix_common::open_own_file(path)
+    }
+    #[cfg(not(unix))]
+    {
+        let file = std::fs::File::open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "not a regular file",
+            ));
+        }
+        Ok(file)
+    }
+}
+
 // Tests inject their own probe because the recorded hangup is process-global.
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) fn server_hangup_is_recent() -> bool {

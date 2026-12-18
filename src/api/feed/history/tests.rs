@@ -53,12 +53,20 @@ fn a_card_without_history_has_none_and_nothing_to_say() {
         (Vec::new(), None)
     );
     assert_eq!(of(r#"{"title":"Ship?","history":[]}"#), (Vec::new(), None));
-    // A card that is no JSON object shows nothing at all, history included.
-    assert_eq!(of("not json"), (Vec::new(), None));
-    assert_eq!(
-        of(r#"[{"at":"2026-12-18T08:00:00Z","kind":"note"}]"#),
-        (Vec::new(), None)
-    );
+    // A card that is no JSON object has no history to show, and says so.
+    for card in [
+        "not json",
+        r#"[{"at":"2026-12-18T08:00:00Z","kind":"note"}]"#,
+        r#"[[{"at":"2026-12-18T08:00:00Z","kind":"note"}]]"#,
+        r#"{"history":[{"at":"2026-12-18T08:00:00Z","kind":"note"}]"#,
+    ] {
+        let (steps, error) = of(card);
+        assert!(steps.is_empty());
+        assert!(
+            error.is_some_and(|error| error.starts_with("the card can't be read as a JSON object")),
+            "{card}"
+        );
+    }
 }
 
 #[test]
@@ -208,6 +216,20 @@ fn steps_that_dont_fit_are_left_out_and_said() {
         of(&card),
         (vec![step_at("2026-12-18T08:00:00Z", "note")], None)
     );
+    // Pretty-printed, as a publisher may write it.
+    let card =
+        "{\n  \"history\": [\n    {\"at\": \"2026-12-18T08:00:00Z\", \"kind\": \"note\"}\n  ]\n}";
+    assert_eq!(
+        of(card),
+        (vec![step_at("2026-12-18T08:00:00Z", "note")], None)
+    );
+    assert_eq!(of(&format!(" \r\n\t{card}")).0.len(), 1);
+    // A step that is a list is no step, even one whose items would fill its fields.
+    let card = card_with(json!([["2026-12-18T08:00:00Z", "note"]]));
+    assert_eq!(
+        of(&card).1.as_deref(),
+        Some("1 of 1 steps can't be shown (the first, step 1: not an object)")
+    );
     assert_eq!(
         of(&card_with(json!({"at": "x"}))),
         (Vec::new(), Some("history is not a list".to_owned()))
@@ -355,4 +377,47 @@ fn a_history_changes_nothing_herdr_decides() {
     let cards = listed(dir);
     assert_eq!(shape(&cards[0]).state, shape(&cards[1]).state);
     assert_eq!(super::super::pending_count(dir, now()), 0);
+}
+
+#[test]
+fn nothing_else_in_the_card_keeps_its_history_from_being_read() {
+    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    let card = format!(
+        r#"{{"title":"Ship?","huge":1e400,"deep":{deep},"history":[
+            {{"at":"2026-12-18T08:00:00Z","kind":"merged","extra":1e400}},
+            {{"at":"2026-12-18T09:00:00Z","kind":"note","text":1e400}},
+            {{"at":"2026-12-18T10:00:00Z","kind":"note","extra":{deep}}}
+        ]}}"#
+    );
+    let (steps, error) = of(&card);
+    assert_eq!(
+        steps,
+        vec![
+            step_at("2026-12-18T08:00:00Z", "merged"),
+            step_at("2026-12-18T10:00:00Z", "note"),
+        ]
+    );
+    let error = error.unwrap();
+    assert!(
+        error.starts_with("1 of 3 steps can't be shown (the first, step 2: it can't be read ("),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_time_must_have_its_date_and_time_apart_by_t() {
+    for at in [
+        "2026-12-18X08:00:00Z",
+        "2026-12-18 08:00:00Z",
+        "2026-12-18_08:00:00Z",
+        "2026-12-18é08:00:00Z",
+    ] {
+        let (steps, error) = of(&card_with(json!([{"at": at, "kind": "note"}])));
+        assert!(steps.is_empty(), "{at}");
+        assert_eq!(
+            error.as_deref(),
+            Some("1 of 1 steps can't be shown (the first, step 1: `at` is not an RFC 3339 time)"),
+            "{at}"
+        );
+    }
 }

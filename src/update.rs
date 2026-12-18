@@ -2694,9 +2694,11 @@ mod tests {
                 pair_add_key: false,
                 transcript_relay_entries: false,
                 transcript_agy: false,
+                transcript_view: false,
                 prompt_log: false,
                 agent_prompt_into_empty_box: false,
                 agent_prompt_into_empty_box_agents: Vec::new(),
+                voice_call: false,
             }),
         };
         let missing_baseline = crate::api::RuntimeStatus {
@@ -2808,9 +2810,11 @@ mod tests {
                     pair_add_key: false,
                     transcript_relay_entries: false,
                     transcript_agy: false,
+                    transcript_view: false,
                     prompt_log: false,
                     agent_prompt_into_empty_box: false,
                     agent_prompt_into_empty_box_agents: Vec::new(),
+                    voice_call: false,
                 }),
             },
         };
@@ -3109,9 +3113,11 @@ mod tests {
                     pair_add_key: false,
                     transcript_relay_entries: false,
                     transcript_agy: false,
+                    transcript_view: false,
                     prompt_log: false,
                     agent_prompt_into_empty_box: false,
                     agent_prompt_into_empty_box_agents: Vec::new(),
+                    voice_call: false,
                 }),
             },
         };

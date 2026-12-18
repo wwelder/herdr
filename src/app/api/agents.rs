@@ -469,7 +469,24 @@ impl App {
             crate::api::schema::Method::AgentPromptIntoEmptyBox(params) => (params, true),
             _ => return false,
         };
-        let validated = match self.validate_agent_prompt(request.id, &params, into_empty_box) {
+        self.handle_prompt(
+            request.id,
+            params,
+            into_empty_box,
+            PromptWrite::Standard,
+            respond_to,
+        )
+    }
+
+    pub(super) fn handle_prompt(
+        &mut self,
+        id: String,
+        params: AgentPromptParams,
+        into_empty_box: bool,
+        write: PromptWrite,
+        respond_to: std::sync::mpsc::Sender<String>,
+    ) -> bool {
+        let validated = match self.validate_agent_prompt(id, &params, into_empty_box, &write) {
             Ok(validated) => validated,
             Err(response) => {
                 let _ = respond_to.send(response);
@@ -514,7 +531,13 @@ impl App {
                 Ok(Err(err)) if err.kind() == std::io::ErrorKind::TimedOut => {
                     encode_error(id, "timeout", err.to_string())
                 }
-                Ok(Err(err)) => encode_error(id, "agent_prompt_failed", err.to_string()),
+                Ok(Err(err)) => match err
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<PromptRefusal>())
+                {
+                    Some(refusal) => encode_error(id, refusal.code, refusal.message),
+                    None => encode_error(id, "agent_prompt_failed", err.to_string()),
+                },
                 Err(_) => encode_error(id, "agent_prompt_failed", "pty actor closed"),
             };
             let _ = waiter_respond_to.send(response);
@@ -528,7 +551,7 @@ impl App {
             ));
             return true;
         }
-        match self.submit_agent_prompt(validated, &params) {
+        match self.submit_agent_prompt(validated, &params, write) {
             Ok(submission) => {
                 if let Err(std::sync::mpsc::SendError(submission)) = handoff_tx.send(submission) {
                     // The waiter is gone: nobody will report this submission.
@@ -1244,6 +1267,7 @@ impl App {
         id: String,
         params: &AgentPromptParams,
         into_empty_box: bool,
+        write: &PromptWrite,
     ) -> Result<ValidatedAgentPrompt, String> {
         if params.text.is_empty() {
             return Err(encode_error(
@@ -1382,6 +1406,7 @@ impl App {
                 expected_agent,
                 &params.target,
                 std::time::Instant::now(),
+                write,
             ) {
                 let (code, message) = match refusal {
                     InputBoxRefusal::Immediate(code, message) => {
@@ -1470,6 +1495,7 @@ impl App {
         &mut self,
         validated: ValidatedAgentPrompt,
         params: &AgentPromptParams,
+        write: PromptWrite,
     ) -> Result<PromptSubmission, String> {
         let ValidatedAgentPrompt {
             id,
@@ -1498,6 +1524,7 @@ impl App {
         let Some(runtime) = self.lookup_runtime_sender(ws_idx, pane_id) else {
             return Err(agent_not_found(id, &params.target));
         };
+        use crate::pty::actor::{SubmissionCheck, SubmissionGuard};
         #[cfg(windows)]
         let submit_deadline = params
             .wait
@@ -1505,50 +1532,69 @@ impl App {
             .and_then(|wait| wait.submission_deadline);
         #[cfg(not(windows))]
         let submit_deadline = None;
-        if expected_agent == crate::detect::Agent::GithubCopilot {
-            // Copilot ignores synthetic Enter after focus loss until it receives focus gained.
-            let focus = match crate::ghostty::encode_focus(crate::ghostty::FocusEvent::Gained) {
-                Ok(focus) => focus,
-                Err(err) => {
-                    return Err(encode_error(id, "agent_prompt_failed", err.to_string()));
+        let (text, submit, delay, check) = match write {
+            #[cfg(herdr_voice)]
+            PromptWrite::VoiceStart { bytes, check } => (
+                Bytes::new(),
+                bytes,
+                Duration::ZERO,
+                SubmissionCheck::SingleWrite(check),
+            ),
+            PromptWrite::Standard => {
+                if expected_agent == crate::detect::Agent::GithubCopilot {
+                    // Copilot ignores synthetic Enter after focus loss until it receives focus gained.
+                    let focus =
+                        match crate::ghostty::encode_focus(crate::ghostty::FocusEvent::Gained) {
+                            Ok(focus) => focus,
+                            Err(err) => {
+                                return Err(encode_error(
+                                    id,
+                                    "agent_prompt_failed",
+                                    err.to_string(),
+                                ));
+                            }
+                        };
+                    if let Err(err) = runtime.try_send_bytes(Bytes::from(focus)) {
+                        return Err(encode_error(id, "agent_prompt_failed", err.to_string()));
+                    }
                 }
-            };
-            if let Err(err) = runtime.try_send_bytes(Bytes::from(focus)) {
-                return Err(encode_error(id, "agent_prompt_failed", err.to_string()));
+                // Bind the occupant baseline HERE, before a single byte is written.
+                // Capturing it after the blocking acknowledgement would adopt whatever
+                // occupies the pane by then as the expected occupant.
+                let expected_group = super::super::agents::capture_occupant_group(runtime);
+                let (text, enter) =
+                    crate::app::api_helpers::encode_api_submission_parts(runtime, &params.text);
+                #[cfg(windows)]
+                let text = if expected_agent == crate::detect::Agent::Codex {
+                    let mut text = text;
+                    append_codex_paste_boundary(runtime, &mut text);
+                    text
+                } else {
+                    text
+                };
+                let check = SubmissionCheck::BeforeEnter(std::sync::Arc::new(
+                    super::super::agents::runtime_agent_guard(
+                        runtime,
+                        expected_agent,
+                        expected_group,
+                    ),
+                ));
+                (
+                    Bytes::from(text),
+                    Bytes::from(enter),
+                    AGENT_PROMPT_SUBMIT_DELAY,
+                    check,
+                )
             }
-        }
-        // Bind the occupant baseline HERE, before a single byte is written.
-        // Capturing it after the blocking acknowledgement would adopt whatever
-        // occupies the pane by then as the expected occupant.
-        let expected_group = super::super::agents::capture_occupant_group(runtime);
-        let (text, enter) =
-            crate::app::api_helpers::encode_api_submission_parts(runtime, &params.text);
-        #[cfg(windows)]
-        let text = if expected_agent == crate::detect::Agent::Codex {
-            let mut text = text;
-            append_codex_paste_boundary(runtime, &mut text);
-            text
-        } else {
-            text
         };
         let composer_baseline = runtime.detection_content_seq();
         let submit_watch = std::sync::Arc::new(crate::terminal::PromptSubmitWatch::default());
-        let guard = crate::pty::actor::SubmissionGuard {
-            occupant_unchanged: std::sync::Arc::new(super::super::agents::runtime_agent_guard(
-                runtime,
-                expected_agent,
-                expected_group,
-            )),
-            watch: Some(std::sync::Arc::clone(&submit_watch)),
+        let guard = SubmissionGuard {
+            check,
+            watch: Some(submit_watch.clone()),
         };
         let completion = runtime
-            .queue_user_input_submission_guarded(
-                Bytes::from(text),
-                Bytes::from(enter),
-                AGENT_PROMPT_SUBMIT_DELAY,
-                submit_deadline,
-                Some(guard),
-            )
+            .queue_user_input_submission_guarded(text, submit, delay, submit_deadline, Some(guard))
             .map_err(|err| encode_error(id.clone(), "agent_prompt_failed", err.to_string()))?;
         self.record_pane_prompt_submit_watch(ws_idx, pane_id, submit_watch);
         self.record_pane_composer_write(
@@ -1842,6 +1888,30 @@ type PromptSubmission = (
     Option<String>,
 );
 
+/// A guarded write can refuse with an API error through the actor's I/O receipt.
+#[derive(Debug)]
+pub(super) struct PromptRefusal {
+    pub code: &'static str,
+    pub message: &'static str,
+}
+
+impl std::fmt::Display for PromptRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message)
+    }
+}
+
+impl std::error::Error for PromptRefusal {}
+
+pub(super) enum PromptWrite {
+    Standard,
+    #[cfg(herdr_voice)]
+    VoiceStart {
+        bytes: Bytes,
+        check: crate::pty::actor::WritePrecondition,
+    },
+}
+
 struct ValidatedAgentPrompt {
     id: String,
     ws_idx: usize,
@@ -1871,6 +1941,7 @@ fn input_box_refusal(
     agent: crate::detect::Agent,
     target: &str,
     now: std::time::Instant,
+    write: &PromptWrite,
 ) -> Option<InputBoxRefusal> {
     use crate::terminal::{InputBoxReading, INPUT_BOX_RESIZE_OUTPUT_GRACE};
 
@@ -1947,6 +2018,29 @@ fn input_box_refusal(
     }
     if !frame.frame_stable {
         return unread_or_settling(format!("agent {target} was redrawing its screen"));
+    }
+    // Use the very same stable frame for both decisions. Ordinary prompts
+    // remain valid during a call, even with the live row below the box.
+    match write {
+        PromptWrite::Standard => {}
+        #[cfg(herdr_voice)]
+        PromptWrite::VoiceStart { .. } => {
+            use crate::terminal::AgyLive;
+            match frame.agy_live() {
+                AgyLive::Live(_) => {
+                    return Some(InputBoxRefusal::Immediate(
+                        "voice_agy_live",
+                        "agy is still in a voice call. Try again in a moment.".into(),
+                    ))
+                }
+                AgyLive::Unknown => {
+                    return unread_or_settling(format!(
+                        "agent {target}'s voice tray is not readable"
+                    ))
+                }
+                AgyLive::Inactive => {}
+            }
+        }
     }
     match crate::terminal::read_input_box(agent, &frame.lines, frame.cursor) {
         InputBoxReading::Empty => {
@@ -2048,7 +2142,7 @@ fn agent_not_ready(id: String, target: &str) -> String {
     )
 }
 
-fn agent_not_found(id: String, target: &str) -> String {
+pub(super) fn agent_not_found(id: String, target: &str) -> String {
     encode_error(
         id,
         "agent_not_found",
@@ -3131,7 +3225,9 @@ mod tests {
                 AGENT_PROMPT_SUBMIT_DELAY,
                 None,
                 Some(crate::pty::actor::SubmissionGuard {
-                    occupant_unchanged: Arc::new(move || guard_flag.load(Ordering::SeqCst)),
+                    check: crate::pty::actor::SubmissionCheck::BeforeEnter(Arc::new(move || {
+                        guard_flag.load(Ordering::SeqCst)
+                    })),
                     watch: Some(Arc::clone(&abandoned)),
                 }),
             )
@@ -3187,7 +3283,7 @@ mod tests {
                 AGENT_PROMPT_SUBMIT_DELAY,
                 None,
                 Some(crate::pty::actor::SubmissionGuard {
-                    occupant_unchanged: Arc::new(|| true),
+                    check: crate::pty::actor::SubmissionCheck::BeforeEnter(Arc::new(|| true)),
                     watch: Some(Arc::clone(&abandoned)),
                 }),
             )
@@ -3229,7 +3325,7 @@ mod tests {
                 AGENT_PROMPT_SUBMIT_DELAY,
                 None,
                 Some(crate::pty::actor::SubmissionGuard {
-                    occupant_unchanged: Arc::new(|| true),
+                    check: crate::pty::actor::SubmissionCheck::BeforeEnter(Arc::new(|| true)),
                     watch: Some(Arc::clone(&watch)),
                 }),
             )
@@ -3859,7 +3955,15 @@ mod tests {
             .expect("shrink resize records observation");
         assert!(shrink.at >= before_shrink);
         assert!(shrink.unredrawn_shrink);
-        let check = |now| input_box_refusal(&runtime, Agent::Antigravity, "reviewer", now);
+        let check = |now| {
+            input_box_refusal(
+                &runtime,
+                Agent::Antigravity,
+                "reviewer",
+                now,
+                &PromptWrite::Standard,
+            )
+        };
         assert!(matches!(
             check(shrink.at),
             Some(InputBoxRefusal::ResizeSettling("input_box_unread", _))
@@ -3975,7 +4079,15 @@ mod tests {
             b"\x1b[?25l\x1b[0 q\r\x1b[2A\x1b[J\x1b[A\x1b[90m? for shortcuts\x1b[m",
         );
         runtime.test_process_pty_bytes(b"\x1b[2J\x1b[3J\x1b[H");
-        let check = |now| input_box_refusal(&runtime, Agent::Antigravity, "reviewer", now);
+        let check = |now| {
+            input_box_refusal(
+                &runtime,
+                Agent::Antigravity,
+                "reviewer",
+                now,
+                &PromptWrite::Standard,
+            )
+        };
         for elapsed in [200, 900, 1_700] {
             assert!(
                 matches!(
@@ -4019,7 +4131,8 @@ mod tests {
                 .join("\r\n")
                 .as_bytes(),
             );
-            let check = |now| input_box_refusal(&runtime, agent, "reviewer", now);
+            let check =
+                |now| input_box_refusal(&runtime, agent, "reviewer", now, &PromptWrite::Standard);
             // A height change no child saw (it cancelled out before the PTY).
             runtime.resize(25, 80, 0, 0);
             let taller = runtime.last_resize().expect("resize recorded");
@@ -4069,7 +4182,15 @@ mod tests {
         runtime.resize(24, 20, 0, 0);
         let shrink = runtime.last_resize().expect("shrink recorded");
         assert!(shrink.unredrawn_shrink);
-        let check = |now| input_box_refusal(&runtime, Agent::Antigravity, "reviewer", now);
+        let check = |now| {
+            input_box_refusal(
+                &runtime,
+                Agent::Antigravity,
+                "reviewer",
+                now,
+                &PromptWrite::Standard,
+            )
+        };
         assert!(matches!(
             check(shrink.at + INPUT_BOX_RESIZE_OUTPUT_GRACE),
             Some(InputBoxRefusal::Stale("input_box_unread", _))
@@ -4120,7 +4241,15 @@ mod tests {
             )
             .as_bytes(),
         );
-        let check = |now| input_box_refusal(&runtime, Agent::Antigravity, "reviewer", now);
+        let check = |now| {
+            input_box_refusal(
+                &runtime,
+                Agent::Antigravity,
+                "reviewer",
+                now,
+                &PromptWrite::Standard,
+            )
+        };
         runtime.resize(30, 80, 0, 0);
         let resized = runtime.last_resize().expect("resize recorded");
         // agy's wipe and clear: a redraw begun, but on a screen that clips.
@@ -4147,7 +4276,15 @@ mod tests {
         runtime.resize(24, 60, 0, 0);
         let shrink = runtime.last_resize().expect("resize recorded");
         runtime.test_process_pty_bytes(b"\x1b[?2026h");
-        let check = |now| input_box_refusal(&runtime, Agent::Antigravity, "reviewer", now);
+        let check = |now| {
+            input_box_refusal(
+                &runtime,
+                Agent::Antigravity,
+                "reviewer",
+                now,
+                &PromptWrite::Standard,
+            )
+        };
         assert!(matches!(
             check(shrink.at + Duration::from_millis(100)),
             Some(InputBoxRefusal::ResizeSettling("input_box_unread", _))
@@ -4178,7 +4315,15 @@ mod tests {
             );
         };
         draw();
-        let check = |now| input_box_refusal(&runtime, Agent::Antigravity, "reviewer", now);
+        let check = |now| {
+            input_box_refusal(
+                &runtime,
+                Agent::Antigravity,
+                "reviewer",
+                now,
+                &PromptWrite::Standard,
+            )
+        };
         let now = std::time::Instant::now();
         assert!(matches!(
             check(now),
@@ -4228,7 +4373,15 @@ mod tests {
         // Narrower than the rules: Ghostty wraps them and the box no longer reads.
         runtime.resize(24, 30, 0, 0);
         let resized = runtime.last_resize().expect("resize recorded");
-        let check = |now| input_box_refusal(&runtime, Agent::Antigravity, "reviewer", now);
+        let check = |now| {
+            input_box_refusal(
+                &runtime,
+                Agent::Antigravity,
+                "reviewer",
+                now,
+                &PromptWrite::Standard,
+            )
+        };
         assert!(matches!(
             check(resized.at + Duration::from_millis(100)),
             Some(InputBoxRefusal::ResizeSettling("input_box_unread", _))
@@ -4724,7 +4877,15 @@ mod tests {
         };
         draw();
         assert_eq!(runtime.input_ledger_state().last_edit_written_at, None);
-        let check = |now| input_box_refusal(&runtime, Agent::Claude, "reviewer", now);
+        let check = |now| {
+            input_box_refusal(
+                &runtime,
+                Agent::Claude,
+                "reviewer",
+                now,
+                &PromptWrite::Standard,
+            )
+        };
         assert_eq!(check(std::time::Instant::now()), None);
 
         // A key, then a redraw that does not show it (a title or spinner

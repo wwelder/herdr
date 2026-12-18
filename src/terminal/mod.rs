@@ -14,6 +14,8 @@ pub(crate) use composer::{
 };
 pub(crate) use history_read::{merge_scrolled_up, snapshot_text, ScreenSnapshot, UpwardMerge};
 pub use id::TerminalId;
+#[cfg(herdr_voice)]
+pub(crate) use input_box::AgyLive;
 #[cfg(test)]
 pub(crate) use input_box::INPUT_BOX_FAST_REDRAW_SETTLE;
 pub(crate) use input_box::{

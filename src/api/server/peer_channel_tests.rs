@@ -113,7 +113,7 @@ fn proxy(route: &PeerRoute, id: &str, target: &str, running: &Arc<AtomicBool>) -
         }),
     };
     let stamp = route.stamp();
-    proxy_federated_response(route, &stamp, &request, running)
+    proxy_federated_response("remote", route, &stamp, &request, running)
 }
 
 impl Drop for FakePeer {
@@ -140,6 +140,14 @@ reply() {{
     *'"method":"ping"'*)
         printf '{{"id":"%s","result":{{"type":"pong","version":"test","protocol":1,"capabilities":{{"api_bridge_multi":{multi}}}}}}}\n' "$id"
         return ;;
+    *'"method":"agent.transcript"'*)
+        printf '%s\n' "$1" >> '{base}/transcripts-'$mode
+        if [ -f '{base}/view' ]; then
+            printf '{{"id":"%s","result":{{"type":"agent_transcript","view":"conversation","entries":[{{"kind":"future"}}]}}}}\n' "$id"
+        else
+            printf '{{"id":"%s","result":{{"type":"agent_transcript","entries":[],"resent":["private"]}}}}\n' "$id"
+        fi
+        return ;;
     esac
     target=$(printf '%s\n' "$1" | sed -n 's/.*"target":"\([^"]*\)".*/\1/p')
     case "$target" in
@@ -161,6 +169,67 @@ wait
 
 fn echo(id: &str, target: &str) -> String {
     format!(r#"{{"id":"{id}","result":{{"type":"echo","target":"{target}"}}}}"#)
+}
+
+fn check_ssh_transcript_view(multi: bool) {
+    use super::federation_tests::{assert_unconfirmed_transcript, routed_transcript};
+    use serde_json::{json, Value};
+
+    let peer = FakePeer::start("0", multi);
+    let requests = |mode: &str| -> Vec<Value> {
+        std::fs::read_to_string(peer.base.join(format!("transcripts-{mode}")))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    let (active, other) = if multi {
+        ("multi", "single")
+    } else {
+        ("single", "multi")
+    };
+    peer.route.observe_api_bridge_multi(multi);
+    for (fenced, view) in [(true, "full"), (false, "conversation")] {
+        std::fs::write(peer.base.join("view"), "").unwrap();
+        let read = || routed_transcript(&peer.route, fenced, Some(view));
+        assert_eq!(
+            read(),
+            json!({"id":"t","result":{"type":"agent_transcript","view":"conversation","entries":[{"kind":"future"}]}})
+        );
+        // Replace only the daemon. The route and any multi channel survive.
+        std::fs::remove_file(peer.base.join("view")).unwrap();
+        assert_unconfirmed_transcript(&read());
+    }
+    for view in [None, Some("full")] {
+        let page = routed_transcript(&peer.route, false, view);
+        assert_eq!(page["result"]["resent"], json!(["private"]));
+        assert!(page["result"].get("view").is_none());
+    }
+    let lines = requests(active);
+    assert_eq!(lines.len(), 6);
+    assert!(requests(other).is_empty());
+    assert_eq!(peer.opens(), if multi { (1, 0) } else { (0, 6) });
+    for wire in &lines[..4] {
+        assert_eq!(
+            wire["params"],
+            json!({"target":"a","view":"conversation","after":"prev"})
+        );
+    }
+    assert_eq!(lines[4]["params"], json!({"target":"a","after":"prev"}));
+    assert_eq!(
+        lines[5]["params"],
+        json!({"target":"a","after":"prev","view":"full"})
+    );
+}
+
+#[test]
+fn fenced_transcript_over_persistent_api_bridge_requires_the_view() {
+    check_ssh_transcript_view(true);
+}
+
+#[test]
+fn fenced_transcript_over_one_shot_ssh_bridge_requires_the_view() {
+    check_ssh_transcript_view(false);
 }
 
 #[test]
@@ -404,6 +473,7 @@ struct ScratchState {
     boot: Mutex<String>,
     /// `(request id, target)` of every `agent.get`, in arrival order.
     seen: Mutex<Vec<(String, String)>>,
+    transcript_lines: Mutex<Vec<String>>,
     held: Mutex<bool>,
     released: Condvar,
     stopped: AtomicBool,
@@ -415,6 +485,7 @@ impl ScratchServer {
         let state = Arc::new(ScratchState {
             boot: Mutex::new(boot.to_owned()),
             seen: Mutex::default(),
+            transcript_lines: Mutex::default(),
             held: Mutex::new(true),
             released: Condvar::new(),
             stopped: AtomicBool::new(false),
@@ -493,6 +564,16 @@ impl ScratchState {
                 origin_protocol: None,
                 origin_capabilities: default_capabilities(),
             }),
+            Method::AgentTranscript(params) => {
+                self.transcript_lines.lock().unwrap().push(line);
+                let mut result = serde_json::json!({"type":"agent_transcript","entries":[]});
+                if *self.boot.lock().unwrap() == "legacy" {
+                    result["resent"] = serde_json::json!(["private"]);
+                } else {
+                    result["view"] = serde_json::json!(params.view);
+                }
+                serde_json::json!({"id":request.id,"result":result}).to_string()
+            }
             Method::AgentGet(AgentTarget { target }) => {
                 self.seen
                     .lock()
@@ -668,6 +749,38 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
         assert!(Instant::now() < deadline, "timed out waiting until {what}");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn real_api_bridge_delivers_the_transcript_view_to_the_daemon_socket() {
+    use super::federation_tests::{assert_unconfirmed_transcript, routed_transcript};
+    use serde_json::{json, Value};
+    let mut peer = LivePeer::start();
+    peer.poll(&Arc::new(AtomicBool::new(true)));
+    let read = |fenced| routed_transcript(&peer.route, fenced, None);
+    assert_eq!(read(true)["result"]["view"], "conversation");
+    peer.server.hand_off_to("legacy");
+    assert_unconfirmed_transcript(&read(true));
+    assert_eq!(read(false)["result"]["resent"], json!(["private"]));
+    assert_eq!(peer.builds(), ["a"]);
+    let lines = peer.server.state.transcript_lines.lock().unwrap();
+    assert_eq!(lines.len(), 3);
+    let fenced: Value = serde_json::from_str(&lines[0]).unwrap();
+    let second: Value = serde_json::from_str(&lines[1]).unwrap();
+    let owner: Value = serde_json::from_str(&lines[2]).unwrap();
+    assert_eq!(fenced["params"], second["params"]);
+    for wire in [&fenced, &second, &owner] {
+        assert!(wire["id"]
+            .as_str()
+            .unwrap()
+            .starts_with("herdr-peer-channel:"));
+        assert_eq!(wire["method"], "agent.transcript");
+    }
+    assert_eq!(
+        fenced["params"],
+        json!({"target":"a","after":"prev","view":"conversation"})
+    );
+    assert_eq!(owner["params"], json!({"target":"a","after":"prev"}));
 }
 
 /// #463: a live update replaces the peer's server and its `herdr` binary but

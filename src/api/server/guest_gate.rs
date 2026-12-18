@@ -339,7 +339,7 @@ fn project_pong(result: ResponseResult) -> Option<serde_json::Value> {
         "type": "pong",
         "version": version,
         "protocol": protocol,
-        "capabilities": {"agent_transcript": true, "agent_avatar": true, "gram_thumbnails": true, "ask_form": true, "ask_dismiss": true, "agent_topics": true, "agent_transcript_topic": true, "agent_topic_suggestions": true, "transcript_relay_entries": true, "transcript_agy": true, "agent_prompt_into_empty_box": true, "agent_prompt_into_empty_box_agents": empty_box_agents},
+        "capabilities": {"agent_transcript": true, "agent_avatar": true, "gram_thumbnails": true, "ask_form": true, "ask_dismiss": true, "agent_topics": true, "agent_transcript_topic": true, "agent_topic_suggestions": true, "transcript_relay_entries": true, "transcript_agy": true, "transcript_view": true, "agent_prompt_into_empty_box": true, "agent_prompt_into_empty_box_agents": empty_box_agents},
     }))
 }
 
@@ -483,6 +483,7 @@ fn project_history(result: ResponseResult) -> Option<serde_json::Value> {
 /// may call `agent.answer*` and `agent.dismiss_ask`).
 fn project_transcript(result: ResponseResult) -> Option<serde_json::Value> {
     let ResponseResult::AgentTranscript {
+        view,
         agent,
         pane_id,
         session_id,
@@ -562,6 +563,7 @@ fn project_transcript(result: ResponseResult) -> Option<serde_json::Value> {
     });
     let mut projected = serde_json::json!({
         "type": "agent_transcript",
+        "view": view?,
         "agent": agent,
         "pane_id": pane_id,
         "session_id": session_id,
@@ -706,7 +708,7 @@ fn serve_request(
     ends: &Cell<bool>,
 ) -> std::io::Result<()> {
     // A guest never acts for the owner, whatever it claims.
-    request.method.clear_input_source();
+    request.method.restrict_non_owner();
     let id = request.id.clone();
     let method = crate::api::api_method_name(&request.method);
     let forbidden = |stream: &mut ApiStream| {
@@ -2138,7 +2140,11 @@ pub(super) mod tests {
         /// One request; every response line until the server closes. The
         /// connection would serve another request, so after the reply the
         /// client hangs up, as a guest that has nothing more to ask.
-        fn call(&self, guest: &GuestPrincipal, request: Value) -> Vec<Value> {
+        pub(in crate::api::server) fn call(
+            &self,
+            guest: &GuestPrincipal,
+            request: Value,
+        ) -> Vec<Value> {
             let (mut reader, handle) = self.open(guest, request);
             let mut lines = Vec::new();
             if let Some(first) = read_reply(&mut reader) {
@@ -2357,6 +2363,22 @@ pub(super) mod tests {
             .filter(|entry| entry.event == GuestAuditEvent::Denied)
             .count();
         assert_eq!(denied, forged.len() * 3);
+    }
+
+    #[test]
+    fn guests_cannot_manage_or_list_voice_calls_even_for_their_agent() {
+        let harness = start("voice-denied");
+        let guest = harness.admit();
+        for request in [
+            json!({"id":"1","method":"voice.call.start","params":{"target":"llm-opt"}}),
+            json!({"id":"2","method":"voice.call.stop","params":{"call_id":"abc"}}),
+            json!({"id":"3","method":"voice.call.status","params":{}}),
+            #[cfg(herdr_voice)]
+            json!({"id":"4","method":"voice.call.snapshot","params":{"terminal_id":"t","pin":{"pid":1,"start":1,"executable":"/test/agy"}}}),
+        ] {
+            let lines = harness.call(&guest, request.clone());
+            assert_eq!(code(&lines), "guest_forbidden", "{request} -> {lines:?}");
+        }
     }
 
     #[test]
@@ -3442,6 +3464,7 @@ pub(super) mod tests {
             by: Some("Ana (via HerdrUp)".into()),
         };
         let projected = project_transcript(ResponseResult::AgentTranscript {
+            view: Some(crate::api::schema::TranscriptView::Conversation),
             agent: "a".into(),
             pane_id: "p".into(),
             session_id: "s".into(),
@@ -3477,6 +3500,7 @@ pub(super) mod tests {
         };
         let to_topic = relay("r1", TranscriptRelayDirection::ToTopic);
         let projected = project_transcript(ResponseResult::AgentTranscript {
+            view: Some(crate::api::schema::TranscriptView::Conversation),
             agent: "a".into(),
             pane_id: "p".into(),
             session_id: "s".into(),
@@ -4015,6 +4039,7 @@ pub(super) mod tests {
                 id: "o".into(),
                 method: Method::AgentTranscript(AgentTranscriptParams {
                     target: harness.pane_ids[0].clone(),
+                    view: None,
                     before: None,
                     after: None,
                     limit: None,
@@ -4029,6 +4054,7 @@ pub(super) mod tests {
             None,
         );
         let owner: Value = serde_json::from_str(&owner).unwrap();
+        assert_eq!(owner["result"]["view"], "full");
         let owner_kinds: Vec<&str> = owner["result"]["entries"]
             .as_array()
             .unwrap_or_else(|| panic!("{owner}"))
@@ -4043,6 +4069,7 @@ pub(super) mod tests {
             let lines = harness.call(&guest, transcript(target));
             let result = &lines[0]["result"];
             assert_eq!(result["type"], "agent_transcript", "{lines:?}");
+            assert_eq!(result["view"], "conversation");
             assert_eq!(result["agent"], owner["result"]["agent"]);
             assert_eq!(result["pane_id"], harness.pane_ids[0]);
             let entries = result["entries"].as_array().unwrap();
@@ -4088,7 +4115,7 @@ pub(super) mod tests {
 
     #[test]
     fn guest_transcript_lists_only_the_visible_resent_entries() {
-        use crate::api::schema::{TranscriptAuthor, TranscriptNoteSource};
+        use crate::api::schema::{TranscriptAuthor, TranscriptNoteSource, VoiceLine, VoiceRole};
         let user = |id: &str| TranscriptEntry::User {
             id: id.into(),
             ts_ms: 1,
@@ -4104,12 +4131,27 @@ pub(super) mod tests {
             title: "inbox".into(),
             from: None,
             body: "owner only".into(),
+            voice_lines: None,
+        };
+        let voice = TranscriptEntry::Note {
+            id: "voice".into(),
+            ts_ms: 1,
+            source: TranscriptNoteSource::Other,
+            title: "Voice call".into(),
+            from: None,
+            body: "You: owner only".into(),
+            voice_lines: Some(vec![VoiceLine {
+                role: VoiceRole::User,
+                at: "2026-12-17T19:00:00Z".into(),
+                text: "owner only".into(),
+            }]),
         };
         let page = |resent: Option<Vec<String>>| ResponseResult::AgentTranscript {
+            view: Some(crate::api::schema::TranscriptView::Conversation),
             agent: "a".into(),
             pane_id: "p".into(),
             session_id: "s".into(),
-            entries: vec![user("old"), note.clone(), user("new")],
+            entries: vec![user("old"), note.clone(), voice.clone(), user("new")],
             before: None,
             after: "cursor".into(),
             pending_ask: None,
@@ -4122,7 +4164,12 @@ pub(super) mod tests {
             relay_entries: false,
             now_unix_ms: 7,
         };
-        let projected = project_transcript(page(Some(vec!["old".into(), "note".into()]))).unwrap();
+        let projected = project_transcript(page(Some(vec![
+            "old".into(),
+            "note".into(),
+            "voice".into(),
+        ])))
+        .unwrap();
         assert_eq!(projected["resent"], json!(["old"]));
         let ids: Vec<&str> = projected["entries"]
             .as_array()
@@ -4716,7 +4763,7 @@ pub(super) mod tests {
         );
         assert_eq!(
             pong[0]["result"]["capabilities"],
-            json!({"agent_transcript": true, "agent_avatar": true, "gram_thumbnails": true, "ask_form": true, "ask_dismiss": true, "agent_topics": true, "agent_transcript_topic": true, "agent_topic_suggestions": true, "transcript_relay_entries": true, "transcript_agy": true, "agent_prompt_into_empty_box": true, "agent_prompt_into_empty_box_agents": ["claude", "codex", "agy"]}),
+            json!({"agent_transcript": true, "agent_avatar": true, "gram_thumbnails": true, "ask_form": true, "ask_dismiss": true, "agent_topics": true, "agent_transcript_topic": true, "agent_topic_suggestions": true, "transcript_relay_entries": true, "transcript_agy": true, "transcript_view": true, "agent_prompt_into_empty_box": true, "agent_prompt_into_empty_box_agents": ["claude", "codex", "agy"]}),
             "only what the gate serves"
         );
 

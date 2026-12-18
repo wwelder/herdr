@@ -12,6 +12,8 @@ pub(super) const REMOTE_BRIDGE_CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
 use super::{ClipboardCommand, ClipboardImage, ForegroundJob, ForegroundProcess, Signal};
 
 mod clipboard;
+mod voice;
+pub(super) use voice::peer_pid as voice_peer_pid;
 
 pub(crate) use super::unix_common::{
     configure_status_command, create_remote_private_dir, create_remote_ssh_config_dir,
@@ -101,9 +103,12 @@ struct ProcGroupMember {
 }
 
 pub(super) fn running_executable() -> std::io::Result<PathBuf> {
+    std::env::current_exe().map(resolve_running_executable)
+}
+
+fn resolve_running_executable(executable: PathBuf) -> PathBuf {
     use std::os::unix::ffi::OsStrExt;
 
-    let executable = std::env::current_exe()?;
     if !executable.is_file() {
         // Linux marks the old inode as deleted after an update replaces the binary.
         if let Some(path) = executable
@@ -113,11 +118,11 @@ pub(super) fn running_executable() -> std::io::Result<PathBuf> {
         {
             let replacement = PathBuf::from(std::ffi::OsStr::from_bytes(path));
             if replacement.is_file() {
-                return Ok(replacement);
+                return replacement;
             }
         }
     }
-    Ok(executable)
+    executable
 }
 
 pub(crate) fn config_file_link_count(path: &std::path::Path) -> std::io::Result<u64> {
@@ -682,6 +687,35 @@ pub fn foreground_process_group_id_for_tty_fd(fd: RawFd) -> Option<u32> {
     (pgid > 0).then_some(pgid as u32)
 }
 
+pub(crate) fn voice_group_members(group: u32) -> Option<Vec<u32>> {
+    // Detection deliberately bounds its descendant walk. A call needs
+    // proof of uniqueness even for reparented or deeply nested group members.
+    // getpgid avoids reading argv or opening every process's stat file.
+    let mut members = Vec::new();
+    for entry in std::fs::read_dir("/proc").ok()? {
+        let Some(pid) = numeric_file_name(&entry.ok()?) else {
+            continue;
+        };
+        // SAFETY: getpgid takes a numeric process id and no pointers.
+        if unsafe { libc::getpgid(pid as libc::pid_t) } != group as libc::pid_t {
+            continue;
+        }
+        let stat = process_job_stat(pid)?;
+        if stat.pgrp == group as i32 && !matches!(stat.state, 'Z' | 'X') {
+            members.push(pid);
+        }
+    }
+    Some(members)
+}
+
+pub(crate) fn process_executable(pid: u32) -> Option<String> {
+    std::fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()?
+        .into_os_string()
+        .into_string()
+        .ok()
+}
+
 /// Start time of `pid` in clock ticks since boot. It tells a process apart
 /// from a later one that reuses its pid.
 pub fn process_start_token(pid: u32) -> Option<u64> {
@@ -778,7 +812,7 @@ fn process_allows_remote_memory_read(state: char, comm: &str, running_inside_wsl
         && (!running_inside_wsl || crate::detect::identify_agent(comm).is_none())
 }
 
-fn process_argv(pid: u32) -> Option<Vec<String>> {
+pub(crate) fn process_argv(pid: u32) -> Option<Vec<String>> {
     let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
     if bytes.is_empty() {
         return None;
@@ -822,6 +856,15 @@ pub fn process_open_files(pid: u32) -> Vec<PathBuf> {
 
 /// Read a Herdr agent identity hint from a process environment.
 pub fn process_agent_hint(pid: u32) -> Option<crate::detect::Agent> {
+    super::parse_agent_env_hint(&process_environment(pid)?)
+}
+
+/// None if unreadable, Some(None) if readable but unset.
+pub(crate) fn process_env_var(pid: u32, name: &str) -> Option<Option<String>> {
+    Some(super::env_value(&process_environment(pid)?, name))
+}
+
+fn process_environment(pid: u32) -> Option<Vec<u8>> {
     if pid == 0 {
         return None;
     }
@@ -829,8 +872,7 @@ pub fn process_agent_hint(pid: u32) -> Option<crate::detect::Agent> {
     if !process_allows_remote_memory_read(state, &comm, running_inside_wsl()) {
         return None;
     }
-    let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
-    super::parse_agent_env_hint(&environ)
+    std::fs::read(format!("/proc/{pid}/environ")).ok()
 }
 
 pub fn session_processes(child_pid: u32) -> Vec<u32> {
@@ -1245,6 +1287,20 @@ mod tests {
     fn env_lock() -> &'static Mutex<()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    #[test]
+    fn launch_executable_uses_the_replacement_after_an_atomic_update() {
+        let dir = crate::guest::store::tests::TempDir::new("launch-executable");
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let installed = dir.0.join("herdr");
+        let deleted = dir.0.join("herdr (deleted)");
+        assert_eq!(resolve_running_executable(deleted.clone()), deleted);
+        std::fs::write(&installed, b"new build").unwrap();
+        assert_eq!(resolve_running_executable(deleted.clone()), installed);
+        // A literal filename that happens to end this way still wins.
+        std::fs::write(&deleted, b"literal").unwrap();
+        assert_eq!(resolve_running_executable(deleted.clone()), deleted);
     }
 
     #[test]

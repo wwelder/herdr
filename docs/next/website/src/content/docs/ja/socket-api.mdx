@@ -103,6 +103,7 @@ herdr pane read w1:p2 --source recent --lines 50
 | ポップアップ | `popup.close` |
 | レイアウト | `layout.export`、`layout.apply`、`layout.set_split_ratio` |
 | エージェント | `agent.list`、`agent.get`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.start`、`agent.transfer_session` |
+| 音声通話 | `voice.call.start`、`voice.call.stop`、`voice.call.status` |
 | イベント | `events.subscribe`、`events.wait` |
 | インテグレーション | `integration.install`、`integration.uninstall` |
 | プラグイン | `plugin.link`、`plugin.list`、`plugin.unlink`、`plugin.enable`、`plugin.disable`、`plugin.action.list`、`plugin.action.invoke`、`plugin.log.list`、`plugin.pane.open`、`plugin.pane.focus`、`plugin.pane.close` |
@@ -319,6 +320,184 @@ Worktree メソッドは Git チェックアウトを Herdr ワークスペー�
 worktree コマンドはライフサイクルイベントも発行します。`worktree.create` は `workspace.created`、`tab.created`、`pane.created`、`worktree.created` を発行します。`worktree.open` は `worktree.opened` を発行し、新しい Herdr ワークスペースを開いた場合はワークスペース/タブ/ペインの作成イベントも発行します。`worktree.remove` は `worktree.removed` を発行し、リンクされたワークスペースがまだ開いている場合は `workspace.closed` も発行します。
 
 リンクされた worktree ワークスペースが開いている親ワークスペースを `workspace.close` で閉じるには、params に `"close_group": true` が必要です。明示的なグループクローズ指定がない場合は `workspace_group_close_required` を返します。明示的なグループクローズは、閉じた各ワークスペースについて `workspace.closed` イベントを 1 件ずつ発行します。
+
+## 音声通話
+
+音声通話は Linux と macOS に対応しています。他のホストは `unsupported` を返します。
+`ping` で `capabilities.voice_call: true` を確認してください。このホストの通話は
+オーナーだけが操作できます。ゲスト、フェンスで制限されたクライアント、フェデレーション
+のピアからは操作できません。設定とトラブル対処については [音声通話](/ja/docs/voice-calls/)
+を参照してください。
+
+オーナーのブラウザーからの通話操作には `terminal` スコープが必要です。
+
+### 通話の制御
+
+| メソッド | パラメーター | 結果の例 |
+| --- | --- | --- |
+| `voice.call.start` | `{"target":"fleet"}` にペイン ID またはエージェント名を指定します。 | `{"type":"voice_call_started","call_id":"c1","pane_id":"w1:p2","agent":"fleet","port":47130,"state":"starting","attach":["herdr","voice-attach","--call","c1"]}` |
+| `voice.call.stop` | `{"call_id":"c1"}` | `{"type":"voice_call_stopped","call_id":"c1","state":"ended"}` |
+| `voice.call.status` | `{}` または 1 件に絞る場合は `{"call_id":"c1"}`。 | 記録がないときは `{"type":"voice_call_status","calls":[],"port":47130}`。 |
+
+`voice.call.start` は対象ペインのフォアグラウンドに Antigravity の実行ファイル
+（`agy`、`antigravity`、`antigravity-cli`）が 1 プロセスだけあることを確認します。
+環境と通話中のホストの有無を確認してから独立した通話プロセスを起動し、
+`starting` になるまで最大 2 秒待ちます。サーバーは `agent.prompt_into_empty_box` と同様に、
+入力欄が読み取れて空であり、直前に入力がないことを確認します。PTY には
+`/voice live` と Enter をまとめて 1 回で書き込みます。書き込みの試行ごとに
+フォアグラウンドのプロセスと通話 ID が有効かを再確認します。拒否された場合は通話
+プロセスを終了し、元のエラーを返します。書き込み後にも通話が継続中かを確認します。
+成功したらすぐに接続してください。
+
+通話ホストは `starting` を公開する前に画面上の通話通知を記録し、新しい「Started voice chat」
+と 2 本の音声接続がそろうまで最大 10 秒待ちます。agy が音声接続を閉じた場合や、
+今回の開始通知より後に停止通知が表示された場合は `agy_ended` で終了します。
+開始通知がなければ `agy_start_timeout`、agy が「Live mode is already on」
+と返した場合は `agy_already_live` で終了します。
+
+各 TCP ソケットの所有者は元の PID で
+なければなりません。接続時、定期的な生存確認時、字幕の読み取り時に、PID、起動時刻、
+実行ファイルが一致するプロセスが同じ端末のフォアグラウンドで唯一の Antigravity
+であることを確認します。ペインの移動には追従します。端末がなくなった場合、
+後続の起動が保留中の場合、またはこの条件を満たさなくなった場合は `agent_changed` で終了します。
+
+| 開始時のエラー | 意味 |
+| --- | --- |
+| `agent_not_found` | 指定した対象に一致するペインが見つかりません。 |
+| `voice_not_agy` | フォアグラウンドの `agy` プロセスを 1 つに特定できません。 |
+| `agent_changed` | 送信前に対象のエージェントが変わりました。 |
+| `voice_call_ended` | 開始処理中に通話が終了しました。再試行する前にペインを確認してください。 |
+| `voice_agy_live` | 入力欄の確認時に agy の通話中の表示が残っていたため、何も書き込んでいません。表示が消えてから再試行してください。 |
+| `voice_start_failed` | 最初の通話通知を読み取れないなどの理由で通話ホストを起動できませんでした。ペインを確認して再試行してください。 |
+| `input_box_has_text` または `input_box_unread` | 下書きを消し、空の入力欄が見える状態で再試行してください。 |
+| `voice_needs_restart` | 実行中のエージェントで `ANTIGRAVITY_MIC` が未設定か `127.0.0.1:<port>` と異なります。Herdr が環境を読み取れない場合は開始を試みます。 |
+| `voice_busy` | ホストで別の通話が進行中です。エラーデータには `active_call_id` と `active_pane_id` が含まれます。同時起動による `busy` もこのコードになります。 |
+| `voice_port_in_use` | 通話プロセスがループバックポートにバインドできませんでした（`port_in_use`）。 |
+
+`voice.call.stop` は `ended` の記録を最大 5 秒待ち、確認できなければ `timeout` を返します。
+終了済みの通話にも繰り返し呼び出せます。
+
+Herdr は agy の入力欄直下のトレイで通話状態を確認します。会話中の引用は無視します。
+画面が空白、不完全、または判別できない場合、開始時は `input_box_unread` を返し、
+切断時は 3 秒の待機時間内に再確認します。
+
+切断操作や再接続期限の経過時には、ホストは両方の音声接続を閉じてから、通話ロックを
+保持したまま、agy の通話中の表示が消えるか対象のエージェントがいなくなるまで最大 3 秒
+待ちます。ロックを解放した後に `ended` を公開します。停止結果、通話記録、最後の
+`S` フレームには、任意の `agy_stop_confirmed` が含まれます。確認できれば `true`、
+待機期限を過ぎた場合やホストが異常終了した場合は `false` です。その場合は通話中の表示が
+消えてから再発信してください。agy 側で自然に終了した場合は待機せず、このフィールドを省略します。
+
+`voice.call.status` は進行中の通話と過去 24 時間に
+終了した通話を新しい順に返します。記録が通話中のままプロセスが消えた場合は
+`ended` と `reason: "host_died"` を返します。`calls` の各項目は次の形式です。
+
+```json
+{
+  "v": 1, "call_id": "c1", "pane_id": "w1:p2", "agent": "fleet",
+  "port": 47130, "pid": 1234, "state": "listening", "attached": true,
+  "muted": false, "started_unix_ms": 1797552000000,
+  "ended_unix_ms": null, "reason": null
+}
+```
+
+### 音声と制御フレーム
+
+同じホストで、PTY なしの SSH exec チャンネルを使って
+`herdr voice-attach --call <call_id>` を実行します。`herdr` はそのホストで
+ほかの Herdr コマンドを実行するときと同じ方法で呼び出します。
+HerdrUp は `call_id` から同じコマンドを組み立てます。返された `attach` 配列を
+使う場合は、リモートシェル用に各引数を個別にクォートしてください。
+ホストの CLI に `voice-attach` がない場合は Herdr を更新してください。
+
+`--active` は現在の状態ディレクトリの通話を選択します。`--call` は SSH の
+状態ディレクトリが異なる場合も使えます。
+
+フレームを stdin に書き込み、stdout から読み取ります。形式は
+`[type: u8][length: u32 little-endian][payload]` です。型は ASCII 1 バイトで、
+長さはペイロードのバイト数です。長さが 1 MiB を超えると接続を閉じます。
+JSON は UTF-8、PCM は符号付き 16 ビットのリトルエンディアン、モノラルです。
+
+| 方向 | 型 | ペイロード |
+| --- | --- | --- |
+| クライアントからホスト | `M` | 16,000 Hz のマイク PCM。1 フレーム 2～3200 バイト（最大 100 ミリ秒）、通常は 640 バイト（20 ミリ秒）。 |
+| クライアントからホスト | `C` | `{"op":"hello","client":"herdrup/<ver>"}`、`{"op":"mute"}`、`{"op":"unmute"}`、`{"op":"hangup"}` または `{"op":"ping","t":1234}`（ミリ秒）。 |
+| ホストからクライアント | `A` | agy からのスピーカー PCM をそのまま転送。サンプルレートは `speaker_rate`（通常 24,000 Hz）。 |
+| ホストからクライアント | `S` | 接続時、状態が変わるたび、および少なくとも毎秒 1 回送られる状態。 |
+| ホストからクライアント | `P` | Pong `{"t":1234}` は ping のタイムスタンプをそのまま返します。 |
+
+16 ビットのサンプルを分割せず、録音速度に合わせて通常は 20 ミリ秒ごとに
+640 バイト、または 100 ミリ秒ごとに 3200 バイトを送ります。`M` の長さがゼロ、
+奇数、または上限を超える場合、ホストはペイロードを読む前に拒否し、理由が
+`error:` で始まる `S` フレームを送ってその接続を閉じます。一度に届く音声が
+600 ミリ秒のバッファを超えると、遅延を抑えるため古い音声から破棄します。
+
+通常の `S` フレームには次のフィールドが含まれます。
+
+```json
+{
+  "v": 1, "call_id": "c1", "pane_id": "w1:p2", "agent": "fleet",
+  "state": "listening", "muted": false,
+  "user_caption": null,
+  "agent_caption": null, "elapsed_ms": 1234, "mic_rate": 16000,
+  "speaker_rate": 24000, "reason": null
+}
+```
+
+`muted` は通話ホスト側のマイクの状態です。ミュートすると入力バッファを空にし、
+値がゼロのサンプルを送ります。`agy` の画面上のミュート表示は変わりません。
+
+端末からの切断操作、`voice.call.stop`、再接続期限の経過のいずれでも、
+両方の音声接続を直ちに閉じます。`agy` に「the microphone stopped」と表示されるのは
+正常です。`agy` 側から通話が終了した場合は、スピーカーの音声を EOF まで最大 2 秒間
+転送してから最後の `S` を送ります。
+
+`state` は `starting`、`listening`、`speaking`、`thinking`、`muted`、
+`reconnecting`、`ended` のいずれかです。字幕は取得できれば文字列、なければ
+`null` です。`reason` は `null`、`hangup`、`agy_ended`、`agent_changed`、`connection_lost`、
+`agy_did_not_connect`、`agy_start_timeout`、`agy_already_live`、`port_in_use` または `error:<text>` です。不明な通話や
+終了済みの通話に接続すると、`S` フレーム
+`{"v":1,"call_id":"c1","state":"ended","reason":"no_such_call"}` を 1 件だけ書き込み、
+終了コード 2 で終了します。
+
+ホストはスピーカーの音声フレームを受信してから 400 ミリ秒間は `speaking` を
+返します。それ以外は毎秒 2 回 agy の状態を確認し、エージェントが作業中なら
+`thinking` を返します。ユーザーの字幕はライブ状態行から取得します。エージェント
+の字幕には、取得できれば入力欄の上の最新の装飾なしの応答を使います。
+
+新しい接続が既存の接続を置き換えます。切断中は状態が `reconnecting` になります。
+30 秒以内に同じ通話 ID で再接続しないと、`connection_lost` で通話が終了します。
+
+停止の確認中や残りの音声の転送中でも、新しい接続には現在の状態をすぐに返します。
+ホストは定期的な状態送信を続け、`hello` には状態を、`ping` には pong を返し、
+最新の接続に最終状態 `ended` を送ります。切断操作で残りの音声の転送を中断できます。
+停止確認中にもう一度切断しても待機期限は変わりません。
+
+agy が音声のやり取りを保存すると、`agent.transcript` は `source: "other"`、
+`title: "Voice call"` と読みやすい `body` を持つ `note` を返します。
+任意の `voice_lines` の有無で音声メモを識別します。このフィールドには
+`{"role":"user","at":"2026-12-17T17:59:13-08:00","text":"Hello"}` のような
+オブジェクトが発話順に並びます。ロールは `user` と `talker` で、タイムスタンプは
+元の時差を保持します。
+
+`agent.transcript` の任意の引数 `view` は `"full"`（オーナーの既定値）または
+`"conversation"` です。それ以外の値は拒否されます。ゲスト、フェンス内のクライアント、
+フェデレーション経由で接続するピア（Observe を含む）には、`"full"` を指定しても
+`"conversation"` が適用されます。agy ではユーザー、アシスタント、ツールのターンだけを
+返します。読み取り側はページ分割の前に、音声メモを含むシステムステップ（タイプ 101）と
+その `resent` 内の ID を除外します。サブエージェントの完了や再起動による中断の判定には
+引き続き内部で使用します。OMP、Claude Code、Codex の項目はどちらのビューでも同じです。
+ゲストの権限による追加の制限も引き続き適用されます。
+
+現行の読み取り側は、成功した各ページの `result.view` に適用した値
+（`"full"` または `"conversation"`）を返します。旧版は指定を無視し、このフィールドを
+省略することがあります。`ping` と `agent.list` の `transcript_view` は参考情報です。
+会話ビューではページごとに `result.view` を確認してください。
+
+フェデレーションや保存済み SSH 経由で会話ビューを要求すると、Herdr は応答に
+`"view": "conversation"` がある場合だけページをそのまま転送します。それ以外は
+ページ全体を破棄し、ピア名を示す `peer_cannot_restrict` を返します。完全なビューでの
+再試行は行いません。完全なビューの読み取りは旧版でも引き続き利用できます。
 
 ## エージェントビューのクエリ
 

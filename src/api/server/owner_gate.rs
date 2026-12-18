@@ -115,6 +115,10 @@ const TERMINAL: &[&str] = &[
     "accounts.list",
     "accounts.create",
     "accounts.remove",
+    // Voice calls on this machine only.
+    "voice.call.start",
+    "voice.call.stop",
+    "voice.call.status",
     // Guests, on this machine only.
     "guest.invite.create",
     "guest.list",
@@ -156,6 +160,7 @@ const CHAT_CAPABILITIES: &[&str] = &[
     "agent_transcript_topic",
     "transcript_relay_entries",
     "transcript_agy",
+    "transcript_view",
     "agent_topic_suggestions",
     "agent_topics_switch",
     "agent_topics_switch_when_idle",
@@ -177,6 +182,7 @@ const TERMINAL_CAPABILITIES: &[&str] = &[
     "agent_session_transfer_harnesses",
     "guest_relabel",
     "guest_relabel_rev",
+    "voice_call",
 ];
 
 /// The `agent.read` sources an owner browser may read: never the whole

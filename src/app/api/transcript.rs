@@ -8,7 +8,9 @@ use std::sync::mpsc::Sender;
 
 use crate::agent_transcript::harness::Harness;
 use crate::agent_transcript::{self, PageRequest};
-use crate::api::schema::{AgentTranscriptParams, ErrorBody, Method, Request, ResponseResult};
+use crate::api::schema::{
+    AgentTranscriptParams, ErrorBody, Method, Request, ResponseResult, TranscriptView,
+};
 use crate::app::App;
 
 use super::responses::{encode_error, encode_error_body, encode_success};
@@ -263,7 +265,10 @@ fn transcript_response(
     source: &TranscriptSource,
     params: AgentTranscriptParams,
 ) -> String {
+    let view = params.view.unwrap_or(TranscriptView::Full);
     let request = PageRequest {
+        agy_turns_only: view == TranscriptView::Conversation
+            && matches!(source.kind, TranscriptKind::Agy { .. }),
         other_prompts: source.other_prompts.clone(),
         before: params.before,
         after: params.after,
@@ -278,6 +283,7 @@ fn transcript_response(
         Ok(page) => encode_success(
             id,
             ResponseResult::AgentTranscript {
+                view: Some(view),
                 agent: source.agent.clone(),
                 pane_id: source.pane_id.clone(),
                 session_id: page.session_id,
@@ -313,6 +319,7 @@ mod tests {
 
     fn respond(source: &TranscriptSource, after: Option<&str>) -> Value {
         let params = AgentTranscriptParams {
+            view: Some(TranscriptView::Full),
             target: source.agent.clone(),
             before: None,
             after: after.map(str::to_owned),
@@ -357,6 +364,86 @@ mod tests {
         let first = respond(&source, Some(after));
         assert_eq!(first["result"]["entries"][0]["kind"], "user", "{first}");
         assert_eq!(first["result"]["entries"][0]["text"], "first");
+    }
+
+    #[test]
+    fn non_owner_omp_transcript_keeps_notes_with_or_without_an_agy_model() {
+        let mut session = Fixture::new("omp-notes");
+        let source = TranscriptSource {
+            kind: TranscriptKind::Omp {
+                path: session.path.clone(),
+            },
+            agent: "agy".into(),
+            pane_id: "w1:p1".into(),
+            other_prompts: Vec::new(),
+        };
+        session.user("check inbox");
+        session.note("gitmoot-inbox", "please review", true, Value::Null);
+        session.note("advisor", "review done", true, Value::Null);
+        for with_model in [false, true] {
+            if with_model {
+                session.push(json!({"type":"model_change","model":"agy-cli/gemini-4-neon-medium"}));
+            }
+            let owner = respond(&source, None);
+            let mut params: AgentTranscriptParams =
+                serde_json::from_value(json!({"target":"agy"})).unwrap();
+            params.view = Some(TranscriptView::Conversation);
+            let page: Value =
+                serde_json::from_str(&transcript_response("t".into(), &source, params)).unwrap();
+            assert_eq!(owner["result"]["view"], "full");
+            assert_eq!(page["result"]["view"], "conversation");
+            let entries = &page["result"]["entries"];
+            assert_eq!(entries, &owner["result"]["entries"]);
+            assert_eq!(entries[1]["kind"], "note");
+            assert_eq!(entries[2]["kind"], "note");
+            assert_eq!(page["result"]["model"]["harness"] == "agy", with_model);
+        }
+    }
+
+    #[test]
+    fn claude_and_codex_echo_the_transcript_view_without_changing_entries() {
+        for (harness, message) in [
+            (
+                Harness::Claude,
+                json!({"type":"user","uuid":"u","message":{"role":"user","content":"hello"}}),
+            ),
+            (
+                Harness::Codex,
+                json!({"type":"event_msg","payload":{"type":"item_completed","turn_id":"t",
+                "item":{"type":"UserMessage","id":"u","content":[{"type":"text","text":"hello"}]}}}),
+            ),
+        ] {
+            let mut session = Fixture::new("harness-view");
+            session.push(message);
+            let source = TranscriptSource {
+                kind: TranscriptKind::Harness {
+                    path: session.path.clone(),
+                    harness,
+                },
+                agent: "agent".into(),
+                pane_id: "w1:p1".into(),
+                other_prompts: Vec::new(),
+            };
+            let mut params: AgentTranscriptParams =
+                serde_json::from_value(json!({"target":"agent"})).unwrap();
+            let read = |params| {
+                serde_json::from_str::<Value>(&transcript_response("t".into(), &source, params))
+                    .unwrap()
+            };
+            let default = read(params.clone());
+            params.view = Some(TranscriptView::Conversation);
+            let conversation = read(params);
+            assert_eq!(default["result"]["view"], "full");
+            assert_eq!(conversation["result"]["view"], "conversation");
+            assert_eq!(
+                default["result"]["entries"][0]["text"], "hello",
+                "{default}"
+            );
+            assert_eq!(
+                default["result"]["entries"],
+                conversation["result"]["entries"]
+            );
+        }
     }
 
     #[test]

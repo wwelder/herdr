@@ -196,6 +196,10 @@ mod tests {
             "pane.link.activate",
             "gram.relay",
             "guest.invite.create",
+            "voice.call.start",
+            "voice.call.stop",
+            "voice.call.status",
+            "voice.call.snapshot",
             "workspace.close",
             "tab.close",
         ] {

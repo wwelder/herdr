@@ -58,6 +58,8 @@ const CACHED_SESSIONS: usize = 8;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PageRequest {
+    /// Non-owner agy reads include only the user, planner and tool steps.
+    pub(crate) agy_turns_only: bool,
     pub(crate) before: Option<String>,
     pub(crate) after: Option<String>,
     pub(crate) limit: Option<u32>,
@@ -1408,6 +1410,7 @@ impl View<'_> {
                                 title: note.title,
                                 from: note.from,
                                 body: note.body,
+                                voice_lines: None,
                             });
                         }
                     }

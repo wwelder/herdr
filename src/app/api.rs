@@ -23,6 +23,8 @@ mod tabs;
 mod topics;
 pub(crate) mod transcript;
 pub(crate) mod usage_fetch;
+#[cfg(herdr_voice)]
+mod voice;
 mod workspaces;
 mod worktrees;
 
@@ -1827,6 +1829,14 @@ impl App {
             }
             Method::GramRelayStatus(_) => return self.handle_gram_relay_status(request.id),
             Method::FenceScoped(params) => return self.handle_fence_scoped(request.id, params),
+            #[cfg(herdr_voice)]
+            Method::VoiceCallSnapshot(target) => {
+                return self.handle_voice_snapshot(request.id, target);
+            }
+            #[cfg(herdr_voice)]
+            Method::VoiceCallProbe(params) => {
+                return self.handle_voice_call_probe(request.id, &params.target);
+            }
             #[cfg(unix)]
             Method::GuestAgentProbe(params) => {
                 return self.handle_guest_agent_probe(request.id, params);

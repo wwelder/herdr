@@ -2447,14 +2447,7 @@ impl GhosttyPaneTerminal {
             .terminal
             .mode_get(crate::ghostty::MODE_SYNCHRONIZED_OUTPUT)
             .unwrap_or(false);
-        match ghostty_input_box_lines(&core.terminal) {
-            Ok(lines) => crate::terminal::InputBoxFrame {
-                lines,
-                cursor: ghostty_input_box_cursor(&core.terminal),
-                frame_stable: !synchronized_output_active,
-            },
-            Err(_) => crate::terminal::InputBoxFrame::default(),
-        }
+        ghostty_input_box_frame(&core.terminal, !synchronized_output_active).unwrap_or_default()
     }
 
     #[cfg(test)]
@@ -3369,9 +3362,10 @@ fn ghostty_input_box_cursor(
     })
 }
 
-fn ghostty_input_box_lines(
+fn ghostty_input_box_frame(
     terminal: &crate::ghostty::Terminal,
-) -> Result<Vec<Vec<crate::terminal::InputBoxCell>>, crate::ghostty::Error> {
+    frame_stable: bool,
+) -> Result<crate::terminal::InputBoxFrame, crate::ghostty::Error> {
     // The physical screen only: scrollback can hold an old box.
     let total_rows = terminal.total_rows()?;
     let rows = usize::from(terminal.rows()?);
@@ -3395,7 +3389,20 @@ fn ghostty_input_box_lines(
         })?;
         lines.push(line);
     }
-    Ok(lines)
+    let frame = crate::terminal::InputBoxFrame {
+        lines,
+        cursor: ghostty_input_box_cursor(terminal),
+        frame_stable,
+        #[cfg(herdr_voice)]
+        live_tray: Default::default(),
+    };
+    #[cfg(herdr_voice)]
+    let frame = crate::terminal::InputBoxFrame {
+        live_tray: frame
+            .read_agy_live(|index| ghostty_screen_row(terminal, (start + index) as u32).ok()),
+        ..frame
+    };
+    Ok(frame)
 }
 
 fn ghostty_screen_row(

@@ -70,6 +70,8 @@ mod peer_channel_tests;
 mod stream_read;
 #[cfg(test)]
 mod subscription_socket_tests;
+#[cfg(herdr_voice)]
+mod voice;
 
 /// The single-writer claim on a gram `upload_id`, held by every writer:
 /// `gram.upload.stream` for a channel's lifetime, `gram.upload_chunk` for one
@@ -285,12 +287,14 @@ pub(crate) fn default_capabilities() -> Option<ServerCapabilities> {
         pair_add_key: cfg!(unix),
         transcript_relay_entries: true,
         transcript_agy: true,
+        transcript_view: true,
         prompt_log: true,
         agent_prompt_into_empty_box: true,
         agent_prompt_into_empty_box_agents: crate::terminal::INPUT_BOX_AGENTS
             .iter()
             .map(|&agent| crate::detect::agent_label(agent).to_string())
             .collect(),
+        voice_call: cfg!(herdr_voice),
     })
 }
 
@@ -1705,10 +1709,9 @@ fn handle_principal_connection(
         ConnectionPrincipal::Federation(peer) => Some(peer),
         _ => None,
     };
-    // `input_source: "app"` speaks for the owner, so only the owner's own
-    // connection may claim it.
+    // Even an Admin peer is a non-owner for input and transcript privacy.
     if federation.is_some() {
-        request.method.clear_input_source();
+        request.method.restrict_non_owner();
     }
 
     // Federation capability gate. Local (unix-socket) connections carry `None`
@@ -2336,8 +2339,8 @@ fn fence_gate<T>(
         FencePeer::Fenced { mount_namespace } => mount_namespace,
     };
     let name = api_method_name(&request.method);
-    // `input_source: "app"` speaks for the owner.
-    request.method.clear_input_source();
+    // Restrict both local reads and requests that will leave this server.
+    request.method.restrict_non_owner();
     let remote = {
         let mut probe = request.method.clone();
         routable_target_mut(&mut probe)
@@ -2389,6 +2392,9 @@ fn maybe_route_to_peer(
         (alias.to_string(), rest.to_string())
     };
     let peer_route = peers.get(&alias)?.clone();
+    // Take the stamp before checking the poll. A boot change invalidates
+    // both the capability and the pending forward.
+    let stamp = peer_route.stamp();
     if !peer_route.identity_validated() {
         let response = federation_identity_unverified_error(request_id.to_owned(), &alias);
         let result = write_json_line_allow_disconnect(stream, &response);
@@ -2566,8 +2572,7 @@ fn maybe_route_to_peer(
         return Some(result);
     }
 
-    let stamp = peer_target.stamp();
-    let response = proxy_federated_response(&peer_target, &stamp, request, running);
+    let response = proxy_federated_response(&alias, &peer_target, &stamp, request, running);
     let response = if matches!(method, "workspace.get" | "tab.get" | "tab.list") {
         qualify_routed_response(&alias, &peer_target.presentation(&alias), response)
     } else if method == "agent.transcript" {
@@ -2593,13 +2598,48 @@ fn maybe_route_to_peer(
     Some(result)
 }
 
+/// Check only the envelope and the reader's own metadata. The bridge can
+/// outlive the daemon, so even a fresh ping cannot vouch for this page.
+/// Deserialize just these fields so future entry kinds pass through intact.
+fn confirmed_conversation_reply(id: &str, line: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Reply {
+        id: String,
+        result: Option<Page>,
+        error: Option<ErrorBody>,
+        // Flatten requires an object. Serde otherwise accepts positional
+        // arrays for structs, even when there is no named view field.
+        #[serde(flatten)]
+        _other: serde::de::IgnoredAny,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Page {
+        #[serde(rename = "type")]
+        kind: String,
+        view: String,
+        #[serde(flatten)]
+        _other: serde::de::IgnoredAny,
+    }
+
+    let Ok(reply) = serde_json::from_str::<Reply>(line) else {
+        return false;
+    };
+    reply.id == id
+        && match (reply.result, reply.error) {
+            (Some(page), None) => page.kind == "agent_transcript" && page.view == "conversation",
+            (None, Some(_)) => true,
+            _ => false,
+        }
+}
+
 /// Forward `request` to the peer reached by `client` and return the response LINE
 /// to write back to the originating client.
 ///
 /// Verdict truth: on success the peer's real response is passed through verbatim —
 /// the peer's `AgentPrompted { delivery }`, its `Ok {}`, or a `forbidden` it
 /// raised from its OWN capability allowlist all reach the caller unchanged; the
-/// home applies no capability logic of its own. Failure is classified by phase:
+/// home refuses unconfirmed conversation pages. Failure is classified by phase:
 ///
 /// - a connect/write failure (the request never left the home) → `peer_unreachable`;
 /// - a response-read failure AFTER the write (EOF, timeout, oversized, empty) →
@@ -2611,6 +2651,7 @@ fn maybe_route_to_peer(
 /// classification: a request no byte of which reached the channel is
 /// `peer_unreachable`, anything after that is `delivery_unknown`.
 fn proxy_federated_response(
+    alias: &str,
     route: &PeerRoute,
     stamp: &PeerRouteStamp,
     request: &Request,
@@ -2646,8 +2687,22 @@ fn proxy_federated_response(
         })
     };
     match result {
-        Ok(line) if route.is_current(stamp) => line,
-        Ok(_) => stale_peer_generation_response(request.id.clone(), stamp),
+        Ok(_) if !route.is_current(stamp) => {
+            stale_peer_generation_response(request.id.clone(), stamp)
+        }
+        Ok(line)
+            if request.method.requires_transcript_view()
+                && !confirmed_conversation_reply(&request.id, &line) =>
+        {
+            error_response_json(
+                request.id.clone(),
+                "peer_cannot_restrict",
+                format!(
+                    "machine {alias} did not confirm the conversation view for this transcript"
+                ),
+            )
+        }
+        Ok(line) => line,
         Err(ProxyError::Connect(err)) => {
             warn!(id = %request.id, err = %err, "federation proxy could not reach peer");
             error_response_json(
@@ -3038,6 +3093,22 @@ fn handle_request(
             request.id,
             "server_unavailable",
             "server is shutting down".into(),
+        );
+    }
+
+    // Owner-only, local to this host. Keep the startup and hangup waits
+    // on the connection thread. The app thread owns the guarded start prompt.
+    if matches!(
+        request.method,
+        Method::VoiceCallStart(_) | Method::VoiceCallStop(_) | Method::VoiceCallStatus(_)
+    ) {
+        #[cfg(herdr_voice)]
+        return voice::handle(request, api_tx);
+        #[cfg(not(herdr_voice))]
+        return error_response_json(
+            request.id,
+            "unsupported",
+            "voice calls require Linux or macOS".into(),
         );
     }
 
@@ -4254,9 +4325,11 @@ mod tests {
                 pair_add_key: false,
                 transcript_relay_entries: false,
                 transcript_agy: false,
+                transcript_view: false,
                 prompt_log: false,
                 agent_prompt_into_empty_box: false,
                 agent_prompt_into_empty_box_agents: Vec::new(),
+                voice_call: false,
             }),
             None,
             None,
@@ -5051,6 +5124,10 @@ mod tests {
         );
         let value: serde_json::Value = serde_json::from_str(&response).unwrap();
         assert_eq!(value["result"]["capabilities"]["events_v2"], true);
+        assert_eq!(
+            value["result"]["capabilities"]["voice_call"],
+            cfg!(herdr_voice)
+        );
     }
 
     #[test]
@@ -5179,6 +5256,7 @@ mod tests {
         );
         assert_eq!(value["result"]["capabilities"]["pair_add_key"], cfg!(unix));
         assert_eq!(value["result"]["capabilities"]["transcript_agy"], true);
+        assert_eq!(value["result"]["capabilities"]["transcript_view"], true);
     }
 
     /// A daemon refuses a method it does not list before anything reaches the
@@ -5778,12 +5856,20 @@ mod federation_tests {
             ("gram.get_file_chunk", Denied),
             ("gram.relay", Denied),
             ("gram.relay_status", Denied),
+            ("voice.call.start", Denied),
+            ("voice.call.stop", Denied),
+            ("voice.call.status", Denied),
+            #[cfg(herdr_voice)]
+            ("voice.call.probe", Denied),
+            #[cfg(herdr_voice)]
+            ("voice.call.snapshot", Denied),
             ("guest.invite.create", Denied),
             ("guest.list", Denied),
             ("guest.revoke", Denied),
             ("guest.update", Denied),
             ("guest.remove_device", Denied),
             ("guest.audit", Denied),
+            #[cfg(unix)]
             ("guest.agent_probe", Denied),
             ("owner_access.info", Denied),
             ("owner_access.list", Denied),
@@ -5913,6 +5999,7 @@ mod federation_tests {
             ("pane.stream", AllowedAt(Observe)),
             ("pane.stream.open", Denied),
             ("pane.stream.close", Denied),
+            #[cfg(unix)]
             ("pane.pty_lease.release", Denied),
             ("pane.input.stream", Denied),
             ("pane.input.stream.open", Denied),
@@ -8153,6 +8240,9 @@ mod federation_tests {
 
         // Owner-only methods are refused, naming the method.
         for json in [
+            r#"{"id":"1","method":"voice.call.start","params":{"target":"builder"}}"#,
+            r#"{"id":"1","method":"voice.call.stop","params":{"call_id":"c"}}"#,
+            r#"{"id":"1","method":"voice.call.status","params":{}}"#,
             r#"{"id":"1","method":"server.reload_config","params":{}}"#,
             r#"{"id":"1","method":"server.stop","params":{}}"#,
             r#"{"id":"1","method":"plugin.link","params":{"path":"/tmp"}}"#,
@@ -8384,7 +8474,7 @@ mod federation_tests {
             token: Some("t".into()),
         });
         let stamp = unreachable.stamp();
-        let line = proxy_federated_response(&unreachable, &stamp, &request, &running);
+        let line = proxy_federated_response("remote", &unreachable, &stamp, &request, &running);
         let value: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(value["id"], "u1");
         assert_eq!(value["error"]["code"], "peer_unreachable");
@@ -8415,7 +8505,7 @@ mod federation_tests {
             token: Some("t".into()),
         });
         let stamp = dropper.stamp();
-        let line = proxy_federated_response(&dropper, &stamp, &request, &running);
+        let line = proxy_federated_response("remote", &dropper, &stamp, &request, &running);
         let value: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(value["id"], "u1");
         assert_eq!(value["error"]["code"], "delivery_unknown");
@@ -8464,7 +8554,13 @@ mod federation_tests {
         let running = Arc::new(AtomicBool::new(true));
         let request_running = Arc::clone(&running);
         let request_thread = std::thread::spawn(move || {
-            proxy_federated_response(&request_route, &request_stamp, &request, &request_running)
+            proxy_federated_response(
+                "remote",
+                &request_route,
+                &request_stamp,
+                &request,
+                &request_running,
+            )
         });
         request_seen_rx
             .recv_timeout(Duration::from_secs(2))
@@ -8738,6 +8834,15 @@ mod federation_tests {
         capabilities: ServerCapabilities,
         reply: String,
     ) -> (ProxyPeer, PeerRoute) {
+        let (peer, route) = proxy_peer_with_capabilities(capabilities, reply);
+        poll_proxy_peer(&route);
+        (peer, route)
+    }
+
+    fn proxy_peer_with_capabilities(
+        capabilities: ServerCapabilities,
+        reply: String,
+    ) -> (ProxyPeer, PeerRoute) {
         let peer = start_proxy_peer(move |request, mut sock| {
             let parsed: serde_json::Value =
                 serde_json::from_str(request).expect("peer request is json");
@@ -8764,13 +8869,16 @@ mod federation_tests {
             addr: peer.addr,
             token: Some("tok".into()),
         };
-        let route = PeerRoute::for_test(target.clone());
+        (peer, PeerRoute::for_test(target))
+    }
+
+    fn poll_proxy_peer(route: &PeerRoute) {
         assert_eq!(
             poll_once_into_cache(
-                &ApiClient::for_target(target),
+                &route.client(),
                 "remote",
                 None,
-                Some(&route),
+                Some(route),
                 &shared_presentation("remote"),
                 &Mutex::new(FederationStore::default()),
                 &mut ReachabilityTracker::default(),
@@ -8779,7 +8887,6 @@ mod federation_tests {
             ),
             Reachability::Reachable
         );
-        (peer, route)
     }
 
     /// #377: an `agent.rename` for a peer's agent carries its preconditions to
@@ -8914,6 +9021,41 @@ mod federation_tests {
         );
         assert_eq!(response, sent);
         assert_eq!(peer.seen.lock().expect("seen lock").len(), 2);
+    }
+
+    #[test]
+    fn proxy_refuses_bracketed_text_when_a_poll_replaces_the_peer_before_forwarding() {
+        let capable = default_capabilities().expect("capabilities");
+        let replacement = ServerCapabilities {
+            pane_send_text_bracketed: false,
+            ..capable.clone()
+        };
+        let (peer, mut route) = proxy_peer_with_capabilities(
+            replacement,
+            serde_json::json!({"id":"paste","result":{"type":"ok"}}).to_string(),
+        );
+        route.force_remote_boot_for_test("boot-before");
+        route.observe_capabilities(Some(&capable));
+        // Finish the replacement's agent.list poll after reading the old
+        // daemon's capability, before the proxy can send any request bytes.
+        route.poll_after_bracketed_check = Some(poll_proxy_peer);
+        let mut home = drive_home_routes(HashMap::from([("remote".to_string(), route.clone())]));
+        let response = home_roundtrip(
+            &mut home,
+            serde_json::json!({
+                "id":"paste", "method":"pane.send_text",
+                "params":{"pane_id":"remote/w1:p1","text":"a\nb\n","bracketed":true}
+            }),
+        );
+        let value: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(value["id"], "paste");
+        assert_eq!(value["error"]["code"], "stale_peer_generation", "{value}");
+        assert_eq!(route.stamp().remote_boot_id.as_deref(), Some("boot-peer"));
+        assert!(home.api_rx.try_recv().is_err());
+        let seen = peer.seen.lock().expect("seen lock");
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        let poll: serde_json::Value = serde_json::from_str(&seen[0]).unwrap();
+        assert_eq!(poll["method"], "agent.list");
     }
 
     /// `agent.prompt_into_empty_box` is forwarded as itself whatever the
@@ -9439,6 +9581,232 @@ mod federation_tests {
         );
         let value: serde_json::Value = serde_json::from_str(&response).unwrap();
         assert_eq!(value["error"]["code"], "invalid_request");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fenced_guest_and_observe_transcript_reads_exclude_local_agy_system_steps_and_ids() {
+        use serde_json::{json, Value};
+        let app = remote_gate::test_app::start("transcript-agy");
+        let stores = app.dir.0.join("conversations");
+        fs::create_dir_all(&stores).unwrap();
+        let path = app.dir.0.join("brain/conv-fixture-0001");
+        app.with_granted_terminal(move |terminal| {
+            terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                source: "herdr".into(),
+                agent: "agy".into(),
+                session_ref: crate::agent_resume::AgentSessionRef::path(path.to_string_lossy())
+                    .unwrap(),
+            });
+        });
+        let read = |request| dispatch_to_app_with_timeout(request, &app.api_tx, None);
+        let mut request: Request = serde_json::from_value(json!({
+            "id":"t","method":"agent.transcript","params":{"target":app.pane_ids[0], "view":"full"}
+        }))
+        .unwrap();
+        let empty: Value = serde_json::from_str(&read(request.clone())).unwrap();
+        let Method::AgentTranscript(params) = &mut request.method else {
+            unreachable!()
+        };
+        params.after = Some(
+            empty["result"]["after"]
+                .as_str()
+                .expect("empty agy cursor")
+                .into(),
+        );
+        let db = stores.join("conv-fixture-0001.db");
+        fs::write(&db, include_bytes!("../agent_transcript/agy_fixture.db")).unwrap();
+        // Replace the fixture's normally hidden reminder with a visible type-101
+        // note (protobuf field 114, body field 1), keeping its id step-n7.
+        // Put it last so a full read would also encode its id in the cursor.
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .execute(
+                "UPDATE steps SET idx = 10, step_payload = ?1 WHERE step_type = 101",
+                [b"\x92\x07\x09\x0a\x07private".as_slice()],
+            )
+            .unwrap();
+        let owner: Value = serde_json::from_str(&read(request.clone())).unwrap();
+        let mut public = owner["result"]["entries"].as_array().unwrap().clone();
+        assert!(
+            public
+                .iter()
+                .any(|e| e["id"] == "step-n7" && e["body"] == "private"),
+            "{owner}"
+        );
+        public.retain(|e| e["id"] != "step-n7");
+        assert!(!public.is_empty());
+        let mut conversation = request.clone();
+        if let Method::AgentTranscript(params) = &mut conversation.method {
+            params.view = Some(crate::api::schema::TranscriptView::Conversation);
+        }
+        let restricted: Value = serde_json::from_str(&read(conversation)).unwrap();
+        let cursor = restricted["result"]["after"].as_str().unwrap();
+        assert_ne!(cursor, owner["result"]["after"].as_str().unwrap());
+        assert_eq!(owner["result"]["view"], "full");
+        let check = |page: &Value| {
+            assert_eq!(page["result"]["view"], "conversation");
+            assert_eq!(page["result"]["after"], cursor);
+            assert_eq!(page["result"]["resent"], json!([]));
+            assert!(!page.to_string().contains("step-n7"));
+            assert!(!page.to_string().contains("private"));
+        };
+        check(&restricted);
+        assert_eq!(restricted["result"]["entries"], json!(public));
+
+        let guest = app.admit_with(0, false);
+        let replies = app.call(&guest, serde_json::to_value(&request).unwrap());
+        let page = &replies[0];
+        assert_eq!(page["result"]["type"], "agent_transcript", "{page}");
+        assert!(!page["result"]["entries"].as_array().unwrap().is_empty());
+        // Guest grants also omit notes. The cursor proves the underlying
+        // read itself excluded the private step before guest projection.
+        check(page);
+
+        let mut fenced = request.clone();
+        let peer = crate::platform::FencePeer::Fenced { mount_namespace: 3 };
+        assert!(matches!(
+            fence_gate(&mut fenced, peer, &HashMap::<String, ()>::new()),
+            FenceGate::Pass
+        ));
+        let page: Value = serde_json::from_str(&read(fenced)).unwrap();
+        assert_eq!(page["result"]["entries"], json!(public));
+        check(&page);
+
+        let mut fed = start_federation(one_peer("obs", CapabilityTier::Observe));
+        let mut stream = raw_hello(fed.addr, "obs");
+        send_request(&mut stream, "t", request.method);
+        let message = fed.api_rx.blocking_recv().unwrap();
+        message.respond_to.send(read(message.request)).unwrap();
+        let page = read_json_line(&stream);
+        assert_eq!(page["result"]["entries"], json!(public));
+        check(&page);
+    }
+
+    /// Apply the actual pane fence, then drive the home router. Loopback
+    /// cannot itself supply a local peer's mount namespace.
+    pub(super) fn routed_transcript(
+        route: &PeerRoute,
+        fenced: bool,
+        view: Option<&str>,
+    ) -> serde_json::Value {
+        use serde_json::json;
+        let routes = HashMap::from([("remote".to_string(), route.clone())]);
+        let mut wire = json!({"id":"t","method":"agent.transcript","params":{"target":"remote/a","after":"prev"}});
+        if let Some(view) = view {
+            wire["params"]["view"] = json!(view);
+        }
+        let mut request: Request = serde_json::from_value(wire).unwrap();
+        if fenced {
+            let peer = crate::platform::FencePeer::Fenced { mount_namespace: 3 };
+            assert!(matches!(
+                fence_gate(&mut request, peer, &routes),
+                FenceGate::Pass
+            ));
+        }
+        let mut home = drive_home_routes(routes);
+        let line = home_roundtrip(&mut home, serde_json::to_value(request).unwrap());
+        assert!(home.api_rx.try_recv().is_err());
+        serde_json::from_str(&line).unwrap()
+    }
+
+    pub(super) fn assert_unconfirmed_transcript(reply: &serde_json::Value) {
+        assert_eq!(reply["id"], "t");
+        assert_eq!(reply["error"]["code"], "peer_cannot_restrict", "{reply}");
+        assert!(reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("remote"));
+        assert!(reply.get("result").is_none());
+        assert!(!reply.to_string().contains("private"));
+    }
+
+    #[test]
+    fn federation_tcp_checks_the_transcript_view_on_each_reply() {
+        use serde_json::{json, Value};
+        let confirmed = json!({"id":"t","result":{"type":"agent_transcript","view":"conversation",
+            "entries":[{"kind":"note","id":"n"},{"kind":"future"}],"resent":["n"],"extra":42}});
+        let legacy = json!({"id":"t","result":{"type":"agent_transcript",
+            "entries":[{"kind":"note","id":"private"}],"resent":["private"]}});
+        let reply = Arc::new(Mutex::new(confirmed.clone()));
+        let daemon = Arc::clone(&reply);
+        let peer = start_proxy_peer(move |_, mut socket| {
+            writeln!(socket, "{}", daemon.lock().unwrap()).unwrap();
+        });
+        let route = PeerRoute::for_test(ConnectionTarget::Tcp {
+            addr: peer.addr,
+            token: Some("tok".into()),
+        });
+        // No poll or route change between the good reader and its replacement.
+        for (fenced, view) in [(true, "full"), (false, "conversation")] {
+            *reply.lock().unwrap() = confirmed.clone();
+            assert_eq!(routed_transcript(&route, fenced, Some(view)), confirmed);
+            *reply.lock().unwrap() = legacy.clone();
+            assert_unconfirmed_transcript(&routed_transcript(&route, fenced, Some(view)));
+        }
+        for view in [None, Some("full")] {
+            assert_eq!(routed_transcript(&route, false, view), legacy);
+        }
+        let seen = peer.seen.lock().unwrap();
+        assert_eq!(seen.len(), 6);
+        for (index, line) in seen.iter().enumerate() {
+            let wire: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(wire["method"], "agent.transcript");
+            assert_eq!(wire["params"]["target"], "a");
+            assert_eq!(wire["params"]["after"], "prev");
+            let sent = match index {
+                4 => None,
+                5 => Some("full"),
+                _ => Some("conversation"),
+            };
+            assert_eq!(wire["params"].get("view").cloned(), sent.map(Value::from));
+        }
+    }
+
+    #[test]
+    fn transcript_view_rejects_malformed_or_mismatched_replies_and_preserves_errors() {
+        for line in [
+            r#"["t",{"type":"agent_transcript","view":"conversation"},null]"#,
+            r#"{"id":"t","result":["agent_transcript","conversation"]}"#,
+            r#"{"id":"t","result":{"type":"agent_transcript","view":"full"}}"#,
+            r#"{"id":"t","result":{"type":"agent_transcript","view":{"conversation":null}}}"#,
+            r#"{"id":"t","result":{"type":"agent_transcript","view":"full","view":"conversation"}}"#,
+            r#"{"id":"t","result":{"type":"pong","view":"conversation"}}"#,
+            r#"{"id":"other","result":{"type":"agent_transcript","view":"conversation"}}"#,
+            r#"{"id":"t","result":{"type":"agent_transcript","view":"conversation"},"error":{"code":"e","message":"m"}}"#,
+            r#"{"id":"t","error":{"code":"e","message":"m"},"result":{"type":"agent_transcript"}}"#,
+            r#"{"id":"t"}"#,
+            "malformed",
+        ] {
+            assert!(!confirmed_conversation_reply("t", line), "{line}");
+        }
+        let error = r#"{"id":"t","error":{"code":"agent_not_found","message":"missing"}}"#;
+        let (_peer, route) = polled_rename_peer(default_capabilities().unwrap(), error.to_owned());
+        assert_eq!(
+            routed_transcript(&route, true, None),
+            serde_json::from_str::<serde_json::Value>(error).unwrap()
+        );
+    }
+
+    #[test]
+    fn transcript_proxy_preserves_legacy_pages_byte_for_byte() {
+        // The source alone knows the reader. An OMP peer can have an agy
+        // model or no model, and can return Inbox handoffs as ordinary notes.
+        let legacy = r#"{"id":"t", "result": {"type":"agent_transcript","agent":"a","pane_id":"p","session_id":"s","entries":[{"kind":"note","id":"n","source":"other","title":"Inbox","body":"handoff"},{"kind":"relay","id":"r"},{"kind":"summary","id":"s"},{"kind":"topic_suggestion","id":"t"},{"kind":"future","id":"f"}],"resent":["n","r","s","t","f"],"before":"older","after":"next","relay_entries":true,"extra":42}}"#;
+        for page in [
+            legacy.to_owned(),
+            legacy.replace(r#""extra":42"#, r#""model":{"harness":"agy"}"#),
+        ] {
+            let (_peer, route) = polled_rename_peer(default_capabilities().unwrap(), page.clone());
+            let mut home = drive_home_routes(HashMap::from([("remote".to_string(), route)]));
+            let line = home_roundtrip(
+                &mut home,
+                serde_json::json!({
+                    "id":"t","method":"agent.transcript","params":{"target":"remote/a","after":"prev","relay_entries":true}
+                }),
+            );
+            assert_eq!(line, page);
+        }
     }
 
     #[test]

@@ -21,7 +21,7 @@ use crate::api::schema::{
     AskForm, AskFormAnswer, AskFormField, AskFormFieldKind, AskFormOption, AskFormStatus,
     AskQuestion, PendingAsk, TranscriptEntry, TranscriptModel, TranscriptNoteSource,
     TranscriptPlanItem, TranscriptStepStatus, TranscriptSubagent, TranscriptSubagentStatus,
-    TranscriptTaskStatus, TranscriptTurnStatus, TranscriptWorking,
+    TranscriptTaskStatus, TranscriptTurnStatus, TranscriptWorking, VoiceLine, VoiceRole,
 };
 
 use super::normalize::{self, DETAIL_MAX_CHARS, NOTE_BODY_MAX_CHARS};
@@ -35,6 +35,7 @@ const STEP_TYPE_USER_INPUT: i64 = 14;
 const STEP_TYPE_PLANNER_RESPONSE: i64 = 15;
 const STEP_TYPE_EPHEMERAL: i64 = 101;
 const STEP_TYPE_GENERIC: i64 = 132;
+const VOICE_CALL_CONTEXT: &str = "<voice_call_context>";
 
 const STATUS_PENDING: i64 = 1;
 const STATUS_RUNNING: i64 = 2;
@@ -537,7 +538,8 @@ impl DecodedStep {
             } => !thinking.trim().is_empty() || !reply.trim().is_empty(),
             StepPayload::Tool { .. } => true,
             StepPayload::Ephemeral { tag, body } => {
-                tag != "work_efficiently_reminder" && !body.trim().is_empty()
+                !body.trim().is_empty()
+                    && (tag != "work_efficiently_reminder" || parse_voice_call(body).is_some())
             }
             StepPayload::Ignored => false,
         }
@@ -861,7 +863,7 @@ pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, Tran
         if !is_valid_subagent_id(sub_id) || !path.exists() {
             return Err(TranscriptError::SubagentNotFound);
         }
-        let (parent_session_id, parent_steps, _) = load_conversation(path)?;
+        let (parent_session_id, parent_steps, _) = load_conversation(path, request.agy_turns_only)?;
         if sub_id == parent_session_id || !has_spawned_subagent(&parent_steps, sub_id) {
             return Err(TranscriptError::SubagentNotFound);
         }
@@ -871,16 +873,7 @@ pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, Tran
             other_prompts: Vec::new(),
             ..request.clone()
         };
-        let (child_session_id, child_steps, child_model) = load_conversation(&child_path)?;
-        let mut page = page_steps_with_db(
-            &child_session_id,
-            &child_steps,
-            &child_request,
-            limit,
-            Some(&child_path),
-        )?;
-        page.model = child_model;
-        return Ok(page);
+        return conversation_page(&child_path, &child_request, limit);
     }
 
     if !path.exists() {
@@ -893,15 +886,42 @@ pub(crate) fn read_page(path: &Path, request: &PageRequest) -> Result<Page, Tran
         )));
     }
 
-    let (session_id, steps, model) = load_conversation(path)?;
-    let mut page = page_steps_with_db(&session_id, &steps, request, limit, Some(path))?;
+    conversation_page(path, request, limit)
+}
+
+fn conversation_page(
+    path: &Path,
+    request: &PageRequest,
+    limit: usize,
+) -> Result<Page, TranscriptError> {
+    // Read the two streams from the same SQLite snapshot. Only conversation
+    // steps may reach entry rendering, cursors or resent ids on restricted pages.
+    let mut conn = open_conversation(path)?;
+    let tx = conn.transaction().map_err(db_error)?;
+    let (session_id, steps, model) = read_conversation(&tx, path, request.agy_turns_only)?;
+    let lifecycle = if request.agy_turns_only
+        && steps.iter().any(|step| {
+            matches!(
+                &step.payload,
+                StepPayload::Tool {
+                    spawned_subagent_id: Some(_),
+                    ..
+                }
+            )
+        }) {
+        read_subagent_events(&tx).map_err(db_error)?
+    } else {
+        Vec::new()
+    };
+    drop(tx);
+    let mut page = page_steps_with_db(&session_id, &steps, request, limit, Some(path), &lifecycle)?;
     page.model = model;
     Ok(page)
 }
 
 /// The newest pending `ask_question` in an `agy` conversation `.db`.
 pub(crate) fn pending_ask(db_path: &Path) -> std::io::Result<Option<PendingAsk>> {
-    let (_, steps, _) = load_conversation(db_path).map_err(|err| match err {
+    let (_, steps, _) = load_conversation(db_path, true).map_err(|err| match err {
         TranscriptError::Unavailable(io) => io,
         other => std::io::Error::other(other.message()),
     })?;
@@ -921,7 +941,7 @@ pub(crate) enum AgyAskOutcome {
 /// The settled outcome of `ask_id` in an `agy` conversation `.db`; `None` while
 /// the step is still pending/running or not present.
 pub(crate) fn ask_outcome(db_path: &Path, ask_id: &str) -> std::io::Result<Option<AgyAskOutcome>> {
-    let (_, steps, _) = load_conversation(db_path).map_err(|err| match err {
+    let (_, steps, _) = load_conversation(db_path, true).map_err(|err| match err {
         TranscriptError::Unavailable(io) => io,
         other => std::io::Error::other(other.message()),
     })?;
@@ -981,14 +1001,30 @@ fn empty_page(path: &Path, request: &PageRequest) -> Result<Page, TranscriptErro
     })
 }
 
-fn load_conversation(
-    path: &Path,
-) -> Result<(String, Vec<DecodedStep>, Option<TranscriptModel>), TranscriptError> {
+fn db_error(err: rusqlite::Error) -> TranscriptError {
+    TranscriptError::Unavailable(std::io::Error::other(err.to_string()))
+}
+
+fn open_conversation(path: &Path) -> Result<Connection, TranscriptError> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = Connection::open_with_flags(path, flags)
-        .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
+    let conn = Connection::open_with_flags(path, flags).map_err(db_error)?;
     let _ = conn.busy_timeout(Duration::from_millis(250));
 
+    Ok(conn)
+}
+
+fn load_conversation(
+    path: &Path,
+    turns_only: bool,
+) -> Result<(String, Vec<DecodedStep>, Option<TranscriptModel>), TranscriptError> {
+    read_conversation(&open_conversation(path)?, path, turns_only)
+}
+
+fn read_conversation(
+    conn: &Connection,
+    path: &Path,
+    turns_only: bool,
+) -> Result<(String, Vec<DecodedStep>, Option<TranscriptModel>), TranscriptError> {
     let fallback_session = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -1004,36 +1040,47 @@ fn load_conversation(
         .filter(|s| !s.is_empty())
         .unwrap_or(fallback_session);
 
+    // Filter before decoding payloads or constructing cursors, subagent
+    // summaries and resent ids. No system step is public, even if malformed.
     let mut stmt = conn
         .prepare(
             "SELECT idx, step_type, status, metadata, error_details, step_payload \
-             FROM steps WHERE step_format = 0 ORDER BY idx ASC",
+             FROM steps WHERE step_format = 0 AND (NOT ?1 OR step_type IN (?2, ?3, ?4)) \
+             ORDER BY idx ASC",
         )
-        .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
+        .map_err(db_error)?;
 
     let rows = stmt
-        .query_map([], |row| {
-            let idx: i64 = row.get(0)?;
-            let step_type: i64 = row.get(1)?;
-            let status: i64 = row.get(2)?;
-            let metadata: Option<Vec<u8>> = row.get(3)?;
-            let error_details: Option<Vec<u8>> = row.get(4)?;
-            let step_payload: Option<Vec<u8>> = row.get(5)?;
-            Ok((
-                idx,
-                step_type,
-                status,
-                metadata,
-                error_details,
-                step_payload,
-            ))
-        })
-        .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
+        .query_map(
+            rusqlite::params![
+                turns_only,
+                STEP_TYPE_USER_INPUT,
+                STEP_TYPE_PLANNER_RESPONSE,
+                STEP_TYPE_GENERIC
+            ],
+            |row| {
+                let idx: i64 = row.get(0)?;
+                let step_type: i64 = row.get(1)?;
+                let status: i64 = row.get(2)?;
+                let metadata: Option<Vec<u8>> = row.get(3)?;
+                let error_details: Option<Vec<u8>> = row.get(4)?;
+                let step_payload: Option<Vec<u8>> = row.get(5)?;
+                Ok((
+                    idx,
+                    step_type,
+                    status,
+                    metadata,
+                    error_details,
+                    step_payload,
+                ))
+            },
+        )
+        .map_err(db_error)?;
 
     let mut steps = Vec::new();
     for row in rows {
-        let (idx_i64, step_type, status, metadata, error_details, step_payload) = row
-            .map_err(|err| TranscriptError::Unavailable(std::io::Error::other(err.to_string())))?;
+        let (idx_i64, step_type, status, metadata, error_details, step_payload) =
+            row.map_err(db_error)?;
         let Ok(idx) = u32::try_from(idx_i64) else {
             continue;
         };
@@ -1046,7 +1093,7 @@ fn load_conversation(
             step_payload.as_deref(),
         ));
     }
-    let model = load_conversation_model(&conn);
+    let model = load_conversation_model(conn);
     Ok((session_id, steps, model))
 }
 
@@ -1157,7 +1204,7 @@ fn page_steps(
     request: &PageRequest,
     limit: usize,
 ) -> Result<Page, TranscriptError> {
-    page_steps_with_db(session_id, steps, request, limit, None)
+    page_steps_with_db(session_id, steps, request, limit, None, &[])
 }
 
 fn page_steps_with_db(
@@ -1166,6 +1213,7 @@ fn page_steps_with_db(
     request: &PageRequest,
     limit: usize,
     db_path: Option<&Path>,
+    lifecycle: &[SubagentEvent],
 ) -> Result<Page, TranscriptError> {
     let other_prompts = request.other_prompts.as_slice();
     let origins = origin::fingerprint(other_prompts);
@@ -1539,7 +1587,7 @@ fn page_steps_with_db(
         model: None,
         plan: current_plan(steps),
         recap: None,
-        subagents: current_subagents(session_id, steps, db_path),
+        subagents: current_subagents(session_id, steps, db_path, lifecycle),
         resent,
         relay_entries: false,
     })
@@ -1956,21 +2004,33 @@ fn render_step(
             });
         }
         StepPayload::Ephemeral { tag, body } => {
-            if tag == "work_efficiently_reminder" || body.trim().is_empty() {
+            if !step.is_rendered() {
                 return;
             }
-            let (source, title) = if tag == "task_notification" {
-                (TranscriptNoteSource::AsyncResult, "Task notification")
-            } else {
-                (TranscriptNoteSource::Other, "System notice")
-            };
+            let (source, title, body, voice_lines) =
+                if let Some((body, lines)) = parse_voice_call(body) {
+                    (TranscriptNoteSource::Other, "Voice call", body, Some(lines))
+                } else {
+                    let (source, title) = if tag == "task_notification" {
+                        (TranscriptNoteSource::AsyncResult, "Task notification")
+                    } else {
+                        (TranscriptNoteSource::Other, "System notice")
+                    };
+                    (
+                        source,
+                        title,
+                        truncate_chars(body.trim(), NOTE_BODY_MAX_CHARS),
+                        None,
+                    )
+                };
             out.push(TranscriptEntry::Note {
                 id: step.step_id.clone(),
                 ts_ms: step.created_ms,
                 source,
                 title: title.to_owned(),
                 from: None,
-                body: truncate_chars(body.trim(), NOTE_BODY_MAX_CHARS),
+                body,
+                voice_lines,
             });
         }
         StepPayload::Ignored => {}
@@ -1987,6 +2047,69 @@ fn render_step(
             });
         }
     }
+}
+
+fn voice_message_content(message: &str) -> Option<&str> {
+    use time::format_description::well_known::Rfc3339;
+
+    let message = message.trim();
+    let content = if let Some(rest) = message.strip_prefix("[Message] timestamp=") {
+        let (stamp, content) =
+            rest.split_once(" sender=system priority=MESSAGE_PRIORITY_LOW content=")?;
+        time::OffsetDateTime::parse(stamp, &Rfc3339).ok()?;
+        content
+    } else {
+        message
+    };
+    content.strip_prefix(VOICE_CALL_CONTEXT)
+}
+
+/// Accept the complete system message agy stores, or its bare content.
+/// An arbitrary task result can quote either marker without becoming a call.
+fn parse_voice_call(message: &str) -> Option<(String, Vec<VoiceLine>)> {
+    use time::format_description::well_known::Rfc3339;
+
+    let context = voice_message_content(message)?.strip_suffix("</voice_call_context>")?;
+    if context.contains(VOICE_CALL_CONTEXT) || context.contains("</voice_call_context>") {
+        return None;
+    }
+    let mut body = String::new();
+    let mut lines = Vec::new();
+    for line in context.lines().map(str::trim) {
+        let Some((at, rest)) = line.strip_prefix('[').and_then(|s| s.split_once(']')) else {
+            continue;
+        };
+        let Some((speaker, speech)) = rest.split_once(':') else {
+            continue;
+        };
+        let (role, label) = match speaker.trim() {
+            "user" => (VoiceRole::User, "You: "),
+            "talker" => (VoiceRole::Talker, "Talker: "),
+            _ => continue,
+        };
+        // agy can leave quotes inside the utterance unescaped.
+        let Some(text) = speech
+            .trim()
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+        else {
+            continue;
+        };
+        if text.trim().is_empty() || time::OffsetDateTime::parse(at, &Rfc3339).is_err() {
+            continue;
+        }
+        if !body.is_empty() {
+            body.push('\n');
+        }
+        body.push_str(label);
+        body.push_str(text);
+        lines.push(VoiceLine {
+            role,
+            at: at.to_owned(),
+            text: text.to_owned(),
+        });
+    }
+    (!lines.is_empty()).then(|| (truncate_chars(&body, NOTE_BODY_MAX_CHARS), lines))
 }
 
 fn agy_ask_questions(args_json: Option<&Value>, kv_args: &[(String, String)]) -> Vec<AskQuestion> {
@@ -2409,20 +2532,28 @@ fn read_child_db_summary(child_path: &Path) -> Option<ChildDbSummary> {
     let mut stmt = conn
         .prepare(
             "SELECT idx, step_type, status, metadata, error_details, step_payload \
-             FROM steps WHERE step_format = 0 ORDER BY idx DESC LIMIT 16",
+             FROM steps WHERE step_format = 0 AND step_type IN (?1, ?2, ?3) \
+             ORDER BY idx DESC LIMIT 16",
         )
         .ok()?;
     let rows = stmt
-        .query_map([], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, Option<Vec<u8>>>(3)?,
-                row.get::<_, Option<Vec<u8>>>(4)?,
-                row.get::<_, Option<Vec<u8>>>(5)?,
-            ))
-        })
+        .query_map(
+            [
+                STEP_TYPE_USER_INPUT,
+                STEP_TYPE_PLANNER_RESPONSE,
+                STEP_TYPE_GENERIC,
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<Vec<u8>>>(3)?,
+                    row.get::<_, Option<Vec<u8>>>(4)?,
+                    row.get::<_, Option<Vec<u8>>>(5)?,
+                ))
+            },
+        )
         .ok()?;
     let mut tail = Vec::new();
     for row in rows.flatten() {
@@ -2613,6 +2744,77 @@ fn settle_agy_subagent(
     subagent.duration_ms = Some(at_ms.saturating_sub(subagent.started_ms));
 }
 
+// A system step can settle a child even when its database is stale or
+// missing. Keep just the transition, never the system step id or message.
+struct SubagentEvent {
+    idx: u32,
+    at_ms: u64,
+    restart: bool,
+    senders: Vec<String>,
+}
+
+impl SubagentEvent {
+    fn from_message(step: &DecodedStep, body: &str) -> Self {
+        Self {
+            idx: step.idx,
+            at_ms: step.completed_ms.unwrap_or(step.created_ms),
+            restart: body.contains(SERVER_RESTART_NOTICE),
+            senders: extract_sender_ids(body)
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        }
+    }
+
+    fn apply(&self, spawns: &mut [AgySpawn], by_id: &HashMap<String, usize>) {
+        let settle = |spawn: &mut AgySpawn, status| {
+            if spawn.subagent.status == TranscriptSubagentStatus::Running {
+                settle_agy_subagent(&mut spawn.subagent, status, self.at_ms);
+                spawn.last_activity_pos = self.idx as usize;
+            }
+        };
+        if self.restart {
+            for spawn in spawns.iter_mut() {
+                settle(spawn, TranscriptSubagentStatus::Aborted);
+            }
+        }
+        for sender in &self.senders {
+            if let Some(&slot) = by_id.get(sender) {
+                settle(&mut spawns[slot], TranscriptSubagentStatus::Completed);
+            }
+        }
+    }
+}
+
+fn read_subagent_events(conn: &Connection) -> rusqlite::Result<Vec<SubagentEvent>> {
+    let mut stmt = conn.prepare(
+        "SELECT idx, metadata, step_payload FROM steps \
+         WHERE step_format = 0 AND step_type = ?1 ORDER BY idx",
+    )?;
+    let mut rows = stmt.query([STEP_TYPE_EPHEMERAL])?;
+    let mut events = Vec::new();
+    while let Some(row) = rows.next()? {
+        let Ok(idx) = u32::try_from(row.get::<_, i64>(0)?) else {
+            continue;
+        };
+        let step = decode_step_row(
+            idx,
+            STEP_TYPE_EPHEMERAL,
+            STATUS_DONE,
+            row.get_ref(1)?.as_blob().ok(),
+            None,
+            row.get_ref(2)?.as_blob().ok(),
+        );
+        if let StepPayload::Ephemeral { body, .. } = &step.payload {
+            let event = SubagentEvent::from_message(&step, body);
+            if event.restart || !event.senders.is_empty() {
+                events.push(event);
+            }
+        }
+    }
+    Ok(events)
+}
+
 /// Subagents spawned by this `agy` conversation via `invoke_subagent`: every
 /// still-running subagent plus those spawned or settled in the newest turn,
 /// running first, newest first, capped at [`MAX_SUBAGENTS`].
@@ -2620,14 +2822,22 @@ fn current_subagents(
     session_id: &str,
     steps: &[DecodedStep],
     parent_db_path: Option<&Path>,
+    lifecycle: &[SubagentEvent],
 ) -> Option<Vec<TranscriptSubagent>> {
-    let newest_prompt = steps.iter().rposition(DecodedStep::is_user);
+    let newest_prompt = steps.iter().rfind(|s| s.is_user()).map(|s| s.idx as usize);
     let in_newest_turn = |pos: usize| newest_prompt.is_none_or(|prompt| pos > prompt);
 
     let mut spawns: Vec<AgySpawn> = Vec::new();
     let mut by_id: HashMap<String, usize> = HashMap::new();
 
-    for (pos, step) in steps.iter().enumerate() {
+    // Merge by database index, including events after the last public step.
+    // A later send_message may resume a child settled by an earlier notice.
+    let mut events = lifecycle.iter().peekable();
+    for step in steps {
+        while let Some(event) = events.next_if(|event| event.idx < step.idx) {
+            event.apply(&mut spawns, &by_id);
+        }
+        let pos = step.idx as usize;
         let at_ms = step.completed_ms.unwrap_or(step.created_ms);
         match &step.payload {
             StepPayload::Tool {
@@ -2748,34 +2958,13 @@ fn current_subagents(
                 }
             }
             StepPayload::Ephemeral { body, .. } | StepPayload::User { text: body } => {
-                if body.contains(SERVER_RESTART_NOTICE) {
-                    for spawn in &mut spawns {
-                        if spawn.subagent.status == TranscriptSubagentStatus::Running {
-                            settle_agy_subagent(
-                                &mut spawn.subagent,
-                                TranscriptSubagentStatus::Aborted,
-                                at_ms,
-                            );
-                            spawn.last_activity_pos = pos;
-                        }
-                    }
-                }
-                for sender in extract_sender_ids(body) {
-                    if let Some(&slot) = by_id.get(sender) {
-                        let spawn = &mut spawns[slot];
-                        if spawn.subagent.status == TranscriptSubagentStatus::Running {
-                            settle_agy_subagent(
-                                &mut spawn.subagent,
-                                TranscriptSubagentStatus::Completed,
-                                at_ms,
-                            );
-                            spawn.last_activity_pos = pos;
-                        }
-                    }
-                }
+                SubagentEvent::from_message(step, body).apply(&mut spawns, &by_id);
             }
             _ => {}
         }
+    }
+    for event in events {
+        event.apply(&mut spawns, &by_id);
     }
 
     spawns.retain(|spawn| {
@@ -3079,7 +3268,7 @@ pub(crate) fn settle_test_ask_db(
 mod tests {
     use super::*;
 
-    fn fixture_copy(name: &str) -> PathBuf {
+    fn fixture_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "herdr-agy-test-{}-{}-{}",
             std::process::id(),
@@ -3090,7 +3279,11 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("conv-fixture-0001.db");
+        dir
+    }
+
+    fn fixture_copy(name: &str) -> PathBuf {
+        let path = fixture_dir(name).join("conv-fixture-0001.db");
         std::fs::write(&path, include_bytes!("agy_fixture.db")).unwrap();
         path
     }
@@ -3106,7 +3299,7 @@ mod tests {
             };
             ends += 1;
             let step = id.trim_end_matches(":end");
-            let (_, steps, _) = load_conversation(&path).unwrap();
+            let (_, steps, _) = load_conversation(&path, false).unwrap();
             let reply = steps.iter().find(|s| s.step_id == step).unwrap();
             assert_eq!(*seq, u64::from(reply.idx) + 1, "turn end {at}");
         }
@@ -5374,6 +5567,148 @@ mod tests {
         .unwrap();
     }
 
+    #[test]
+    fn voice_call_contexts_become_ordered_notes_and_other_ephemerals_keep_their_shape() {
+        let dir = fixture_dir("voice");
+        let path = dir.join("voice.db");
+        let conn = init_agy_db(&path, "voice");
+        // The first two bodies are from agy 1.6.0 calls, with synthetic step metadata.
+        for (idx, (tag, body)) in [
+            ("", include_str!("fixtures/agy-voice-talker.txt")),
+            ("", include_str!("fixtures/agy-voice-mixed.txt")),
+            ("", "  System message  "),
+            ("task_notification", "Task done"),
+            ("work_efficiently_reminder", "Skip me"),
+            ("", "  "),
+            ("work_efficiently_reminder", "Skip <voice_call_context> too"),
+            ("task_notification", "Task printed <voice_call_context>"),
+            ("", "<voice_call_context>broken</voice_call_context>"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let meta = encode_meta(&format!("s{idx}"), 1000 + idx as u64, None, None);
+            let mut ephemeral = pb_len_delim(1, body.as_bytes());
+            ephemeral.extend(pb_len_delim(3, tag.as_bytes()));
+            let mut payload = pb_len_delim(5, &meta);
+            payload.extend(pb_len_delim(114, &ephemeral));
+            conn.execute(
+                "INSERT INTO steps (idx, step_format, step_type, status, metadata, step_payload) \
+                 VALUES (?1, 0, 101, 3, ?2, ?3)",
+                rusqlite::params![idx as i64, meta, payload],
+            )
+            .unwrap();
+        }
+        let restricted = PageRequest {
+            agy_turns_only: true,
+            ..PageRequest::default()
+        };
+        let empty = read_page(&path, &restricted).unwrap();
+        assert!(empty.entries.is_empty());
+        assert!(load_conversation(&path, true).unwrap().1.is_empty());
+        let entries = read_page(&path, &PageRequest::default()).unwrap().entries;
+        insert_user_step(&conn, 10, "public", 2000, "public question");
+        let next = read_page(
+            &path,
+            &PageRequest {
+                after: Some(empty.after),
+                ..restricted
+            },
+        )
+        .unwrap();
+        assert_eq!(next.entries.len(), 1);
+        assert_eq!(next.entries[0].id(), "public");
+        assert_eq!(next.resent, Some(Vec::new()));
+        drop(conn);
+        std::fs::remove_dir_all(dir).unwrap();
+        let notes = serde_json::to_value(&entries).unwrap();
+        assert_eq!(entries.len(), 6);
+        assert_eq!(notes[4]["source"], "async_result");
+        assert_eq!(notes[4]["body"], "Task printed <voice_call_context>");
+        assert_eq!(notes[5]["title"], "System notice");
+        assert_eq!(
+            notes[5]["body"],
+            "<voice_call_context>broken</voice_call_context>"
+        );
+        assert!(notes[5].get("voice_lines").is_none());
+        assert_eq!(
+            notes[0],
+            serde_json::json!({
+                "kind": "note", "id": "s0", "ts_ms": 1000, "source": "other", "title": "Voice call",
+                "body": "Talker: I see your note in the chat and will gladly say hello.\nTalker: Hello! How can I help you today?",
+                "voice_lines": [
+                    {"role":"talker", "at":"2026-12-17T17:55:48-08:00", "text":"I see your note in the chat and will gladly say hello."},
+                    {"role":"talker", "at":"2026-12-17T17:55:53-08:00", "text":"Hello! How can I help you today?"}
+                ]
+            })
+        );
+        let mixed = notes[1]["voice_lines"].as_array().unwrap();
+        assert_eq!(mixed.len(), 6);
+        assert_eq!(mixed[0]["role"], "user");
+        assert_eq!(mixed[0]["at"], "2026-12-17T17:59:13-08:00");
+        assert_eq!(mixed[1]["at"], mixed[0]["at"]);
+        assert_eq!(mixed[1]["role"], "talker");
+        assert_eq!(
+            mixed[2]["text"],
+            "I see that request come in andI'll get right on it."
+        );
+        assert_eq!(mixed[5]["text"], "One. Two.-");
+        let body = notes[1]["body"].as_str().unwrap();
+        assert!(body.starts_with("You: I see the question"));
+        assert!(body.ends_with("\nTalker: One. Two.-"));
+        assert_eq!(body.lines().count(), mixed.len());
+
+        assert_eq!(
+            notes[2],
+            serde_json::json!({
+                "kind":"note", "id":"s2", "ts_ms":1002, "source":"other", "title":"System notice", "body":"System message"
+            })
+        );
+        assert_eq!(
+            notes[3],
+            serde_json::json!({
+                "kind":"note", "id":"s3", "ts_ms":1003, "source":"async_result", "title":"Task notification", "body":"Task done"
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<Vec<TranscriptEntry>>(notes).unwrap(),
+            entries
+        );
+    }
+
+    #[test]
+    fn voice_envelope_requires_complete_unquoted_context_and_valid_speech() {
+        let real = include_str!("fixtures/agy-voice-mixed.txt");
+        for invalid in [
+            format!("task output: {real}"),
+            format!("{real} more"),
+            real.replace("</voice_call_context>", ""),
+            real.replace("sender=system", "sender=user"),
+            r#"<voice_call_context>[bad] user: "hi"</voice_call_context>"#.into(),
+            r#"<voice_call_context>[2026-12-17T19:00:00Z] user: ""</voice_call_context>"#.into(),
+        ] {
+            assert!(parse_voice_call(&invalid).is_none());
+        }
+    }
+
+    #[test]
+    fn voice_lines_preserve_inner_quotes_and_spacing_and_ignore_non_speech() {
+        let (body, lines) = parse_voice_call(
+            r#"<voice_call_context>
+            [2026-12-17T19:00:00Z]  user :  "  Say "hello"  again  "
+            [2026-12-17T19:00:01Z] listener: "unknown role"
+            [2026-12-17T19:00:02Z] talker: "unterminated
+            [] talker: "no timestamp"
+            [2026-12-17T19:00:03.200Z] talker: "你好!"
+            </voice_call_context>"#,
+        )
+        .unwrap();
+        assert_eq!(body, "You:   Say \"hello\"  again  \nTalker: 你好!");
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "  Say \"hello\"  again  ");
+        assert_eq!(lines[1].at, "2026-12-17T19:00:03.200Z");
+    }
+
     fn insert_planner_step(
         conn: &Connection,
         idx: i64,
@@ -5434,6 +5769,98 @@ mod tests {
             rusqlite::params![idx, STEP_TYPE_GENERIC, status, meta, payload],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn restricted_subagent_lifecycle_uses_hidden_events_in_order_on_parent_and_child_pages() {
+        let dir = fixture_dir("restricted-lifecycle");
+        let path = dir.join("parent-0001.db");
+        let parent = init_agy_db(&path, "parent-0001");
+        let child = init_agy_db(&dir.join("child-0001.db"), "child-0001");
+        for (db, subagent, spawned) in [
+            (&parent, None, "child-0001"),
+            (&child, Some("child-0001".to_string()), "grandchild-0001"),
+        ] {
+            insert_user_step(db, 0, "user", 1000, "delegate");
+            insert_tool_step(
+                db,
+                1,
+                "spawn",
+                "call1",
+                "invoke_subagent",
+                STATUS_DONE,
+                1100,
+                Some(1150),
+                &serde_json::json!({}),
+                Some(&format!(
+                    "Created the following subagent:\n{{\"conversationId\":\"{spawned}\"}}"
+                )),
+            );
+            let hidden = |idx: i64, body: &str| {
+                let meta = encode_meta("private-id", 1200 + idx as u64, None, None);
+                let payload = pb_len_delim(114, &pb_len_delim(1, body.as_bytes()));
+                db.execute("INSERT INTO steps (idx, step_format, step_type, status, metadata, step_payload) VALUES (?1, 0, 101, 3, ?2, ?3)",
+                    rusqlite::params![idx, meta, payload]).unwrap();
+            };
+            let read = |after| {
+                read_page(
+                    &path,
+                    &PageRequest {
+                        agy_turns_only: true,
+                        subagent: subagent.clone(),
+                        after,
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+            };
+            let initial = read(None);
+            assert_eq!(
+                initial.subagents.unwrap()[0].status,
+                TranscriptSubagentStatus::Running
+            );
+            hidden(2, &format!("[Message] sender={spawned} content=private"));
+            let done = read(Some(initial.after.clone()));
+            assert_eq!(
+                done.subagents.unwrap()[0].status,
+                TranscriptSubagentStatus::Completed
+            );
+            assert!(done.entries.is_empty());
+            assert_eq!(done.resent, Some(vec![]));
+            assert_eq!(read(None).after, initial.after);
+            insert_tool_step(
+                db,
+                3,
+                "resume",
+                "call2",
+                "send_message",
+                STATUS_DONE,
+                1300,
+                Some(1350),
+                &serde_json::json!({"Recipient": spawned}),
+                None,
+            );
+            let resumed = read(None);
+            assert_eq!(
+                resumed.subagents.unwrap()[0].status,
+                TranscriptSubagentStatus::Running
+            );
+            hidden(4, SERVER_RESTART_NOTICE);
+            let aborted = read(None);
+            assert_eq!(
+                aborted.subagents.unwrap()[0].status,
+                TranscriptSubagentStatus::Aborted
+            );
+            assert_eq!(aborted.after, resumed.after);
+            assert_eq!(aborted.entries, resumed.entries);
+            assert!(!serde_json::to_string(&aborted.entries)
+                .unwrap()
+                .contains("private"));
+            insert_user_step(db, 5, "next", 1500, "next");
+            assert!(read(None).subagents.is_none());
+        }
+        drop((child, parent));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

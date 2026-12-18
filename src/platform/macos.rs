@@ -24,7 +24,9 @@ pub(crate) use super::unix_common::{
 };
 
 mod bootstrap;
+mod voice;
 pub(crate) use bootstrap::{configure_server_daemon_context, prepare_server_process};
+pub(super) use voice::peer_pid as voice_peer_pid;
 
 mod shutdown;
 pub(crate) use shutdown::monitor_host_shutdown;
@@ -975,6 +977,29 @@ fn run_clipboard_command(command: &ClipboardCommand, bytes: &[u8]) -> bool {
     child.wait().map(|status| status.success()).unwrap_or(false)
 }
 
+pub(crate) fn voice_group_members(group: u32) -> Option<Vec<u32>> {
+    let mut members = Vec::new();
+    for pid in process_group_pids(group) {
+        let info = process_bsdinfo(pid)?;
+        if info.pbi_pgid == group && info.pbi_status != libc::SZOMB {
+            members.push(pid);
+        }
+    }
+    Some(members)
+}
+
+pub(crate) fn process_executable(pid: u32) -> Option<String> {
+    let pid = libc::c_int::try_from(pid).ok()?;
+    let mut path = vec![0u8; 4096];
+    // SAFETY: the buffer is writable for the supplied byte count.
+    let len = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+    if len <= 0 {
+        return None;
+    }
+    path.truncate(len as usize);
+    String::from_utf8(path).ok()
+}
+
 /// Start time of `pid` in microseconds. It tells a process apart from a later
 /// one that reuses its pid.
 pub fn process_start_token(pid: u32) -> Option<u64> {
@@ -1050,7 +1075,7 @@ fn comm_from_bsdinfo(info: &libc::proc_bsdinfo) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-fn process_argv(pid: u32) -> Option<Vec<String>> {
+pub(crate) fn process_argv(pid: u32) -> Option<Vec<String>> {
     let buf = kern_procargs2(pid)?;
     procargs2_argv(&buf)
 }
@@ -1062,6 +1087,15 @@ pub fn process_agent_hint(pid: u32) -> Option<crate::detect::Agent> {
     }
     let buf = kern_procargs2(pid)?;
     super::parse_agent_env_hint(procargs2_env(&buf)?)
+}
+
+/// None if unreadable, Some(None) if readable but unset.
+pub(crate) fn process_env_var(pid: u32, name: &str) -> Option<Option<String>> {
+    if pid == 0 {
+        return None;
+    }
+    let buf = kern_procargs2(pid)?;
+    Some(super::env_value(procargs2_env(&buf)?, name))
 }
 
 fn procargs2_argv_start(rest: &[u8]) -> Option<usize> {

@@ -787,7 +787,16 @@ impl PtyIoActorRunner {
                 reply,
             } => {
                 if self.state == ActorState::Running {
-                    let phase = if text.is_empty() {
+                    let phase = if guard
+                        .as_ref()
+                        .is_some_and(super::SubmissionGuard::single_write)
+                    {
+                        // A single write goes straight to the final receipt.
+                        // There is no text stage or timer to schedule Enter.
+                        debug_assert!(text.is_empty() && !enter.is_empty() && delay.is_zero());
+                        self.enqueue_submission_write(enter.clone(), SubmissionBoundary::Enter);
+                        SubmissionPhase::WritingEnter
+                    } else if text.is_empty() {
                         SubmissionPhase::WaitingUntil(Instant::now() + delay)
                     } else {
                         self.enqueue_submission_write(text, SubmissionBoundary::Text);
@@ -1045,12 +1054,12 @@ impl PtyIoActorRunner {
         };
         if Instant::now() >= *deadline {
             let enter = enter.clone();
-            let occupant_changed = self
+            let refusal = self
                 .active_submission
                 .as_ref()
                 .and_then(|submission| submission.guard.as_ref())
-                .is_some_and(|guard| !(guard.occupant_unchanged)());
-            if occupant_changed {
+                .and_then(|guard| guard.validate().err());
+            if let Some(err) = refusal {
                 let submission = self.active_submission.take().unwrap();
                 if let Some(watch) = submission
                     .guard
@@ -1066,10 +1075,7 @@ impl PtyIoActorRunner {
                     subsystem = "pty",
                     "delayed PTY input withheld: pane occupant changed during the submit delay"
                 );
-                let _ = submission.reply.send(Err(std::io::Error::new(
-                    std::io::ErrorKind::Interrupted,
-                    "pane occupant changed before prompt submission",
-                )));
+                let _ = submission.reply.send(Err(err));
                 return;
             }
             if enter.is_empty() {
@@ -1132,6 +1138,25 @@ impl PtyIoActorRunner {
     fn flush_pending_writes_once(&mut self) -> std::io::Result<Option<SubmissionBoundary>> {
         while let Some(write) = self.pending_writes.front() {
             let chunk = &write.bytes[self.current_write_offset..];
+            // A previous write may have hit EAGAIN or accepted a prefix. A
+            // prefix cannot be recalled, so recheck before *every* attempt
+            // at the remaining bytes. Never apply this to unrelated writes.
+            if write.boundary == Some(SubmissionBoundary::Enter) {
+                if let Some(guard) = self
+                    .active_submission
+                    .as_ref()
+                    .and_then(|submission| submission.guard.as_ref())
+                    .filter(|guard| guard.single_write())
+                {
+                    if let Err(err) = guard.validate() {
+                        self.pending_writes.pop_front();
+                        self.current_write_offset = 0;
+                        self.fail_active_submission(err);
+                        // A refusal is local to this request. Keep the PTY alive.
+                        continue;
+                    }
+                }
+            }
             match self.file.as_ref().write(chunk) {
                 Ok(0) => {
                     return Err(std::io::Error::new(
@@ -1318,6 +1343,104 @@ mod tests {
             last_edit_received: 0,
         };
         (runner, peer)
+    }
+
+    #[cfg(herdr_voice)]
+    fn single_write(
+        runner: &mut PtyIoActorRunner,
+        check: impl Fn() -> std::io::Result<()> + Send + Sync + 'static,
+    ) -> std_mpsc::Receiver<std::io::Result<()>> {
+        let (reply, result) = std_mpsc::channel();
+        runner.handle_data_command(PtyIoDataCommand::SubmitUserInput {
+            text: Bytes::new(),
+            enter: Bytes::from_static(b"/voice live\r"),
+            delay: Duration::ZERO,
+            guard: Some(crate::pty::SubmissionGuard {
+                check: crate::pty::actor::SubmissionCheck::SingleWrite(Arc::new(check)),
+                watch: None,
+            }),
+            reply,
+        });
+        result
+    }
+
+    #[cfg(herdr_voice)]
+    #[test]
+    fn voice_single_write_guard_runs_once_and_refusal_writes_nothing() {
+        for allowed in [false, true] {
+            let (mut runner, mut peer) = actor_runner_for_unit_test();
+            let checked = Arc::new(AtomicBool::new(false));
+            let flag = checked.clone();
+            let result = single_write(&mut runner, move || {
+                assert!(
+                    !flag.swap(true, Ordering::SeqCst),
+                    "more than one write attempt"
+                );
+                if allowed {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::other("refused"))
+                }
+            });
+            assert!(!checked.load(Ordering::SeqCst));
+            if let Some(boundary) = runner.flush_pending_writes_once().unwrap() {
+                runner.complete_submission_boundary(boundary);
+            }
+            assert!(checked.load(Ordering::SeqCst));
+            assert_eq!(result.try_recv().unwrap().is_ok(), allowed);
+            assert!(runner.active_submission.is_none());
+            runner.enqueue_write(Bytes::from_static(b"next"));
+            runner.flush_pending_writes_once().unwrap();
+            drop(runner);
+            let mut bytes = String::new();
+            peer.read_to_string(&mut bytes).unwrap();
+            assert_eq!(bytes, if allowed { "/voice live\rnext" } else { "next" });
+        }
+    }
+
+    #[cfg(herdr_voice)]
+    #[test]
+    fn voice_single_write_rechecks_after_would_block_and_short_writes() {
+        for partial in [false, true] {
+            let (mut runner, mut peer) = actor_runner_for_unit_test();
+            let allowed = Arc::new(AtomicBool::new(true));
+            let flag = allowed.clone();
+            let result = single_write(&mut runner, move || {
+                if flag.load(Ordering::SeqCst) {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::other("changed"))
+                }
+            });
+            if partial {
+                // Model the state after a short write of the prefix.
+                runner.file.as_ref().write_all(b"/vo").unwrap();
+                runner.current_write_offset = 3;
+            } else {
+                let mut filled = 0;
+                loop {
+                    match runner.file.as_ref().write(&[1; 4096]) {
+                        Ok(n) => filled += n,
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                        other => panic!("{other:?}"),
+                    }
+                }
+                assert_eq!(runner.flush_pending_writes_once().unwrap(), None);
+                assert!(result.try_recv().is_err());
+                peer.read_exact(&mut vec![0; filled]).unwrap();
+            }
+            allowed.store(false, Ordering::SeqCst);
+            assert_eq!(runner.flush_pending_writes_once().unwrap(), None);
+            assert_eq!(
+                result.try_recv().unwrap().unwrap_err().to_string(),
+                "changed"
+            );
+            assert_eq!(runner.current_write_offset, 0);
+            drop(runner);
+            let mut bytes = String::new();
+            peer.read_to_string(&mut bytes).unwrap();
+            assert_eq!(bytes, if partial { "/vo" } else { "" });
+        }
     }
 
     #[test]

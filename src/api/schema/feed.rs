@@ -8,6 +8,11 @@ use serde::{Deserialize, Serialize};
 /// A managed answer (or a legacy answer whose script removed its card) has the stable
 /// id `<id>/<answer>`, where `<answer>` is the token in the reply. It cannot be
 /// answered again.
+///
+/// One card's thread is every entry of its `source` whose `id`, up to any `/`, is the
+/// card's id: the card it asks now and the answers kept for it, each with the card as the
+/// owner answered it. Its history is the publisher's, in `history`; the answers, their
+/// receipts and wakes are herdr's.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FeedCardInfo {
     pub source: String,
@@ -47,6 +52,41 @@ pub struct FeedCardInfo {
     /// leaves the field out.
     #[serde(default)]
     pub images: Vec<FeedCardImage>,
+    /// The steps of the card's own `history` field that can be shown, in the order its
+    /// publisher listed them (at most its last 100); see [`FeedHistoryStep`]. It is the
+    /// publisher's account, served as written: herdr keeps no history of its own and
+    /// decides nothing from it. The card a thread asks now carries the newest history its
+    /// publisher wrote; a kept answer carries the history its card had when the owner
+    /// answered it. Always sent, empty when there is none, so a client can tell a server
+    /// that lists it from an older one, which leaves the field out.
+    #[serde(default)]
+    pub history: Vec<FeedHistoryStep>,
+    /// Why steps of the card's `history` field are not in `history`, when any are not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_error: Option<String>,
+}
+
+/// One step of a card's history, as its publisher wrote it in the card's optional
+/// `history` list: `{"at", "kind", "text"?, "by"?, "generation"?}`; other fields are
+/// ignored. A step that doesn't fit this is left out, and `history_error` says so. The
+/// publisher keeps its list short: a card larger than 256 KiB is not served at all.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedHistoryStep {
+    /// When it happened, by the publisher's account: its RFC 3339 time, to the second, in
+    /// UTC.
+    pub at: String,
+    /// What kind of step: a lowercase word of at most 32 letters, digits, `_` or `-`
+    /// (`progress`, `merged`, `deployed`, `validated`, `failed`, `blocked`, `note`, ...).
+    pub kind: String,
+    /// What happened, for the owner; at most 2000 characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Who did it, as the publisher names it; at most 64 characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    /// The `receipt_generation` of the question the step is about, when it says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<String>,
 }
 
 /// One image of a card's question, as `feed.list` lists it ([`FeedCardInfo::images`]).

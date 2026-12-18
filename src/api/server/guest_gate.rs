@@ -2352,6 +2352,20 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn guests_cannot_manage_or_list_voice_calls_even_for_their_agent() {
+        let harness = start("voice-denied");
+        let guest = harness.admit();
+        for request in [
+            json!({"id":"1","method":"voice.call.start","params":{"target":"llm-opt"}}),
+            json!({"id":"2","method":"voice.call.stop","params":{"call_id":"abc"}}),
+            json!({"id":"3","method":"voice.call.status","params":{}}),
+        ] {
+            let lines = harness.call(&guest, request.clone());
+            assert_eq!(code(&lines), "guest_forbidden", "{request} -> {lines:?}");
+        }
+    }
+
+    #[test]
     fn guests_cannot_check_for_server_updates() {
         let harness = start("denied");
         let guest = harness.admit();

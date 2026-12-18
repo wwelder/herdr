@@ -143,6 +143,17 @@ fn protocol_schema_document() -> serde_json::Value {
 }
 
 #[test]
+fn voice_call_is_optional_and_the_process_probe_is_private() {
+    let legacy: ServerCapabilities =
+        serde_json::from_value(serde_json::json!({"live_handoff": false})).unwrap();
+    assert!(!legacy.voice_call);
+    assert!(serde_json::from_value::<Request>(serde_json::json!({
+        "id": "probe", "method": "voice.call.probe", "params": {"target": "fleet"}
+    }))
+    .is_err());
+}
+
+#[test]
 fn request_uses_dot_method_names() {
     let request = Request {
         id: "req_1".into(),
@@ -1325,6 +1336,7 @@ fn success_response_round_trips() {
                 prompt_log: false,
                 agent_prompt_into_empty_box: false,
                 agent_prompt_into_empty_box_agents: Vec::new(),
+                voice_call: false,
             }),
         },
     };

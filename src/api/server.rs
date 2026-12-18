@@ -70,6 +70,8 @@ mod peer_channel_tests;
 mod stream_read;
 #[cfg(test)]
 mod subscription_socket_tests;
+#[cfg(unix)]
+mod voice;
 
 /// The single-writer claim on a gram `upload_id`, held by every writer:
 /// `gram.upload.stream` for a channel's lifetime, `gram.upload_chunk` for one
@@ -291,6 +293,7 @@ pub(crate) fn default_capabilities() -> Option<ServerCapabilities> {
             .iter()
             .map(|&agent| crate::detect::agent_label(agent).to_string())
             .collect(),
+        voice_call: cfg!(unix),
     })
 }
 
@@ -3041,6 +3044,22 @@ fn handle_request(
         );
     }
 
+    // Owner-only, local to this host. Keep the startup and hangup waits
+    // on the connection thread, so the detached host can use the API itself.
+    if matches!(
+        request.method,
+        Method::VoiceCallStart(_) | Method::VoiceCallStop(_) | Method::VoiceCallStatus(_)
+    ) {
+        #[cfg(unix)]
+        return voice::handle(request, api_tx);
+        #[cfg(not(unix))]
+        return error_response_json(
+            request.id,
+            "unsupported",
+            "voice calls require a Unix host".into(),
+        );
+    }
+
     dispatch_to_app(request, api_tx, None, response_write_complete, None)
 }
 
@@ -4257,6 +4276,7 @@ mod tests {
                 prompt_log: false,
                 agent_prompt_into_empty_box: false,
                 agent_prompt_into_empty_box_agents: Vec::new(),
+                voice_call: false,
             }),
             None,
             None,
@@ -5778,6 +5798,10 @@ mod federation_tests {
             ("gram.get_file_chunk", Denied),
             ("gram.relay", Denied),
             ("gram.relay_status", Denied),
+            ("voice.call.start", Denied),
+            ("voice.call.stop", Denied),
+            ("voice.call.status", Denied),
+            ("voice.call.probe", Denied),
             ("guest.invite.create", Denied),
             ("guest.list", Denied),
             ("guest.revoke", Denied),
@@ -8153,6 +8177,9 @@ mod federation_tests {
 
         // Owner-only methods are refused, naming the method.
         for json in [
+            r#"{"id":"1","method":"voice.call.start","params":{"target":"builder"}}"#,
+            r#"{"id":"1","method":"voice.call.stop","params":{"call_id":"c"}}"#,
+            r#"{"id":"1","method":"voice.call.status","params":{}}"#,
             r#"{"id":"1","method":"server.reload_config","params":{}}"#,
             r#"{"id":"1","method":"server.stop","params":{}}"#,
             r#"{"id":"1","method":"plugin.link","params":{"path":"/tmp"}}"#,

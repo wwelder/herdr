@@ -244,4 +244,7 @@ pub struct ServerCapabilities {
     /// kind is refused with `input_box_unread`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agent_prompt_into_empty_box_agents: Vec<String>,
+    /// Supports owner-only live calls to local agy agents.
+    #[serde(default)]
+    pub voice_call: bool,
 }

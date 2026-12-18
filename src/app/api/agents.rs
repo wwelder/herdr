@@ -96,6 +96,42 @@ impl App {
         )
     }
 
+    /// Resolve one local pane and its current agent atomically. The connection
+    /// thread does the process inspection and waits for the host off the app loop.
+    #[cfg(unix)]
+    pub(super) fn handle_voice_call_probe(&self, id: String, target: &str) -> String {
+        let (ws_idx, pane) = match self.parse_current_public_pane_id(target) {
+            Some(pane) => pane,
+            None => match self.resolve_agent_target(target) {
+                Ok(resolved) => (resolved.ws_idx, resolved.pane_id),
+                Err(err) => return encode_error_body(id, self.agent_target_error_body(err)),
+            },
+        };
+        let Some(pane_id) = self.public_pane_id(ws_idx, pane) else {
+            return agent_not_found(id, target);
+        };
+        let terminal = self.state.workspaces[ws_idx]
+            .terminal_id(pane)
+            .and_then(|terminal_id| self.state.terminals.get(terminal_id));
+        let Some(terminal) = terminal.filter(|terminal| {
+            terminal.effective_known_agent() == Some(crate::detect::Agent::Antigravity)
+        }) else {
+            return encode_error(id, "voice_not_agy", "voice calls require an agy pane");
+        };
+        let agent = terminal.agent_name.clone().unwrap_or_else(|| "agy".into());
+        let shell_pid = self
+            .lookup_runtime_sender(ws_idx, pane)
+            .and_then(|runtime| runtime.child_pid());
+        encode_success(
+            id,
+            ResponseResult::VoiceCallProbed {
+                pane_id,
+                agent,
+                shell_pid,
+            },
+        )
+    }
+
     /// Internal guest-gate lookup. `running` is the same live-agent check
     /// `agent.prompt` applies: a known agent, no launch pending, and the agent
     /// still the pane's foreground process.

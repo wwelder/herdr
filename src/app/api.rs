@@ -1828,6 +1828,10 @@ impl App {
             Method::GramRelayStatus(_) => return self.handle_gram_relay_status(request.id),
             Method::FenceScoped(params) => return self.handle_fence_scoped(request.id, params),
             #[cfg(unix)]
+            Method::VoiceCallProbe(params) => {
+                return self.handle_voice_call_probe(request.id, &params.target);
+            }
+            #[cfg(unix)]
             Method::GuestAgentProbe(params) => {
                 return self.handle_guest_agent_probe(request.id, params);
             }

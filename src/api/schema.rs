@@ -25,6 +25,7 @@ pub mod tabs;
 pub mod topics;
 pub mod transcript;
 pub mod update;
+pub mod voice;
 pub mod workspaces;
 pub mod worktrees;
 
@@ -52,6 +53,7 @@ pub use tabs::*;
 pub use topics::*;
 pub use transcript::*;
 pub use update::*;
+pub use voice::*;
 pub use workspaces::*;
 pub use worktrees::*;
 
@@ -318,6 +320,14 @@ operations::define_operations! {
     AgentTopicsDismissSuggestion(AgentTopicSuggestionTarget) => "agent.topics.dismiss_suggestion", false, false;
     /// Ask an omp agent to review its main conversation and suggest topics.
     AgentTopicsOrganise(AgentTopicsOrganiseParams) => "agent.topics.organise", false, false;
+    /// Owner only, local to this server.
+    VoiceCallStart(VoiceCallStartParams) => "voice.call.start", false, false;
+    VoiceCallStop(VoiceCallStopParams) => "voice.call.stop", false, false;
+    VoiceCallStatus(VoiceCallStatusParams) => "voice.call.status", false, false;
+    /// Internal lookup only. Never accept a client-supplied process id.
+    #[serde(skip)]
+    #[schemars(skip)]
+    VoiceCallProbe(VoiceCallStartParams) => "voice.call.probe", false, false, cfg(unix);
 }
 
 impl Method {

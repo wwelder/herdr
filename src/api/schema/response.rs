@@ -44,9 +44,25 @@ pub struct ErrorResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[schemars(transform = describe_error_data)]
 pub struct ErrorBody {
     pub code: String,
     pub message: String,
+}
+
+// Method-specific error data is additive. Existing clients can still parse
+// every error with just the common code and message.
+fn describe_error_data(schema: &mut schemars::Schema) {
+    if let Some(properties) = schema.get_mut("properties") {
+        properties["data"] = serde_json::json!({
+            "type": "object",
+            "description": "For voice_busy, the active call and pane if already published by the host.",
+            "properties": {
+                "active_call_id": {"type": ["string", "null"]},
+                "active_pane_id": {"type": ["string", "null"]}
+            }
+        });
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -793,6 +809,16 @@ pub enum ResponseResult {
         attempt: Option<UpdateAttempt>,
     },
     Ok {},
+    VoiceCallStarted(super::voice::VoiceCallStartResult),
+    VoiceCallStopped(super::voice::VoiceCallStopResult),
+    VoiceCallStatus(super::voice::VoiceCallStatusResult),
+    #[cfg(unix)]
+    #[schemars(skip)]
+    VoiceCallProbed {
+        pane_id: String,
+        agent: String,
+        shell_pid: Option<u32>,
+    },
 }
 
 /// A staged (built, not-yet-running) daemon build, as returned to a client.

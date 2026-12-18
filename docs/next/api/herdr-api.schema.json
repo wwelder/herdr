@@ -10,6 +10,24 @@
             "code": {
               "type": "string"
             },
+            "data": {
+              "description": "For voice_busy, the active call and pane if already published by the host.",
+              "properties": {
+                "active_call_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "active_pane_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "type": "object"
+            },
             "message": {
               "type": "string"
             }
@@ -7230,6 +7248,40 @@
           ],
           "type": "string"
         },
+        "VoiceCallStartParams": {
+          "properties": {
+            "target": {
+              "description": "A local public pane id or agent name.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "target"
+          ],
+          "type": "object"
+        },
+        "VoiceCallStatusParams": {
+          "properties": {
+            "call_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "VoiceCallStopParams": {
+          "properties": {
+            "call_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "call_id"
+          ],
+          "type": "object"
+        },
         "WorkspaceCloseParams": {
           "properties": {
             "close_group": {
@@ -10587,6 +10639,55 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/AgentTopicsOrganiseParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Owner only, local to this server.",
+          "properties": {
+            "method": {
+              "const": "voice.call.start",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/VoiceCallStartParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "voice.call.stop",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/VoiceCallStopParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "method": {
+              "const": "voice.call.status",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/VoiceCallStatusParams"
             }
           },
           "required": [
@@ -15088,6 +15189,24 @@
           "properties": {
             "code": {
               "type": "string"
+            },
+            "data": {
+              "description": "For voice_busy, the active call and pane if already published by the host.",
+              "properties": {
+                "active_call_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "active_pane_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "type": "object"
             },
             "message": {
               "type": "string"
@@ -22479,6 +22598,45 @@
                 "type"
               ],
               "type": "object"
+            },
+            {
+              "$ref": "#/schemas/success_response/$defs/VoiceCallStartResult",
+              "properties": {
+                "type": {
+                  "const": "voice_call_started",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "$ref": "#/schemas/success_response/$defs/VoiceCallStopResult",
+              "properties": {
+                "type": {
+                  "const": "voice_call_stopped",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
+            },
+            {
+              "$ref": "#/schemas/success_response/$defs/VoiceCallStatusResult",
+              "properties": {
+                "type": {
+                  "const": "voice_call_status",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type"
+              ],
+              "type": "object"
             }
           ]
         },
@@ -22721,6 +22879,11 @@
             "turn_origin": {
               "default": false,
               "description": "Tracks who started each turn: `input_source` on owner writes,\n`turn_origin` on completed turns, `notify_finishes_mine_only` on\ndevice registration and `origin` on transcript user entries.",
+              "type": "boolean"
+            },
+            "voice_call": {
+              "default": false,
+              "description": "Supports owner-only live calls to local agy agents.",
               "type": "boolean"
             }
           },
@@ -23956,6 +24119,151 @@
           },
           "required": [
             "label"
+          ],
+          "type": "object"
+        },
+        "VoiceCallInfo": {
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "attached": {
+              "type": "boolean"
+            },
+            "call_id": {
+              "type": "string"
+            },
+            "ended_unix_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "muted": {
+              "type": "boolean"
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "pid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "port": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "started_unix_ms": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "state": {
+              "type": "string"
+            },
+            "v": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "v",
+            "call_id",
+            "pane_id",
+            "agent",
+            "port",
+            "pid",
+            "state",
+            "attached",
+            "muted",
+            "started_unix_ms"
+          ],
+          "type": "object"
+        },
+        "VoiceCallStartResult": {
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "attach": {
+              "description": "Command and arguments for a separate binary audio channel.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "call_id": {
+              "type": "string"
+            },
+            "pane_id": {
+              "type": "string"
+            },
+            "port": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "state": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "call_id",
+            "pane_id",
+            "agent",
+            "port",
+            "state",
+            "attach"
+          ],
+          "type": "object"
+        },
+        "VoiceCallStatusResult": {
+          "properties": {
+            "calls": {
+              "description": "Active and recently ended calls, newest start first.",
+              "items": {
+                "$ref": "#/schemas/success_response/$defs/VoiceCallInfo"
+              },
+              "type": "array"
+            },
+            "port": {
+              "format": "uint16",
+              "maximum": 65535,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "calls",
+            "port"
+          ],
+          "type": "object"
+        },
+        "VoiceCallStopResult": {
+          "properties": {
+            "call_id": {
+              "type": "string"
+            },
+            "state": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "call_id",
+            "state"
           ],
           "type": "object"
         },

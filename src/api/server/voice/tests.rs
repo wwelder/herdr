@@ -1,0 +1,370 @@
+use super::*;
+use crate::api::server::remote_gate::test_app;
+use crate::detect::AgentState;
+use serde_json::{json, Value};
+use std::cell::{Cell, RefCell};
+use std::fs;
+
+struct FakeHost {
+    app: test_app::Harness,
+    mic: Option<Option<String>>,
+    lookups: Cell<usize>,
+    spawns: Cell<usize>,
+    end_reason: Option<&'static str>,
+    socket_error: bool,
+    stops: RefCell<Vec<&'static str>>,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+fn fixture(id: &str, started: u64) -> CallStatus {
+    CallStatus {
+        v: 1,
+        call_id: id.into(),
+        pane_id: "w2:p1".into(),
+        agent: "fleet".into(),
+        port: voice::voice_port(),
+        pid: std::process::id(),
+        state: "listening".into(),
+        attached: true,
+        muted: false,
+        started_unix_ms: started,
+        ended_unix_ms: None,
+        reason: None,
+    }
+}
+
+impl FakeHost {
+    fn new() -> Self {
+        let app = test_app::start("voice");
+        app.with_granted_terminal(|terminal| {
+            // Changing the harness's Pi occupant releases its name. Give the
+            // new agy occupant a matching session before naming it.
+            terminal.set_detected_state(Some(Agent::Antigravity), AgentState::Idle);
+            terminal.set_persisted_agent_session(crate::agent_resume::PersistedAgentSession {
+                source: "herdr".into(),
+                agent: "agy".into(),
+                session_ref: crate::agent_resume::AgentSessionRef::id("voice-test").unwrap(),
+            });
+            terminal.set_agent_name("llm-opt".into());
+        });
+        Self {
+            app,
+            mic: Some(Some(format!("127.0.0.1:{}", voice::voice_port()))),
+            lookups: Cell::default(),
+            spawns: Cell::default(),
+            end_reason: None,
+            socket_error: false,
+            stops: RefCell::default(),
+        }
+    }
+
+    fn write(&self, call: &CallStatus) {
+        let dir = &self.app.dir.0;
+        fs::create_dir_all(dir).unwrap();
+        fs::write(
+            dir.join(format!("{}.json", call.call_id)),
+            serde_json::to_vec(call).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn request(&self, method: &str, params: Value) -> Value {
+        let request = serde_json::from_value(json!({
+            "method": format!("voice.call.{method}"), "params": params, "id": "test"
+        }))
+        .unwrap();
+        let response = handle_with(request, &self.app.api_tx, self);
+        let value: Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(value["id"], "test");
+        if value.get("result").is_some() {
+            serde_json::from_str::<SuccessResponse>(&response).unwrap();
+        }
+        value
+    }
+
+    fn start(&self, target: &str) -> Value {
+        self.request("start", json!({"target": target}))
+    }
+
+    fn end(&self, call_id: &str) {
+        let mut call = voice::read_status(&self.app.dir.0, call_id).unwrap();
+        call.state = "ended".into();
+        call.ended_unix_ms = Some(now_ms());
+        call.reason = Some("hangup".into());
+        self.write(&call);
+    }
+}
+
+impl CallHost for FakeHost {
+    fn dir(&self) -> io::Result<PathBuf> {
+        Ok(self.app.dir.0.clone())
+    }
+
+    fn microphone(&self, _: Option<u32>) -> Result<Option<Option<String>>, Failure> {
+        self.lookups.set(self.lookups.get() + 1);
+        Ok(self.mic.clone())
+    }
+
+    fn spawn(&self, command: Command) -> io::Result<u32> {
+        self.spawns.set(self.spawns.get() + 1);
+        assert_eq!(
+            command.get_program(),
+            std::env::current_exe().unwrap().as_os_str()
+        );
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        let id = args[2];
+        assert_eq!(id.len(), 32);
+        assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(
+            args,
+            [
+                "voice-call-host",
+                "--call-id",
+                id,
+                "--pane",
+                &self.app.pane_ids[0],
+                "--agent-label",
+                "llm-opt",
+                "--port",
+                &voice::voice_port().to_string(),
+                "--dir",
+                self.app.dir.0.to_str().unwrap(),
+                "--api-socket",
+                crate::api::socket_path().to_str().unwrap(),
+            ]
+        );
+        let mut call = fixture(id, now_ms());
+        call.pane_id = args[4].into();
+        call.agent = args[6].into();
+        call.state = "starting".into();
+        if let Some(reason) = self.end_reason {
+            if reason == "busy" {
+                self.write(&fixture("winner", now_ms()));
+            }
+            call.state = "ended".into();
+            call.reason = Some(reason.into());
+            call.ended_unix_ms = Some(now_ms());
+        }
+        self.write(&call);
+        Ok(call.pid)
+    }
+
+    fn hangup(&self, dir: &Path, call_id: &str) -> io::Result<()> {
+        assert_eq!(dir, self.app.dir.0);
+        self.stops.borrow_mut().push("hangup");
+        if self.socket_error {
+            return Err(io::ErrorKind::ConnectionRefused.into());
+        }
+        self.end(call_id);
+        Ok(())
+    }
+
+    fn terminate(&self, pid: u32, call_id: &str) -> io::Result<()> {
+        assert_eq!(pid, std::process::id());
+        self.stops.borrow_mut().push("terminate");
+        self.end(call_id);
+        Ok(())
+    }
+}
+
+#[test]
+fn checks_target_and_agent_before_environment_then_busy_before_spawn() {
+    let mut host = FakeHost::new();
+    host.write(&fixture("active", now_ms()));
+    let correct = host.mic.take();
+    host.mic = Some(None);
+    assert_eq!(host.start("absent")["error"]["code"], "agent_not_found");
+    assert_eq!(host.start("other-agent")["error"]["code"], "voice_not_agy");
+    assert_eq!(
+        host.start(&host.app.pane_ids[1])["error"]["code"],
+        "voice_not_agy"
+    );
+    assert_eq!(host.lookups.get(), 0);
+
+    let missing = host.start("llm-opt");
+    assert_eq!(missing["error"]["code"], "voice_needs_restart");
+    let message = missing["error"]["message"].as_str().unwrap();
+    assert!(message.contains("agy --conversation <id>"));
+    assert!(message.contains(&format!(
+        "ANTIGRAVITY_MIC=127.0.0.1:{}",
+        voice::voice_port()
+    )));
+    host.mic = Some(Some("192.0.2.1:47130".into()));
+    assert_eq!(
+        host.start("llm-opt")["error"]["code"],
+        "voice_needs_restart"
+    );
+    host.mic = correct;
+    let busy = host.start("llm-opt");
+    assert_eq!(busy["error"]["code"], "voice_busy");
+    assert_eq!(
+        busy["error"]["data"],
+        json!({"active_call_id":"active","active_pane_id":"w2:p1"})
+    );
+    assert_eq!(host.spawns.get(), 0);
+}
+
+#[test]
+fn unreadable_environment_allows_start_by_pane_and_returns_attach_command() {
+    let mut host = FakeHost::new();
+    host.mic = None;
+    let result = &host.start(&host.app.pane_ids[0])["result"];
+    assert_eq!(host.spawns.get(), 1);
+    let id = result["call_id"].as_str().unwrap();
+    assert_eq!(
+        result,
+        &json!({
+            "type":"voice_call_started", "call_id":id, "pane_id":host.app.pane_ids[0],
+            "agent":"llm-opt", "state":"starting", "port":voice::voice_port(),
+            "attach":["herdr","voice-attach","--call",id]
+        })
+    );
+}
+
+#[test]
+fn held_lock_covers_host_startup_and_an_unlocked_file_does_not_block_start() {
+    let host = FakeHost::new();
+    fs::create_dir_all(&host.app.dir.0).unwrap();
+    let path = host.app.dir.0.join("active.lock");
+    fs::write(&path, "starting\n").unwrap();
+    let lock = File::open(path).unwrap();
+    lock.try_lock().unwrap();
+    let busy = host.start("llm-opt");
+    assert_eq!(busy["error"]["code"], "voice_busy");
+    assert_eq!(busy["error"]["data"]["active_call_id"], "starting");
+    assert_eq!(host.spawns.get(), 0);
+    drop(lock);
+    assert_eq!(host.start("llm-opt")["result"]["state"], "starting");
+}
+
+#[test]
+fn maps_host_start_failures_including_losing_a_concurrent_start() {
+    let mut host = FakeHost::new();
+    host.end_reason = Some("port_in_use");
+    assert_eq!(host.start("llm-opt")["error"]["code"], "voice_port_in_use");
+    host.end_reason = Some("error:input_box_has_text");
+    assert_eq!(host.start("llm-opt")["error"]["code"], "voice_start_failed");
+    host.end_reason = Some("busy");
+    let busy = host.start("llm-opt");
+    assert_eq!(busy["error"]["code"], "voice_busy");
+    assert_eq!(
+        busy["error"]["data"],
+        json!({"active_call_id":"winner","active_pane_id":"w2:p1"})
+    );
+    assert_eq!(host.spawns.get(), 3);
+}
+
+#[test]
+fn stop_uses_socket_then_falls_back_and_is_idempotent() {
+    for socket_error in [false, true] {
+        let mut host = FakeHost::new();
+        host.socket_error = socket_error;
+        host.write(&fixture("active", now_ms()));
+        for _ in 0..2 {
+            let reply = host.request("stop", json!({"call_id":"active"}));
+            assert_eq!(
+                reply["result"],
+                json!({
+                    "type":"voice_call_stopped","call_id":"active","state":"ended"
+                })
+            );
+        }
+        let expected = if socket_error {
+            vec!["hangup", "terminate"]
+        } else {
+            vec!["hangup"]
+        };
+        assert_eq!(*host.stops.borrow(), expected);
+    }
+}
+
+#[test]
+fn status_filters_by_id_and_end_time_and_reports_dead_hosts_newest_first() {
+    let host = FakeHost::new();
+    let now = now_ms();
+    let all = || host.request("status", json!({}))["result"].clone();
+    assert_eq!(
+        all(),
+        json!({"type":"voice_call_status","calls":[],"port":voice::voice_port()})
+    );
+    let live = fixture("active", now - DAY_MS * 2);
+    host.write(&live);
+    let mut expired = fixture("old", now - DAY_MS * 3);
+    expired.state = "ended".into();
+    expired.ended_unix_ms = Some(now - DAY_MS - 1);
+    host.write(&expired);
+    let mut recent = fixture("recent", now - DAY_MS - 1);
+    recent.state = "ended".into();
+    recent.ended_unix_ms = Some(now - 10);
+    recent.reason = Some("hangup".into());
+    recent.pid = u32::MAX;
+    host.write(&recent);
+    let mut dead = fixture("gone", now - 5);
+    dead.pid = u32::MAX;
+    host.write(&dead);
+    let result = all();
+    let calls = result["calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0]["call_id"], "gone");
+    assert_eq!(calls[0]["state"], "ended");
+    assert_eq!(calls[0]["reason"], "host_died");
+    assert_eq!(calls[0]["attached"], false);
+    assert!(calls[0]["ended_unix_ms"].is_u64());
+    assert_eq!(calls[1], json!(recent));
+    assert_eq!(calls[2], json!(live));
+    assert_eq!(
+        host.request("status", json!({"call_id":"recent"}))["result"]["calls"],
+        json!([recent])
+    );
+    assert_eq!(
+        host.request("status", json!({"call_id":"old"}))["result"]["calls"],
+        json!([])
+    );
+    assert_eq!(
+        host.request("stop", json!({"call_id":"gone"}))["result"]["state"],
+        "ended"
+    );
+    assert!(host.stops.borrow().is_empty());
+}
+
+#[test]
+fn stop_refuses_unknown_and_invalid_ids_without_signalling_anything() {
+    let host = FakeHost::new();
+    assert_eq!(
+        host.request("stop", json!({"call_id":"missing"}))["error"]["code"],
+        "voice_call_not_found"
+    );
+    for method in ["stop", "status"] {
+        for id in ["", "../elsewhere", "/absolute", "nested/id", "thing.sock"] {
+            assert_eq!(
+                host.request(method, json!({"call_id":id}))["error"]["code"],
+                "invalid_params"
+            );
+        }
+    }
+    assert!(host.stops.borrow().is_empty());
+}
+
+#[test]
+fn normal_exit_wins_a_race_with_a_live_snapshot_and_a_dead_host_allows_a_new_start() {
+    let host = FakeHost::new();
+    let mut snapshot = fixture("previous", now_ms());
+    snapshot.pid = u32::MAX;
+    host.write(&snapshot);
+    host.end(&snapshot.call_id);
+    let final_call = check_host(&host.app.dir.0, snapshot);
+    assert_eq!(final_call.reason.as_deref(), Some("hangup"));
+    let mut orphan = fixture("orphan", now_ms());
+    orphan.pid = u32::MAX;
+    host.write(&orphan);
+    assert_eq!(host.start("llm-opt")["result"]["state"], "starting");
+}

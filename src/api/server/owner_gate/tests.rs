@@ -52,6 +52,10 @@ const TABLE: &[(&str, &str)] = &[
     ("gram.get_file_chunk", "chat"),
     ("gram.relay", "-"),
     ("gram.relay_status", "-"),
+    ("voice.call.start", "terminal"),
+    ("voice.call.stop", "terminal"),
+    ("voice.call.status", "terminal"),
+    ("voice.call.probe", "-"),
     ("guest.invite.create", "terminal"),
     ("guest.list", "terminal"),
     ("guest.revoke", "terminal"),
@@ -309,6 +313,30 @@ fn codes(harness: &Harness, scope: OwnerScope, requests: &[Value]) -> Vec<String
     hang_up_after_reply(reader.get_ref());
     handle.join().unwrap();
     codes
+}
+
+#[test]
+fn voice_calls_require_terminal_scope_and_a_local_target() {
+    let harness = start("owner-voice");
+    let requests = [
+        json!({"id":"1","method":"voice.call.start","params":{"target":"llm-opt"}}),
+        json!({"id":"2","method":"voice.call.start","params":{"target":"remote/llm-opt"}}),
+        json!({"id":"3","method":"voice.call.status","params":{"call_id":"../other"}}),
+        json!({"id":"4","method":"voice.call.stop","params":{"call_id":"../other"}}),
+    ];
+    assert_eq!(
+        codes(&harness, OwnerScope::Chat, &requests),
+        ["owner_forbidden"; 4]
+    );
+    assert_eq!(
+        codes(&harness, OwnerScope::Terminal, &requests),
+        [
+            "voice_not_agy",
+            "owner_forbidden",
+            "invalid_params",
+            "invalid_params"
+        ]
+    );
 }
 
 #[test]
@@ -1098,6 +1126,7 @@ fn ping_advertises_the_menu_flags_the_scope_allows_and_the_host_has() {
         chat.get("agent_session_transfer_harnesses").is_none(),
         "{chat}"
     );
+    assert!(chat.get("voice_call").is_none(), "{chat}");
     assert!(chat.get("guest_relabel").is_none(), "{chat}");
     assert!(chat.get("guest_relabel_rev").is_none(), "{chat}");
 
@@ -1113,6 +1142,7 @@ fn ping_advertises_the_menu_flags_the_scope_allows_and_the_host_has() {
         "{terminal}"
     );
     assert_eq!(terminal["agent_session_transfer"], true, "{terminal}");
+    assert_eq!(terminal["voice_call"], true, "{terminal}");
     assert_eq!(terminal["guest_relabel"], true, "{terminal}");
     assert_eq!(terminal["guest_relabel_rev"], true, "{terminal}");
     assert!(terminal.get("pair_add_key").is_none(), "{terminal}");

@@ -1408,6 +1408,7 @@ impl View<'_> {
                                 title: note.title,
                                 from: note.from,
                                 body: note.body,
+                                voice_lines: None,
                             });
                         }
                     }

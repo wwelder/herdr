@@ -1,0 +1,66 @@
+---
+title: Voice calls
+description: Talk to an agy agent from HerdrUp, resume an existing conversation, and troubleshoot audio connections.
+---
+
+In HerdrUp, open an Antigravity CLI (`agy`) agent in Gram and tap **Call**.
+Leave the agent's input box empty so Herdr can start live voice without
+submitting a draft. You can still type during the call. Use **Mute** to
+pause your microphone and **End** to hang up.
+
+The call uses the microphone and speaker on your device. Herdr carries
+audio over SSH to a local call host on the agent's machine. The talker in
+`agy` answers aloud and can hand requests to the agent in the same
+conversation. Live captions are provisional. When `agy` saves a spoken
+exchange at a handoff or hangup, it appears as a **Voice call** note in the
+transcript.
+
+Only one call can run per host. If your network changes, Herdr keeps the
+call open for 20 seconds while HerdrUp reconnects. The agent hears silence
+during the gap and missed audio is not replayed.
+
+## Set the voice port
+
+New panes export `ANTIGRAVITY_MIC=127.0.0.1:47130` unless the pane already
+inherits a value or the caller supplies one. Despite its name, this address
+carries both microphone and speaker audio. Herdr listens on loopback only
+while a call is active.
+
+To use another port, set `HERDR_VOICE_PORT` in the Herdr **server's**
+environment before starting it. Use a free TCP port from 1 to 65535.
+Missing or invalid values select `47130`. The address in `agy` must match
+the server's port.
+
+## Resume an existing conversation
+
+`agy` reads `ANTIGRAVITY_MIC` at startup. If the agent predates the upgrade
+or the port changed, wait until the agent is idle, note its conversation
+ID, then exit `agy` and restart it once in the same pane. Replace `<id>`
+with that ID and adjust the port if needed.
+
+```bash
+ANTIGRAVITY_MIC=127.0.0.1:47130 agy --conversation <id>
+```
+
+This keeps the conversation history. Herdr never restarts the agent for
+you when you call. If you use `agent.start` for `agy`, Herdr includes the
+address even in a shell opened before the upgrade.
+
+## Interrupt the talker
+
+By default, `agy` mutes the microphone while it speaks. Enter
+`/voice duplex on` in `agy` to interrupt it mid-reply. This is a **host-wide
+agy setting** that affects other conversations on the same machine.
+Use headphones if the talker hears itself. Enter `/voice duplex off` to
+restore half duplex.
+
+## Troubleshooting
+
+| Symptom | What to do |
+| --- | --- |
+| `voice_needs_restart` | Check the address and resume the same conversation as described above. Changing a shell variable cannot update an already running `agy`. |
+| `voice_busy` | Return to the active call or end it before calling another agent on this host. |
+| `voice_port_in_use` or `port_in_use` | Another process holds the loopback port. Free it or choose a different `HERDR_VOICE_PORT` and restart the server and `agy` with matching ports. |
+| `agy_did_not_connect` | One or both audio connections failed to open within 10 seconds. Check the agent pane for an error, verify the address, and retry with the input box visible and empty. |
+
+For client integration, see the [Socket API](/docs/socket-api/#voice-calls).

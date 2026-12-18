@@ -73,6 +73,7 @@ mod ui;
 mod update;
 #[cfg(unix)]
 mod voice;
+mod voice_env;
 mod workspace;
 mod worktree;
 

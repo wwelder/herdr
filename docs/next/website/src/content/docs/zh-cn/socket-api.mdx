@@ -103,6 +103,7 @@ herdr pane read w1:p2 --source recent --lines 50
 | 弹窗 | `popup.close` |
 | 布局 | `layout.export`、`layout.apply`、`layout.set_split_ratio` |
 | 智能体 | `agent.list`、`agent.get`、`agent.read`、`agent.explain`、`agent.send_keys`、`agent.prompt`、`agent.wait`、`agent.rename`、`agent.focus`、`agent.start`、`agent.transfer_session` |
+| 语音通话 | `voice.call.start`、`voice.call.stop`、`voice.call.status` |
 | 事件 | `events.subscribe`、`events.wait` |
 | 集成 | `integration.install`、`integration.uninstall` |
 | 插件 | `plugin.link`、`plugin.list`、`plugin.unlink`、`plugin.enable`、`plugin.disable`、`plugin.action.list`、`plugin.action.invoke`、`plugin.log.list`、`plugin.pane.open`、`plugin.pane.focus`、`plugin.pane.close` |
@@ -319,6 +320,93 @@ Worktree 方法把 Git 检出作为 Herdr 工作区管理。`worktree.create` �
 Worktree 命令也发出生命周期事件。`worktree.create` 发出 `workspace.created`、`tab.created`、`pane.created` 和 `worktree.created`。`worktree.open` 发出 `worktree.opened`,并在打开新的 Herdr 工作区时同时发出工作区/标签页/窗格创建事件。`worktree.remove` 发出 `worktree.removed`;如果关联的工作区仍然打开,还会发出 `workspace.closed`。
 
 当关联的 worktree 工作区仍然打开时，父工作区只有在 `workspace.close` 的 params 中包含 `"close_group": true` 时才会被关闭；缺少显式关闭组意图时会返回 `workspace_group_close_required`。显式关闭组时，每个被关闭的工作区都会发出一个 `workspace.closed` 事件。
+
+## 语音通话
+
+先检查 `ping` 是否返回 `capabilities.voice_call: true`。只有所有者能控制本机的通话。
+访客、受隔离策略限制的客户端和联邦对等端均无权调用。设置和故障排查请参阅
+[语音通话](/zh-cn/docs/voice-calls/)。
+
+### 通话控制
+
+| 方法 | 参数 | 结果示例 |
+| --- | --- | --- |
+| `voice.call.start` | `{"target":"fleet"}`，可指定窗格 ID 或智能体名称。 | `{"call_id":"c1","pane_id":"w1:p2","agent":"fleet","port":47130,"state":"starting","attach":["herdr","voice-attach","--call","c1"]}` |
+| `voice.call.stop` | `{"call_id":"c1"}` | `{"call_id":"c1","state":"ended"}` |
+| `voice.call.status` | `{}`，或用 `{"call_id":"c1"}` 查询一通电话。 | 无记录时为 `{"calls":[],"port":47130}`。 |
+
+`voice.call.start` 检查目标并启动独立的通话进程，最多等待 2 秒，直到进程进入
+`starting` 状态或启动失败。成功返回后请立即连接。通话进程只在输入框为空时
+提交 `/voice live`，并等待最多 10 秒，让 agy 建立两条音频连接。
+
+| 启动错误 | 含义 |
+| --- | --- |
+| `agent_not_found` | 找不到与目标匹配的窗格。 |
+| `voice_not_agy` | 识别到的智能体不是 `agy`。 |
+| `voice_needs_restart` | 运行中的智能体缺少 `ANTIGRAVITY_MIC`，或其值与 `127.0.0.1:<port>` 不符。如果 Herdr 无法读取环境，则允许尝试启动。 |
+| `voice_busy` | 主机已有通话。错误数据中包含 `active_call_id` 和 `active_pane_id`。并发启动导致的 `busy` 也返回此错误码。 |
+| `voice_port_in_use` | 通话进程无法绑定回环端口（`port_in_use`）。 |
+
+`voice.call.stop` 请求挂断，最多等待 4 秒让通话进入 `ended` 状态。对已结束的
+通话可重复调用。`voice.call.status` 按从新到旧的顺序列出当前通话和过去 24 小时
+内结束的通话。如果记录显示通话仍在进行，但通话进程已消失，则返回 `ended` 和
+`reason: "host_died"`。`calls` 中每条记录的结构如下。
+
+```json
+{
+  "v": 1, "call_id": "c1", "pane_id": "w1:p2", "agent": "fleet",
+  "port": 47130, "pid": 1234, "state": "listening", "attached": true,
+  "muted": false, "started_unix_ms": 1797552000000,
+  "ended_unix_ms": null, "reason": null
+}
+```
+
+### 音频帧与控制帧
+
+在同一主机上，通过不分配 PTY 的 SSH exec 通道执行返回的 `attach` 命令
+（`herdr voice-attach --call <call_id>`）。`--active` 可选择当前通话。
+将帧写入 stdin，从 stdout 读取帧。格式为 `[type: u8][length: u32 little-endian][payload]`。
+类型是一个 ASCII 字节，长度按载荷字节数计算。长度超过 1 MiB 会关闭连接。
+JSON 使用 UTF-8，PCM 使用有符号 16 位小端单声道格式。
+
+| 方向 | 类型 | 载荷 |
+| --- | --- | --- |
+| 客户端到主机 | `M` | 16,000 Hz 麦克风 PCM，每帧最多 64 KiB，通常为 640 字节（20 毫秒）。 |
+| 客户端到主机 | `C` | `{"op":"hello","client":"herdrup/<ver>"}`、`{"op":"mute"}`、`{"op":"unmute"}`、`{"op":"hangup"}` 或 `{"op":"ping","t":1234}`（毫秒）。 |
+| 主机到客户端 | `A` | 原样转发 agy 的扬声器 PCM，采样率为 `speaker_rate`（通常为 24,000 Hz）。 |
+| 主机到客户端 | `S` | 连接时和每次状态变化时发送状态，且每秒至少发送一次。 |
+| 主机到客户端 | `P` | Pong `{"t":1234}` 原样返回 ping 的时间戳。 |
+
+典型的 `S` 帧包含以下字段。
+
+```json
+{
+  "v": 1, "call_id": "c1", "pane_id": "w1:p2", "agent": "fleet",
+  "state": "listening", "muted": false, "user_caption": null,
+  "agent_caption": null, "elapsed_ms": 1234, "mic_rate": 16000,
+  "speaker_rate": 24000, "reason": null
+}
+```
+
+`state` 的取值为 `starting`、`listening`、`speaking`、`thinking`、`muted`、
+`reconnecting` 或 `ended`。字幕可用时为字符串，否则为 `null`。
+`reason` 为 `null`、`hangup`、`agy_ended`、`connection_lost`、
+`agy_did_not_connect`、`port_in_use` 或 `error:<text>`。连接未知或已结束的
+通话时，命令只写入一帧 `S`，内容为
+`{"v":1,"call_id":"c1","state":"ended","reason":"no_such_call"}`，随后以退出码 2 结束。
+
+主机收到扬声器音频帧后的 400 毫秒内报告 `speaking`。其他时间每秒检查两次
+agy 的实时状态，智能体工作时报告 `thinking`。用户字幕来自实时状态行。
+智能体字幕取自输入框上方对话记录中最后一个可读取的非空行。
+
+新连接会替换旧连接。断开时，状态显示 `reconnecting`。
+请在 20 秒内使用同一通话 ID 重新连接，否则通话会以 `connection_lost` 结束。
+
+agy 保存语音对话后，`agent.transcript` 会返回一条 `note`，其中包含
+`source: "voice_call"`、`title: "Voice call"` 和可读的 `body`。
+可选的 `voice_lines` 按发言顺序列出
+`{"role":"user","at":"2026-12-17T17:59:13-08:00","text":"Hello"}` 这样的对象。
+角色为 `user` 或 `talker`，时间戳保留原时区偏移量。
 
 ## 智能体视图查询
 

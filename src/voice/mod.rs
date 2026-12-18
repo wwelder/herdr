@@ -31,11 +31,7 @@ fn ensure_dir(dir: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn voice_port() -> u16 {
-    std::env::var("HERDR_VOICE_PORT")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .filter(|port| *port != 0)
-        .unwrap_or(47130)
+    crate::voice_env::configured_port()
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]

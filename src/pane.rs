@@ -256,6 +256,10 @@ fn apply_pane_launch_env(cmd: &mut CommandBuilder, launch_env: &PaneLaunchEnv) {
     cmd.env(crate::HERDR_ENV_VAR, crate::HERDR_ENV_VALUE);
     crate::integration::apply_pane_base_env(cmd);
     crate::platform::apply_pane_runtime_marker(cmd);
+    // The builder already holds both the inherited environment and launch overrides.
+    if cmd.get_env(crate::voice_env::MIC_ENV).is_none() {
+        cmd.env(crate::voice_env::MIC_ENV, crate::voice_env::mic_address());
+    }
     match &launch_env.identity {
         PaneLaunchIdentity::Inherit => {}
         PaneLaunchIdentity::Managed {
@@ -5170,6 +5174,32 @@ mod tests {
         assert_eq!(
             explicit.get_env(FISH_HANDLE_REFLOW_ENV_VAR),
             Some(OsStr::new("1"))
+        );
+    }
+
+    #[test]
+    fn pane_launch_env_defaults_the_mic_only_when_absent() {
+        let mut cmd = CommandBuilder::new("shell");
+        cmd.env_remove("ANTIGRAVITY_MIC");
+        apply_pane_launch_env(&mut cmd, &PaneLaunchEnv::default());
+        assert_eq!(
+            cmd.get_env("ANTIGRAVITY_MIC"),
+            Some(OsStr::new(&crate::voice_env::mic_address()))
+        );
+
+        cmd.env("ANTIGRAVITY_MIC", "inherited:4713");
+        apply_pane_launch_env(&mut cmd, &PaneLaunchEnv::default());
+        assert_eq!(
+            cmd.get_env("ANTIGRAVITY_MIC"),
+            Some(OsStr::new("inherited:4713"))
+        );
+
+        let launch =
+            PaneLaunchEnv::from_extra(vec![("ANTIGRAVITY_MIC".into(), "explicit:1234".into())]);
+        apply_pane_launch_env(&mut cmd, &launch);
+        assert_eq!(
+            cmd.get_env("ANTIGRAVITY_MIC"),
+            Some(OsStr::new("explicit:1234"))
         );
     }
 

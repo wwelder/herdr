@@ -559,27 +559,77 @@ fn mute_waits_for_consistent_live_evidence_and_bounds_retries() {
         desired: true,
         ..Mute::default()
     };
+    let now = Instant::now();
     for row in [
         "starting",
         "● Live 00:01 · listening",
         "● Live 00:01 · muted · f6 mute · esc hang up",
         "● Live 00:01 · listening · f6 unmute · f7 hang up",
     ] {
-        assert_eq!(gate.observe(Snapshot::parse(row).muted), None);
+        assert_eq!(gate.observe(&Snapshot::parse(row), now), None);
     }
     let live = Snapshot::parse("● Live 00:06 · listening · You: hello · f6 mute · f7 hang up");
     let muted = Snapshot::parse("● Live 00:35 · muted · f6 unmute · esc hang up");
-    for _ in 0..3 {
-        assert_eq!(gate.observe(live.muted), Some(VoiceAction::Mute));
-        assert_eq!(gate.observe(live.muted), None);
-    }
-    assert_eq!(gate.observe(live.muted), None);
-    assert_eq!(gate.observe(muted.muted), None);
-    assert_eq!(gate.observe(live.muted), Some(VoiceAction::Mute));
+    assert_eq!(gate.observe(&live, now), Some(VoiceAction::Mute));
+    assert_eq!(gate.observe(&live, now + Mute::RETRY), None, "frozen row");
+    gate.rearm(true);
+    assert_eq!(
+        gate.observe(&live, now + Mute::RETRY),
+        Some(VoiceAction::Mute)
+    );
+    assert_eq!(gate.observe(&muted, now + Mute::RETRY), None);
 
     let mut unmute = Mute::default();
-    assert_eq!(unmute.observe(live.muted), None);
-    assert_eq!(unmute.observe(muted.muted), Some(VoiceAction::Unmute));
+    assert_eq!(unmute.observe(&live, now), None);
+    for attempt in 0..8 {
+        let mut stale = muted.clone();
+        stale.live_clock = Some(format!("00:{attempt:02}"));
+        let at = now + Mute::RETRY * attempt;
+        assert_eq!(unmute.observe(&stale, at), Some(VoiceAction::Unmute));
+        stale.live_clock = Some("changed".into());
+        assert_eq!(
+            unmute.observe(&stale, at + Duration::from_millis(1499)),
+            None
+        );
+    }
+    assert_eq!(unmute.observe(&live, now + Mute::RETRY * 8), None);
+}
+
+#[tokio::test]
+async fn voice_unmute_mismatch_is_visible_and_recovers_after_ignored_retries() {
+    let host = Host::start().await;
+    let mut phone = host.attach().await;
+    let (_mic, _speaker) = host.agy().await;
+    let initial = phone_state(&mut phone, "listening").await;
+    assert!(initial["agy_muted"].is_null());
+    host.api.ignore_toggles.store(true, Ordering::Relaxed);
+    *host.api.screen.lock().unwrap() =
+        Snapshot::parse("● Live 00:35 · muted · f6 unmute · esc hang up");
+    let mismatch = phone_state(&mut phone, "listening").await;
+    assert_eq!(mismatch["muted"], false);
+    assert_eq!(mismatch["agy_muted"], true);
+    timeout(WAIT, async {
+        while host.api.toggles.load(Ordering::Relaxed) == 0 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // Same intent and frozen row. A new attachment can request a retry.
+    host.api.ignore_toggles.store(false, Ordering::Relaxed);
+    let mut phone = host.attach().await;
+    assert_eq!(
+        phone_state(&mut phone, "listening").await["agy_muted"],
+        true
+    );
+    timeout(WAIT, async {
+        while phone_state(&mut phone, "listening").await["agy_muted"] != false {}
+    })
+    .await
+    .unwrap();
+    assert_eq!(host.api.toggles.load(Ordering::Relaxed), 2);
+    control(&mut phone, json!({"op":"hangup"})).await;
+    host.ended("hangup", true).await;
 }
 
 #[tokio::test]
@@ -599,7 +649,7 @@ async fn ignored_mute_then_unmute_does_not_toggle_an_unmuted_agent() {
     assert_eq!(host.api.toggles.load(Ordering::Relaxed), 0);
     host.api.screen.lock().unwrap().muted = Some(false);
     timeout(WAIT, async {
-        while host.api.toggles.load(Ordering::Relaxed) < 3 {
+        while host.api.toggles.load(Ordering::Relaxed) < 1 {
             sleep(Duration::from_millis(5)).await;
         }
     })
@@ -608,7 +658,7 @@ async fn ignored_mute_then_unmute_does_not_toggle_an_unmuted_agent() {
     control(&mut phone, json!({"op":"unmute"})).await;
     phone_state(&mut phone, "listening").await;
     sleep(Duration::from_millis(100)).await;
-    assert_eq!(host.api.toggles.load(Ordering::Relaxed), 3);
+    assert_eq!(host.api.toggles.load(Ordering::Relaxed), 1);
     control(&mut phone, json!({"op":"hangup"})).await;
     host.ended("hangup", true).await;
 }

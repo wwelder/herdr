@@ -292,6 +292,8 @@ impl Call<'_> {
                     self.detach();
                     tracing::info!("phone attached");
                     self.phone = Some(phone);
+                    mute.rearm(mute.desired);
+                    poll.reset_immediately();
                     announce = true;
                 }
                 input = Phone::receive(&mut self.phone) => {
@@ -319,9 +321,11 @@ impl Call<'_> {
                         Some(Input::Control(op @ (Control::Mute | Control::Unmute))) => {
                             let value = op == Control::Mute;
                             if value != mute.desired {
-                                mute = Mute { desired: value, ..Mute::default() };
                                 self.legs.mic.clear();
                             }
+                            mute.rearm(value);
+                            poll.reset_immediately();
+                            announce = true;
                         }
                     }
                 }
@@ -344,7 +348,7 @@ impl Call<'_> {
                             }
                             missed_polls = 0;
                             saw_live |= screen.live;
-                            if let Some(action) = mute.observe(screen.muted) {
+                            if let Some(action) = mute.observe(&screen, Instant::now()) {
                                 let api = self.api.clone();
                                 mute_keys.spawn_blocking(move || api.command(action));
                             }
@@ -415,27 +419,43 @@ fn agent_changed(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::NotFound && err.to_string() == "agent_changed"
 }
 
-/// The local microphone gate follows the phone immediately. F6 is a toggle,
-/// so give agy a redraw poll after each attempt and require fresh evidence.
+/// The local microphone gate is immediate. Only the latest parsed row
+/// (State::screen.muted) confirms agy's gate, never a successful key send.
 #[derive(Default)]
 struct Mute {
     desired: bool,
-    attempts: u8,
-    settling: bool,
+    retry_at: Option<Instant>,
+    attempted_clock: Option<String>,
 }
 
 impl Mute {
-    fn observe(&mut self, actual: Option<bool>) -> Option<VoiceAction> {
-        if actual? == self.desired {
-            self.attempts = 0;
-            self.settling = false;
+    const RETRY: Duration = Duration::from_millis(1500);
+
+    fn rearm(&mut self, desired: bool) {
+        self.desired = desired;
+        // A repeat or reattach requests a fresh poll even on a frozen row.
+        // Preserve the rate limit across retries and attachment churn.
+        self.attempted_clock = None;
+    }
+
+    fn observe(&mut self, screen: &super::Snapshot, now: Instant) -> Option<VoiceAction> {
+        if screen.muted? == self.desired {
+            self.attempted_clock = None;
             return None;
         }
-        if std::mem::take(&mut self.settling) || self.attempts >= 3 {
+        // Polls never overlap a key request. For automatic retries also
+        // require the live timer to advance, so cached pixels cannot keep
+        // toggling a stalled UI. There is no lifetime attempt budget.
+        if self.retry_at.is_some_and(|at| now < at)
+            || self
+                .attempted_clock
+                .as_ref()
+                .is_some_and(|clock| Some(clock) == screen.live_clock.as_ref())
+        {
             return None;
         }
-        self.attempts += 1;
-        self.settling = true;
+        self.attempted_clock.clone_from(&screen.live_clock);
+        self.retry_at = Some(now + Self::RETRY);
         Some(if self.desired {
             VoiceAction::Mute
         } else {

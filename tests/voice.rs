@@ -142,6 +142,7 @@ async fn voice_commands(root: &Path) {
         initial = response(&mut stdout, b'S').await;
     }
     assert_eq!(initial["user_caption"], "welcome");
+    assert_eq!(initial["agy_muted"], false);
     assert_eq!(initial["pane_id"], "w2:p3");
     let status: Value =
         serde_json::from_slice(&fs::read(dir.join(format!("{call_id}.json"))).unwrap()).unwrap();

@@ -100,7 +100,9 @@ impl Pane for LocalPane {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Snapshot {
     pub pane_id: Option<String>,
+    /// A consistent pair of live state and F6 label confirms agy's gate.
     pub muted: Option<bool>,
+    pub live_clock: Option<String>,
     pub live: bool,
     pub stopped: bool,
     pub working: bool,
@@ -122,6 +124,7 @@ impl Snapshot {
                 .is_some_and(crate::terminal::is_live_voice_row)
             {
                 snapshot.live = true;
+                snapshot.live_clock = line.split_once(" · ").map(|(clock, _)| clock.to_owned());
                 let mut fields = line.split(" · ").skip(1);
                 let state = fields.next();
                 snapshot.speaking = state == Some("speaking");

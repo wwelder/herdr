@@ -4155,10 +4155,11 @@ mod tests {
         ));
     }
 
-    /// A nudge is asked of a screen herdr could not read (a live handoff may
-    /// have brought a draft a shrink had cut off). Until the child prints, the
-    /// box is not trusted, even once a cursor move makes it read empty, and
-    /// past the output grace the child did not answer.
+    /// A nudge is asked of a screen herdr could not read (a live handoff
+    /// leaves agy's cursor off its box). Until the child prints, the box is
+    /// not trusted, even once a cursor move makes it read empty, and past the
+    /// output grace the child did not answer. (A nudge is only asked where no
+    /// shrink cut lines off since the child printed, so no draft is hidden.)
     #[cfg(unix)]
     #[tokio::test]
     async fn into_empty_box_check_trusts_a_nudged_screen_only_once_the_child_prints() {
@@ -4429,6 +4430,43 @@ mod tests {
                 "a refused prompt wrote terminal input"
             );
         }
+    }
+
+    /// A shrink that cut lines off (wraparound off, or the alternate screen)
+    /// may hide a draft until the child prints, even once that mode is gone:
+    /// agy is not nudged and waits only briefly. A height change cuts nothing.
+    #[tokio::test]
+    async fn a_shrink_that_cut_lines_off_is_remembered_until_the_child_prints() {
+        for (cut, restore) in [
+            (&b"\x1b[?7l"[..], &b"\x1b[?7h"[..]),
+            (b"\x1b[?1049h", b"\x1b[?1049l"),
+        ] {
+            let (runtime, _rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+            runtime.test_process_pty_bytes(cut);
+            runtime.resize(24, 60, 0, 0);
+            runtime.test_process_pty_bytes(restore);
+            let may = |runtime: &crate::terminal::TerminalRuntime| {
+                may_nudge_redraw(
+                    runtime,
+                    Agent::Antigravity,
+                    AgentState::Idle,
+                    std::time::Instant::now(),
+                )
+            };
+            assert!(!runtime.shrink_reflows(), "{cut:?}");
+            assert!(!may(&runtime), "{cut:?}");
+            // Later resizes keep the doubt while nothing prints.
+            runtime.resize(25, 80, 0, 0);
+            assert!(!runtime.shrink_reflows(), "{cut:?}");
+            runtime.test_process_pty_bytes(b"x");
+            assert!(runtime.shrink_reflows(), "{cut:?}");
+            assert_eq!(may(&runtime), cfg!(unix), "{cut:?}");
+        }
+        let (runtime, _rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        runtime.test_process_pty_bytes(b"\x1b[?7l");
+        runtime.resize(30, 80, 0, 0);
+        runtime.test_process_pty_bytes(b"\x1b[?7h");
+        assert!(runtime.shrink_reflows());
     }
 
     /// A box still missing after a nudge is a real dialog: agy is not nudged

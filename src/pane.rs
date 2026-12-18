@@ -1686,6 +1686,10 @@ pub(crate) struct ResizeObservation {
     /// True when herdr nudged the child to redraw (a screen it may have found
     /// stale) and no child PTY output has printed since.
     pub(crate) redraw_nudged: bool,
+    /// True when a width shrink cut lines off rather than rewrapping them
+    /// (the alternate screen, or wraparound off) and no child PTY output has
+    /// printed since: whatever the screen does now, it may hide a draft.
+    pub(crate) clipping_shrink: bool,
 }
 
 /// Tells child output that prints a character on the screen from output that
@@ -1712,13 +1716,15 @@ enum DrawScanState {
     Escape,
     EscapeIntermediate,
     Csi,
-    /// OSC: a string ended by BEL or ST.
+    /// OSC: a string ended by BEL or ST; high bytes are payload.
     Osc,
-    /// DCS, APC, PM or SOS: a string ended by ST only.
-    ControlString,
-    /// ESC inside an OSC or control string: ST when a backslash follows,
-    /// otherwise the end of the string and the start of a new sequence.
-    StringEscape,
+    /// A DCS header (parameters and intermediates) before its final byte.
+    DcsEntry,
+    /// A DCS string, ended by ST only; high bytes are payload.
+    DcsString,
+    /// An SOS, PM or APC string, ended by ST, where a raw C1 byte still takes
+    /// its own transition (0x9C ends the string).
+    SosPmApc,
 }
 
 impl ScreenDrawScanner {
@@ -1731,10 +1737,11 @@ impl ScreenDrawScanner {
         draws
     }
 
-    /// Reads `byte`; true when it completes a printed character.
+    /// Reads `byte`; true when it completes a printed character. Follows
+    /// Ghostty's parser (`parse_table.zig`).
     fn advance(&mut self, byte: u8) -> bool {
         use DrawScanState::{
-            ControlString, Csi, Escape, EscapeIntermediate, Ground, Osc, StringEscape,
+            Csi, DcsEntry, DcsString, Escape, EscapeIntermediate, Ground, Osc, SosPmApc,
         };
         if let Some((code_point, needed)) = self.utf8.take() {
             if (0x80..=0xbf).contains(&byte) {
@@ -1752,21 +1759,15 @@ impl ScreenDrawScanner {
             self.state = Ground;
             return false;
         }
-        if self.state == StringEscape {
-            if byte == b'\\' {
-                self.state = Ground;
-                return false;
-            }
-            // The ESC ended the string and starts a new sequence.
-            self.state = Escape;
-        }
-        if byte >= 0x80 && matches!(self.state, Escape | EscapeIntermediate | Csi) {
-            // A raw high byte inside a sequence is no character: Ghostty's
-            // parser takes a C1 control's transition and ignores the rest.
+        if byte >= 0x80 && !matches!(self.state, Ground | Osc | DcsString) {
+            // A raw high byte is no character here: a C1 control takes its
+            // transition from any state, and the rest are ignored. (Ground
+            // decodes UTF-8, and OSC and DCS strings keep high bytes as data.)
             self.state = match byte {
                 0x9b => Csi,
                 0x9d => Osc,
-                0x90 | 0x98 | 0x9e | 0x9f => ControlString,
+                0x90 => DcsEntry,
+                0x98 | 0x9e | 0x9f => SosPmApc,
                 0x80..=0x9f => Ground,
                 _ => self.state,
             };
@@ -1774,21 +1775,24 @@ impl ScreenDrawScanner {
         }
         let mut prints = false;
         self.state = match (self.state, byte) {
-            (Osc, 0x07) => Ground,
-            (Osc | ControlString, 0x1b) => StringEscape,
-            (Osc, _) => Osc,
-            (ControlString, _) => ControlString,
+            // ESC starts a sequence from any state; in a string it begins ST,
+            // which the backslash then ends like any other escape.
             (_, 0x1b) => Escape,
+            (Osc, 0x07) => Ground,
+            (Osc | DcsString | SosPmApc, _) => self.state,
             // C0 controls run inside a sequence without ending it; DEL is
             // ignored there.
-            (Escape | EscapeIntermediate | Csi, 0x00..=0x1f | 0x7f) => self.state,
+            (Escape | EscapeIntermediate | Csi | DcsEntry, 0x00..=0x1f | 0x7f) => self.state,
             (Escape, b'[') => Csi,
             (Escape, b']') => Osc,
-            (Escape, b'P' | b'X' | b'^' | b'_') => ControlString,
+            (Escape, b'P') => DcsEntry,
+            (Escape, b'X' | b'^' | b'_') => SosPmApc,
             (Escape | EscapeIntermediate, 0x20..=0x2f) => EscapeIntermediate,
             (Escape | EscapeIntermediate, _) => Ground,
             (Csi, 0x40..=0x7e) => Ground,
             (Csi, _) => Csi,
+            (DcsEntry, 0x40..=0x7e) => DcsString,
+            (DcsEntry, _) => DcsEntry,
             (Ground, 0x20..=0x7e) => {
                 prints = true;
                 Ground
@@ -1805,7 +1809,7 @@ impl ScreenDrawScanner {
                 self.utf8 = Some((u32::from(byte & 0x07), 3));
                 Ground
             }
-            (Ground, _) | (StringEscape, _) => Ground,
+            (Ground, _) => Ground,
         };
         prints
     }
@@ -3942,8 +3946,11 @@ impl PaneRuntime {
                 .get()
                 .is_some_and(|prev| flag(&prev) && post_resize_seq == prev.pty_screen_output_seq)
         };
-        let unredrawn_shrink = cols < prev_size.1 || prev_unredrawn(|prev| prev.unredrawn_shrink);
+        let shrink = cols < prev_size.1;
+        let unredrawn_shrink = shrink || prev_unredrawn(|prev| prev.unredrawn_shrink);
         let redraw_nudged = prev_unredrawn(|prev| prev.redraw_nudged);
+        let clipping_shrink =
+            shrink && !self.screen_rewraps() || prev_unredrawn(|prev| prev.clipping_shrink);
         self.content_seq.fetch_add(1, Ordering::AcqRel);
         let terminal_responses = self
             .terminal
@@ -3964,6 +3971,7 @@ impl PaneRuntime {
             pty_screen_output_seq: post_resize_seq,
             unredrawn_shrink,
             redraw_nudged,
+            clipping_shrink,
         }));
         drop(_content_write_guard);
         self.compression.wake();
@@ -3981,10 +3989,13 @@ impl PaneRuntime {
             Err(poisoned) => poisoned.into_inner(),
         };
         let seq = self.pty_screen_output_seq.load(Ordering::Acquire);
-        let unredrawn_shrink = self
-            .last_resize
-            .get()
-            .is_some_and(|prev| prev.unredrawn_shrink && seq == prev.pty_screen_output_seq);
+        let prev_unredrawn = |flag: fn(&ResizeObservation) -> bool| {
+            self.last_resize
+                .get()
+                .is_some_and(|prev| flag(&prev) && seq == prev.pty_screen_output_seq)
+        };
+        let unredrawn_shrink = prev_unredrawn(|prev| prev.unredrawn_shrink);
+        let clipping_shrink = prev_unredrawn(|prev| prev.clipping_shrink);
         self.io
             .nudge_child_redraw_after_handoff(rows, cols, cell_width_px, cell_height_px);
         let at = std::time::Instant::now();
@@ -3993,6 +4004,7 @@ impl PaneRuntime {
             pty_screen_output_seq: seq,
             unredrawn_shrink,
             redraw_nudged: true,
+            clipping_shrink,
         }));
         self.last_redraw_nudge.set(Some(at));
     }
@@ -4131,10 +4143,21 @@ impl PaneRuntime {
 
     /// Whether a width shrink rewraps this screen's lines rather than cutting
     /// them off: Ghostty reflows the primary screen while wraparound is set,
-    /// and never the alternate screen. Only a shrink that cuts lines off can
-    /// hide a draft.
-    pub(crate) fn shrink_reflows(&self) -> bool {
+    /// and never the alternate screen.
+    fn screen_rewraps(&self) -> bool {
         !self.alternate_screen_active() && self.terminal.wraparound_enabled()
+    }
+
+    /// Whether no draft can hide on this screen behind a shrink: shrinks
+    /// rewrap it, and none cut lines off since the child last printed (a mode
+    /// switched back on does not bring back what a shrink cut off). Only a
+    /// shrink that cuts lines off can hide a draft.
+    pub(crate) fn shrink_reflows(&self) -> bool {
+        self.screen_rewraps()
+            && !self.last_resize.get().is_some_and(|resize| {
+                resize.clipping_shrink
+                    && resize.pty_screen_output_seq == self.pty_screen_output_seq()
+            })
     }
 
     pub fn active_screen(&self) -> Option<crate::ghostty::ActiveScreen> {
@@ -4861,6 +4884,12 @@ mod tests {
             b"\xc2\x9b",
             b"\xe2",
             b"\x9b\x80\xff",
+            // APC, PM and SOS strings end at a raw ST (0x9C) and take other
+            // raw C1 transitions; a DCS string keeps high bytes as data.
+            b"\x1b_Gf=1\x9c",
+            b"\x1b^pm\x9c\x1b[0m",
+            b"\x1b_x\x9b?25h",
+            b"\x1bPq#0\x9cok\x9bok\x1b\\",
         ] {
             assert_eq!(draws(&[quiet]), [false], "{quiet:?}");
         }
@@ -4872,6 +4901,10 @@ mod tests {
             b"\x1b[?25l\x1b[8A\x1b[J> draft",
             b"\x1b]0;t\x1b[1mx",
             b"\x1bPq\x18x",
+            b"\x1b_Gf=1\x9cok",
+            b"\x1bX\x9cok",
+            b"\x1b_x\x9b31mok",
+            b"\x1bP1\x9cok",
         ] {
             assert_eq!(draws(&[printed]), [true], "{printed:?}");
         }

@@ -12,7 +12,8 @@
 //! that doesn't counts as no order, and the next `feed.order` replaces it.
 //!
 //! **`order_at` is herdr's time, never a client's:** when the order was set, to the second,
-//! and later than the order it replaced (a second later when the clock says otherwise), so a
+//! and later than the order it replaced (a second later when the clock says otherwise; a
+//! record herdr can't read, a newer herdr's say, is replaced as if there were none), so a
 //! source tells a newer order from one it already applied by comparing it with its own record
 //! of what it applied. A client that sends the `order_at` it was shown (`base_order_at`, as
 //! served), or that it was shown none (`shown_none`), sets its order only over that one: one

@@ -751,7 +751,7 @@ pub(crate) fn act_shown_response(
     let act = FeedActParams {
         source: params.source.clone(),
         id: params.id.clone(),
-        generation: params.generation.clone(),
+        generation: Some(params.generation.clone()),
         action: params.action.clone(),
         text: params.text.clone(),
     };
@@ -1448,6 +1448,16 @@ fn act_with(
     }
     let card: Card = serde_json::from_str(&text)
         .map_err(|parse| error("feed_card_invalid", parse.to_string()))?;
+    // Only an answer herdr records under its lock can be held to the revision shown: said
+    // once the card is that revision, so a client answers what it showed with `feed.act`.
+    let managed =
+        blocking || (!card.posted_without_receipts() && receipts::mode_enabled(&source_dir));
+    if shown.is_some() && !managed {
+        return Err(error(
+            "feed_card_unguarded",
+            "this card's answer is a reply file beside its publisher's card, which herdr can't hold to the revision shown; answer it with feed.act",
+        ));
+    }
     if let Some(shown) = &params.generation {
         if card.generation() != Some(shown.as_str()) {
             return Err(error(
@@ -1499,14 +1509,6 @@ fn act_with(
     }
 
     let answer = answer_id(now);
-    let managed =
-        blocking || (!card.posted_without_receipts() && receipts::mode_enabled(&source_dir));
-    if shown.is_some() && !managed {
-        return Err(error(
-            "feed_card_unguarded",
-            "this card's answer is a reply file beside its publisher's card, which herdr can't hold to the revision shown; answer it with feed.act",
-        ));
-    }
     if managed {
         let Some(generation) = card.generation() else {
             return Err(error("feed_card_invalid", receipts::MISSING_GENERATION));
@@ -1524,6 +1526,7 @@ fn act_with(
             "text": text,
             "at": stamp(now),
             "answer": answer,
+            "revision": revision(&card_text),
             "receipt_required": true,
             "receipt_generation": generation,
         }))
@@ -1554,6 +1557,7 @@ fn act_with(
         "text": text,
         "at": stamp(now),
         "answer": answer,
+        "revision": revision(&card_text),
     }))
     .expect("reply serializes");
     if let Some(refused) = receipts::refusal(&source_dir, &params.id, card.generation()) {
@@ -2396,10 +2400,14 @@ mod tests {
         assert_eq!(listed("big").revision, None);
         // A card answered by a reply file beside its publisher's own can't be held to a
         // revision: refused before anything is written, the revision shown or another.
+        // `feed.act_shown` always sends a generation, which a plain card doesn't have.
         let shown_act = |id: &str, shown: &str| {
             act_with(
                 &dir,
-                &params(id, Some("add"), None),
+                &FeedActParams {
+                    generation: Some("g1".to_owned()),
+                    ..params(id, Some("add"), None)
+                },
                 Some(shown),
                 HANDLER_TIMEOUT,
                 at(NOW),
@@ -2416,7 +2424,7 @@ mod tests {
             "feed_card_changed"
         );
         assert!(!kg.join("a.reply.json").exists());
-        // `feed.act` answers it as before.
+        // `feed.act` answers it as before, its reply saying which card it answers.
         assert_eq!(
             act(
                 &dir,
@@ -2427,7 +2435,9 @@ mod tests {
             .unwrap(),
             None
         );
-        assert!(kg.join("a.reply.json").exists());
+        let reply: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(kg.join("a.reply.json")).unwrap()).unwrap();
+        assert_eq!(reply["revision"], revision(&rewritten));
         // In receipt mode too, whether or not the question's generation changed.
         let rm = dir.join("rm");
         std::fs::create_dir_all(&rm).unwrap();
@@ -2458,6 +2468,15 @@ mod tests {
         assert!(receipts::all(&dir).saved.is_empty());
         assert!(answer(&revision(&stepped)).is_ok());
         assert_eq!(receipts::all(&dir).saved.len(), 1);
+        // The publisher rewrites the question after it was answered, keeping its generation:
+        // the answer `feed.reply` serves still says which card it answers.
+        let reworded = stepped.replace("Ship?", "Ship it now?");
+        std::fs::write(rm.join("q.json"), &reworded).unwrap();
+        for generation in [None, Some("g1")] {
+            let reply = receipts::lookup(&dir, "rm", "q", generation).unwrap();
+            assert_eq!(reply["revision"], revision(&stepped));
+            assert_ne!(reply["revision"], revision(&reworded));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

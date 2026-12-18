@@ -216,6 +216,31 @@ fn what_herdr_keeps_for_a_source_and_the_requests_are_seen_by_their_folders() {
         feed.changes(|| std::fs::create_dir_all(feed.messages.join(messages::key("sre"))).unwrap()),
         []
     );
+    // An order of a source not here (one that went while it was set, say) is served all the
+    // same: announced as the whole Feed's, its source unknown by name.
+    let gone = feed.orders.join(format!("{}.json", messages::key("sre")));
+    assert_eq!(
+        feed.changes(|| std::fs::write(&gone, "1").unwrap()),
+        [whole(ALL, FeedChangeKind::All)]
+    );
+    std::fs::remove_dir_all(feed.feeds.join("fleet")).unwrap();
+    assert_eq!(
+        feed.changes(|| std::fs::write(&order, "3").unwrap()),
+        [whole(ALL, FeedChangeKind::All)]
+    );
+    // Nothing else in the store is an order: its lock, a write cut short.
+    assert_eq!(
+        feed.changes(|| {
+            std::fs::write(feed.orders.join(".lock"), "").unwrap();
+            std::fs::write(
+                feed.orders
+                    .join(format!(".{}.json.1.tmp", messages::key("fleet"))),
+                "4",
+            )
+            .unwrap();
+        }),
+        []
+    );
 }
 
 #[test]
@@ -358,7 +383,7 @@ fn herdrs_own_feed_writes_are_announced_when_they_succeed_and_only_then() {
         source: "kg".into(),
         id: "r".into(),
         revision,
-        generation: Some("g1".into()),
+        generation: "g1".into(),
         action: Some("yes".into()),
         text: None,
     };

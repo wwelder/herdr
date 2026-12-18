@@ -53,12 +53,15 @@ fn a_card_without_history_has_none_and_nothing_to_say() {
         (Vec::new(), None)
     );
     assert_eq!(of(r#"{"title":"Ship?","history":[]}"#), (Vec::new(), None));
-    // A card that is no JSON object has no history to show, and says so.
+    // A card that is no JSON object has no history to show, and says so; nor does one cut
+    // short.
+    let (steps, error) = of(r#"{"history":[{"at":"2026-12-18T08:00:00Z","kind":"note"}]"#);
+    assert!(steps.is_empty());
+    assert!(error.is_some_and(|error| error.starts_with("the card's history can't be read (")));
     for card in [
         "not json",
         r#"[{"at":"2026-12-18T08:00:00Z","kind":"note"}]"#,
         r#"[[{"at":"2026-12-18T08:00:00Z","kind":"note"}]]"#,
-        r#"{"history":[{"at":"2026-12-18T08:00:00Z","kind":"note"}]"#,
     ] {
         let (steps, error) = of(card);
         assert!(steps.is_empty());
@@ -383,10 +386,13 @@ fn a_history_changes_nothing_herdr_decides() {
 fn nothing_else_in_the_card_keeps_its_history_from_being_read() {
     let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
     let card = format!(
-        r#"{{"title":"Ship?","huge":1e400,"deep":{deep},"history":[
-            {{"at":"2026-12-18T08:00:00Z","kind":"merged","extra":1e400}},
-            {{"at":"2026-12-18T09:00:00Z","kind":"note","text":1e400}},
-            {{"at":"2026-12-18T10:00:00Z","kind":"note","extra":{deep}}}
+        r#"{{"title":"Ship?","huge":1e400,"deep":{deep},"odd":"\ud800","history":[
+            {{"at":"2026-12-18T08:00:00Z","kind":"merged","extra":{{"\ud800":1e400,"d":{deep}}}}},
+            {{"at":"2026-12-18T09:00:00Z","kind":"note","text":{{"$serde_json::private::RawValue":"null"}}}},
+            {{"at":"2026-12-18T10:00:00Z","kind":"note","by":[1e400,{deep}]}},
+            {{"at":"2026-12-18T11:00:00Z","at":"2026-12-18T11:00:00Z","kind":"note"}},
+            {{"at":"2026-12-18T12:00:00Z","kind":"note","by":null,"by":"x"}},
+            {{"at":"2026-12-18T13:00:00Z","kind":"note","extra":{deep}}}
         ]}}"#
     );
     let (steps, error) = of(&card);
@@ -394,14 +400,40 @@ fn nothing_else_in_the_card_keeps_its_history_from_being_read() {
         steps,
         vec![
             step_at("2026-12-18T08:00:00Z", "merged"),
-            step_at("2026-12-18T10:00:00Z", "note"),
+            step_at("2026-12-18T13:00:00Z", "note"),
         ]
     );
-    let error = error.unwrap();
-    assert!(
-        error.starts_with("1 of 3 steps can't be shown (the first, step 2: it can't be read ("),
-        "{error}"
+    assert_eq!(
+        error.as_deref(),
+        Some("4 of 6 steps can't be shown (the first, step 2: `text` is not text)")
     );
+    for (n, why) in [
+        (4, "`at` is given more than once"),
+        (5, "`by` is given more than once"),
+    ] {
+        let line = card.lines().nth(n).unwrap().trim().trim_end_matches(',');
+        let (_, error) = of(&format!(r#"{{"history":[{line}]}}"#));
+        assert_eq!(
+            error.as_deref(),
+            Some(format!("1 of 1 steps can't be shown (the first, step 1: {why})").as_str())
+        );
+    }
+}
+
+#[test]
+fn only_what_json_cant_hold_where_a_step_is_read_keeps_a_history_from_being_read() {
+    for field in [r#""text":1e400"#, r#""by":"\ud800""#, r#""\ud800":1"#] {
+        let card = format!(
+            r#"{{"history":[{{"at":"2026-12-18T08:00:00Z","kind":"note"}},{{"at":"2026-12-18T09:00:00Z","kind":"note",{field}}}]}}"#
+        );
+        let (steps, error) = of(&card);
+        assert!(steps.is_empty(), "{field}");
+        let error = error.unwrap();
+        assert!(
+            error.starts_with("the card's history can't be read ("),
+            "{field}: {error}"
+        );
+    }
 }
 
 #[test]

@@ -184,8 +184,13 @@ fn start(
     let foreground = host.foreground(shell_pid)?;
     match foreground.microphone {
         Some(value) if value.as_deref() != Some(&expected) => {
+            let whose = if agent == "agy" {
+                "this agy".to_owned()
+            } else {
+                format!("{agent}'s agy")
+            };
             return Err(Failure::Error("voice_needs_restart", format!(
-                "{agent}'s agy must be restarted from a pane exporting ANTIGRAVITY_MIC={expected}, e.g. agy --conversation <id>"
+                "{whose} started without voice; restart it once from a pane exporting ANTIGRAVITY_MIC={expected}, e.g. agy --conversation <id>"
             )));
         }
         None => tracing::warn!(%pane_id, "cannot read the agy environment, allowing voice call"),

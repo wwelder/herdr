@@ -22,7 +22,13 @@
 //! pre-receipt history is kept for [`ANSWERED_KEEP`]. A question keeps the mode it was
 //! posted in: one `feed.ask` wrote without `--wait` (`receipt_mode: false`, or an older
 //! herdr's card with an `asker`) is answered the way it was asked, marker or not.
+//!
+//! A card may carry its own history, a list of steps its publisher writes with the card;
+//! `feed.list` serves the steps it can show and decides nothing from them, see [`history`].
+//! herdr keeps no history of its own: a card asked again under its id carries its history
+//! forward, and each answer keeps the card as the owner answered it.
 
+mod history;
 mod images;
 mod receipts;
 
@@ -169,6 +175,9 @@ pub(crate) fn list(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
             card.read =
                 card.reply.is_some() || marks.contains(&(card.source.clone(), card.id.clone()));
             card.images = images::held(dir, &card);
+            if let Some(text) = card.card.as_deref() {
+                (card.history, card.history_error) = history::of(text);
+            }
             card
         })
         .collect()

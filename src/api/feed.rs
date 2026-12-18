@@ -28,6 +28,7 @@
 //! herdr keeps no history of its own: a card asked again under its id carries its history
 //! forward, and each answer keeps the card as the owner answered it.
 
+mod dir;
 mod history;
 mod images;
 mod messages;
@@ -50,7 +51,7 @@ use time::OffsetDateTime;
 use crate::api::schema::{
     ErrorBody, ErrorResponse, FeedActParams, FeedAskWaitParams, FeedCardInfo, FeedDiscussParams,
     FeedImageParams, FeedMarkParams, FeedMessagesParams, FeedReceiptParams, FeedRecoverParams,
-    FeedReplyParams, FeedWake, GramUploadChunkParams, ResponseResult, SuccessResponse,
+    FeedReplyParams, FeedWake, ResponseResult, SuccessResponse,
 };
 
 /// A card is served whole, up to this size; a larger one is listed with an error.
@@ -93,7 +94,7 @@ pub(crate) fn feeds_dir() -> PathBuf {
 pub(crate) fn start_ticker() {
     let spawned = crate::thread_spawn::spawn_named("herdr-feed", || loop {
         receipts::tick(&feeds_dir(), OffsetDateTime::now_utc());
-        messages::tick(&feeds_dir(), OffsetDateTime::now_utc());
+        messages::tick(&feeds_dir(), &OffsetDateTime::now_utc);
         images::prune_now_and_then(&feeds_dir());
         std::thread::sleep(TICK);
     });
@@ -710,7 +711,6 @@ pub(crate) fn image_response(request_id: String, params: &FeedImageParams) -> St
         &feeds_dir(),
         &params.source,
         &params.id,
-        params.message.as_deref(),
         &params.sha256,
         params.offset,
     ) {
@@ -736,47 +736,15 @@ pub(crate) fn image_response(request_id: String, params: &FeedImageParams) -> St
     }
 }
 
-/// `feed.discuss`, on the API connection thread like `feed.act`: takes the images it names
-/// ([`images::claim`]), keeps the message and wakes `on-message` ([`messages`]).
+/// `feed.discuss`, on the API connection thread like `feed.act`: keeps the message and
+/// wakes `on-message` ([`messages`]).
 pub(crate) fn discuss_response(request_id: String, params: &FeedDiscussParams) -> String {
-    let dir = feeds_dir();
-    let discussed = (|| {
-        let pending = if params.images.is_empty() {
-            None
-        } else {
-            if !is_name(&params.source) {
-                return Err(error("invalid_params", "source must be a plain file name"));
-            }
-            // Only for a card that is there: claiming makes the source's folders.
-            if !dir.join(&params.source).is_dir() {
-                return Err(error(
-                    "feed_card_not_found",
-                    format!("no card {}/{} on this machine", params.source, params.id),
-                ));
-            }
-            Some(images::claim(&dir, &params.source, &params.images)?)
-        };
-        let discussed = messages::discuss(
-            &dir,
-            params,
-            pending.as_ref(),
-            HANDLER_TIMEOUT,
-            OffsetDateTime::now_utc(),
-        );
-        if discussed.is_err() {
-            if let Some(pending) = &pending {
-                pending.discard();
-            }
-        }
-        discussed
-    })();
-    // A refused message leaves its uploads to nobody: they are discarded, as the CLI does.
-    if discussed.is_err() {
-        for image in &params.images {
-            let _ = crate::persist::gram_files::discard_staged(&image.upload_id);
-        }
-    }
-    match discussed {
+    match messages::discuss(
+        &feeds_dir(),
+        params,
+        HANDLER_TIMEOUT,
+        &OffsetDateTime::now_utc,
+    ) {
         Ok((message, output)) => serde_json::to_string(&SuccessResponse {
             id: request_id,
             result: ResponseResult::FeedDiscussed { message, output },
@@ -809,50 +777,16 @@ pub(crate) fn messages_response(request_id: String, params: &FeedMessagesParams)
 pub(crate) fn list_response(request_id: String) -> String {
     let dir = feeds_dir();
     let cards = list(&dir, OffsetDateTime::now_utc());
-    let messages = messages::listed(&dir, &cards);
+    let (messages, messages_error) = messages::listed(&dir, &cards);
     serde_json::to_string(&SuccessResponse {
         id: request_id,
-        result: ResponseResult::FeedList { cards, messages },
+        result: ResponseResult::FeedList {
+            cards,
+            messages,
+            messages_error,
+        },
     })
     .expect("feed.list response serializes")
-}
-
-/// `feed.upload_chunk`: one piece of an image for `feed.discuss`, staged on this machine
-/// whatever Gram coordinator it uses (a `gram.upload_chunk` may be relayed to another), so
-/// the `feed.discuss` here finds it. One writer per upload, as `gram.upload_chunk`.
-pub(crate) fn upload_chunk_response(request_id: String, params: &GramUploadChunkParams) -> String {
-    use base64::Engine as _;
-    let staged = (|| {
-        let Some(_claim) = crate::api::UploadClaim::acquire(&params.upload_id) else {
-            return Err(error(
-                "upload_in_progress",
-                "another writer owns this upload_id",
-            ));
-        };
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(params.data_base64.as_bytes())
-            .map_err(|_| error("invalid_params", "data_base64 is not valid base64"))?;
-        crate::persist::gram_files::append_chunk(&params.upload_id, params.offset, &bytes).map_err(
-            |err| {
-                if err.kind() == std::io::ErrorKind::InvalidInput {
-                    error("invalid_params", err.to_string())
-                } else {
-                    error("feed_upload_failed", err.to_string())
-                }
-            },
-        )
-    })();
-    match staged {
-        Ok(()) => serde_json::to_string(&SuccessResponse {
-            id: request_id,
-            result: ResponseResult::Ok {},
-        }),
-        Err(error) => serde_json::to_string(&ErrorResponse {
-            id: request_id,
-            error,
-        }),
-    }
-    .expect("feed.upload_chunk response serializes")
 }
 
 /// Takes the staged uploads a `feed.ask_images` names ([`images::claim`]).

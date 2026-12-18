@@ -185,6 +185,10 @@ pub enum ResponseResult {
         /// sent, so a client can tell a server that keeps them from an older one.
         #[serde(default)]
         messages: Vec<FeedMessage>,
+        /// Why the messages of some listed cards are not in `messages`, when a source's
+        /// messages can't be read; absent when all are listed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        messages_error: Option<String>,
     },
     /// `feed.discuss`: the message as kept, and what `on-message` printed if it ran.
     FeedDiscussed {

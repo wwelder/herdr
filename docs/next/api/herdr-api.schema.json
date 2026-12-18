@@ -3504,7 +3504,7 @@
           "type": "object"
         },
         "FeedDiscussParams": {
-          "description": "Parameters for `feed.discuss`: the owner says something about card `id` of `source`\nwithout answering it, on a card still open (a discussion) or one answered or done (a\nfollow-up). The card, its answer and its state stay as they are. `generation` is the\nquestion the owner saw, when the card has one; `images` are uploads staged with\n`feed.upload_chunk` (on this machine, never relayed), at most four PNG or JPEG images of\nat most 5 MiB each. A refused `feed.discuss` discards its uploads.",
+          "description": "Parameters for `feed.discuss`: the owner says something about card `id` of `source`\nwithout answering it, on a card still open (a discussion) or one answered or done (a\nfollow-up). The card, its answer and its state stay as they are. `text` is at most 4000\ncharacters; `generation` is the question the owner saw, when the card has one.",
           "properties": {
             "generation": {
               "type": [
@@ -3514,12 +3514,6 @@
             },
             "id": {
               "type": "string"
-            },
-            "images": {
-              "items": {
-                "$ref": "#/schemas/request/$defs/FeedImageUpload"
-              },
-              "type": "array"
             },
             "source": {
               "type": "string"
@@ -3540,13 +3534,6 @@
           "properties": {
             "id": {
               "type": "string"
-            },
-            "message": {
-              "description": "An image of this message of the card (`FeedMessage::message`), rather than of the\ncard's question.",
-              "type": [
-                "string",
-                "null"
-              ]
             },
             "offset": {
               "default": 0,
@@ -9517,23 +9504,6 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/FeedDiscussParams"
-            }
-          },
-          "required": [
-            "method",
-            "params"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "Stages a piece of an image for `feed.discuss` on this machine, never relayed.",
-          "properties": {
-            "method": {
-              "const": "feed.upload_chunk",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/schemas/request/$defs/GramUploadChunkParams"
             }
           },
           "required": [
@@ -16252,7 +16222,7 @@
           "type": "object"
         },
         "FeedMessage": {
-          "description": "One thing the owner said about a card with `feed.discuss`, as herdr keeps it: written\nonce, never changed, and never an answer. A publisher's reply to it is a step in its\ncard's `history` whose `re` is `message`. herdr keeps a card's messages while anything\nof the card is kept, and at least 30 days.",
+          "description": "One thing the owner said about a card with `feed.discuss`, as herdr keeps it: written\nonce, never changed, and never an answer. A publisher's reply to it is a step in its\ncard's `history` whose `re` is `message`. herdr keeps a card's messages while it keeps\nanything of the card (the card, its waiting question, a kept answer or receipt), and at\nleast 30 days.",
           "properties": {
             "at": {
               "description": "When the owner sent it (RFC 3339, UTC).",
@@ -16268,14 +16238,6 @@
             "id": {
               "description": "The card's own id (`id` in `feed.list`, up to any `/`).",
               "type": "string"
-            },
-            "images": {
-              "default": [],
-              "description": "Its images, for `feed.image` with `message`.",
-              "items": {
-                "$ref": "#/schemas/success_response/$defs/FeedCardImage"
-              },
-              "type": "array"
             },
             "message": {
               "description": "The message's token, unique to it.",
@@ -16413,7 +16375,7 @@
           "type": "object"
         },
         "FeedWakeStatus": {
-          "description": "Where waking a source's program stands: `on-reply` with an answer (`FeedReceipt::wake`)\nor `on-message` with one of the owner's messages (`FeedMessage::wake`). herdr wakes it at\nleast once, then again with backoff until it exits 0 (or, for an answer, the answer has\na receipt), for a day. A failed answer can be woken again with `feed.recover`; a failed\nmessage can't (the owner sends it again).",
+          "description": "Where waking a source's program stands: `on-reply` with an answer (`FeedCardInfo::wake`)\nor `on-message` with one of the owner's messages (`FeedMessage::wake`). herdr wakes it at\nleast once, then again with backoff until it exits 0 (or, for an answer, the answer has\na receipt), for a day. A failed answer can be woken again with `feed.recover`; a failed\nmessage can't (the owner sends it again).",
           "oneOf": [
             {
               "const": "pending",
@@ -20223,6 +20185,13 @@
                     "$ref": "#/schemas/success_response/$defs/FeedMessage"
                   },
                   "type": "array"
+                },
+                "messages_error": {
+                  "description": "Why the messages of some listed cards are not in `messages`, when a source's\nmessages can't be read; absent when all are listed.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 },
                 "type": {
                   "const": "feed_list",

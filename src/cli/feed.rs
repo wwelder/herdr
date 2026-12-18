@@ -13,7 +13,7 @@ const USAGE: &str = "usage: herdr feed ask [--source NAME] [--image PATH]... [--
        herdr feed done SOURCE/ID --answer TOKEN --text RESULT [--failed] [--by NAME] [--local]
        herdr feed recover SOURCE/ID --answer TOKEN [--local]
        herdr feed reply SOURCE/ID [--generation GENERATION] | herdr feed pending
-       herdr feed discuss SOURCE/ID --text TEXT [--generation GENERATION] [--image PATH]...
+       herdr feed discuss SOURCE/ID --text TEXT [--generation GENERATION]
        herdr feed messages SOURCE/ID";
 
 pub(super) fn run_feed_command(args: &[String]) -> std::io::Result<i32> {
@@ -120,29 +120,12 @@ pub(super) fn run_feed_command(args: &[String]) -> std::io::Result<i32> {
             else {
                 return Ok(usage());
             };
-            let images = if args.images.is_empty() {
-                Vec::new()
-            } else {
-                match upload_images(&args.images) {
-                    Ok(images) => images,
-                    Err(refused) => {
-                        eprintln!("{}", json!({"error": refused}));
-                        return Ok(1);
-                    }
-                }
-            };
-            let uploads: Vec<String> = images.iter().map(|image| image.upload_id.clone()).collect();
-            let response = request(Method::FeedDiscuss(FeedDiscussParams {
+            super::print_response(&request(Method::FeedDiscuss(FeedDiscussParams {
                 source: source.into(),
                 id: id.into(),
                 text: args.text,
                 generation: args.generation,
-                images,
-            }))?;
-            if response.get("error").is_some() {
-                discard_uploads(&uploads);
-            }
-            super::print_response(&response)
+            }))?)
         }
         [messages, reference] if messages == "messages" => {
             let Some((source, id)) = reference.split_once('/') else {
@@ -166,12 +149,11 @@ fn usage() -> i32 {
 struct DiscussArgs {
     text: String,
     generation: Option<String>,
-    images: Vec<String>,
 }
 
-/// `--text TEXT [--generation GENERATION] [--image PATH]...`, `--text` once.
+/// `--text TEXT [--generation GENERATION]`, each once.
 fn discuss_args(mut flags: &[String]) -> Option<DiscussArgs> {
-    let (mut text, mut generation, mut images) = (None, None, Vec::new());
+    let (mut text, mut generation) = (None, None);
     loop {
         match flags {
             [] => break,
@@ -183,19 +165,12 @@ fn discuss_args(mut flags: &[String]) -> Option<DiscussArgs> {
                 generation = Some(value.clone());
                 flags = next;
             }
-            [flag, path, next @ ..]
-                if flag == "--image" && images.len() < crate::api::feed::MAX_CARD_IMAGES =>
-            {
-                images.push(path.clone());
-                flags = next;
-            }
             _ => return None,
         }
     }
     Some(DiscussArgs {
         text: text?,
         generation,
-        images,
     })
 }
 
@@ -620,22 +595,12 @@ mod tests {
     }
 
     #[test]
-    fn feed_discuss_takes_its_text_once_and_at_most_four_images() {
+    fn feed_discuss_takes_its_text_and_generation_once() {
         assert_eq!(
-            discuss_args(&flags(&[
-                "--image",
-                "a.png",
-                "--text",
-                "why?",
-                "--generation",
-                "g1",
-                "--image",
-                "b.jpg"
-            ])),
+            discuss_args(&flags(&["--generation", "g1", "--text", "why?"])),
             Some(DiscussArgs {
                 text: "why?".into(),
                 generation: Some("g1".into()),
-                images: vec!["a.png".into(), "b.jpg".into()],
             })
         );
         assert_eq!(
@@ -643,13 +608,13 @@ mod tests {
             Some(DiscussArgs {
                 text: "ok".into(),
                 generation: None,
-                images: Vec::new(),
             })
         );
         assert!(discuss_args(&flags(&[])).is_none());
-        assert!(discuss_args(&flags(&["--image", "a.png"])).is_none());
+        assert!(discuss_args(&flags(&["--generation", "g"])).is_none());
         assert!(discuss_args(&flags(&["--text", "a", "--text", "b"])).is_none());
         assert!(discuss_args(&flags(&["--text"])).is_none());
+        assert!(discuss_args(&flags(&["--text", "a", "--image", "a.png"])).is_none());
         assert!(discuss_args(&flags(&[
             "--text",
             "a",
@@ -657,11 +622,6 @@ mod tests {
             "g",
             "--generation",
             "h"
-        ]))
-        .is_none());
-        assert!(discuss_args(&flags(&[
-            "--text", "a", "--image", "1", "--image", "2", "--image", "3", "--image", "4",
-            "--image", "5"
         ]))
         .is_none());
     }

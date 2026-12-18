@@ -1960,7 +1960,6 @@ impl App {
             Method::AgentKinds(_) => return self.handle_agent_kinds(request.id),
             Method::FsListDir(params) => return self.handle_fs_list_dir(request.id, params),
             Method::FeedList(_)
-            | Method::FeedUploadChunk(_)
             | Method::FeedAct(_)
             | Method::FeedMark(_)
             | Method::FeedPending(_)

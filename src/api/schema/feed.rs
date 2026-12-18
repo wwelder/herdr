@@ -95,10 +95,8 @@ pub struct FeedHistoryStep {
 
 /// Parameters for `feed.discuss`: the owner says something about card `id` of `source`
 /// without answering it, on a card still open (a discussion) or one answered or done (a
-/// follow-up). The card, its answer and its state stay as they are. `generation` is the
-/// question the owner saw, when the card has one; `images` are uploads staged with
-/// `feed.upload_chunk` (on this machine, never relayed), at most four PNG or JPEG images of
-/// at most 5 MiB each. A refused `feed.discuss` discards its uploads.
+/// follow-up). The card, its answer and its state stay as they are. `text` is at most 4000
+/// characters; `generation` is the question the owner saw, when the card has one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FeedDiscussParams {
     pub source: String,
@@ -106,8 +104,6 @@ pub struct FeedDiscussParams {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub images: Vec<FeedImageUpload>,
 }
 
 /// Parameters for `feed.messages`: the owner's messages about card `id` of `source`,
@@ -120,8 +116,9 @@ pub struct FeedMessagesParams {
 
 /// One thing the owner said about a card with `feed.discuss`, as herdr keeps it: written
 /// once, never changed, and never an answer. A publisher's reply to it is a step in its
-/// card's `history` whose `re` is `message`. herdr keeps a card's messages while anything
-/// of the card is kept, and at least 30 days.
+/// card's `history` whose `re` is `message`. herdr keeps a card's messages while it keeps
+/// anything of the card (the card, its waiting question, a kept answer or receipt), and at
+/// least 30 days.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FeedMessage {
     pub source: String,
@@ -135,9 +132,6 @@ pub struct FeedMessage {
     /// The question the owner saw, when the card had one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<String>,
-    /// Its images, for `feed.image` with `message`.
-    #[serde(default)]
-    pub images: Vec<FeedCardImage>,
     /// How waking the source's `on-message` program with it went; absent when the source
     /// has none (its publisher reads messages with `feed.messages`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -163,7 +157,7 @@ pub struct FeedQuestionRef {
     pub generation: String,
 }
 
-/// Where waking a source's program stands: `on-reply` with an answer (`FeedReceipt::wake`)
+/// Where waking a source's program stands: `on-reply` with an answer (`FeedCardInfo::wake`)
 /// or `on-message` with one of the owner's messages (`FeedMessage::wake`). herdr wakes it at
 /// least once, then again with backoff until it exits 0 (or, for an answer, the answer has
 /// a receipt), for a day. A failed answer can be woken again with `feed.recover`; a failed
@@ -326,10 +320,6 @@ pub struct FeedImageParams {
     pub sha256: String,
     #[serde(default)]
     pub offset: u64,
-    /// An image of this message of the card (`FeedMessage::message`), rather than of the
-    /// card's question.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message: Option<String>,
 }
 
 /// One image for `feed.ask_images`: a `gram.upload_chunk` upload and the file's name.

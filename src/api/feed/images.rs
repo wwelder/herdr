@@ -102,7 +102,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-pub(super) fn is_real_dir(path: &Path) -> bool {
+fn is_real_dir(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
 }
 
@@ -150,7 +150,7 @@ fn images_dir(source_dir: &Path) -> std::io::Result<PathBuf> {
     Ok(images)
 }
 
-pub(super) fn claim_with(
+fn claim_with(
     feeds: &Path,
     source: &str,
     images: &[FeedImageUpload],
@@ -242,62 +242,33 @@ pub(crate) fn attach(source_dir: &Path, id: &str, pending: &PendingImages) -> st
     std::fs::rename(&pending.dir, images.join(id))
 }
 
-/// Moves `pending` to `target`, a new folder in the same `.herdr` of `source_dir` (an owner
-/// message's, [`super::messages`]). `target` must not exist yet.
-pub(super) fn attach_to(
-    source_dir: &Path,
-    pending: &PendingImages,
-    target: &Path,
-) -> std::io::Result<()> {
-    let images = images_dir(source_dir)?;
-    if pending.dir.parent() != Some(images.as_path()) {
-        return Err(std::io::Error::other(
-            "the images were taken for another source",
-        ));
-    }
-    if std::fs::symlink_metadata(target).is_ok() {
-        return Err(std::io::Error::other("the message's folder already exists"));
-    }
-    std::fs::rename(&pending.dir, target)
-}
-
 pub(crate) fn detach(source_dir: &Path, id: &str) {
     let _ = std::fs::remove_dir_all(source_dir.join(STATE_DIR).join(IMAGES_DIR).join(id));
 }
 
-/// One chunk of image `sha256` of question `id` of `source`, or of the owner's message
-/// `message` about it: its type, whole size, and the bytes from `offset`, at most
-/// [`CHUNK_BYTES`].
+/// One chunk of image `sha256` of question `id` of `source`: its type, whole size, and the
+/// bytes from `offset`, at most [`CHUNK_BYTES`].
 pub(crate) fn chunk(
     feeds: &Path,
     source: &str,
     id: &str,
-    message: Option<&str>,
     sha256: &str,
     offset: u64,
 ) -> Result<(&'static str, u64, Vec<u8>), ErrorBody> {
-    if !is_name(source)
-        || !is_name(id)
-        || !is_sha256(sha256)
-        || message.is_some_and(|message| !super::messages::is_token(message))
-    {
+    if !is_name(source) || !is_name(id) || !is_sha256(sha256) {
         return Err(error(
             "invalid_params",
-            "source and id must be plain names, message a message token, sha256 64 lowercase hex digits",
+            "source and id must be plain names, sha256 64 lowercase hex digits",
         ));
     }
     let gone = || error("not_found", "no such image on this machine");
     // The source folder may be a link, as `feed.list` takes it; herdr's own are not.
     let state = feeds.join(source).join(STATE_DIR);
-    let (store, folder) = match message {
-        None => (state.join(IMAGES_DIR), state.join(IMAGES_DIR).join(id)),
-        Some(message) => (
-            super::messages::store(&feeds.join(source)),
-            super::messages::image_folder(&feeds.join(source), source, id, message, sha256)
-                .ok_or_else(gone)?,
-        ),
-    };
-    if ![&state, &store, &folder].iter().all(|dir| is_real_dir(dir)) {
+    let folder = state.join(IMAGES_DIR).join(id);
+    if ![&state, &state.join(IMAGES_DIR), &folder]
+        .iter()
+        .all(|dir| is_real_dir(dir))
+    {
         return Err(gone());
     }
     let path = folder.join(sha256);
@@ -486,7 +457,7 @@ fn is_pending_name(name: &str) -> bool {
 /// Whether any record of question `id` is left in `source_dir`: its card, its waiting
 /// question, a kept answer (`<answer>@<id>.json`), a receipt record or its snapshot. A
 /// folder that cannot be read counts as holding one, so nothing is removed on a doubt.
-pub(super) fn has_record(source_dir: &Path, id: &str) -> bool {
+fn has_record(source_dir: &Path, id: &str) -> bool {
     let card = format!("{id}.json");
     let kept = format!("@{id}.json");
     let snapshot = format!("@{id}");
@@ -585,25 +556,21 @@ mod tests {
         let source = feeds.join("kg");
         attach(&source, "ask-1", &pending).unwrap();
         assert!(!pending.dir.exists());
-        let (mime, size, bytes) = chunk(&feeds, "kg", "ask-1", None, &sha256, 0).unwrap();
+        let (mime, size, bytes) = chunk(&feeds, "kg", "ask-1", &sha256, 0).unwrap();
         assert_eq!(
             (mime, size, bytes.as_slice()),
             ("image/png", PNG.len() as u64, PNG)
         );
         assert_eq!(
-            chunk(&feeds, "kg", "ask-1", None, &sha256, 4).unwrap().2,
+            chunk(&feeds, "kg", "ask-1", &sha256, 4).unwrap().2,
             &PNG[4..]
         );
         assert_eq!(
-            chunk(&feeds, "kg", "../kg", None, &sha256, 0)
-                .unwrap_err()
-                .code,
+            chunk(&feeds, "kg", "../kg", &sha256, 0).unwrap_err().code,
             "invalid_params"
         );
         assert_eq!(
-            chunk(&feeds, "kg", "ask-2", None, &sha256, 0)
-                .unwrap_err()
-                .code,
+            chunk(&feeds, "kg", "ask-2", &sha256, 0).unwrap_err().code,
             "not_found"
         );
 
@@ -612,18 +579,16 @@ mod tests {
         std::fs::write(source.join(".herdr/1797-ab@ask-1.json"), "{}").unwrap();
         std::fs::create_dir_all(source.join(".herdr/images/thumbnails")).unwrap();
         prune(&feeds, later);
-        assert!(chunk(&feeds, "kg", "ask-1", None, &sha256, 0).is_ok());
+        assert!(chunk(&feeds, "kg", "ask-1", &sha256, 0).is_ok());
         std::fs::remove_file(source.join(".herdr/1797-ab@ask-1.json")).unwrap();
         prune(&feeds, SystemTime::now());
         assert!(
-            chunk(&feeds, "kg", "ask-1", None, &sha256, 0).is_ok(),
+            chunk(&feeds, "kg", "ask-1", &sha256, 0).is_ok(),
             "a new folder waits for its card"
         );
         prune(&feeds, later);
         assert_eq!(
-            chunk(&feeds, "kg", "ask-1", None, &sha256, 0)
-                .unwrap_err()
-                .code,
+            chunk(&feeds, "kg", "ask-1", &sha256, 0).unwrap_err().code,
             "not_found"
         );
         assert!(
@@ -644,9 +609,7 @@ mod tests {
         other.push(1);
         std::fs::write(feeds.join("kg/.herdr/images/ask-1").join(&sha256), other).unwrap();
         assert_eq!(
-            chunk(&feeds, "kg", "ask-1", None, &sha256, 0)
-                .unwrap_err()
-                .code,
+            chunk(&feeds, "kg", "ask-1", &sha256, 0).unwrap_err().code,
             "not_found"
         );
     }
@@ -792,7 +755,7 @@ mod tests {
             serde_json::from_slice(&std::fs::read(feeds.join(format!("kg/{id}.json"))).unwrap())
                 .unwrap();
         assert_eq!(written["images"][0]["sha256"], sha256.as_str());
-        assert_eq!(chunk(&feeds, "kg", &id, None, &sha256, 0).unwrap().2, PNG);
+        assert_eq!(chunk(&feeds, "kg", &id, &sha256, 0).unwrap().2, PNG);
 
         // An ask without images is written as it always was, `images` field and all; with
         // images, herdr's list takes the place of the card's.

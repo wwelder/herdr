@@ -66,6 +66,9 @@ use crate::api::schema::{
 
 /// A card is served whole, up to this size; a larger one is listed with an error.
 const CARD_MAX_BYTES: u64 = 256 * 1024;
+/// The most a reply file is read of: far more than any answer's text, which was never capped
+/// as a card is; `feed.act` writes none larger.
+const REPLY_MAX_BYTES: u64 = 16 * 1024 * 1024;
 // ponytail: newest-written first with a flat cap, so a flood of info cards could push an
 // old unanswered one out; rank answerable cards first if that ever happens.
 const MAX_CARDS: usize = 300;
@@ -135,14 +138,22 @@ fn prune_traces(dir: &Path, now: OffsetDateTime) {
 ///
 /// An answered card is also served from herdr's own copy of it, as `<id>/<answer>`: no file
 /// is named that, so it is never also a script's card, and `<answer>` is the id the answer
-/// got when it was given. Not while the script's card still carries that answer (its reply
-/// file names the same id): then the card is the one served.
+/// got when it was given. Not while the script's card still carries that answer as its
+/// answer (its reply file names the same id and answers its question): then the card is the
+/// one served.
 /// Active answers do not age out. Done receipts and legacy answers are listed for
 /// [`ANSWERED_KEEP`], or while their thread goes on. The cap ([`MAX_CARDS`]) is on settled
 /// cards only: it never hides an unresolved answer or a thread that is not settled.
 pub(crate) fn list(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
-    let (mut found, sequences) = collect(dir, now, None);
-    thread::annotate(dir, &mut found, &sequences, now);
+    // Read again while an answer committed after a card was read ([`thread::annotate`]).
+    let mut tries = 0;
+    let mut found = loop {
+        tries += 1;
+        let (mut found, sequences) = collect(dir, now, None);
+        if !thread::annotate(dir, &mut found, &sequences, now) || tries == 3 {
+            break found;
+        }
+    };
     thread::sort(&mut found);
     let mut ordinary = 0;
     found
@@ -192,9 +203,11 @@ pub(crate) fn thread_of(
         return Err(not_found());
     }
     // One look under the thread's lock, once what its files say happened is recorded: the
-    // cards, its timeline and its head's summary all come from it.
+    // cards, then what the files say since, so its timeline has what the cards say; its head's
+    // summary and details come from that one look.
     thread::touch(&source_dir, id, now, |log, _| {
         let (mut found, sequences) = collect(dir, now, Some(source));
+        thread::refresh(log, &source_dir, id, now)?;
         Ok(thread::thread(
             dir,
             &mut found,
@@ -227,7 +240,7 @@ fn collect(
             .or_insert_with(|| thread::keeps(&dir.join(source), id, oldest, now))
     };
     let mut sequences = thread::Sequences::new();
-    let mut found = scan_dated(dir, only);
+    let mut found = scan_dated(dir, only, now);
     let managed = receipts::all(dir, only);
     receipts::reconcile(dir, &managed, &mut found, now);
     // The answers the scripts' own cards carry now, by source, card and answer id.
@@ -449,7 +462,7 @@ fn answer_of(reply: &str) -> Option<String> {
 /// Every card under `dir`, newest-written first, uncapped, bound to managed answers as
 /// `feed.list` binds them.
 fn scan(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
-    let mut found = scan_dated(dir, None);
+    let mut found = scan_dated(dir, None, now);
     let managed = receipts::all(dir, None);
     receipts::reconcile(dir, &managed, &mut found, now);
     found.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
@@ -458,7 +471,11 @@ fn scan(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
 
 /// Every card under `dir` (of the source `only`, with one) with when its file was last
 /// written, in no order.
-fn scan_dated(dir: &Path, only: Option<&str>) -> Vec<(SystemTime, FeedCardInfo)> {
+fn scan_dated(
+    dir: &Path,
+    only: Option<&str>,
+    now: OffsetDateTime,
+) -> Vec<(SystemTime, FeedCardInfo)> {
     let mut found: Vec<(SystemTime, FeedCardInfo)> = Vec::new();
     for source in names(dir)
         .into_iter()
@@ -497,26 +514,36 @@ fn scan_dated(dir: &Path, only: Option<&str>) -> Vec<(SystemTime, FeedCardInfo)>
                 Err(error) => (None, Some(error)),
             };
             let reply_name = format!("{id}{REPLY_SUFFIX}");
-            // A reply is at most what a card is, from a regular file.
+            let mut reply_unreadable = false;
             let reply = if visible_mirror && replies.contains(&reply_name) {
-                try_read_capped(&source_dir.join(reply_name), CARD_MAX_BYTES)
-                    .ok()
-                    .flatten()
-                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                match try_read_capped(&source_dir.join(reply_name), REPLY_MAX_BYTES) {
+                    // Gone since the folder was listed: none.
+                    Ok(None) => None,
+                    Ok(Some(bytes)) => String::from_utf8(bytes)
+                        .inspect_err(|_| reply_unreadable = true)
+                        .ok(),
+                    Err(_) => {
+                        reply_unreadable = true;
+                        None
+                    }
+                }
             } else {
                 None
             };
-            found.push((
-                modified,
-                FeedCardInfo {
-                    source: source.clone(),
-                    id: id.to_owned(),
-                    card,
-                    reply,
-                    error,
-                    ..Default::default()
-                },
-            ));
+            let mut info = FeedCardInfo {
+                source: source.clone(),
+                id: id.to_owned(),
+                card,
+                reply,
+                error,
+                ..Default::default()
+            };
+            // A reply there that can't be read holds a card that waits all the same: whether
+            // it answers it can't be told ([`receipts::reply_reading`]).
+            if reply_unreadable && waiting(&info, now).is_some() {
+                info.error = Some(receipts::REPLY_UNREADABLE.to_owned());
+            }
+            found.push((modified, info));
         }
     }
     found
@@ -620,7 +647,7 @@ fn listed_generation(card: &FeedCardInfo) -> Option<String> {
 
 /// Changes the read marks of the source in `source_dir` under its lock. Each file keeps its
 /// newest [`READ_MARKS_MAX`]; a bare mark goes with the last of this herdr's marks of its
-/// id, so it never outlives what it was written beside. A file is written only when what it
+/// id (taken back or past the cap), so it never outlives what it was written beside. A file is written only when what it
 /// holds changed, so `read` stays as an older herdr wrote it otherwise.
 fn edit_marks(source_dir: &Path, edit: impl FnOnce(&mut Vec<Mark>)) -> std::io::Result<()> {
     let state = source_dir.join(STATE_DIR);
@@ -644,15 +671,18 @@ fn edit_marks(source_dir: &Path, edit: impl FnOnce(&mut Vec<Mark>)) -> std::io::
         let before = (of_kind(&marks, true), of_kind(&marks, false));
         edit(&mut marks);
         let mut own = of_kind(&marks, false);
-        let evicted: Vec<Mark> = own
-            .drain(..own.len().saturating_sub(READ_MARKS_MAX))
+        own.drain(..own.len().saturating_sub(READ_MARKS_MAX));
+        // A bare mark goes with the last of this herdr's marks of its id, taken back or
+        // past the cap: it never stands alone for what this herdr marked.
+        let gone: std::collections::HashSet<&str> = before
+            .1
+            .iter()
+            .map(|mark| mark.id.as_str())
+            .filter(|id| !own.iter().any(|kept| kept.id == *id))
             .collect();
         let mut bare: Vec<Mark> = of_kind(&marks, true)
             .into_iter()
-            .filter(|mark| {
-                !evicted.iter().any(|gone| gone.id == mark.id)
-                    || own.iter().any(|kept| kept.id == mark.id)
-            })
+            .filter(|mark| !gone.contains(mark.id.as_str()))
             .collect();
         bare.drain(..bare.len().saturating_sub(READ_MARKS_MAX));
         for (file, kept, was) in [
@@ -980,6 +1010,13 @@ pub(crate) fn new_cards(dir: &Path, seen: &Path, now: OffsetDateTime) -> Vec<New
         // is skipped (never pushed) rather than pushed on every look.
         let fresh: Vec<FeedCardInfo> = cards
             .into_iter()
+            // A card a reply beside it holds is not taken as seen: it is pushed once that
+            // reply is cleared.
+            .filter(|info| {
+                !info.error.as_deref().is_some_and(|error| {
+                    error == receipts::REPLY_OCCUPIED || error == receipts::REPLY_UNREADABLE
+                })
+            })
             .map(|info| (push_key(&info), info))
             .filter(|(key, _)| !key.contains(['\n', '\r']))
             .filter_map(|(key, info)| ids.insert(key).then_some(info))
@@ -1592,6 +1629,8 @@ fn act(
     timeout: Duration,
     now: OffsetDateTime,
 ) -> Result<Option<String>, ErrorBody> {
+    // Its question's expiry counts from here, whatever cleanup and locks take after.
+    let started = std::time::Instant::now();
     if !is_name(&params.source) || !is_name(&params.id) || params.id.ends_with(".reply") {
         return Err(error(
             "invalid_params",
@@ -1701,6 +1740,7 @@ fn act(
                 question: blocking,
                 // A blocking ask's asker reads the answer with `feed.reply`: nothing to wake.
                 wake: !blocking && is_executable(&handler),
+                started,
             },
             now,
             timeout,
@@ -1714,6 +1754,10 @@ fn act(
         "answer": answer,
     }))
     .expect("reply serializes");
+    // Every reader reads a reply up to this, so none is written larger.
+    if reply.len() as u64 > REPLY_MAX_BYTES {
+        return Err(error("invalid_params", "the reply is larger than 16 MiB"));
+    }
     // The answer is recorded either way; without what herdr keeps, the card only leaves the
     // Feed when its script removes it, as it did before.
     let mut kept = Kept::stage(dir, params, &answer, card_text.as_bytes(), &reply, now)
@@ -1746,6 +1790,7 @@ fn act(
         id: &params.id,
         generation: card.generation(),
         beside: true,
+        started,
     };
     let logged = receipts::answering(&source_dir, &question, false, now, |log, _| {
         let text = thread::answer_text(value.as_ref(), &String::from_utf8_lossy(&reply));

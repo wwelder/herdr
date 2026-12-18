@@ -42,6 +42,8 @@ const TEXT_MAX: usize = 8 * 1024;
 const BY_MAX: usize = 256;
 pub(super) const MISSING_GENERATION: &str = "This card can't be answered: its source is in receipt mode and the card has no receipt_generation (a plain identifier of up to 128 bytes, new for each question).";
 const UNREADABLE: &str = "An answer to this card was stored by another herdr version and can't be read here, so the card can't be answered again on this version.";
+pub(super) const REPLY_OCCUPIED: &str = "A reply beside this card answers another question, so the card can't be answered until its publisher clears that reply.";
+pub(super) const REPLY_UNREADABLE: &str = "A reply beside this card can't be read, so whether it answers the card can't be told; its publisher must clear or rewrite it.";
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Saved {
@@ -241,6 +243,20 @@ fn path(source: &Path, id: &str, answer: &str, suffix: &str) -> PathBuf {
     store(source).join(format!("{answer}@{id}{suffix}"))
 }
 
+/// Whether the record of `answer` to `id` is stored under exactly that name (none when that
+/// can't be told).
+fn exact_record(source: &Path, id: &str, answer: &str) -> bool {
+    named_exactly(&path(source, id, answer, ".json")).unwrap_or(false)
+}
+
+/// [`generation_at`] of the card at `path` when it is there under exactly that name.
+fn exact_generation_at(path: &Path) -> Option<String> {
+    named_exactly(path)
+        .unwrap_or(false)
+        .then(|| generation_at(path))
+        .flatten()
+}
+
 fn with_store_lock<T>(source: &Path, f: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
     with_lock(&store(source).join(".lock"), f)
 }
@@ -431,35 +447,47 @@ pub(super) fn has_unresolved(source: &Path, id: &str) -> bool {
         })
 }
 
-/// How every reader (listing, history, binding, retention) takes a reply file `raw` beside a
-/// card whose question is `card_generation`: the generation it answers (the one it names,
-/// else the card's) and whether it answers the card there now ([`reply_applies`]). None
-/// when it is no owner's answer: the question it answers has a managed answer
-/// (`answered`), or a managed record of the id can't be read (`damaged`), so that can't be
-/// told.
+/// How every reader (listing, admission, history, binding, retention) takes a reply file
+/// `raw` beside a card whose question is `card_generation`: the generation it answers and
+/// whether that is the card's question now. Which question it answers is the one it names,
+/// else the one herdr's kept copy of the card it answered asked (`kept`, by its answer id:
+/// [`kept_generation`]), else (it says nothing of it) the card's. None when it is no owner's
+/// answer: the question it answers has a managed answer (`answered`), or a managed record of
+/// the id can't be read (`damaged`), so that can't be told.
+///
+/// A reply there that is not the card's answer still holds the place an answer written
+/// beside the card takes: such a card is answered only the managed way.
 pub(super) fn reply_reading(
     card_generation: Option<&str>,
     raw: &str,
+    kept: impl Fn(&str) -> Option<Option<String>>,
     answered: impl Fn(&str) -> bool,
     damaged: bool,
 ) -> Option<(Option<String>, bool)> {
     if damaged {
         return None;
     }
-    let generation = reply_generation(raw).or_else(|| card_generation.map(str::to_owned));
+    let told = reply_generation(raw)
+        .map(Some)
+        .or_else(|| answer_of(raw).and_then(|token| kept(&token)));
+    let (generation, applies) = match told {
+        Some(told) => {
+            let applies = told.as_deref() == card_generation;
+            (told, applies)
+        }
+        None => (card_generation.map(str::to_owned), true),
+    };
     if generation.as_deref().is_some_and(answered) {
         return None;
     }
-    Some((generation, reply_applies(card_generation, raw)))
+    Some((generation, applies))
 }
 
-/// Whether a reply file (`raw`) answers the card beside it, whose question is
-/// `card_generation`: unless both name a generation and not the same one.
-pub(super) fn reply_applies(card_generation: Option<&str>, raw: &str) -> bool {
-    match (card_generation, reply_generation(raw)) {
-        (Some(card), Some(answered)) => card == answered,
-        _ => true,
-    }
+/// The generation of the question herdr's kept copy of the answer `token` to `id` asked,
+/// when herdr kept one it can read ([`super::load_kept`]).
+pub(super) fn kept_generation(source: &Path, id: &str, token: &str) -> Option<Option<String>> {
+    super::load_kept(&source.join(STATE_DIR), token, id)
+        .map(|archive| value_generation(&archive.card))
 }
 
 /// Whether any managed record of `id` is stored, readable by this herdr or not; also when
@@ -484,17 +512,19 @@ pub(super) fn has_records(source: &Path, id: &str) -> bool {
 /// publisher's card's (none when it names none). None when no card is live.
 pub(super) fn live_round(source: &Path, id: &str) -> Option<Option<String>> {
     let [card, question] = live_paths(source, id);
-    if let Some(generation) = generation_at(&question) {
+    if let Some(generation) = exact_generation_at(&question) {
         return Some(Some(generation));
     }
-    card.is_file().then(|| generation_at(&card))
+    (card.is_file() && named_exactly(&card).unwrap_or(false)).then(|| generation_at(&card))
 }
 
 /// Binds the live cards in `found` to managed answers by `(source, id, generation)`.
 /// A card whose generation has an answer is served as that answer instead. A reply file
-/// that says it answers another generation is not this card's reply; any other reply
-/// file beside a receipt-mode card (left from before the source's switch, or by an older
-/// herdr) still stands as that card's answer. An open question in a receipt-mode source
+/// beside a card is read as every reader reads it ([`reply_reading`]): one that answers
+/// another question is not this card's reply, and a card answered beside its reply is
+/// served with an error while one holds that place; a reply beside a receipt-mode card
+/// (left from before the source's switch, or by an older herdr) that answers it still
+/// stands as its answer. An open question in a receipt-mode source
 /// without a valid generation, or under an id with an answer this herdr can't read, is
 /// served with an error and is not counted, since it can't be answered. Every card with a
 /// valid generation is served with its `question`.
@@ -518,11 +548,20 @@ pub(super) fn reconcile(
             .unreadable
             .iter()
             .any(|unreadable| unreadable.source == card.source && unreadable.id == card.id);
-        // Read as history reads it: one rule for every reader ([`reply_reading`]).
-        if card.reply.as_deref().is_some_and(|reply| {
-            reply_reading(
+        let managed = *receipt_mode
+            .entry(card.source.clone())
+            .or_insert_with(|| mode_enabled(&dir.join(&card.source)));
+        let parsed = card
+            .card
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Card>(raw).ok());
+        // Read as every reader reads it ([`reply_reading`]): a reply that is not the card's
+        // answer holds its place, so a card answered beside it can't be answered.
+        if let Some(reply) = card.reply.take() {
+            let reading = reply_reading(
                 generation.as_deref(),
-                reply,
+                &reply,
+                |token| kept_generation(&dir.join(&card.source), &card.id, token),
                 |answered| {
                     store.saved.iter().any(|saved| {
                         saved.source == card.source
@@ -531,14 +570,18 @@ pub(super) fn reconcile(
                     })
                 },
                 damaged,
-            )
-            .is_none_or(|(_, applies)| !applies)
-        }) {
-            card.reply = None;
+            );
+            if reading.is_some_and(|(_, applies)| applies) {
+                card.reply = Some(reply);
+            } else if !(managed
+                && parsed
+                    .as_ref()
+                    .is_some_and(|card| !card.posted_without_receipts()))
+                && waiting(card, now).is_some()
+            {
+                card.error = Some(REPLY_OCCUPIED.to_owned());
+            }
         }
-        let managed = *receipt_mode
-            .entry(card.source.clone())
-            .or_insert_with(|| mode_enabled(&dir.join(&card.source)));
         if damaged {
             card.error = Some(UNREADABLE.to_owned());
         } else if managed
@@ -579,7 +622,7 @@ pub(super) fn lookup(
         Some(generation) => Some(generation.to_owned()),
         None => match live_paths(&source_dir, id)
             .into_iter()
-            .find(|path| path.exists())
+            .find(|path| path.exists() && named_exactly(path).unwrap_or(false))
         {
             Some(path) => Some(generation_at(&path)?),
             None => None,
@@ -610,20 +653,22 @@ pub(super) struct Question<'a> {
     /// Whether a reply beside the card would answer it (none answers a `feed ask --wait`
     /// question).
     pub(super) beside: bool,
+    /// When the request to answer it came in, at `now`: its expiry counts from then.
+    pub(super) started: std::time::Instant,
 }
 
 /// Whether an answer to `question` may be written, as things stand at `at`: the card is
 /// still the one the owner saw, there under exactly its name, unexpired, and answered the
 /// way it was decided to be (`managed`: by the source's receipt mode, or as a `feed ask
 /// --wait` question); no managed answer answers its question, none of the id's is one this
-/// herdr can't read, and no reply beside it answers it ([`reply_applies`]). The sequence
+/// herdr can't read, and no reply beside it answers it or holds its place ([`reply_reading`]). The sequence
 /// the answer takes among the id's managed answers, when it may. Every writer of an owner's
 /// answer decides by it in [`answering`], under the locks, right before writing.
 fn admit(
     source: &Path,
     question: &Question<'_>,
     managed: bool,
-    at: OffsetDateTime,
+    now: OffsetDateTime,
 ) -> std::io::Result<Result<u64, ErrorBody>> {
     let source_name = source
         .file_name()
@@ -661,7 +706,8 @@ fn admit(
     let Ok(card) = serde_json::from_str::<Card>(question.card) else {
         return changed();
     };
-    if card.expired(at) {
+    // As it is now: `now` and the time taken since the request came in.
+    if card.expired(now + question.started.elapsed()) {
         return Ok(Err(error("feed_expired", "the card has expired")));
     }
     // A card beside its reply is answered as decided only while no `feed ask --wait`
@@ -673,25 +719,33 @@ fn admit(
             return changed();
         }
     }
-    // The reply beside it, as every reader takes it ([`reply_reading`]).
+    // The reply beside it, as every reader takes it ([`reply_reading`]): one that answers it
+    // answered it; any other holds the place an answer beside it would take; one that can't
+    // be read can't be told from an answer.
     if question.beside {
         let reply_path = source.join(format!("{}{REPLY_SUFFIX}", question.id));
         if named_exactly(&reply_path)? {
-            let reply = match try_read_capped(&reply_path, CARD_MAX_BYTES) {
-                Ok(reply) => reply.and_then(|bytes| String::from_utf8(bytes).ok()),
-                Err(err) if not_one(&err) => None,
+            let read = match try_read_capped(&reply_path, REPLY_MAX_BYTES) {
+                Ok(None) => None,
+                Ok(Some(bytes)) => Some(String::from_utf8(bytes).ok()),
+                Err(err) if not_one(&err) => Some(None),
                 Err(err) => return Err(err),
             };
-            if reply.is_some_and(|reply| {
-                reply_reading(
+            match read {
+                None => {}
+                Some(None) => return Ok(Err(error("feed_reply_unreadable", REPLY_UNREADABLE))),
+                Some(Some(reply)) => match reply_reading(
                     question.generation,
                     &reply,
+                    |token| kept_generation(source, question.id, token),
                     |generation| answered.iter().any(|answered| answered == generation),
                     false,
-                )
-                .is_some_and(|(_, applies)| applies)
-            }) {
-                return Ok(Err(already_answered()));
+                ) {
+                    Some((_, true)) => return Ok(Err(already_answered())),
+                    // A managed answer is written in the store, not beside the card.
+                    _ if managed => {}
+                    _ => return Ok(Err(error("feed_reply_occupied", REPLY_OCCUPIED))),
+                },
             }
         }
     }
@@ -711,12 +765,9 @@ pub(super) fn answering<T>(
     now: OffsetDateTime,
     f: impl FnOnce(&mut super::trace::Log<'_>, u64) -> std::io::Result<Result<T, ErrorBody>>,
 ) -> Result<T, ErrorBody> {
-    // How long the locks took, so an expiry meanwhile counts.
-    let started = std::time::Instant::now();
     let answer = || {
         super::thread::touch(source, question.id, now, |log, _| {
-            let at = now + started.elapsed();
-            let sequence = match admit(source, question, managed, at)? {
+            let sequence = match admit(source, question, managed, now)? {
                 Ok(sequence) => sequence,
                 Err(refused) => return Ok(Err(refused)),
             };
@@ -751,6 +802,8 @@ pub(super) struct NewAnswer<'a> {
     pub(super) question: bool,
     /// Wake the source's `on-reply` with the answer.
     pub(super) wake: bool,
+    /// When the request came in ([`Question::started`]).
+    pub(super) started: std::time::Instant,
 }
 
 /// Saves the owner's answer to a managed card, then wakes the source's `on-reply` once if
@@ -811,6 +864,7 @@ fn commit(source: &Path, new: NewAnswer<'_>, now: OffsetDateTime) -> Result<Save
         id: new.id,
         generation: Some(new.generation),
         beside: !new.question,
+        started: new.started,
     };
     // Written ahead, under the timeline lock, once the answer is admitted: the answer
     // pending; it stands once its record is saved, before anyone can act on it.
@@ -1036,12 +1090,16 @@ pub(crate) fn recover(
         return Err(error("invalid_params", "an exact answer token is required"));
     }
     let source_dir = dir.join(source);
-    let saved = read_saved(&source_dir, source, id, answer).ok_or_else(|| {
-        error(
-            "feed_answer_not_found",
-            "no managed answer matches the card and token",
-        )
-    })?;
+    // Under exactly its names: another spelling is another card's thread.
+    let saved = exact_record(&source_dir, id, answer)
+        .then(|| read_saved(&source_dir, source, id, answer))
+        .flatten()
+        .ok_or_else(|| {
+            error(
+                "feed_answer_not_found",
+                "no managed answer matches the card and token",
+            )
+        })?;
     if !saved.wake {
         return Err(error(
             "feed_recovery_unavailable",
@@ -1204,8 +1262,14 @@ fn prune(source: &Path, source_name: &str, now: OffsetDateTime) {
     // timeline lock once what the files say is recorded (a receipt is never lost with its
     // answer), so no step is recorded on the round in between.
     for (id, answers) in expired {
-        let removed = super::thread::touch(source, &id, now, |_, _| {
-            if super::thread::keeps(source, &id, oldest, now) {
+        let removed = super::thread::touch(source, &id, now, |_, files| {
+            // Asked again meanwhile: live again, as the files read under the lock say.
+            let live = files.live_generations();
+            if live
+                .iter()
+                .any(|live| answers.iter().any(|(_, generation)| generation == live))
+                || super::thread::keeps(source, &id, oldest, now)
+            {
                 return Ok(false);
             }
             for (answer, _) in &answers {
@@ -1293,7 +1357,11 @@ pub(crate) fn record(
         return Err(absent());
     }
     with_store_lock(&source_dir, || {
-        // An answer this herdr can't read still takes its receipt.
+        // An answer this herdr can't read still takes its receipt; under exactly its names,
+        // as another spelling is another card's thread.
+        if !exact_record(&source_dir, id, answer) {
+            return Ok(Err(absent()));
+        }
         let Some(saved) = load(&source_dir, source, id, answer) else {
             return Ok(Err(absent()));
         };
@@ -1309,6 +1377,9 @@ pub(crate) fn record(
                 && previous.text == receipt.text
                 && previous.by == receipt.by
             {
+                // Sent again: what its first sending left pending is decided, and what the
+                // files say recorded, before it is answered as taken.
+                super::thread::touch(&source_dir, id, now, |_, _| Ok(()))?;
                 return Ok(Ok(previous));
             }
             if previous.status == FeedReceiptStatus::Done {

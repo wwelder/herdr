@@ -30,6 +30,8 @@ const LOCK: &str = ".lock";
 const ID_FILE: &str = "id";
 const SEQ_FILE: &str = "seq";
 const INFLIGHT: &str = "inflight";
+/// The name a removed thread's folder is retired under, then a number, until it is deleted.
+const RETIRED: &str = ".retired-";
 /// More than any file herdr writes and observes (a record holds a card and its reply).
 const OBSERVED_MAX: u64 = 16 * 1024 * 1024;
 const SUFFIX: &str = ".jsonl";
@@ -402,20 +404,6 @@ impl Timeline {
         !self.steps.iter().any(Recorded::counts) && self.unreadable == 0
     }
 
-    /// Every segment there is, read or not.
-    pub(super) fn segments(&self) -> Vec<u64> {
-        let mut segments: Vec<u64> = self
-            .sizes
-            .keys()
-            .copied()
-            .chain(self.unread_in.keys().copied())
-            .chain(self.steps.iter().map(|step| step.segment))
-            .collect();
-        segments.sort_unstable();
-        segments.dedup();
-        segments
-    }
-
     /// Whether all of the timeline was read and is decided: nothing failed, no line this
     /// herdr can't read or of another version, none cut short, no step pending. Nothing is
     /// dropped from a timeline that is not whole, so no step is dropped on a guess about
@@ -425,10 +413,15 @@ impl Timeline {
             && self.unreadable == 0
             && self.foreign.is_empty()
             && self.torn.is_empty()
-            && !self
-                .steps
-                .iter()
-                .any(|step| matches!(step.standing, Standing::Pending(_)))
+            && !self.pending()
+    }
+
+    /// Whether a step waits to be decided: the next lock holder decides it, unless its
+    /// writer still holds it.
+    pub(super) fn pending(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|step| matches!(step.standing, Standing::Pending(_)))
     }
 }
 
@@ -1061,40 +1054,53 @@ impl Log<'_> {
         ))
     }
 
-    /// Removes the whole thread, with nothing pending on it: its lines first (a line that
-    /// can't be removed stops it, and the thread stays as it is read), then its own files,
-    /// and its folder once nothing else (a file another version wrote) is in it.
+    /// Removes the whole thread, with nothing pending on it: retired first under a name no
+    /// reader takes ([`RETIRED`]), in one rename, so a reader finds all of it or none; then
+    /// deleted ([`sweep`] finishes what an interruption left). A file of the folder that is
+    /// not this herdr's own (another version wrote it) keeps the thread as it is.
     pub(super) fn remove(&mut self) -> std::io::Result<()> {
-        for segment in self.timeline.segments() {
-            match std::fs::remove_file(self.folder.join(format!("{segment}{SUFFIX}"))) {
-                Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err),
+        for entry in std::fs::read_dir(&self.folder)? {
+            let name = entry?.file_name();
+            let name = name.to_string_lossy();
+            // Its own files, and what a write of one that died left (`.<file>.<pid>.tmp`).
+            let own = [ID_FILE, SEQ_FILE, INFLIGHT].contains(&name.as_ref())
+                || name
+                    .strip_suffix(SUFFIX)
+                    .is_some_and(|number| number.parse::<u64>().is_ok())
+                || name
+                    .strip_prefix('.')
+                    .and_then(|name| name.strip_suffix(".tmp"))
+                    .and_then(|name| name.rsplit_once('.'))
+                    .is_some_and(|(file, pid)| {
+                        [ID_FILE, SEQ_FILE].contains(&file) && pid.parse::<u32>().is_ok()
+                    });
+            if !own {
+                return Ok(());
             }
         }
-        // Locks a write refused before its step left: none held, as nothing is pending.
-        if let Ok(entries) = std::fs::read_dir(self.folder.join(INFLIGHT)) {
-            for entry in entries.flatten() {
-                let free =
-                    std::fs::File::open(entry.path()).is_ok_and(|lock| lock.try_lock().is_ok());
-                if free {
-                    let _ = std::fs::remove_file(entry.path());
-                }
-            }
-        }
-        let _ = std::fs::remove_dir(self.folder.join(INFLIGHT));
-        let _ = std::fs::remove_file(self.folder.join(SEQ_FILE));
-        let only_id = std::fs::read_dir(&self.folder).is_ok_and(|entries| {
-            entries
-                .flatten()
-                .all(|entry| entry.file_name().as_os_str() == ID_FILE)
-        });
-        if only_id {
-            let _ = std::fs::remove_file(self.folder.join(ID_FILE));
-            let _ = std::fs::remove_dir(&self.folder);
-        }
+        let Some(threads) = self.folder.parent() else {
+            return Ok(());
+        };
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos());
+        let retired = threads.join(format!("{RETIRED}{nanos}"));
+        std::fs::rename(&self.folder, &retired)?;
         self.timeline = Timeline::default();
+        let _ = std::fs::remove_dir_all(&retired);
         Ok(())
+    }
+}
+
+/// Deletes the timelines of `source` retired ([`Log::remove`]) and not yet deleted.
+pub(super) fn sweep(source: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir(source)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(RETIRED) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
     }
 }
 

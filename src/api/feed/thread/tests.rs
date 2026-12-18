@@ -835,13 +835,17 @@ fn a_legacy_answer_is_written_as_before_and_recorded_on_its_timeline() {
     assert_eq!(recorded[1].generation.as_deref(), Some("g1"));
     assert_eq!(recorded[1].text, "Yes: go ahead");
 
-    // A publisher asking again beside the old reply: the reply still answers the card, as
-    // on master, and nothing of it is removed.
+    // A publisher asking again beside the old reply: by herdr's copy of the card it
+    // answered, the reply is the first question's, so it answers no other; it holds the
+    // place an answer to the new one takes, and nothing of it is removed.
     write(
         &kg.join("q.json"),
         question("Add the other one?", Some("g2")),
     );
-    assert!(find(&list(dir, now()), "kg", "q").reply.is_some());
+    let listed = list(dir, now());
+    let card = find(&listed, "kg", "q");
+    assert!(card.reply.is_none());
+    assert_eq!(card.error.as_deref(), Some(receipts::REPLY_OCCUPIED));
     let replied = std::fs::read(&reply_path).unwrap();
     let refused = act(
         dir,
@@ -856,8 +860,12 @@ fn a_legacy_answer_is_written_as_before_and_recorded_on_its_timeline() {
         now(),
     )
     .unwrap_err();
-    assert_eq!(refused.code, "feed_already_answered");
+    assert_eq!(refused.code, "feed_reply_occupied");
     assert_eq!(std::fs::read(&reply_path).unwrap(), replied);
+    // Its history is the first question's.
+    let thread = thread_of(dir, "kg", "q", now()).unwrap();
+    assert_eq!(thread.rounds[0].generation.as_deref(), Some("g1"));
+    assert_eq!(thread.rounds[0].answer.as_deref(), Some(first.as_str()));
     // Once the publisher takes the reply, the new question is answered; both rounds stay.
     std::fs::remove_file(&reply_path).unwrap();
     let second = answer(dir, "kg", "q", now());
@@ -3059,4 +3067,285 @@ fn a_reply_that_is_no_file_holds_nothing_up() {
     assert!(find(&list(dir, now()), "kg", "q").reply.is_none());
     trace_step(dir, &step("kg/q", "note", "x"), now()).unwrap();
     assert!(thread_of(dir, "kg", "q", now()).is_ok());
+}
+
+#[test]
+fn a_reply_is_read_whole_and_one_that_cannot_be_read_holds_its_card() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let kg = plain(dir, "kg");
+    // An answer longer than a card is read as the answer it is.
+    write(&kg.join("long.json"), question("Long?", None));
+    let words = "w".repeat(300 * 1024);
+    act(
+        dir,
+        &FeedActParams {
+            source: "kg".into(),
+            id: "long".into(),
+            generation: None,
+            action: Some("yes".into()),
+            text: Some(words),
+        },
+        HANDLER_TIMEOUT,
+        now(),
+    )
+    .unwrap();
+    let listed = list(dir, now());
+    assert!(find(&listed, "kg", "long").reply.is_some());
+    // A reply that is not text: whether it answers can't be told, by any reader.
+    write(&kg.join("q.json"), question("Ship?", Some("g1")));
+    std::fs::write(kg.join(format!("q{REPLY_SUFFIX}")), [0xff, 0xfe, 0x00]).unwrap();
+    let card = find(&list(dir, now()), "kg", "q").clone();
+    assert!(card.reply.is_none());
+    assert_eq!(card.error.as_deref(), Some(receipts::REPLY_UNREADABLE));
+    let ask = |generation: Option<&str>| {
+        act(
+            dir,
+            &FeedActParams {
+                source: "kg".into(),
+                id: "q".into(),
+                generation: generation.map(str::to_owned),
+                action: Some("yes".into()),
+                text: None,
+            },
+            HANDLER_TIMEOUT,
+            now(),
+        )
+        .unwrap_err()
+        .code
+    };
+    assert_eq!(ask(Some("g1")), "feed_reply_unreadable");
+    // Answered the managed way after its source's switch: still not.
+    std::fs::write(kg.join(".receipt-mode"), b"").unwrap();
+    assert_eq!(ask(Some("g1")), "feed_reply_unreadable");
+}
+
+#[test]
+fn a_step_left_pending_is_decided_before_it_is_shown_or_taken_again() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let fleet = managed(dir, "fleet");
+    write(&fleet.join("q.json"), question("Ship?", Some("g1")));
+    let token = answer(dir, "fleet", "q", now());
+    // A writer saved its receipt and died before committing it.
+    let receipt = crate::api::schema::FeedReceipt {
+        status: FeedReceiptStatus::Done,
+        text: "shipped".into(),
+        by: "w1".into(),
+        at: stamp(now()),
+    };
+    let bytes = serde_json::to_vec(&receipt).unwrap();
+    let path = receipts::store(&fleet).join(format!("{token}@q.receipt"));
+    trace::locked(&fleet, "q", |log| {
+        let step = trace::steps::receipt(Some("g1"), &token, &receipt, now(), false);
+        let target = log.answer_round(&token);
+        let pending = trace::Pending {
+            observe: vec![trace::Observed::file(&fleet, &path, &bytes)],
+            inflight: false,
+        };
+        log.prepare(step, target, pending, now()).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    assert!(trace::read(&fleet, "q").pending());
+    // Listing decides it: what is shown is what stands.
+    list(dir, now());
+    let timeline = trace::read(&fleet, "q");
+    assert!(!timeline.pending());
+    assert!(timeline
+        .events()
+        .iter()
+        .any(|step| step.kind == "receipt" && step.answer.as_deref() == Some(token.as_str())));
+
+    // The same receipt sent again after its sender died: decided before it is taken.
+    let second = trace::locked(&fleet, "q", |log| {
+        let mut again = receipt.clone();
+        again.status = FeedReceiptStatus::Failed;
+        let step = trace::steps::receipt(Some("g1"), &token, &again, now(), false);
+        let target = log.answer_round(&token);
+        let pending = trace::Pending {
+            observe: vec![trace::Observed::file(&fleet, &path, &bytes)],
+            inflight: false,
+        };
+        log.prepare(step, target, pending, now()).unwrap();
+        Ok(())
+    });
+    second.unwrap();
+    assert!(trace::read(&fleet, "q").pending());
+    record_receipt(
+        dir,
+        "fleet/q",
+        &token,
+        FeedReceiptStatus::Done,
+        "shipped",
+        "w1",
+        now(),
+    )
+    .unwrap();
+    assert!(!trace::read(&fleet, "q").pending());
+}
+
+#[test]
+fn an_answer_asked_again_while_retention_waited_is_kept() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let fleet = managed(dir, "fleet");
+    let t = now() - secs(40 * DAY);
+    write(&fleet.join("q.json"), question("Ship?", Some("g1")));
+    let token = answer(dir, "fleet", "q", t);
+    record_receipt(
+        dir,
+        "fleet/q",
+        &token,
+        FeedReceiptStatus::Done,
+        "ok",
+        "w1",
+        t,
+    )
+    .unwrap();
+    std::fs::remove_file(fleet.join("q.json")).unwrap();
+    // The publisher asks g1 again while retention waits for the thread's lock.
+    let pruning = trace::locked(&fleet, "q", |_| {
+        let dir = dir.to_path_buf();
+        let tick = std::thread::spawn(move || receipts::tick(&dir, now() + secs(31 * DAY)));
+        std::thread::sleep(Duration::from_millis(500));
+        write(&fleet.join("q.json"), question("Ship?", Some("g1")));
+        Ok(tick)
+    })
+    .unwrap();
+    pruning.join().unwrap();
+    assert!(receipts::store(&fleet)
+        .join(format!("{token}@q.json"))
+        .exists());
+}
+
+#[test]
+fn a_mark_taken_back_takes_the_bare_one_written_beside_it() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let fleet = managed(dir, "fleet");
+    let set = |generation: Option<&str>, read: bool| {
+        mark(
+            dir,
+            &FeedMarkParams {
+                cards: vec![FeedCardRef {
+                    source: "fleet".into(),
+                    id: "q".into(),
+                    generation: generation.map(str::to_owned),
+                }],
+                read,
+            },
+        )
+        .unwrap();
+    };
+    write(&fleet.join("q.json"), question("Ship?", Some("g1")));
+    set(None, true);
+    // Replaced by a question with no generation; a late unread for g1 arrives.
+    let mut plain_question = question("Plain?", None);
+    plain_question["receipt_mode"] = json!(false);
+    write(&fleet.join("q.json"), plain_question);
+    set(Some("g1"), false);
+    assert!(!find(&list(dir, now()), "fleet", "q").read);
+    assert_eq!(
+        std::fs::read_to_string(fleet.join(STATE_DIR).join(READ_FILE))
+            .unwrap()
+            .trim(),
+        ""
+    );
+}
+
+#[test]
+fn a_thread_is_removed_all_at_once_or_not_at_all() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let kg = plain(dir, "kg");
+    write(&kg.join("q.json"), question("Ship?", None));
+    let mut old = step("kg/q", "note", "x");
+    old.at = Some(exact(now() - secs(40 * DAY)));
+    trace_step(dir, &old, now() - secs(40 * DAY)).unwrap();
+    std::fs::remove_file(kg.join("q.json")).unwrap();
+    let folder = trace::folder(&kg, "q");
+    let oldest = now().unix_timestamp() - (30 * DAY) as i64;
+    // A file another version wrote keeps it as it is.
+    std::fs::write(folder.join("other"), b"x").unwrap();
+    age_all(&folder, secs(40 * DAY));
+    prune_traces(&kg, oldest);
+    assert!(folder.exists());
+    std::fs::remove_file(folder.join("other")).unwrap();
+    // What a write of its own that died left is its own.
+    std::fs::write(folder.join(".seq.4242.tmp"), b"1").unwrap();
+    age_all(&folder, secs(40 * DAY));
+    // A removal cut short left its folder retired: finished on the next pass.
+    let retired = trace::dir(&kg).join(".retired-1");
+    std::fs::create_dir_all(&retired).unwrap();
+    std::fs::write(retired.join("id"), "q").unwrap();
+    prune_traces(&kg, oldest);
+    assert!(!folder.exists());
+    assert!(!retired.exists());
+    assert!(trace::ids(&kg).unwrap().is_empty());
+}
+
+#[test]
+fn a_listing_read_before_an_answer_is_read_again() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let kg = plain(dir, "kg");
+    let fleet = managed(dir, "fleet");
+    // A plain question, one with a generation, and a managed one.
+    write(&kg.join("p.json"), question("Plain?", None));
+    write(&kg.join("q.json"), question("Ship?", Some("g1")));
+    write(&fleet.join("m.json"), question("Merge?", Some("g1")));
+    let look = || {
+        let (mut found, sequences) = crate::api::feed::collect(dir, now(), None);
+        annotate(dir, &mut found, &sequences, now())
+    };
+    assert!(!look());
+    for (source, id) in [("kg", "p"), ("kg", "q"), ("fleet", "m")] {
+        // The cards are read, then the owner's answer is given and recorded.
+        let (mut found, sequences) = crate::api::feed::collect(dir, now(), None);
+        answer(dir, source, id, now());
+        assert!(
+            annotate(dir, &mut found, &sequences, now()),
+            "{source}/{id}"
+        );
+        // Read again, it is shown answered, and nothing is read again for it.
+        assert!(!look(), "{source}/{id}");
+    }
+    // An answer whose files are gone is not looked for.
+    std::fs::remove_file(kg.join(format!("p{REPLY_SUFFIX}"))).unwrap();
+    assert!(!look());
+}
+
+#[test]
+fn a_reply_holds_only_a_card_that_waits_and_it_is_pushed_once_cleared() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let kg = plain(dir, "kg");
+    let seen = dir.join("pushed");
+    assert!(new_cards(dir, &seen, now()).is_empty());
+    // Beside a card that asks nothing, or no longer can be answered, a reply holds nothing.
+    let mut info = question("FYI", None);
+    info["actions"] = json!([]);
+    write(&kg.join("info.json"), info);
+    let mut expired = question("Late?", Some("g1"));
+    expired["expires"] = json!(stamp(now() - secs(DAY)));
+    write(&kg.join("late.json"), expired);
+    write(&kg.join("q.json"), question("Ship?", Some("g2")));
+    for id in ["info", "late", "q"] {
+        std::fs::write(kg.join(format!("{id}{REPLY_SUFFIX}")), [0xff, 0xfe]).unwrap();
+    }
+    let listed = list(dir, now());
+    assert_eq!(find(&listed, "kg", "info").error, None);
+    assert_eq!(find(&listed, "kg", "late").error, None);
+    assert_eq!(
+        find(&listed, "kg", "q").error.as_deref(),
+        Some(receipts::REPLY_UNREADABLE)
+    );
+    // Held, it is not pushed; once its publisher clears the reply, it is.
+    assert!(new_cards(dir, &seen, now()).is_empty());
+    std::fs::remove_file(kg.join(format!("q{REPLY_SUFFIX}"))).unwrap();
+    let pushed = new_cards(dir, &seen, now());
+    assert_eq!(pushed.len(), 1);
+    assert_eq!(pushed[0].id, "q");
 }

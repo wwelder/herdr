@@ -481,6 +481,9 @@ pub struct AgentSessionTransferInfo {
 pub(crate) struct SettlingOccupant {
     pub(crate) terminal_id: String,
     pub(crate) agent: Option<crate::detect::Agent>,
+    /// How long the app waits for this agent to redraw this screen after a
+    /// resize: the retries stop where the app would stop waiting.
+    pub(crate) settle: std::time::Duration,
     /// When the app asked the agent to redraw a stale screen, whose redraw the
     /// retries may wait for past the request's first settle deadline.
     pub(crate) redraw_nudged_at: Option<std::time::Instant>,
@@ -528,10 +531,16 @@ impl EmptyBoxRetryState {
         self
     }
 
-    pub(crate) fn mark_settling(&self, terminal_id: String, agent: Option<crate::detect::Agent>) {
+    pub(crate) fn mark_settling(
+        &self,
+        terminal_id: String,
+        agent: Option<crate::detect::Agent>,
+        settle: std::time::Duration,
+    ) {
         self.mark(SettlingOccupant {
             terminal_id,
             agent,
+            settle,
             redraw_nudged_at: None,
         });
     }
@@ -542,11 +551,13 @@ impl EmptyBoxRetryState {
         &self,
         terminal_id: String,
         agent: Option<crate::detect::Agent>,
+        settle: std::time::Duration,
         at: std::time::Instant,
     ) {
         self.mark(SettlingOccupant {
             terminal_id,
             agent,
+            settle,
             redraw_nudged_at: Some(at),
         });
     }

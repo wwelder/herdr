@@ -14,9 +14,11 @@ pub(crate) use composer::{
 };
 pub(crate) use history_read::{merge_scrolled_up, snapshot_text, ScreenSnapshot, UpwardMerge};
 pub use id::TerminalId;
+#[cfg(test)]
+pub(crate) use input_box::INPUT_BOX_FAST_REDRAW_SETTLE;
 pub(crate) use input_box::{
     input_box_resize_settle, read_input_box, InputBoxCell, InputBoxCursor, InputBoxFrame,
-    InputBoxReading, INPUT_BOX_AGENTS, INPUT_BOX_FAST_REDRAW_SETTLE, INPUT_BOX_REDRAW_NUDGE_AGENTS,
+    InputBoxReading, INPUT_BOX_AGENTS, INPUT_BOX_REDRAW_NUDGE_AGENTS,
     INPUT_BOX_REDRAW_NUDGE_COOLDOWN, INPUT_BOX_RESIZE_OUTPUT_GRACE, INPUT_BOX_RESIZE_POLL,
     INPUT_BOX_RESIZE_SETTLE,
 };

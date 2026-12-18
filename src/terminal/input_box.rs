@@ -36,9 +36,11 @@ pub(crate) const INPUT_BOX_RESIZE_SETTLE: Duration = Duration::from_secs(3);
 pub(crate) const INPUT_BOX_FAST_REDRAW_SETTLE: Duration = Duration::from_millis(500);
 
 /// How long `agent.prompt_into_empty_box` may wait for `agent` to redraw its
-/// input box after an actual PTY resize or redraw nudge.
-pub(crate) fn input_box_resize_settle(agent: Agent) -> Duration {
-    if agent == Agent::Antigravity {
+/// input box after an actual PTY resize or redraw nudge. agy's long wait is for
+/// a redraw it has begun, and only on a screen a shrink rewraps: where a shrink
+/// cuts lines off, unrelated output during it could pass for that redraw.
+pub(crate) fn input_box_resize_settle(agent: Agent, shrink_reflows: bool) -> Duration {
+    if agent == Agent::Antigravity && shrink_reflows {
         INPUT_BOX_RESIZE_SETTLE
     } else {
         INPUT_BOX_FAST_REDRAW_SETTLE

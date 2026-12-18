@@ -283,12 +283,8 @@ fn prompt_agent_with_effect_timeout(
                 return Ok(Some(response));
             };
             redraw_nudged_at = occupant.redraw_nudged_at.or(redraw_nudged_at);
-            settle_deadline = settle_deadline_for_occupant(
-                started,
-                occupant.agent.or(pinned_agent),
-                redraw_nudged_at,
-                None,
-            );
+            settle_deadline =
+                settle_deadline_for_occupant(started, occupant.settle, redraw_nudged_at, None);
             if pinned_terminal_id.is_none() {
                 pinned_terminal_id = Some(occupant.terminal_id);
             }
@@ -429,7 +425,7 @@ fn prompt_agent_with_effect_timeout(
         redraw_nudged_at = occupant.redraw_nudged_at.or(redraw_nudged_at);
         settle_deadline = settle_deadline_for_occupant(
             wait_started,
-            occupant.agent.or(pinned_agent),
+            occupant.settle,
             redraw_nudged_at,
             caller_deadline,
         );
@@ -605,21 +601,18 @@ fn prompt_agent_with_effect_timeout(
 }
 
 /// The settle deadline of a request started at `started`: the settle window
-/// of its occupant's kind once the app named it (Claude and Codex redraw at
-/// once), or, once the app asked the agent to redraw a stale screen, a full
-/// window from that nudge if later; never past the caller's own deadline.
+/// the app judged for its occupant's screen (Claude and Codex redraw at once,
+/// and agy waits long only where a shrink rewraps), or, once the app asked the
+/// agent to redraw a stale screen, a full window from that nudge if later;
+/// never past the caller's own deadline.
 fn settle_deadline_for_occupant(
     started: std::time::Instant,
-    agent: Option<crate::detect::Agent>,
+    window: std::time::Duration,
     redraw_nudged_at: Option<std::time::Instant>,
     caller_deadline: Option<std::time::Instant>,
 ) -> std::time::Instant {
     let bound =
         |deadline: std::time::Instant| caller_deadline.map_or(deadline, |c| deadline.min(c));
-    let window = agent.map_or(
-        crate::terminal::INPUT_BOX_RESIZE_SETTLE,
-        crate::terminal::input_box_resize_settle,
-    );
     let settled_by = bound(started + window);
     redraw_nudged_at.map_or(settled_by, |at| {
         settled_by.max(bound(at + crate::terminal::INPUT_BOX_RESIZE_SETTLE))
@@ -2028,6 +2021,7 @@ mod tests {
                                 retry.mark_settling(
                                     "term_1".into(),
                                     Some(crate::detect::Agent::Claude),
+                                    crate::terminal::INPUT_BOX_FAST_REDRAW_SETTLE,
                                 );
                                 serde_json::to_string(&ErrorResponse {
                                     id,
@@ -2165,32 +2159,41 @@ mod tests {
     }
 
     /// Claude and Codex settle no longer than before; agy may take its full
-    /// redraw window. A nudge extends the deadline to a full window from the
-    /// nudge, never past the caller's deadline nor short of the first one, and
-    /// the deadline does not depend on how often it is recomputed.
+    /// redraw window only on a screen a shrink rewraps. A nudge extends the
+    /// deadline to a full window from the nudge, never past the caller's
+    /// deadline nor short of the first one, and the deadline does not depend
+    /// on how often it is recomputed.
     #[test]
     fn the_settle_deadline_follows_the_occupant_and_its_redraw_nudge() {
         use crate::detect::Agent;
-        use crate::terminal::{input_box_resize_settle, INPUT_BOX_RESIZE_SETTLE};
+        use crate::terminal::{
+            input_box_resize_settle, INPUT_BOX_FAST_REDRAW_SETTLE, INPUT_BOX_RESIZE_SETTLE,
+        };
+
+        let ms = std::time::Duration::from_millis;
+        for reflows in [true, false] {
+            for agent in [Agent::Claude, Agent::Codex] {
+                assert_eq!(input_box_resize_settle(agent, reflows), ms(500));
+            }
+        }
+        assert_eq!(
+            input_box_resize_settle(Agent::Antigravity, true),
+            INPUT_BOX_RESIZE_SETTLE
+        );
+        assert_eq!(
+            input_box_resize_settle(Agent::Antigravity, false),
+            INPUT_BOX_FAST_REDRAW_SETTLE
+        );
 
         let started = std::time::Instant::now();
-        let ms = std::time::Duration::from_millis;
         assert_eq!(
-            settle_deadline_for_occupant(started, None, None, None),
-            started + INPUT_BOX_RESIZE_SETTLE
+            settle_deadline_for_occupant(started, INPUT_BOX_FAST_REDRAW_SETTLE, None, None),
+            started + ms(500)
         );
-        for agent in [Agent::Claude, Agent::Codex] {
-            assert_eq!(
-                settle_deadline_for_occupant(started, Some(agent), None, None),
-                started + ms(500)
-            );
-        }
-        let agy = Some(Agent::Antigravity);
-        let settle = started + input_box_resize_settle(Agent::Antigravity);
-        assert_eq!(settle, started + INPUT_BOX_RESIZE_SETTLE);
+        let agy = INPUT_BOX_RESIZE_SETTLE;
         assert_eq!(
             settle_deadline_for_occupant(started, agy, None, None),
-            settle
+            started + INPUT_BOX_RESIZE_SETTLE
         );
         let late = started + ms(2_900);
         assert_eq!(
@@ -2212,8 +2215,9 @@ mod tests {
         );
     }
 
-    /// Retries stop at the occupant kind's settle window (Claude's is short,
-    /// agy's long) or the caller's timeout, whichever comes first.
+    /// Retries stop at the settle window the app judged for the occupant's
+    /// screen (Claude's is short, agy's long only where a shrink rewraps) or
+    /// the caller's timeout, whichever comes first.
     #[test]
     fn prompt_into_empty_box_fails_closed_after_resize_settle_deadline() {
         use crate::detect::Agent;
@@ -2225,16 +2229,24 @@ mod tests {
                 submission_deadline: None,
             })
         };
-        for (agent, wait, min_elapsed, max_elapsed) in [
-            (Agent::Claude, None, ms(400), ms(1_000)),
-            (Agent::Claude, with_timeout(10_000), ms(400), ms(1_000)),
-            (Agent::Claude, with_timeout(250), ms(150), ms(750)),
+        for (agent, reflows, wait, min_elapsed, max_elapsed) in [
+            (Agent::Claude, true, None, ms(400), ms(1_000)),
+            (
+                Agent::Claude,
+                true,
+                with_timeout(10_000),
+                ms(400),
+                ms(1_000),
+            ),
+            (Agent::Claude, true, with_timeout(250), ms(150), ms(750)),
             (
                 Agent::Antigravity,
+                true,
                 None,
                 ms(2_500),
                 crate::terminal::INPUT_BOX_RESIZE_SETTLE + ms(500),
             ),
+            (Agent::Antigravity, false, None, ms(400), ms(1_000)),
         ] {
             let attempts = Arc::new(AtomicU64::new(0));
             let attempts_in_thread = Arc::clone(&attempts);
@@ -2254,7 +2266,11 @@ mod tests {
                                 .resize_settling
                                 .as_ref()
                                 .expect("settle state attached")
-                                .mark_settling("term_1".into(), Some(agent));
+                                .mark_settling(
+                                    "term_1".into(),
+                                    Some(agent),
+                                    crate::terminal::input_box_resize_settle(agent, reflows),
+                                );
                             serde_json::to_string(&ErrorResponse {
                                 id,
                                 error: ErrorBody {
@@ -2266,7 +2282,8 @@ mod tests {
                         }
                         other => panic!("unexpected request: {other:?}"),
                     };
-                    message.respond_to.send(response).unwrap();
+                    // A retry whose budget ran out may have stopped waiting.
+                    let _ = message.respond_to.send(response);
                 }
             });
             let (client, _server, path) = local_stream_pair();
@@ -2345,11 +2362,11 @@ mod tests {
                         ),
                         Method::AgentPromptIntoEmptyBox(params) => {
                             attempts_in_thread.fetch_add(1, Ordering::SeqCst);
-                            params
-                                .resize_settling
-                                .as_ref()
-                                .unwrap()
-                                .mark_settling("term_1".into(), Some(crate::detect::Agent::Claude));
+                            params.resize_settling.as_ref().unwrap().mark_settling(
+                                "term_1".into(),
+                                Some(crate::detect::Agent::Claude),
+                                crate::terminal::INPUT_BOX_FAST_REDRAW_SETTLE,
+                            );
                             serde_json::to_string(&ErrorResponse {
                                 id,
                                 error: ErrorBody {
@@ -2426,11 +2443,11 @@ mod tests {
                     }
                     Method::AgentPromptIntoEmptyBox(params) => {
                         attempts_in_thread.fetch_add(1, Ordering::SeqCst);
-                        params
-                            .resize_settling
-                            .as_ref()
-                            .unwrap()
-                            .mark_settling("term_1".into(), Some(crate::detect::Agent::Claude));
+                        params.resize_settling.as_ref().unwrap().mark_settling(
+                            "term_1".into(),
+                            Some(crate::detect::Agent::Claude),
+                            crate::terminal::INPUT_BOX_FAST_REDRAW_SETTLE,
+                        );
                         serde_json::to_string(&ErrorResponse {
                             id,
                             error: ErrorBody {

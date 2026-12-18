@@ -662,3 +662,62 @@ async fn ignored_mute_then_unmute_does_not_toggle_an_unmuted_agent() {
     control(&mut phone, json!({"op":"hangup"})).await;
     host.ended("hangup", true).await;
 }
+
+#[tokio::test]
+async fn voice_speaker_fin_drains_every_accepted_frame_before_ended() {
+    let host = Host::start().await;
+    let mut phone = host.attach().await;
+    let (_mic, mut speaker) = host.agy().await;
+    phone_state(&mut phone, "listening").await;
+    let mut burst = Vec::new();
+    for n in 1..=4 {
+        burst.extend(frames::encode(b'A', &[n; 8640]).unwrap());
+    }
+    speaker.write_all(&burst).await.unwrap();
+    speaker.shutdown().await.unwrap();
+    timeout(WAIT, async {
+        let mut next = 1;
+        loop {
+            let (kind, payload) = frames::read(&mut phone, false).await.unwrap();
+            if kind == b'A' {
+                assert_eq!(payload, vec![next; 8640]);
+                next += 1;
+            } else {
+                assert_eq!(kind, b'S');
+                let frame: Value = serde_json::from_slice(&payload).unwrap();
+                if frame["state"] == "ended" {
+                    assert_eq!(frame["reason"], "agy_ended");
+                    assert_eq!(next, 5);
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    host.ended("agy_ended", false).await;
+}
+
+#[tokio::test]
+async fn voice_natural_drain_respects_existing_phone_queue_and_hangup_skips_tail() {
+    for natural in [true, false] {
+        let (local, mut peer) = UnixStream::pair().unwrap();
+        let phone = Phone::new(local);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        assert!(phone.send(frames::encode(b'A', b"first").unwrap()));
+        tx.try_send(b"last".to_vec()).unwrap();
+        let end = frames::json(b'S', &json!({"state":"ended"})).unwrap();
+        phone.finish(end, natural.then_some(&mut rx)).await;
+        assert_eq!(
+            frames::read(&mut peer, false).await.unwrap(),
+            (b'A', b"first".to_vec())
+        );
+        if natural {
+            assert_eq!(
+                frames::read(&mut peer, false).await.unwrap(),
+                (b'A', b"last".to_vec())
+            );
+        }
+        assert_eq!(frames::read(&mut peer, false).await.unwrap().0, b'S');
+    }
+}

@@ -192,7 +192,11 @@ async fn serve(
     let saved = call.state.end(dir, &reason);
     if let Some(phone) = call.phone.take() {
         if let Ok(frame) = call.state.frame() {
-            phone.finish(frame).await;
+            // Joining a leg can win select! while its last audio is queued.
+            // Both producers are stopped and the call is retired before the
+            // bounded drain, so stale commands cannot run during playback.
+            let tail = (reason == "agy_ended").then_some(&mut call.legs.audio);
+            phone.finish(frame, tail).await;
         }
     }
     saved?;
@@ -305,7 +309,7 @@ impl Call<'_> {
                             if let Some(phone) = self.phone.take() {
                                 self.state.update(self.dir, false, mute.desired)?;
                                 let frame = self.state.frame_with_reason(Some(&format!("error:{message}")))?;
-                                tokio::spawn(phone.finish(frame));
+                                tokio::spawn(phone.finish(frame, None));
                             }
                         }
                         Some(Input::Mic(bytes)) => {

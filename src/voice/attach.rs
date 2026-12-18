@@ -101,7 +101,7 @@ impl Phone {
         self.output.try_send(frame).is_ok()
     }
 
-    pub async fn finish(self, frame: Vec<u8>) {
+    pub async fn finish(self, frame: Vec<u8>, tail: Option<&mut mpsc::Receiver<Vec<u8>>>) {
         let Self {
             output,
             mut tasks,
@@ -109,7 +109,23 @@ impl Phone {
             ..
         } = self;
         reader.abort();
-        let _ = tokio::time::timeout(Duration::from_millis(200), async {
+        let limit = if tail.is_some() {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_millis(200)
+        };
+        let _ = tokio::time::timeout(limit, async {
+            if let Some(audio) = tail {
+                while let Ok(pcm) = audio.try_recv() {
+                    // micwire already checked the frame length on receipt.
+                    let Ok(bytes) = frames::encode(b'A', &pcm) else {
+                        continue;
+                    };
+                    if output.send(bytes).await.is_err() {
+                        return;
+                    }
+                }
+            }
             let _ = output.send(frame).await;
             drop(output);
             while tasks.join_next().await.is_some() {}

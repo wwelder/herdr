@@ -105,10 +105,12 @@ impl Legs {
                 let speaker = self.speaker.clone();
                 self.running.spawn(async move {
                     loop {
-                        let audio = micwire::audio(&mut stream).await?;
-                        if speaker.send(audio).await.is_err() {
+                        // A completed frame must never be held across an await:
+                        // shutdown drains the channel after stopping this reader.
+                        let Ok(slot) = speaker.reserve().await else {
                             return Ok(());
-                        }
+                        };
+                        slot.send(micwire::audio(&mut stream).await?);
                     }
                 });
             }

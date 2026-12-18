@@ -209,6 +209,10 @@ pub(crate) fn parse_canonical_agent_label(label: &str) -> Option<Agent> {
     (agent_label(agent) == label).then_some(agent)
 }
 
+pub(crate) fn is_antigravity_executable(name: &str) -> bool {
+    matches!(name, "agy" | "antigravity" | "antigravity-cli")
+}
+
 fn lookup_agent(name: &str) -> Option<Agent> {
     let name = path_basename(name);
     match name {
@@ -218,7 +222,7 @@ fn lookup_agent(name: &str) -> Option<Agent> {
         "gemini" => Some(Agent::Gemini),
         "cursor" | "cursor-agent" => Some(Agent::Cursor),
         "devin" | "devin-cli" | "devin cli" => Some(Agent::Devin),
-        "agy" | "antigravity" | "antigravity-cli" => Some(Agent::Antigravity),
+        _ if is_antigravity_executable(name) => Some(Agent::Antigravity),
         "cline" | ".cline" => Some(Agent::Cline),
         "omp" => Some(Agent::Omp),
         "mastracode" | "mastra-code" | "mastra code" => Some(Agent::Mastracode),

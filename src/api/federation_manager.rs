@@ -111,6 +111,8 @@ pub(crate) struct PeerRoute {
     /// Persistent `api-bridge --multi` channel for an SSH-bridged peer's
     /// one-shot requests; `None` for direct targets.
     peer_channel: Option<Arc<PeerChannel>>,
+    #[cfg(test)]
+    pub(crate) poll_after_bracketed_check: Option<fn(&Self)>,
 }
 
 #[derive(Debug)]
@@ -176,6 +178,8 @@ impl PeerRoute {
             }),
             presentation: None,
             peer_channel: None,
+            #[cfg(test)]
+            poll_after_bracketed_check: None,
         }
     }
 
@@ -297,7 +301,12 @@ impl PeerRoute {
 
     /// Whether the peer is known to honour `bracketed` on `pane.send_text`.
     pub(crate) fn pane_send_text_bracketed(&self) -> bool {
-        self.state.pane_send_text_bracketed.load(Ordering::Acquire)
+        let supported = self.state.pane_send_text_bracketed.load(Ordering::Acquire);
+        #[cfg(test)]
+        if let Some(poll) = self.poll_after_bracketed_check {
+            poll(self);
+        }
+        supported
     }
 
     /// Whether the peer is known to serve `pane.send_bracketed_text`.

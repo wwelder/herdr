@@ -278,6 +278,7 @@ struct ServerCapabilitiesJson {
     live_handoff: bool,
     detached_server_daemon: bool,
     pane_input_stream: bool,
+    voice_call: bool,
     endpoint_protocol_generation: Option<u32>,
     surface_interest: bool,
     health_check: bool,
@@ -325,6 +326,7 @@ fn server_status_json(server: &ServerRuntimeStatus) -> ServerStatusJson {
                     live_handoff: capabilities.live_handoff,
                     detached_server_daemon: capabilities.detached_server_daemon,
                     pane_input_stream: capabilities.pane_input_stream,
+                    voice_call: capabilities.voice_call,
                     endpoint_protocol_generation: capabilities.endpoint_protocol_generation,
                     surface_interest: capabilities.surface_interest,
                     health_check: capabilities.health_check,
@@ -463,9 +465,11 @@ mod tests {
                 pair_add_key: false,
                 transcript_relay_entries: false,
                 transcript_agy: false,
+                transcript_view: false,
                 prompt_log: false,
                 agent_prompt_into_empty_box: false,
                 agent_prompt_into_empty_box_agents: Vec::new(),
+                voice_call: false,
             }),
         }
     }

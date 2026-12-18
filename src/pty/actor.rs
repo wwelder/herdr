@@ -4,10 +4,44 @@ pub(crate) fn submission_text_unwritten(source: &std::io::Error) -> std::io::Err
     std::io::Error::new(SUBMISSION_TEXT_UNWRITTEN, source.to_string())
 }
 
+#[cfg(herdr_voice)]
+pub(crate) type WritePrecondition = std::sync::Arc<dyn Fn() -> std::io::Result<()> + Send + Sync>;
+
+#[derive(Clone)]
+pub(crate) enum SubmissionCheck {
+    BeforeEnter(std::sync::Arc<dyn Fn() -> bool + Send + Sync>),
+    /// One complete payload. Check at the syscall, including every retry.
+    #[cfg(herdr_voice)]
+    SingleWrite(WritePrecondition),
+}
+
 #[derive(Clone)]
 pub(crate) struct SubmissionGuard {
-    pub(crate) occupant_unchanged: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    pub(crate) check: SubmissionCheck,
     pub(crate) watch: Option<std::sync::Arc<crate::terminal::PromptSubmitWatch>>,
+}
+
+impl SubmissionGuard {
+    #[cfg(unix)]
+    fn single_write(&self) -> bool {
+        match self.check {
+            SubmissionCheck::BeforeEnter(_) => false,
+            #[cfg(herdr_voice)]
+            SubmissionCheck::SingleWrite(_) => true,
+        }
+    }
+
+    pub(crate) fn validate(&self) -> std::io::Result<()> {
+        match &self.check {
+            SubmissionCheck::BeforeEnter(unchanged) if !unchanged() => Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "pane occupant changed before prompt submission",
+            )),
+            SubmissionCheck::BeforeEnter(_) => Ok(()),
+            #[cfg(herdr_voice)]
+            SubmissionCheck::SingleWrite(check) => check(),
+        }
+    }
 }
 
 impl std::fmt::Debug for SubmissionGuard {
@@ -631,7 +665,7 @@ mod windows {
                                 return Err(pty_actor_closed());
                             }
                             if let Some(guard) = guard.as_ref() {
-                                if !(guard.occupant_unchanged)() {
+                                if let Err(err) = guard.validate() {
                                     if let Some(watch) = guard.watch.as_ref() {
                                         watch
                                             .abandoned
@@ -642,10 +676,7 @@ mod windows {
                                         subsystem = "pty",
                                         "delayed PTY input withheld: pane occupant changed during the submit delay"
                                     );
-                                    return Err(std::io::Error::new(
-                                        std::io::ErrorKind::Interrupted,
-                                        "pane occupant changed before prompt submission",
-                                    ));
+                                    return Err(err);
                                 }
                             }
                             let written =
@@ -925,7 +956,7 @@ mod windows {
                     delay: Duration::ZERO,
                     deadline: None,
                     guard: Some(SubmissionGuard {
-                        occupant_unchanged: Arc::new(|| false),
+                        check: crate::pty::actor::SubmissionCheck::BeforeEnter(Arc::new(|| false)),
                         watch: Some(Arc::clone(&watch)),
                     }),
                     reply: reply_tx,

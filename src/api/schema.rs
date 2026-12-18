@@ -25,6 +25,7 @@ pub mod tabs;
 pub mod topics;
 pub mod transcript;
 pub mod update;
+pub mod voice;
 pub mod workspaces;
 pub mod worktrees;
 
@@ -52,6 +53,7 @@ pub use tabs::*;
 pub use topics::*;
 pub use transcript::*;
 pub use update::*;
+pub use voice::*;
 pub use workspaces::*;
 pub use worktrees::*;
 
@@ -318,6 +320,17 @@ operations::define_operations! {
     AgentTopicsDismissSuggestion(AgentTopicSuggestionTarget) => "agent.topics.dismiss_suggestion", false, false;
     /// Ask an omp agent to review its main conversation and suggest topics.
     AgentTopicsOrganise(AgentTopicsOrganiseParams) => "agent.topics.organise", false, false;
+    /// Owner only, local to this server.
+    VoiceCallStart(VoiceCallStartParams) => "voice.call.start", false, false;
+    VoiceCallStop(VoiceCallStopParams) => "voice.call.stop", false, false;
+    VoiceCallStatus(VoiceCallStatusParams) => "voice.call.status", false, false;
+    /// Read-only styled snapshot for the same-install voice host.
+    #[schemars(skip)]
+    VoiceCallSnapshot(VoiceTarget) => "voice.call.snapshot", false, false, cfg(herdr_voice);
+    /// Internal lookup only. Never accept a client-supplied process id.
+    #[serde(skip)]
+    #[schemars(skip)]
+    VoiceCallProbe(VoiceCallStartParams) => "voice.call.probe", false, false, cfg(herdr_voice);
 }
 
 impl Method {
@@ -365,10 +378,18 @@ impl Method {
         )
     }
 
-    /// Forget the request's `input_source` claim. Only the owner may say a
-    /// write acts for the owner; guests and federation peers never can.
-    pub(crate) fn clear_input_source(&mut self) {
+    /// Apply the same restrictions at guest, fence and federation ingress.
+    /// Only owners can attribute input to themselves or read agy system steps.
+    /// Keep the restriction on the wire even when a bridge connects as owner.
+    pub(crate) fn restrict_non_owner(&mut self) {
         self.set_input_source(None);
+        if let Self::AgentTranscript(params) = self {
+            params.view = Some(TranscriptView::Conversation);
+        }
+    }
+
+    pub(crate) fn requires_transcript_view(&self) -> bool {
+        matches!(self, Self::AgentTranscript(params) if params.view == Some(TranscriptView::Conversation))
     }
 
     /// Replace the request's `input_source` claim on every write that

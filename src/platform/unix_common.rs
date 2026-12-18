@@ -463,6 +463,17 @@ pub(crate) fn current_process_descends_from(ancestor_pid: u32) -> Option<bool> {
     Some(false)
 }
 
+#[cfg(herdr_voice)]
+pub(crate) fn voice_termination_signal() -> std::io::Result<tokio::signal::unix::Signal> {
+    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+}
+
+#[cfg(herdr_voice)]
+pub(crate) fn protect_voice_socket(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+}
+
 pub(crate) fn begin_cli_output() {
     set_sigpipe_disposition(libc::SIG_DFL);
 }
@@ -636,6 +647,22 @@ pub(crate) fn status_commands_supported() -> bool {
     true
 }
 
+/// Start a child in a new session, independent of the server's process group.
+#[cfg(herdr_voice)]
+pub(crate) fn detach_command(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+
+    // SAFETY: setsid is async-signal-safe and only affects the child.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 pub(crate) fn configure_status_command(process: &mut std::process::Command) {
     use std::os::unix::process::CommandExt;
 
@@ -803,14 +830,8 @@ mod tests {
     }
 }
 
-/// Shared OpenSSH sockets outlive individual helpers. Never adopt a directory
-/// belonging to another uid, a symlink, or a directory accessible by others.
-pub(crate) fn shared_ssh_control_path(namespace: &Path, target: &str) -> std::io::Result<PathBuf> {
-    use sha2::{Digest, Sha256};
-    use std::os::unix::{
-        ffi::OsStrExt,
-        fs::{DirBuilderExt, MetadataExt},
-    };
+fn short_socket_dir(prefix: &str) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 
     // Validate the resolved system temp directory, but retain the short /tmp
     // spelling for sockets. On macOS /tmp resolves to /private/tmp; those extra
@@ -821,16 +842,76 @@ pub(crate) fn shared_ssh_control_path(namespace: &Path, target: &str) -> std::io
     if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o1000 == 0 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            "unsafe SSH control directory parent",
+            "unsafe socket directory parent",
         ));
     }
-    let dir = base.join(format!("hssh-{}", unsafe { libc::geteuid() }));
+    let dir = base.join(format!("{prefix}-{}", unsafe { libc::geteuid() }));
     match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error),
     }
     validate_shared_ssh_dir(&dir)?;
+    Ok(dir)
+}
+
+/// SSH exec often inherits different XDG and TMPDIR values than the daemon.
+/// The random call id is unique across all sessions of this user.
+#[cfg(herdr_voice)]
+pub(crate) fn voice_socket_path(id: &str, control: bool) -> std::io::Result<PathBuf> {
+    let extension = if control { "ctl" } else { "sock" };
+    let path = short_socket_dir("hvoice")?.join(format!("{id}.{extension}"));
+    if !fits_unix_socket_path(&path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "voice socket path too long",
+        ));
+    }
+    Ok(path)
+}
+
+/// A detached host doesn't inherit the daemon's in-memory fence policy.
+/// Always classify the kernel peer, including on the control listener.
+#[cfg(herdr_voice)]
+pub(crate) fn voice_owner(stream: &tokio::net::UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let uid = stream.peer_cred().ok().map(|cred| cred.uid());
+    let peer = super::socket_peer_pid(stream.as_raw_fd())
+        .map(super::fence_peer)
+        .unwrap_or(super::FencePeer::Unknown);
+    is_voice_owner(uid, peer)
+}
+
+#[cfg(herdr_voice)]
+fn is_voice_owner(uid: Option<u32>, peer: super::FencePeer) -> bool {
+    uid == Some(unsafe { libc::geteuid() }) && peer == super::FencePeer::Unfenced
+}
+
+#[cfg(all(test, herdr_voice))]
+#[test]
+fn voice_owner_requires_both_uid_and_unfenced_identity() {
+    use super::FencePeer;
+    let uid = unsafe { libc::geteuid() };
+    assert!(is_voice_owner(Some(uid), FencePeer::Unfenced));
+    assert!(!is_voice_owner(
+        Some(uid.wrapping_add(1)),
+        FencePeer::Unfenced
+    ));
+    assert!(!is_voice_owner(None, FencePeer::Unfenced));
+    assert!(!is_voice_owner(Some(uid), FencePeer::Unknown));
+    assert!(!is_voice_owner(
+        Some(uid),
+        FencePeer::Fenced { mount_namespace: 1 }
+    ));
+}
+
+/// Shared OpenSSH sockets outlive individual helpers. Never adopt a directory
+/// belonging to another uid, a symlink, or a directory accessible by others.
+pub(crate) fn shared_ssh_control_path(namespace: &Path, target: &str) -> std::io::Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir = short_socket_dir("hssh")?;
     let namespace = if namespace.is_absolute() {
         namespace.to_owned()
     } else {

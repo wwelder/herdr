@@ -23,7 +23,7 @@ use super::tabs::TabInfo;
 use super::topics::{AgentTopicInfo, AgentTopicSendMode, AgentTopicSuggestionInfo};
 use super::transcript::{
     AskFormAnswer, PendingAsk, TranscriptEntry, TranscriptModel, TranscriptPlanItem,
-    TranscriptRecap, TranscriptSubagent, TranscriptWorking,
+    TranscriptRecap, TranscriptSubagent, TranscriptView, TranscriptWorking,
 };
 use super::update::{
     UpdateAttempt, UpdateLatestBuild, UpdateMode, UpdateModeReason, UpdateRunningBuild,
@@ -44,9 +44,25 @@ pub struct ErrorResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[schemars(transform = describe_error_data)]
 pub struct ErrorBody {
     pub code: String,
     pub message: String,
+}
+
+// Method-specific error data is additive. Existing clients can still parse
+// every error with just the common code and message.
+fn describe_error_data(schema: &mut schemars::Schema) {
+    if let Some(properties) = schema.get_mut("properties") {
+        properties["data"] = serde_json::json!({
+            "type": "object",
+            "description": "For voice_busy, the active call and pane if already published by the host.",
+            "properties": {
+                "active_call_id": {"type": ["string", "null"]},
+                "active_pane_id": {"type": ["string", "null"]}
+            }
+        });
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -289,10 +305,14 @@ pub enum ResponseResult {
         rows: u32,
         cursor: Option<String>,
     },
-    /// One page of an omp agent's conversation (`agent.transcript`), entries
+    /// One page of an agent's conversation (`agent.transcript`), entries
     /// oldest first. `before` pages older turns and is `null` at the start;
     /// `after` returns what was appended or changed since this page.
     AgentTranscript {
+        /// The view applied by the reader. Legacy readers omit this field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "TranscriptView")]
+        view: Option<TranscriptView>,
         agent: String,
         pane_id: String,
         session_id: String,
@@ -793,6 +813,26 @@ pub enum ResponseResult {
         attempt: Option<UpdateAttempt>,
     },
     Ok {},
+    VoiceCallStarted(super::voice::VoiceCallStartResult),
+    VoiceCallStopped(super::voice::VoiceCallStopResult),
+    VoiceCallStatus(super::voice::VoiceCallStatusResult),
+    #[cfg(herdr_voice)]
+    #[schemars(skip)]
+    VoiceCallProbed {
+        terminal_id: String,
+        pane_id: String,
+        agent: String,
+        shell_pid: Option<u32>,
+    },
+    #[cfg(herdr_voice)]
+    #[schemars(skip)]
+    VoiceCallSnapshot {
+        pane_id: String,
+        #[serde(default)]
+        agy_live: crate::terminal::AgyLive,
+        text: String,
+        working: bool,
+    },
 }
 
 /// A staged (built, not-yet-running) daemon build, as returned to a client.

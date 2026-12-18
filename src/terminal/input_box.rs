@@ -67,10 +67,77 @@ pub(crate) struct InputBoxCursor {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct InputBoxFrame {
     pub(crate) lines: Vec<Vec<InputBoxCell>>,
+    #[cfg(herdr_voice)]
+    pub(crate) live_tray: AgyLive,
     pub(crate) cursor: Option<InputBoxCursor>,
     /// False while the agent was mid-redraw (synchronized output) or new
     /// output arrived during the read.
     pub(crate) frame_stable: bool,
+}
+
+/// Only the current physical tray can supply a live row. Keep the row for
+/// the host's speaking state and user caption, never search history for it.
+#[cfg(herdr_voice)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgyLive {
+    Live(String),
+    Inactive,
+    #[default]
+    Unknown,
+}
+
+#[cfg(herdr_voice)]
+impl InputBoxFrame {
+    pub(crate) fn agy_live(&self) -> AgyLive {
+        // The caller may have detected a resize or racing output since capture.
+        if self.frame_stable {
+            self.live_tray.clone()
+        } else {
+            AgyLive::Unknown
+        }
+    }
+
+    /// Called under the terminal lock. Only read full graphemes for the
+    /// physical live row selected by the same frame's box and tray bounds.
+    pub(crate) fn read_agy_live(&self, full_row: impl FnOnce(usize) -> Option<String>) -> AgyLive {
+        if !self.frame_stable {
+            return AgyLive::Unknown;
+        }
+        let Some(bounds) = box_bounds(Agent::Antigravity, '>', &self.lines) else {
+            return AgyLive::Unknown;
+        };
+        // During a resize the box may be drawn before its tray or footer.
+        // An unclosed or unfamiliar panel is not evidence of an idle call.
+        let text = |line: &[InputBoxCell]| line.iter().map(|cell| cell.ch).collect::<String>();
+        let Some(footer) = self.lines.get(bounds.footer).map(|line| text(line)) else {
+            return AgyLive::Unknown;
+        };
+        let footer = footer.trim_start();
+        if !footer.starts_with("? for shortcuts") && !footer.starts_with("esc to cancel") {
+            return AgyLive::Unknown;
+        }
+        if box_rule_len(&self.lines[bounds.footer - 1]) != box_rule_len(&self.lines[bounds.bottom])
+        {
+            return AgyLive::Unknown;
+        }
+        for index in bounds.bottom + 1..bounds.footer {
+            if text(&self.lines[index])
+                .trim()
+                .strip_prefix("● ")
+                .is_some_and(is_live_voice_row)
+            {
+                let Some(row) = full_row(index) else {
+                    return AgyLive::Unknown;
+                };
+                return match row.trim().strip_prefix("● ") {
+                    Some(item) if is_live_voice_row(item) => AgyLive::Live(item.to_owned()),
+                    _ => AgyLive::Unknown,
+                };
+            }
+        }
+        AgyLive::Inactive
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,59 +180,9 @@ pub(crate) fn read_input_box(
     let Some(glyph) = input_box_glyph(agent) else {
         return InputBoxReading::Unsupported;
     };
-    let mut tops = (0..lines.len().saturating_sub(1))
-        .filter(|&row| is_box_rule(&lines[row]) && opens_box(&lines[row + 1], agent, glyph));
-    let Some(top) = (match agent {
-        Agent::Antigravity => tops.next_back(),
-        _ => match (tops.next(), tops.next()) {
-            (Some(top), None) => Some(top),
-            _ => None,
-        },
-    }) else {
+    let Some(BoxBounds { top, bottom, .. }) = box_bounds(agent, glyph, lines) else {
         return InputBoxReading::NotFound;
     };
-    let Some(top_len) = box_rule_len(&lines[top]) else {
-        return InputBoxReading::NotFound;
-    };
-    // Draft lines are indented, so the first horizontal divider from the first
-    // column after the glyph line ends the box; it must itself be a pure box
-    // rule (so a faint labeled divider inside a menu cannot be skipped to match
-    // a later rule). A box whose bottom is off screen cannot be read.
-    let Some(bottom) = (top + 2..lines.len()).find(|&row| is_rule(&lines[row])) else {
-        return InputBoxReading::NotFound;
-    };
-    let Some(bottom_len) = box_rule_len(&lines[bottom]) else {
-        return InputBoxReading::NotFound;
-    };
-    // agy draws a live box with equal-width top and bottom rules and indents
-    // every wrapped/continuation line inside the box. Rejecting mismatched rule
-    // widths or column-0 continuation text prevents a past user turn plus
-    // assistant output above a stray rule from masquerading as a typed draft.
-    if agent == Agent::Antigravity
-        && (top_len != bottom_len
-            || lines[top + 2..bottom]
-                .iter()
-                .any(|line| line.first().is_some_and(|cell| !cell.ch.is_whitespace())))
-    {
-        return InputBoxReading::NotFound;
-    }
-    // A footer has no rule: one below the box edges another box or a dialog,
-    // and the box above it may be an old one. agy's task tray is the one
-    // panel allowed, closed by its own rule.
-    let footer_after = match agent {
-        Agent::Antigravity => agy_tray_end(lines, bottom).unwrap_or(bottom),
-        _ => bottom,
-    };
-    let below = &lines[footer_after + 1..];
-    if below.iter().any(|line| is_rule(line))
-        || below
-            .iter()
-            .filter(|line| line.iter().any(|cell| !cell.ch.is_whitespace()))
-            .count()
-            > MAX_LINES_BELOW
-    {
-        return InputBoxReading::NotFound;
-    }
     let typed = lines[top + 1..bottom]
         .iter()
         .enumerate()
@@ -182,6 +199,67 @@ pub(crate) fn read_input_box(
     } else {
         InputBoxReading::NotFound
     }
+}
+
+struct BoxBounds {
+    top: usize,
+    bottom: usize,
+    #[cfg(herdr_voice)]
+    footer: usize,
+}
+
+fn box_bounds(agent: Agent, glyph: char, lines: &[Vec<InputBoxCell>]) -> Option<BoxBounds> {
+    let mut tops = (0..lines.len().saturating_sub(1))
+        .filter(|&row| is_box_rule(&lines[row]) && opens_box(&lines[row + 1], agent, glyph));
+    let top = match agent {
+        Agent::Antigravity => tops.next_back(),
+        _ => match (tops.next(), tops.next()) {
+            (Some(top), None) => Some(top),
+            _ => None,
+        },
+    }?;
+    let top_len = box_rule_len(&lines[top])?;
+    // Draft lines are indented, so the first horizontal divider from the first
+    // column after the glyph line ends the box; it must itself be a pure box
+    // rule (so a faint labeled divider inside a menu cannot be skipped to match
+    // a later rule). A box whose bottom is off screen cannot be read.
+    let bottom = (top + 2..lines.len()).find(|&row| is_rule(&lines[row]))?;
+    let bottom_len = box_rule_len(&lines[bottom])?;
+    // agy draws a live box with equal-width top and bottom rules and indents
+    // every wrapped/continuation line inside the box. Rejecting mismatched rule
+    // widths or column-0 continuation text prevents a past user turn plus
+    // assistant output above a stray rule from masquerading as a typed draft.
+    if agent == Agent::Antigravity
+        && (top_len != bottom_len
+            || lines[top + 2..bottom]
+                .iter()
+                .any(|line| line.first().is_some_and(|cell| !cell.ch.is_whitespace())))
+    {
+        return None;
+    }
+    // A footer has no rule: one below the box edges another box or a dialog,
+    // and the box above it may be an old one. agy's task tray is the one
+    // panel allowed, closed by its own rule.
+    let footer_after = match agent {
+        Agent::Antigravity => agy_tray_end(lines, bottom).unwrap_or(bottom),
+        _ => bottom,
+    };
+    let below = &lines[footer_after + 1..];
+    if below.iter().any(|line| is_rule(line))
+        || below
+            .iter()
+            .filter(|line| line.iter().any(|cell| !cell.ch.is_whitespace()))
+            .count()
+            > MAX_LINES_BELOW
+    {
+        return None;
+    }
+    Some(BoxBounds {
+        top,
+        bottom,
+        #[cfg(herdr_voice)]
+        footer: footer_after + 1,
+    })
 }
 
 /// Any horizontal divider starting in column 0, including labeled dividers
@@ -208,7 +286,9 @@ fn is_box_rule(line: &[InputBoxCell]) -> bool {
 
 /// agy's tray of running background tasks and subagents: rows of
 /// `  ● [07:44:58] <command>` or `  ● Agent(<name>) …` directly below the
-/// box's closing rule, then a rule of its own. Returns that rule's row. Any
+/// box's closing rule, then a rule of its own. A live voice call (agy 1.6.0
+/// `/voice live`) draws its status row, `  ● Live 00:14 · listening · …`, in
+/// the same place; typed prompts still reach the box during the call. Returns that rule's row. Any
 /// other row before the rule, or more than [`MAX_TRAY_ROWS`] rows, is no
 /// tray.
 fn agy_tray_end(lines: &[Vec<InputBoxCell>], box_bottom: usize) -> Option<usize> {
@@ -240,7 +320,34 @@ fn is_tray_row(line: &[InputBoxCell]) -> bool {
             _ => byte.is_ascii_digit(),
         })
     });
-    task || item.starts_with("Agent(")
+    task || item.starts_with("Agent(") || is_live_voice_row(item)
+}
+
+/// agy's live voice status: `Live <mm:ss> · <state> · … · esc hang up`. The
+/// timer may grow to `h:mm:ss`; the rest varies (mute, a caption).
+fn is_live_voice_row(item: &str) -> bool {
+    let Some((timer, tail)) = item
+        .strip_prefix("Live ")
+        .and_then(|rest| rest.split_once(" · "))
+    else {
+        return false;
+    };
+    let digits = |field: &str| !field.is_empty() && field.bytes().all(|byte| byte.is_ascii_digit());
+    let fields: Vec<&str> = timer.split(':').collect();
+    let clock = match fields.as_slice() {
+        [minutes, seconds] => {
+            minutes.len() == 2 && digits(minutes) && seconds.len() == 2 && digits(seconds)
+        }
+        [hours, minutes, seconds] => {
+            digits(hours)
+                && minutes.len() == 2
+                && digits(minutes)
+                && seconds.len() == 2
+                && digits(seconds)
+        }
+        _ => false,
+    };
+    clock && !tail.trim().is_empty()
 }
 
 fn opens_box(line: &[InputBoxCell], agent: Agent, glyph: char) -> bool {
@@ -527,6 +634,117 @@ mod tests {
                     "{glyph_line:?} over {fixture:?}"
                 );
             }
+        }
+    }
+
+    #[cfg(herdr_voice)]
+    #[test]
+    fn voice_state_requires_the_current_complete_stable_box_and_tray() {
+        let observe = |frame: &InputBoxFrame| {
+            frame.read_agy_live(|index| {
+                Some(frame.lines[index].iter().map(|cell| cell.ch).collect())
+            })
+        };
+        let live = "  ● Live 00:03 · speaking · esc hang up";
+        let task = "  ● Agent(Worker) running";
+        let mut frame = InputBoxFrame::default();
+        assert_eq!(observe(&frame), AgyLive::Unknown);
+        frame.lines =
+            screen(&[RULE, "> draft", RULE, task, live, RULE, "esc to cancel"].join("\n"));
+        assert_eq!(observe(&frame), AgyLive::Unknown);
+        frame.frame_stable = true;
+        assert_eq!(
+            observe(&frame),
+            AgyLive::Live("Live 00:03 · speaking · esc hang up".into())
+        );
+        assert_eq!(frame.read_agy_live(|_| None), AgyLive::Unknown);
+        frame.live_tray = observe(&frame);
+        frame.frame_stable = false;
+        assert_eq!(frame.agy_live(), AgyLive::Unknown);
+        frame.frame_stable = true;
+        frame.lines = screen(&[live, RULE, "> ", RULE, task, RULE, "? for shortcuts"].join("\n"));
+        assert_eq!(observe(&frame), AgyLive::Inactive);
+        frame.frame_stable = false;
+        assert_eq!(observe(&frame), AgyLive::Unknown);
+        frame.frame_stable = true;
+        for rows in [
+            vec![""],
+            vec![live],
+            vec![RULE, "> "],
+            vec![RULE, "> ", RULE],
+            vec![RULE, "> ", RULE, live, "? for shortcuts"],
+            vec![RULE, "> ", RULE, "  ● ???", RULE, "? for shortcuts"],
+            vec![
+                RULE,
+                "> ",
+                RULE,
+                "  ● Live 00:03 ·    ",
+                RULE,
+                "? for shortcuts",
+            ],
+            vec![RULE, "> ", RULE, task, "────", "? for shortcuts"],
+        ] {
+            frame.lines = screen(&rows.join("\n"));
+            assert_eq!(observe(&frame), AgyLive::Unknown, "{rows:?}");
+        }
+    }
+
+    /// agy 1.6.0 during `/voice live` (r2, 2026-12-17): the call's status row
+    /// sits between the box and the footer, closed by its own rule.
+    #[test]
+    fn agys_live_voice_row_is_not_a_draft() {
+        let rule = "─".repeat(52);
+        for live in [
+            "  ● Live 00:01 · listening · f6 mute · esc hang up",
+            "  ● Live 00:06 · listening · You: I see your note in the chat and will gladly say · f6 mute · esc hang up",
+            "  ● Live 01:02:03 · speaking · f6 mute · esc hang up",
+            "  ● Live 00:35 · muted · f6 unmute · esc hang up",
+            "  ● Live 00:06 · listening · f6 mute · f7 hang up",
+        ] {
+            for (glyph_line, expected) in [
+                (">", InputBoxReading::Empty),
+                ("> draft", InputBoxReading::HasText),
+            ] {
+                let text = [
+                    "  ⎿  🎤 Started voice chat · 7:36PM",
+                    "     Talk to the agent; typed prompts still work.",
+                    rule.as_str(),
+                    glyph_line,
+                    rule.as_str(),
+                    live,
+                    rule.as_str(),
+                    "? for shortcuts            auto · Gemini 4 Neon · xhigh",
+                ]
+                .join("\n");
+                assert_eq!(
+                    read(Agent::Antigravity, &screen(&text)),
+                    expected,
+                    "{glyph_line:?} over {live:?}"
+                );
+            }
+        }
+        for not_live in [
+            "  ● Live · listening",
+            "  ● Live 0:01 · listening",
+            "  ● Live 00:01",
+            "  ● Live 00:1x · listening",
+            "  ● Lively 00:01 · listening",
+        ] {
+            let text = [
+                "output",
+                rule.as_str(),
+                ">",
+                rule.as_str(),
+                not_live,
+                rule.as_str(),
+                "? for shortcuts",
+            ]
+            .join("\n");
+            assert_eq!(
+                read(Agent::Antigravity, &screen(&text)),
+                InputBoxReading::NotFound,
+                "{not_live:?}"
+            );
         }
     }
 

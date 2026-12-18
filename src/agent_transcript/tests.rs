@@ -199,6 +199,7 @@ impl Fixture {
 
 fn request(before: Option<&str>, after: Option<&str>, limit: Option<u32>) -> PageRequest {
     PageRequest {
+        agy_turns_only: false,
         other_prompts: Vec::new(),
         before: before.map(str::to_owned),
         after: after.map(str::to_owned),

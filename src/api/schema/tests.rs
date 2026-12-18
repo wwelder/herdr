@@ -3,6 +3,44 @@ use std::collections::HashMap;
 use super::*;
 
 #[test]
+fn agent_transcript_view_round_trips_and_rejects_unknown_values() {
+    use serde_json::json;
+    let mut wire = json!({"id":"t","method":"agent.transcript","params":{"target":"agent"}});
+    for view in [None, Some("full"), Some("conversation")] {
+        if let Some(view) = view {
+            wire["params"]["view"] = json!(view);
+        }
+        let request: Request = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(request).unwrap(), wire);
+    }
+    for invalid in [
+        json!("private"),
+        json!(null),
+        json!(true),
+        json!({"full":null}),
+    ] {
+        wire["params"]["view"] = invalid;
+        assert!(serde_json::from_value::<Request>(wire.clone()).is_err());
+    }
+}
+
+#[test]
+fn transcript_view_round_trips_without_inventing_an_echo_for_legacy_pages() {
+    use serde_json::json;
+    let mut page = json!({"id":"t","result":{
+        "type":"agent_transcript","agent":"a","pane_id":"p","session_id":"s","entries":[],
+        "before":null,"after":"c","pending_ask":null,"working":null,"now_unix_ms":1
+    }});
+    for view in [None, Some("full"), Some("conversation")] {
+        if let Some(view) = view {
+            page["result"]["view"] = json!(view);
+        }
+        let response: SuccessResponse = serde_json::from_value(page.clone()).unwrap();
+        assert_eq!(serde_json::to_value(response).unwrap(), page);
+    }
+}
+
+#[test]
 fn agent_list_params_preserve_aggregate_default_and_local_only_wire_shape() {
     let legacy: Request = serde_json::from_value(serde_json::json!({
         "id": "list",
@@ -140,6 +178,43 @@ fn protocol_schema_document() -> serde_json::Value {
             "subscription_control": protocol_schema_entry::<SubscriptionControlLine>("subscription_control"),
         },
     })
+}
+
+#[test]
+fn voice_call_documented_results_decode_in_all_locales() {
+    let docs =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/next/website/src/content/docs");
+    for locale in ["", "ja", "zh-cn"] {
+        let guide = std::fs::read_to_string(docs.join(locale).join("socket-api.mdx")).unwrap();
+        for method in ["start", "stop", "status"] {
+            let prefix = format!("| `voice.call.{method}` |");
+            let row = guide
+                .lines()
+                .find(|line| line.starts_with(&prefix))
+                .unwrap();
+            let example = row.split('|').nth(3).unwrap().split('`').nth(1).unwrap();
+            let result: ResponseResult = serde_json::from_str(example)
+                .unwrap_or_else(|err| panic!("{locale} {method}: {err}"));
+            assert!(matches!(
+                (method, result),
+                ("start", ResponseResult::VoiceCallStarted(_))
+                    | ("stop", ResponseResult::VoiceCallStopped(_))
+                    | ("status", ResponseResult::VoiceCallStatus(_))
+            ));
+        }
+    }
+}
+
+#[test]
+fn voice_call_is_optional_and_the_process_probe_is_private() {
+    let legacy: ServerCapabilities =
+        serde_json::from_value(serde_json::json!({"live_handoff": false})).unwrap();
+    assert!(!legacy.voice_call);
+    assert!(!legacy.transcript_view);
+    assert!(serde_json::from_value::<Request>(serde_json::json!({
+        "id": "probe", "method": "voice.call.probe", "params": {"target": "fleet"}
+    }))
+    .is_err());
 }
 
 #[test]
@@ -1322,9 +1397,11 @@ fn success_response_round_trips() {
                 pair_add_key: false,
                 transcript_relay_entries: false,
                 transcript_agy: false,
+                transcript_view: false,
                 prompt_log: false,
                 agent_prompt_into_empty_box: false,
                 agent_prompt_into_empty_box_agents: Vec::new(),
+                voice_call: false,
             }),
         },
     };
@@ -2174,7 +2251,7 @@ fn input_source_is_set_and_cleared_on_every_write_that_carries_it() {
         request.method.set_input_source(Some(InputSource::App));
         let stamped = serde_json::to_value(&request).unwrap();
         assert_eq!(stamped["params"]["input_source"], "app", "{write}");
-        request.method.clear_input_source();
+        request.method.restrict_non_owner();
         let cleared = serde_json::to_value(&request).unwrap();
         assert!(cleared["params"].get("input_source").is_none(), "{write}");
     }

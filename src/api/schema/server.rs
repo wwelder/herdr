@@ -229,6 +229,10 @@ pub struct ServerCapabilities {
     /// when this is true.
     #[serde(default)]
     pub transcript_agy: bool,
+    /// Advisory support for `agent.transcript`'s `view`. Only the view
+    /// returned with a page confirms which restriction the reader applied.
+    #[serde(default)]
+    pub transcript_view: bool,
     /// Serves `prompt_log.list`, `prompt_log.mark_read`, and the
     /// `prompt_log.changed` subscription event.
     #[serde(default)]
@@ -244,4 +248,7 @@ pub struct ServerCapabilities {
     /// kind is refused with `input_box_unread`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agent_prompt_into_empty_box_agents: Vec<String>,
+    /// Supports owner-only live calls to local agy agents.
+    #[serde(default)]
+    pub voice_call: bool,
 }

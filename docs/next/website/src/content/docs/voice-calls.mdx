@@ -1,0 +1,92 @@
+---
+title: Voice calls
+description: Talk to an agy agent from HerdrUp, resume an existing conversation, and troubleshoot audio connections.
+---
+
+The agent must run on a Linux or macOS host and stay in the foreground.
+In HerdrUp, open an Antigravity CLI (`agy`) agent in Gram and tap **Call**.
+Leave the agent's input box empty so Herdr can start live voice without
+submitting a draft. You can still type during the call. Use **Mute** to
+pause your microphone and **End** to hang up.
+
+The call uses the microphone and speaker on your device. Herdr carries
+audio over SSH to a local call host on the agent's machine. The talker in
+`agy` answers aloud and can hand requests to the agent in the same
+conversation. Live captions are provisional. When `agy` saves a spoken
+exchange at a handoff or hangup, it appears as a **Voice call** note in the
+transcript.
+Clients recognize these notes by the optional `voice_lines` field. The source remains `other`.
+Only owners using the full transcript view see voice notes. Guests, fenced
+clients and inbound federation peers always use the conversation view.
+If a remote page lacks `"view": "conversation"`, Herdr discards the
+whole page and returns `peer_cannot_restrict`. Update the named peer and retry.
+
+**Mute** works locally. The call host sends silence to the microphone
+connection, so the mute indicator in `agy` stays unchanged. **End** closes
+both audio connections. When `agy` reports “the microphone stopped,” the
+call has ended normally.
+
+The call follows the terminal when you move a pane. Replacing the agent
+or moving it into the background ends the call.
+
+After hangup, Herdr waits up to 3 seconds for agy's live status row to
+disappear before reporting `ended`. If `agy_stop_confirmed` is `false`,
+wait until the row disappears before calling again.
+
+Only one call can run per host. If your network changes, Herdr keeps the
+call open for 30 seconds while HerdrUp reconnects. The agent hears silence
+during the gap and missed audio is not replayed.
+
+Microphone frames contain at most 3200 bytes (100 ms). HerdrUp normally
+sends 640 bytes every 20 ms. When a burst exceeds the 600 ms buffer, Herdr
+drops the oldest audio.
+
+## Set the voice port
+
+On Linux and macOS, new panes export `ANTIGRAVITY_MIC=127.0.0.1:47130` unless the pane already
+inherits a value or the caller supplies one. Despite its name, this address
+carries both microphone and speaker audio. Herdr listens on loopback only
+while a call is active.
+
+To use another port, set `HERDR_VOICE_PORT` in the Herdr **server's**
+environment before starting it. Use a free TCP port from 1 to 65535.
+Missing or invalid values select `47130`. The address in `agy` must match
+the server's port.
+
+## Resume an existing conversation
+
+`agy` reads `ANTIGRAVITY_MIC` at startup. `agent.start` uses the pane’s
+existing environment. If the agent started in an older pane without the
+variable, or the port changed, wait for it to become idle and note its
+conversation ID. Exit `agy` and resume once in a new pane with
+`agy --conversation <id>`. To reuse the old pane, set the address yourself
+when resuming. Replace `<id>` with the conversation ID and adjust the port
+if needed.
+
+```bash
+ANTIGRAVITY_MIC=127.0.0.1:47130 agy --conversation <id>
+```
+
+This keeps the conversation history. Herdr never restarts the agent for
+you when you call. For a manual launch in csh or tcsh, prefix the example with `env`.
+
+## Interrupt the talker
+
+By default, `agy` mutes the microphone while it speaks. Enter
+`/voice duplex on` in `agy` to interrupt it mid-reply. This is a **host-wide
+agy setting** that affects other conversations on the same machine.
+Use headphones if the talker hears itself. Enter `/voice duplex off` to
+restore half duplex.
+
+## Troubleshooting
+
+| Symptom | What to do |
+| --- | --- |
+| `voice_needs_restart` | Check the address and resume the same conversation as described above. Changing a shell variable cannot update an already running `agy`. |
+| `voice_agy_live` or `agy_already_live` | The agent is still in a voice call. Wait for its live status row to disappear, then retry. |
+| `agy_start_timeout` | No new “Started voice chat” notice appeared within 10 seconds. Check the pane for an error before retrying. |
+| `voice_busy` | Return to the active call or end it before calling another agent on this host. |
+| `voice_port_in_use` or `port_in_use` | Another process holds the loopback port. Free it or choose a different `HERDR_VOICE_PORT` and restart the server and `agy` with matching ports. |
+| `agy_did_not_connect` | One or both audio connections failed to open within 10 seconds. Check the agent pane for an error, verify the address, and retry with the input box visible and empty. |
+
+For client integration, see the [Socket API](/docs/socket-api/#voice-calls).

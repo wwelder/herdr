@@ -121,6 +121,7 @@ Raw socket method names use dot notation:
 | Popup | `popup.close` |
 | Layout | `layout.export`, `layout.apply`, `layout.set_split_ratio` |
 | Agent | `agent.list`, `agent.get`, `agent.read`, `agent.explain`, `agent.send_keys`, `agent.prompt`, `agent.prompt_into_empty_box`, `agent.wait`, `agent.rename`, `agent.avatar.set`, `agent.avatar.get`, `agent.groups.get`, `agent.groups.set`, `agent.focus`, `agent.start`, `agent.transfer_session`, `agent.view.set`, `agent.view.clear` |
+| Voice calls | `voice.call.start`, `voice.call.stop`, `voice.call.status` |
 | Events | `events.subscribe`, `events.wait` |
 | Integrations | `integration.install`, `integration.uninstall` |
 | Plugins | `plugin.link`, `plugin.list`, `plugin.unlink`, `plugin.enable`, `plugin.disable`, `plugin.action.list`, `plugin.action.invoke`, `plugin.log.list`, `plugin.pane.open`, `plugin.pane.focus`, `plugin.pane.close` |
@@ -147,7 +148,7 @@ A granted browser connects through the relay with an owner hello, the Noise mess
 
 Each request is checked against the grant as it is now: a removed or replaced grant answers `owner_not_granted` and an expired one `owner_expired`, both ending the connection. Open streams (`pane.stream`, `pane.input.stream`, `events.subscribe`), idle or not, end the same way within 250 ms, and with `owner_scope_changed` when `owner_access.renew` gives the grant another scope; a chat `pane.stream` also ends with `owner_paused` when its pane no longer runs an agent. `chat` scope may call `ping`, `agent.list`, `agent.get`, `agent.avatar.get`, `agent.groups.get`, `agent.read` (`recent`, `recent_unwrapped` or `visible`, at most 1000 lines), `agent.transcript`, `agent.prompt` and `agent.prompt_into_empty_box` (at most 32 KiB, unlabeled), `agent.answer`, `agent.answer_form`, `agent.dismiss_ask`, `agent.topics.list|new|send|close|reopen|rename|accept_suggestion|dismiss_suggestion|organise`, `pane.stream`, `pane.history` and `pane.set_pty_size` (agent panes only; sizes clamped as for guests), `pane.send_keys` (menu keys only, while the agent waits on a menu, and as for guests none after a choosing key until the agent's state changes), `gram.list`, `gram.mark_read`, `gram.get_file`, `gram.get_file_chunk`, `gram.post`, `gram.upload_chunk`, `gram.upload.discard`, `gram.delete`, and `events.subscribe` for `pane.agent_detected`, `pane.agent_status_changed`, `pane.turn_completed`, `pane.closed`, `pane.exited` and `agent.topics.changed`. Every agent or pane a chat request names must be a local agent pane. `terminal` scope may also call `pane.list`, `pane.get`, `workspace.list`, `tab.list`, `pane.read`, `pane.send_text`, `pane.send_bracketed_text`, `pane.send_input`, `pane.input.stream` and `agent.send_keys`, on any local pane, and subscribe to every event kind. Everything else answers `owner_forbidden` and leaves the connection open. Targets naming another machine (`alias/…`) are refused, `agent.list`, `workspace.list` and `events.subscribe` are local only, every write is stamped `input_source: "app"` (an owner browser is the owner, so its turns count as the owner's own), and `pane.stream` and `pane.set_pty_size` use the viewer `owner-web:<grant_id>`. `ping` reports `version`, `protocol` and only the capabilities this access serves, plus `owner: 2`, `owner_scope`, `owner_browser_origin` (owner-browser writes are recorded as the owner's) and `agent_read_recent_unwrapped` (this host takes `recent_unwrapped` from owner browsers; guests still read `recent` or `visible` only). A connection with no request for 60 seconds ends. `guest.audit` records `owner_connected` (at most once per grant per 10 minutes) and `owner_denied` (at most once per grant and method per minute).
 
-`terminal` scope also runs the owner's shell from the web, as HerdrUp Desktop does: `agent.groups.set`, `agent.rename`, `agent.avatar.set`, `agent.archive`, `agent.unarchive`, `agent.restart` and `agent.transfer_session`; `agent.kinds`, `agent.start`, `fs.list_dir`, `pane.split`, `pane.rename`, `pane.close` and `pane.process_info`; `accounts.list`, `accounts.create` and `accounts.remove`; `guest.invite.create`, `guest.list`, `guest.update`, `guest.revoke`, `guest.remove_device` and `guest.audit` for this machine (a `machine` param answers `owner_forbidden`); and `server.update_check`, `server.update_apply` and `server.update_status`. Terminal access is a shell on this machine, which can already do all of this. Neither scope may call `owner_access.*`, so a browser can never add, renew or widen a grant, its own included. A terminal-scope `ping` also reports `pane_send_bracketed_text`, `pane_send_text_bracketed`, `rename_preconditions`, `server_update`, `agent_session_transfer` and `agent_session_transfer_harnesses`. Both scopes may also switch Topics with `agent.topics.set_enabled`, on a local agent pane, and their `ping` reports `agent_topics_switch` and `agent_topics_switch_when_idle`. Each flag carries this host's own value, so it is true only when the host has the feature (the Topics switch needs `[topics] omp_binary`). The switch relaunches the agent in its pane, so `chat` scope needs the agent running, as for `pane.*`: once it exits the pane is a shell and the switch answers `owner_forbidden`. On a Gram-relay remote, an owner browser's Gram calls go to the coordinator through the same path as the owner's own clients, so a `gram.delete` also drops this machine's guest copies.
+`terminal` scope also runs the owner's shell from the web, as HerdrUp Desktop does: `agent.groups.set`, `agent.rename`, `agent.avatar.set`, `agent.archive`, `agent.unarchive`, `agent.restart` and `agent.transfer_session`; `agent.kinds`, `agent.start`, `fs.list_dir`, `pane.split`, `pane.rename`, `pane.close` and `pane.process_info`; `accounts.list`, `accounts.create` and `accounts.remove`; `guest.invite.create`, `guest.list`, `guest.update`, `guest.revoke`, `guest.remove_device` and `guest.audit` for this machine (a `machine` param answers `owner_forbidden`); and `server.update_check`, `server.update_apply` and `server.update_status`. It also allows `voice.call.start`, `voice.call.stop` and `voice.call.status` for local calls. Terminal access is a shell on this machine, which can already do all of this. Neither scope may call `owner_access.*`, so a browser can never add, renew or widen a grant, its own included. A terminal-scope `ping` also reports `pane_send_bracketed_text`, `pane_send_text_bracketed`, `rename_preconditions`, `server_update`, `voice_call`, `agent_session_transfer` and `agent_session_transfer_harnesses`. Both scopes may also switch Topics with `agent.topics.set_enabled`, on a local agent pane, and their `ping` reports `agent_topics_switch` and `agent_topics_switch_when_idle`. Each flag carries this host's own value, so it is true only when the host has the feature (the Topics switch needs `[topics] omp_binary`). The switch relaunches the agent in its pane, so `chat` scope needs the agent running, as for `pane.*`: once it exits the pane is a shell and the switch answers `owner_forbidden`. On a Gram-relay remote, an owner browser's Gram calls go to the coordinator through the same path as the owner's own clients, so a `gram.delete` also drops this machine's guest copies.
 
 Device keys put the SSH keys of the owner's devices in this machine's `~/.ssh/authorized_keys`, as `herdr pair` does, so an already paired device can authorize a new one over its own SSH connection. Only the owner's own connection may call them: federation peers answer `forbidden`, guests `guest_forbidden`, owner browsers `owner_forbidden`, and fenced callers are refused. Ping reports `pair_add_key` on macOS and Linux; elsewhere every call answers `pair_unsupported`. They take no `machine`, and any unknown param is refused. Only lines carrying the `herdr-pair` marker are listed or removed; every other line of the file is kept as it is.
 
@@ -480,6 +481,189 @@ Use at most one of `workspace_id` or `cwd` for `worktree.list`, `worktree.create
 Worktree commands also emit lifecycle events. `worktree.create` emits `workspace.created`, `tab.created`, `pane.created`, and `worktree.created`. `worktree.open` emits `worktree.opened`, and it also emits workspace/tab/pane creation events when it opens a new Herdr workspace. `worktree.remove` emits `worktree.removed`; if the linked workspace is still open, it also emits `workspace.closed`.
 
 `workspace.close` rejects closing a primary workspace while linked-worktree workspaces are open unless its params include `"close_group": true`, returning `workspace_group_close_required` when explicit group intent is missing. An explicit group close emits one `workspace.closed` event for each workspace it closes.
+
+## Voice calls
+
+Voice calls require Linux or macOS. Other hosts return `unsupported`.
+Check `ping` for `capabilities.voice_call: true`. Only the owner can control
+calls on this host. Guests, fenced clients and federation peers cannot.
+See [Voice calls](/docs/voice-calls/) for setup and troubleshooting.
+
+Owner browser grants need `terminal` scope to control calls.
+
+### Call control
+
+| Method | Params | Result example |
+| --- | --- | --- |
+| `voice.call.start` | `{"target":"fleet"}` accepts a pane ID or agent name. | `{"type":"voice_call_started","call_id":"c1","pane_id":"w1:p2","agent":"fleet","port":47130,"state":"starting","attach":["herdr","voice-attach","--call","c1"]}` |
+| `voice.call.stop` | `{"call_id":"c1"}` | `{"type":"voice_call_stopped","call_id":"c1","state":"ended"}` |
+| `voice.call.status` | `{}` or `{"call_id":"c1"}` to select one call. | `{"type":"voice_call_status","calls":[],"port":47130}` when there are no records. |
+
+`voice.call.start` identifies the single foreground Antigravity executable
+(`agy`, `antigravity` or `antigravity-cli`) in the target pane. It checks
+the environment and whether the host is busy, then starts a detached call
+host and waits up to 2 seconds for `starting`. The server uses the same readable,
+empty box and recent input checks as `agent.prompt_into_empty_box`. The PTY
+writer submits `/voice live` and Enter together in one write. It rechecks
+the foreground process and the live call ID before each write attempt.
+A refusal cancels the host and returns the original error. The server
+checks the call again after writing. Attach as soon as the request succeeds.
+
+The host records the voice notices already on screen before publishing
+`starting`. It allows 10 seconds for a new “Started voice chat” notice and
+both audio connections. The host reports `agy_ended` when agy closes an
+audio connection or displays a stop notice after this call's start notice.
+A missing start notice gives `agy_start_timeout`.
+If agy replies “Live mode is already on,” the call ends with `agy_already_live`.
+
+Each TCP socket must belong to the pinned PID. Admission, heartbeat
+and caption reads verify that the same process, start time and executable still identify
+the only foreground Antigravity process on that terminal. The call follows
+pane moves. A missing terminal, pending replacement or lost foreground
+identity ends it with `agent_changed`.
+
+| Start error | Meaning |
+| --- | --- |
+| `agent_not_found` | The target did not resolve to a pane. |
+| `voice_not_agy` | Herdr cannot verify a unique foreground `agy` process. |
+| `agent_changed` | The pinned agent changed before the prompt. |
+| `voice_call_ended` | The call ended during startup. Check the pane before retrying. |
+| `voice_agy_live` | The input-box check found agy's live status row. Nothing was written. Wait for the row to disappear before retrying. |
+| `voice_start_failed` | The host could not start, for example because it could not read the initial voice notices. Check the pane and retry. |
+| `input_box_has_text` or `input_box_unread` | Clear the draft or make the empty input box visible, then retry. |
+| `voice_needs_restart` | The running agent's `ANTIGRAVITY_MIC` is missing or differs from `127.0.0.1:<port>`. If Herdr cannot read the environment, it allows the attempt. |
+| `voice_busy` | Another call holds the host. The error data includes `active_call_id` and `active_pane_id`. A startup race with reason `busy` also returns this code. |
+| `voice_port_in_use` | The host could not bind the loopback port (`port_in_use`). |
+
+`voice.call.stop` waits up to 5 seconds for an `ended` record and returns
+`timeout` if none arrives. Stopping an ended call is safe to repeat.
+
+Herdr reads the live row only in the current tray below agy's input box.
+It ignores quoted rows in the conversation. A blank, incomplete or
+unrecognized screen blocks a start with `input_box_unread`. During hangup
+the host retries these screens within the same 3-second limit.
+
+On hangup or reconnect expiry, the host closes both audio connections,
+then holds the call lock for up to 3 seconds while it checks whether agy's
+live row has disappeared or the pinned agent has gone. It releases the
+lock before publishing `ended`. The stop result, status record and final
+`S` frame can include `agy_stop_confirmed`. It is `true` when this check
+succeeds and `false` if the wait expires or the host dies. In that case,
+wait for the live row to clear before redialing. A natural end skips the
+wait and omits the field.
+
+`voice.call.status` lists the active call and calls that ended in the
+past 24 hours, newest first. A live record
+whose host process disappeared is reported as `ended` with `reason: "host_died"`.
+Each item in `calls` has this shape.
+
+```json
+{
+  "v": 1, "call_id": "c1", "pane_id": "w1:p2", "agent": "fleet",
+  "port": 47130, "pid": 1234, "state": "listening", "attached": true,
+  "muted": false, "started_unix_ms": 1797552000000,
+  "ended_unix_ms": null, "reason": null
+}
+```
+
+### Audio and control frames
+
+Run `herdr voice-attach --call <call_id>` on the same host over an SSH exec
+channel without a PTY. Resolve `herdr` as you would for any other Herdr
+command on that host. HerdrUp builds the same command from `call_id`.
+If you use the returned `attach` array, quote each argument separately for
+the remote shell. If the host's CLI lacks `voice-attach`, update Herdr.
+
+`--active` selects the active call in the current state directory. `--call`
+also works when SSH inherits a different state directory.
+
+Write frames to stdin and read frames from stdout. Each frame is
+`[type: u8][length: u32 little-endian][payload]`. The type is one ASCII
+byte and the length counts payload bytes. A length over 1 MiB closes the
+connection. All JSON is UTF-8. All PCM is signed 16-bit little-endian mono.
+
+| Direction | Type | Payload |
+| --- | --- | --- |
+| Client to host | `M` | Microphone PCM at 16,000 Hz, 2 to 3200 bytes per frame (100 ms maximum), usually 640 bytes (20 ms). |
+| Client to host | `C` | `{"op":"hello","client":"herdrup/<ver>"}`, `{"op":"mute"}`, `{"op":"unmute"}`, `{"op":"hangup"}` or `{"op":"ping","t":1234}` (milliseconds). |
+| Host to client | `A` | Unchanged agy speaker PCM at `speaker_rate` (typically 24,000 Hz). |
+| Host to client | `S` | State on attach, on each change and at least once per second. |
+| Host to client | `P` | Pong `{"t":1234}` echoes the ping timestamp. |
+
+Send whole 16-bit samples at the capture rate, normally 640 bytes every
+20 ms or 3200 bytes every 100 ms. A zero, odd or oversized `M` length is
+rejected before reading the payload. The host sends an `S` frame with an
+`error:` reason and closes that attachment. Bursts that exceed the 600 ms
+queue discard the oldest audio to keep latency bounded.
+
+A typical `S` frame contains the following fields.
+
+```json
+{
+  "v": 1, "call_id": "c1", "pane_id": "w1:p2", "agent": "fleet",
+  "state": "listening", "muted": false,
+  "user_caption": null,
+  "agent_caption": null, "elapsed_ms": 1234, "mic_rate": 16000,
+  "speaker_rate": 24000, "reason": null
+}
+```
+
+`muted` reflects the local microphone setting. Mute clears queued input
+and sends zero samples. The mute indicator in `agy` stays unchanged.
+
+A phone hangup, `voice.call.stop` or an expired reconnect window closes
+both audio connections immediately. The message “the microphone stopped”
+in `agy` is expected. When `agy` ends the call, the host spends up to 2
+seconds forwarding speaker frames through EOF before the final `S`.
+
+`state` is `starting`, `listening`, `speaking`, `thinking`, `muted`,
+`reconnecting` or `ended`. Captions are strings when available, otherwise
+`null`. `reason` is `null`, `hangup`, `agy_ended`, `agent_changed`, `connection_lost`,
+`agy_did_not_connect`, `agy_start_timeout`, `agy_already_live`, `port_in_use`
+or `error:<text>`. Attaching to an unknown or ended call writes a single `S` frame
+`{"v":1,"call_id":"c1","state":"ended","reason":"no_such_call"}` and exits 2.
+
+The host reports `speaking` for 400 ms after a speaker frame. Otherwise it
+checks agy's live status twice a second and reports `thinking` while the
+agent is working. The user caption comes from the live status row. The agent
+caption comes from the latest unstyled reply above the input box, when available.
+
+The newest attachment replaces the previous one. While detached, status
+shows `reconnecting`. Reattach with the same call ID within 30 seconds or
+the call ends with `connection_lost`.
+
+During stop confirmation and speaker drain, a replacement receives the
+current state immediately. The host continues to send heartbeats, answers
+`hello` with state and `ping` with pong, and sends the final `ended` state
+to the newest attachment. A hangup interrupts the drain. Repeating it
+during confirmation leaves the original timeout in effect.
+
+When agy saves a spoken exchange, `agent.transcript` returns a `note` with
+`source: "other"`, `title: "Voice call"` and a readable `body`. Identify voice notes by the presence of the optional
+`voice_lines` field. It lists `{"role":"user","at":"2026-12-17T17:59:13-08:00","text":"Hello"}`
+objects in order. Roles are `user` and `talker`. The timestamp retains its
+original offset.
+
+`agent.transcript` accepts an optional `view` of `"full"` (the owner default)
+or `"conversation"`. Other values are rejected. The server forces
+`"conversation"` for guests, fenced clients and inbound federation peers
+(including Observe), even when they request `"full"`. For agy this view
+returns only user, assistant and tool turns. The reader excludes system
+steps (type 101), including voice notes and their IDs in `resent`, before
+paging. It still derives subagent completion and restart aborts privately.
+Both views return the same entries for OMP, Claude Code and Codex.
+Guest grants keep their additional access limits.
+
+Every successful page from a current reader includes `result.view` with the
+applied value, `"full"` or `"conversation"`. Older readers can ignore the
+request and omit this field. The `transcript_view` capability in `ping` and
+`agent.list` is advisory. Check `result.view` on each conversation page.
+
+For a conversation read over federation or saved SSH, Herdr forwards the
+page unchanged only if that response confirms `"view": "conversation"`.
+Otherwise it discards the whole page and returns `peer_cannot_restrict`
+with the peer's name. It never retries with full access. Full reads still
+work with older readers.
 
 ## Agent view queries
 

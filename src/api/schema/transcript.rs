@@ -6,10 +6,34 @@ use serde::{Deserialize, Serialize};
 use crate::cli::agent::bindings;
 use crate::cli::projection::{cli_params, Field};
 
+/// The transcript reader omits agent-private system steps in the conversation view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptView {
+    Full,
+    Conversation,
+}
+
+// Keep omission distinct from explicit full when forwarding. A supplied
+// value must be a view, never a null that silently restores the default.
+fn deserialize_view<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<TranscriptView>, D::Error> {
+    use serde::de::IntoDeserializer;
+    let value = String::deserialize(deserializer)?;
+    TranscriptView::deserialize(value.into_deserializer()).map(Some)
+}
+
 cli_params! {
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
     pub struct AgentTranscriptParams => AgentTranscriptProjection {
         pub target: String => Field::new(String::new()).input(bindings::target()),
+        /// Defaults to full for owners. Guests, fenced callers and federation
+        /// peers always get conversation. Require the same view in the
+        /// response before using a conversation page.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_view")]
+        #[schemars(with = "TranscriptView")]
+        pub view: Option<TranscriptView> => Field::new(None::<TranscriptView>),
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub before: Option<String> => Field::new(None).input(bindings::transcript_before()),
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -78,7 +102,25 @@ pub enum TranscriptNoteSource {
     Gitmoot,
     AsyncResult,
     Advisor,
+    #[serde(other)]
     Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceRole {
+    User,
+    Talker,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct VoiceLine {
+    pub role: VoiceRole,
+    /// RFC 3339 timestamp as recorded by agy, including its original offset.
+    pub at: String,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -376,8 +418,7 @@ pub enum TranscriptEntry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
     },
-    /// Fleet traffic delivered into the session (gitmoot inbox, async job
-    /// results, advisors); owner only.
+    /// Owner-only context such as fleet messages, job results and voice calls.
     Note {
         id: String,
         ts_ms: u64,
@@ -386,6 +427,9 @@ pub enum TranscriptEntry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
         body: String,
+        /// Identifies a voice note (source `other`) and lists spoken lines in order. The body is a readable fallback.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        voice_lines: Option<Vec<VoiceLine>>,
     },
     /// The turn's todo list; one per turn, re-sent with the same id when it changes.
     Plan {

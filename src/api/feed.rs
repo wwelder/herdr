@@ -305,18 +305,20 @@ pub(crate) fn trace_step(
     }
     let live = (params.answer.is_none() && params.generation.is_none())
         .then(|| {
-            // The question `feed.act` answers under the id: a waiting one first.
-            [
-                receipts::waiting_dir(&source_dir).join(format!("{id}.json")),
-                source_dir.join(format!("{id}.json")),
-            ]
-            .iter()
-            .find_map(|path| {
-                serde_json::from_str::<Card>(&read_capped(path).ok()?)
-                    .ok()?
-                    .generation()
-                    .map(str::to_owned)
-            })
+            // The question `feed.act` answers under the id: a waiting one first. Each read
+            // only from exactly its name: another spelling is another card.
+            let name = format!("{id}.json");
+            [receipts::waiting_dir(&source_dir), source_dir.clone()]
+                .iter()
+                .find_map(|folder| {
+                    if !thread::has_entry(folder, &name) {
+                        return None;
+                    }
+                    serde_json::from_str::<Card>(&read_capped(&folder.join(&name)).ok()?)
+                        .ok()?
+                        .generation()
+                        .map(str::to_owned)
+                })
         })
         .flatten();
     let (line, duplicate) = timeline::trace(
@@ -1405,10 +1407,36 @@ fn act(
         .inspect_err(|err| tracing::warn!(error = %err, "feed: couldn't keep the answered card"))
         .ok();
     let reply_path = source_dir.join(format!("{}{REPLY_SUFFIX}", params.id));
+    // History only: recorded before the reply file can be read or its handler run, so every
+    // step taken on the answer is recorded after it.
+    record_answer(
+        &source_dir,
+        &params.id,
+        &card_text,
+        &reply,
+        card.generation(),
+        &answer,
+        "legacy",
+        now,
+    );
+    let withdrawn = |why: &str| {
+        record_withdrawn(
+            &source_dir,
+            &params.id,
+            card.generation(),
+            &answer,
+            why,
+            now,
+        );
+    };
     if let Err(refused) = write_once(&reply_path, &reply) {
         if let Some(kept) = &kept {
             kept.discard();
         }
+        withdrawn(&format!(
+            "herdr didn't keep the answer: {}",
+            refused.message
+        ));
         return Err(refused);
     }
     if let Some(unpublished) = kept.take_if(|kept| kept.publish().is_err()) {
@@ -1423,31 +1451,12 @@ fn act(
                 kept.discard();
             }
             let _ = std::fs::remove_file(&reply_path);
+            withdrawn(&format!("on-reply took the answer back: {why}"));
             error("feed_handler_failed", why)
         })?;
-        record_answer(
-            &source_dir,
-            &params.id,
-            &card_text,
-            &reply,
-            card.generation(),
-            &answer,
-            "legacy",
-            now,
-        );
         return Ok(output);
     }
     // The answer stands from here, delivered to its asking pane or not.
-    record_answer(
-        &source_dir,
-        &params.id,
-        &card_text,
-        &reply,
-        card.generation(),
-        &answer,
-        "legacy",
-        now,
-    );
     let Some(asker) = &card.asker else {
         return Ok(None);
     };
@@ -1469,8 +1478,8 @@ fn act(
     }
 }
 
-/// Records on the card's timeline that the owner answered it, once the answer stands:
-/// history only ([`timeline::record`]).
+/// Records on the card's timeline that the owner answered it, as herdr takes the answer and
+/// before anyone can act on it: history only ([`timeline::record`]).
 #[allow(clippy::too_many_arguments)] // ponytail: what `act` knows of the answer, as it has it.
 pub(super) fn record_answer(
     source_dir: &Path,
@@ -1496,6 +1505,33 @@ pub(super) fn record_answer(
             answer: Some(answer),
             meta: [("mode".to_owned(), mode.to_owned())].into(),
             key: Some(format!("herdr:answered:{answer}")),
+        },
+        now,
+    );
+}
+
+/// Records on the card's timeline that herdr did not keep an answer it recorded taking
+/// ([`record_answer`]), and why: history only.
+pub(super) fn record_withdrawn(
+    source_dir: &Path,
+    id: &str,
+    generation: Option<&str>,
+    answer: &str,
+    why: &str,
+    now: OffsetDateTime,
+) {
+    timeline::record(
+        source_dir,
+        &timeline::Step {
+            id,
+            at: now,
+            kind: "withdrawn",
+            by: "herdr",
+            text: timeline::clipped(why),
+            generation,
+            answer: Some(answer),
+            meta: Default::default(),
+            key: Some(format!("herdr:withdrawn:{answer}")),
         },
         now,
     );
@@ -2246,7 +2282,15 @@ mod tests {
             at(NOW),
         );
         assert_eq!(failed.unwrap_err().code, "feed_handler_failed");
-        assert_eq!(std::fs::read_dir(kg.join(".herdr")).unwrap().count(), 0);
+        // Only its history: answered, then withdrawn.
+        assert_eq!(
+            std::fs::read_dir(kg.join(".herdr"))
+                .unwrap()
+                .flatten()
+                .filter(|entry| entry.file_name() != "timeline")
+                .count(),
+            0
+        );
         assert!(!kg.join("q.reply.json").exists());
         assert_eq!(pending_count(&dir, at(NOW)), 1);
         assert_eq!(list(&dir, at(NOW)).len(), 1);

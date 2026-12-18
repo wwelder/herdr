@@ -3656,7 +3656,7 @@
           "type": "object"
         },
         "FeedTraceParams": {
-          "description": "Parameters for `feed.trace`: record a step on card `card` (`SOURCE/ID`), asked,\nanswered, done or with its card file gone, as long as anything of it is kept. `kind` is\na short lowercase word (`progress`, `merged`, `deployed`, `validated`, `failed`,\n`blocked`, `note`, `closed`, ...); `asked`, `answered` and `receipt` are herdr's own and\nrefused. `answer` or `generation` names the round the step is about; without either it\nis about the round its card asks now, when it has a generation. The step is history\nonly: it changes no card's state. A timeline takes at most 1 MiB of steps from\npublishers. A `key` makes the call idempotent; keys starting with `herdr:` are herdr's\nown and refused.",
+          "description": "Parameters for `feed.trace`: record a step on card `card` (`SOURCE/ID`), asked,\nanswered, done or with its card file gone, as long as anything of it is kept. `kind` is\na short lowercase word (`progress`, `merged`, `deployed`, `validated`, `failed`,\n`blocked`, `note`, `closed`, ...); `asked`, `answered`, `withdrawn` and `receipt` are\nherdr's own and refused. `answer` or `generation` names the round the step is about;\nwithout either it is about the question `feed.act` answers under the id (a waiting one\nfirst), when it has a generation. The step is history\nonly: it changes no card's state. A timeline takes at most 1 MiB of steps from\npublishers. A `key` makes the call idempotent; keys starting with `herdr:` are herdr's\nown and refused.",
           "properties": {
             "answer": {
               "type": [
@@ -16264,7 +16264,7 @@
           "type": "string"
         },
         "FeedRound": {
-          "description": "One round of a thread: a card `feed.list` lists under the thread's id, and what became\nof its question.",
+          "description": "One round of a thread: a card of the thread, and what the cards and answers on disk say\nbecame of its question.",
           "properties": {
             "answer": {
               "type": [
@@ -16305,6 +16305,13 @@
             },
             "state": {
               "$ref": "#/schemas/success_response/$defs/FeedState"
+            },
+            "text": {
+              "description": "The owner's answer: the label of the action picked, then the words.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -16335,7 +16342,7 @@
               "$ref": "#/schemas/success_response/$defs/FeedBucket"
             },
             "events": {
-              "description": "Every step, by when it happened; steps at the same time in the order they were\nrecorded.",
+              "description": "Every step the timeline recorded, in the order it recorded them.",
               "items": {
                 "$ref": "#/schemas/success_response/$defs/FeedTraceEvent"
               },
@@ -16350,13 +16357,13 @@
                   "type": "null"
                 }
               ],
-              "description": "The card that stands for the thread now, as `feed.list` lists it; none when only\nits timeline is left."
+              "description": "The card that stands for the thread now (see [`FeedThreadSummary::head`]), as\n`feed.list` lists it; none when only its timeline is left."
             },
             "id": {
               "type": "string"
             },
             "rounds": {
-              "description": "The cards `feed.list` lists under the thread's id, oldest answer first.",
+              "description": "Every card of the thread, oldest answer first (answers given in one second in the\norder given) and an open question last: those `feed.list` lists under the thread's\nid, and those past its cap. Their numbers are the thread's own, not those of a\ncapped listing's summaries.",
               "items": {
                 "$ref": "#/schemas/success_response/$defs/FeedRound"
               },
@@ -16366,7 +16373,7 @@
               "type": "string"
             },
             "timeline_error": {
-              "description": "Why the timeline could not be read at all; the steps derived from the cards and\nanswers are still listed.",
+              "description": "Why the timeline could not be read at all; the rounds are still listed.",
               "type": [
                 "string",
                 "null"
@@ -16395,14 +16402,14 @@
           "type": "object"
         },
         "FeedThreadSummary": {
-          "description": "What `feed.list` says of a card's thread.",
+          "description": "What `feed.list` says of a card's thread, from the cards it lists: rounds, head and\nbucket are those of its listed cards, and may differ from `feed.thread`'s, which counts\nevery card of the thread, listed or past `feed.list`'s cap.",
           "properties": {
             "bucket": {
               "$ref": "#/schemas/success_response/$defs/FeedBucket",
               "description": "The bucket of the whole thread, the same on each of its cards."
             },
             "head": {
-              "description": "Whether this card stands for the thread now: its live card, or with none, its\nnewest answer. A client shows heads and folds the thread's other cards into them.",
+              "description": "Whether this card stands for the thread now: the live card `feed.act` answers under\nthe id (a waiting question before the publisher's own card), or with none live, its\nnewest answer. One card of a thread is its head; a client shows heads and folds the\nthread's other cards into them.",
               "type": "boolean"
             },
             "id": {
@@ -16418,10 +16425,10 @@
                   "type": "null"
                 }
               ],
-              "description": "The step the card's timeline recorded last."
+              "description": "The step the thread's timeline recorded last; on the head only."
             },
             "priority": {
-              "description": "The order inside a bucket, 1 first: the head's `work.priority`.",
+              "description": "The order inside a bucket, 1 first: this card's `work.priority`, or for an answer,\nthe head's.",
               "type": [
                 "number",
                 "null"
@@ -16439,7 +16446,7 @@
               "type": "integer"
             },
             "since": {
-              "description": "Since when the thread is in its bucket: asked, blocked, last progress or answer, or\nlast activity.",
+              "description": "Since when the thread is in its bucket: its open question was written, its work was\nblocked, its answer went overdue or its receipt failed, its last progress or answer;\nelse its last activity.",
               "type": [
                 "string",
                 "null"
@@ -16461,10 +16468,10 @@
                   "type": "null"
                 }
               ],
-              "description": "The head card's `work` block."
+              "description": "This live card's own `work` block."
             },
             "work_error": {
-              "description": "Why (part of) the head card's `work` block was not taken.",
+              "description": "Why (part of) this card's `work` block was not taken.",
               "type": [
                 "string",
                 "null"
@@ -16481,7 +16488,7 @@
           "type": "object"
         },
         "FeedTraceEvent": {
-          "description": "One step of a card's history. Recorded on its timeline by a publisher (`feed.trace`)\nor by herdr once it answered the card (`answered`), took an asker's receipt (`receipt`,\n`meta.status` `done` or `failed`) or pushed its question (`asked`); or, `derived`, read\nfrom the cards and answers herdr keeps when the timeline has no step for it (an answer\nfrom before timelines, or one a crash left unrecorded).",
+          "description": "One step of a card's history, as its timeline recorded it: by a publisher (`feed.trace`)\nor by herdr as it took the owner's answer (`answered`; `withdrawn` when herdr then did\nnot keep it), stored an asker's receipt (`receipt`, `meta.status` `done` or `failed`) or\npushed its question to the owner's devices (`asked`, which may come after steps taken\non the card before it was pushed). A step a crash or a held lock kept from being recorded is\nmissing; what the cards and answers on disk say is in the thread's rounds.",
           "properties": {
             "answer": {
               "type": [
@@ -16490,15 +16497,11 @@
               ]
             },
             "at": {
-              "description": "When it happened (RFC 3339).",
+              "description": "When it happened, as its writer says (RFC 3339): a publisher may give an earlier\ntime.",
               "type": "string"
             },
             "by": {
               "type": "string"
-            },
-            "derived": {
-              "default": false,
-              "type": "boolean"
             },
             "generation": {
               "type": [
@@ -16522,14 +16525,14 @@
               "type": "object"
             },
             "recorded_at": {
-              "description": "When the timeline recorded it.",
+              "description": "When the timeline recorded it: never before the step recorded before it.",
               "type": [
                 "string",
                 "null"
               ]
             },
             "round": {
-              "description": "The round it belongs to, 1 first, when herdr can tell.",
+              "description": "The round it names, 1 first: the one with its `answer`, else the only one with its\n`generation`. Absent when it names none of the thread's rounds.",
               "format": "uint32",
               "minimum": 0,
               "type": [
@@ -16538,7 +16541,7 @@
               ]
             },
             "seq": {
-              "description": "Its place among the steps the timeline recorded for the card, 1 first; none for a\nderived step.",
+              "description": "Its place among the steps the timeline recorded for the card, 1 first: the order\nthe steps were recorded in. Absent for the step `feed.list` and `feed.trace` give.",
               "format": "uint64",
               "minimum": 0,
               "type": [

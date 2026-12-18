@@ -115,12 +115,12 @@ fn trace(card: &str, kind: &str, text: &str) -> FeedTraceParams {
     }
 }
 
-fn kinds(dir: &Path, source: &str, id: &str, at: OffsetDateTime) -> Vec<(String, bool)> {
+fn kinds(dir: &Path, source: &str, id: &str, at: OffsetDateTime) -> Vec<String> {
     thread_of(dir, source, id, at)
         .unwrap()
         .events
         .into_iter()
-        .map(|event| (event.kind, event.derived))
+        .map(|event| event.kind)
         .collect()
 }
 
@@ -169,24 +169,24 @@ fn a_thread_shows_every_round_with_its_answer_receipt_and_steps() {
     assert_eq!(thread.rounds[1].card_id, "q");
     assert_eq!(thread.rounds[1].generation.as_deref(), Some("g2"));
     assert_eq!(thread.head.as_ref().unwrap().id, "q");
-    let steps: Vec<(&str, Option<u32>, bool)> = thread
+    assert_eq!(thread.rounds[0].text.as_deref(), Some("Yes: go"));
+    assert_eq!(thread.rounds[1].text, None);
+    // What the timeline recorded, as it recorded it.
+    let steps: Vec<(Option<u64>, &str, Option<u32>)> = thread
         .events
         .iter()
-        .map(|event| (event.kind.as_str(), event.round, event.derived))
+        .map(|event| (event.seq, event.kind.as_str(), event.round))
         .collect();
-    // Each question is dated by its card's file: the first as its answer kept it.
     assert_eq!(
         steps,
         [
-            ("asked", Some(1), true),
-            ("answered", Some(1), false),
-            ("merged", Some(1), false),
-            ("receipt", Some(1), false),
-            ("asked", Some(2), true),
+            (Some(1), "answered", Some(1)),
+            (Some(2), "merged", Some(1)),
+            (Some(3), "receipt", Some(1)),
         ]
     );
-    assert_eq!(thread.events[1].text, "Yes: go");
-    assert_eq!(thread.events[3].meta["status"], "done");
+    assert_eq!(thread.events[0].text, "Yes: go");
+    assert_eq!(thread.events[2].meta["status"], "done");
     // The kept answer's id finds the same thread.
     assert_eq!(
         thread_of(dir, "fleet", &format!("q/{first}"), later(180))
@@ -238,8 +238,9 @@ fn a_timeline_changes_nothing_herdr_decides() {
     assert_eq!(thread.unreadable, 2);
     let full = thread_of(dir, "fleet", "q", later(60)).unwrap();
     assert!(full.truncated);
-    assert!(full.events.iter().all(|event| event.derived));
-    // Answering works as before, the step left out of a timeline herdr won't grow.
+    assert!(full.events.is_empty());
+    // Answering works as before, the step left out of a timeline herdr won't grow; the
+    // answer is in its round.
     answer(dir, "fleet", "q", later(90));
     assert_eq!(
         std::fs::metadata(timeline::path(&fleet, "q"))
@@ -247,38 +248,50 @@ fn a_timeline_changes_nothing_herdr_decides() {
             .len(),
         3 * 1024 * 1024
     );
-    assert!(kinds(dir, "fleet", "q", later(90)).contains(&("answered".to_owned(), true)));
+    let thread = thread_of(dir, "fleet", "q", later(90)).unwrap();
+    assert!(thread.events.is_empty());
+    assert_eq!(thread.rounds[0].text.as_deref(), Some("Yes: go"));
 }
 
 #[test]
-fn answers_from_before_timelines_are_shown_once() {
+fn answers_from_before_timelines_show_in_their_rounds() {
     let root = TestDir::new();
     let dir = root.0.as_path();
     let kg = plain(dir, "kg");
     std::fs::write(kg.join("old.json"), CARD).unwrap();
-    touch(&kg.join("old.json"), later(-2 * 3600));
     std::fs::write(
         kg.join("old.reply.json"),
         r#"{"action":"yes","at":"2027-01-15T07:00:00Z","answer":"1800000000-0000000000000001"}"#,
     )
     .unwrap();
+    // Nothing recorded, and nothing made up: the answer is in its round.
+    let thread = thread_of(dir, "kg", "old", now()).unwrap();
+    assert!(thread.events.is_empty());
+    assert_eq!(thread.rounds[0].text.as_deref(), Some("Yes"));
     assert_eq!(
-        kinds(dir, "kg", "old", now()),
-        [("asked".to_owned(), true), ("answered".to_owned(), true)]
+        thread.rounds[0].answered_at.as_deref(),
+        Some("2027-01-15T07:00:00Z")
     );
-    // One herdr answered records it: shown once, as recorded.
+    // A reply an older herdr wrote, with no answer token, too.
+    std::fs::write(kg.join("older.json"), CARD).unwrap();
+    std::fs::write(
+        kg.join("older.reply.json"),
+        r#"{"action":"yes","text":"fine","at":"2027-01-15T07:00:00Z"}"#,
+    )
+    .unwrap();
+    let thread = thread_of(dir, "kg", "older", now()).unwrap();
+    assert!(thread.events.is_empty());
+    assert_eq!(thread.rounds[0].text.as_deref(), Some("Yes: fine"));
+    assert_eq!(thread.rounds[0].answer, None);
+    // One herdr answered is recorded once.
     std::fs::write(kg.join("new.json"), CARD).unwrap();
-    touch(&kg.join("new.json"), later(-60));
     answer(dir, "kg", "new", now());
-    assert_eq!(
-        kinds(dir, "kg", "new", now()),
-        [("asked".to_owned(), true), ("answered".to_owned(), false)]
-    );
-    // A receipt taken again is recorded once.
+    assert_eq!(kinds(dir, "kg", "new", now()), ["answered"]);
+    // A receipt taken again was stored once, and is recorded once.
     let fleet = managed(dir, "fleet");
     std::fs::write(fleet.join("q.json"), CARD).unwrap();
     let token = answer(dir, "fleet", "q", now());
-    for _ in 0..2 {
+    for at in [later(10), later(70)] {
         record_receipt(
             dir,
             "fleet/q",
@@ -286,17 +299,13 @@ fn answers_from_before_timelines_are_shown_once() {
             FeedReceiptStatus::Failed,
             "blocked",
             "w12",
-            later(10),
+            at,
         )
         .unwrap();
     }
-    let steps = kinds(dir, "fleet", "q", later(20));
+    assert_eq!(kinds(dir, "fleet", "q", later(80)), ["answered", "receipt"]);
     assert_eq!(
-        steps.iter().filter(|(kind, _)| kind == "receipt").count(),
-        1
-    );
-    assert_eq!(
-        served(dir, "fleet", &format!("q/{token}"), later(20))
+        served(dir, "fleet", &format!("q/{token}"), later(80))
             .thread
             .unwrap()
             .bucket,
@@ -306,7 +315,7 @@ fn answers_from_before_timelines_are_shown_once() {
 
 #[cfg(unix)]
 #[test]
-fn an_answer_a_handler_takes_back_records_nothing() {
+fn an_answer_a_handler_takes_back_is_shown_withdrawn() {
     use std::os::unix::fs::PermissionsExt;
     let root = TestDir::new();
     let dir = root.0.as_path();
@@ -327,7 +336,17 @@ fn an_answer_a_handler_takes_back_records_nothing() {
         now(),
     );
     assert_eq!(refused.unwrap_err().code, "feed_handler_failed");
-    assert!(!timeline::path(&kg, "q").exists());
+    let thread = thread_of(dir, "kg", "q", now()).unwrap();
+    let steps: Vec<(&str, Option<&str>)> = thread
+        .events
+        .iter()
+        .map(|event| (event.kind.as_str(), event.answer.as_deref()))
+        .collect();
+    let answer = thread.events[0].answer.as_deref();
+    assert!(answer.is_some());
+    assert_eq!(steps, [("answered", answer), ("withdrawn", answer)]);
+    assert!(thread.events[1].text.contains("on-reply"));
+    assert_eq!(served(dir, "kg", "q", now()).state, FeedState::Unanswered);
 }
 
 #[test]
@@ -337,7 +356,7 @@ fn trace_checks_its_fields_keys_and_card() {
     let fleet = managed(dir, "fleet");
     std::fs::write(fleet.join("q.json"), CARD).unwrap();
     let code = |params: &FeedTraceParams| trace_step(dir, params, now()).unwrap_err().code;
-    for kind in ["asked", "answered", "receipt"] {
+    for kind in timeline::OWN_KINDS {
         assert_eq!(code(&trace("fleet/q", kind, "x")), "invalid_params");
     }
     assert_eq!(code(&trace("fleet/q", "Merged", "x")), "invalid_params");
@@ -367,7 +386,7 @@ fn trace_checks_its_fields_keys_and_card() {
     let (again, duplicate) = trace_step(dir, &keyed, later(5)).unwrap();
     assert!(duplicate);
     assert_eq!(again, first);
-    assert_eq!(kinds(dir, "fleet", "q", now()).len(), 3);
+    assert_eq!(kinds(dir, "fleet", "q", now()), ["progress", "deployed"]);
 
     // With its card gone, a thread with a timeline still takes steps.
     std::fs::remove_file(fleet.join("q.json")).unwrap();
@@ -415,11 +434,7 @@ fn ids_that_differ_only_in_case_keep_their_own_timelines() {
         .write_all(other.as_bytes())
         .unwrap();
     let events = thread_of(dir, "kg", "q", now()).unwrap().events;
-    let recorded: Vec<&str> = events
-        .iter()
-        .filter(|event| !event.derived)
-        .map(|event| event.text.as_str())
-        .collect();
+    let recorded: Vec<&str> = events.iter().map(|event| event.text.as_str()).collect();
     assert_eq!(recorded, ["lower"]);
     assert_eq!(
         thread_of(dir, "Kg", "q", now()).unwrap_err().code,
@@ -450,7 +465,6 @@ fn a_cut_short_line_is_ended_by_the_next_step() {
     let texts: Vec<&str> = thread
         .events
         .iter()
-        .filter(|event| !event.derived)
         .map(|event| event.text.as_str())
         .collect();
     assert_eq!(texts, ["one", "two"]);
@@ -488,7 +502,7 @@ fn a_timeline_that_is_no_file_holds_nothing_up() {
         trace_step(dir, &trace("kg/q", "note", "x"), now())
             .unwrap_err()
             .code,
-        "feed_trace_failed"
+        "feed_read_failed"
     );
     // The answer stands; its step is left out.
     answer(dir, "kg", "q", now());
@@ -515,10 +529,10 @@ fn an_asked_step_is_recorded_once_when_the_question_is_pushed() {
     assert_eq!(
         (
             asked.kind.as_str(),
-            asked.derived,
+            asked.round,
             asked.generation.as_deref()
         ),
-        ("asked", false, Some("g1"))
+        ("asked", Some(1), Some("g1"))
     );
     assert_eq!(asked.text, "Ship?");
 }
@@ -599,7 +613,10 @@ fn buckets_follow_the_cards_and_their_work() {
     let vendor = summary("vendor");
     assert_eq!(vendor.bucket, FeedBucket::Blocked);
     assert_eq!(vendor.since.as_deref(), Some("2027-01-15T06:00:00Z"));
-    assert_eq!(summary("late").bucket, FeedBucket::Blocked);
+    // Overdue from when its receipt was due, not from its answer.
+    let late = summary("late");
+    assert_eq!(late.bucket, FeedBucket::Blocked);
+    assert_eq!(late.since.as_deref(), Some("2027-01-15T08:15:00Z"));
     let going = summary("going");
     assert_eq!(going.bucket, FeedBucket::Moving);
     assert_eq!(going.priority.unwrap().as_u64(), Some(2));
@@ -626,11 +643,17 @@ fn retention_never_removes_a_timeline_written_after_it_looked() {
     let looked = std::fs::File::open(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
     trace_step(dir, &trace("kg/q", "note", "new"), later(1)).unwrap();
-    timeline::remove_quiet(&looked, &path, |_| true);
+    timeline::remove_for_test(&kg, "q", &looked);
+    assert!(path.exists());
+    // Moved aside (still a file somewhere) and replaced: the new one is not its to remove.
+    let looked = std::fs::File::open(&path).unwrap();
+    std::fs::rename(&path, path.with_extension("old")).unwrap();
+    trace_step(dir, &trace("kg/q", "note", "newer"), later(2)).unwrap();
+    timeline::remove_for_test(&kg, "q", &looked);
     assert!(path.exists());
     // The file it opened, still there and quiet, it removes.
     let looked = std::fs::File::open(&path).unwrap();
-    timeline::remove_quiet(&looked, &path, |_| true);
+    timeline::remove_for_test(&kg, "q", &looked);
     assert!(!path.exists());
 }
 
@@ -654,8 +677,10 @@ fn a_timeline_held_by_a_stuck_writer_holds_up_no_answer() {
         "feed_trace_failed"
     );
     drop(held);
-    // The answer stands, shown from what is kept.
-    assert!(kinds(dir, "kg", "q", now()).contains(&("answered".to_owned(), true)));
+    // The answer stands, in its round; its step is missing, not made up.
+    let thread = thread_of(dir, "kg", "q", now()).unwrap();
+    assert_eq!(kinds(dir, "kg", "q", now()), ["note"]);
+    assert_eq!(thread.rounds[0].text.as_deref(), Some("Yes: go"));
 }
 
 #[test]
@@ -703,29 +728,56 @@ fn every_card_listed_under_one_id_has_its_thread() {
     let root = TestDir::new();
     let dir = root.0.as_path();
     let fleet = managed(dir, "fleet");
-    // The publisher's card only informs; the question waiting under its id is open.
-    std::fs::write(fleet.join("q.json"), r#"{"title":"status"}"#).unwrap();
+    // The publisher's card tells of its work; the question waiting under its id asks.
+    std::fs::write(
+        fleet.join("q.json"),
+        r#"{"title":"status","work":{"state":"moving","progress":"half"}}"#,
+    )
+    .unwrap();
     touch(&fleet.join("q.json"), later(-60));
     let waiting = receipts::create_waiting_dir(&fleet).unwrap();
-    std::fs::write(waiting.join("q.json"), CARD.replace("\"g1\"", "\"w1\"")).unwrap();
+    let question = CARD.replace("\"g1\"", "\"w1\"").replace(
+        "\"title\"",
+        r#""work":{"state":"blocked","blocked_on":"you: pick"},"title""#,
+    );
+    std::fs::write(waiting.join("q.json"), &question).unwrap();
+    // Written after the publisher's card: the head is told by what `feed.act` answers, not
+    // by time.
     touch(&waiting.join("q.json"), later(-30));
     let both: Vec<FeedCardInfo> = list(dir, now())
         .into_iter()
         .filter(|card| card.id == "q")
         .collect();
     assert_eq!(both.len(), 2);
-    let mut rounds: Vec<u32> = both
+    let mut seen: Vec<(u32, bool, Option<String>)> = both
         .iter()
         .map(|card| {
             let summary = card.thread.as_ref().unwrap();
-            assert!(summary.head);
             assert_eq!(summary.rounds, 2);
             assert_eq!(summary.bucket, FeedBucket::NeedsYou);
-            summary.round
+            // Each card its own work, and the waiting question, which `feed.act` answers,
+            // its head.
+            let work = summary.work.as_ref().unwrap();
+            let asks = card.card.as_deref() == Some(question.as_str());
+            assert_eq!(summary.head, asks);
+            assert_eq!(
+                work.state,
+                if asks {
+                    crate::api::schema::FeedWorkState::Blocked
+                } else {
+                    crate::api::schema::FeedWorkState::Moving
+                }
+            );
+            (summary.round, summary.head, work.blocked_on.clone())
         })
         .collect();
-    rounds.sort_unstable();
-    assert_eq!(rounds, [1, 2]);
+    seen.sort();
+    assert_eq!(seen.iter().filter(|(_, head, _)| *head).count(), 1);
+    let thread = thread_of(dir, "fleet", "q", now()).unwrap();
+    assert_eq!(
+        thread.head.unwrap().card.as_deref(),
+        Some(question.as_str())
+    );
     // A step traced on the id is about the question `feed.act` answers: the waiting one,
     // even beside a question of the publisher's own.
     std::fs::write(fleet.join("q.json"), CARD).unwrap();
@@ -737,11 +789,11 @@ fn every_card_listed_under_one_id_has_its_thread() {
 fn receipts_and_questions_asked_again_each_show() {
     let root = TestDir::new();
     let dir = root.0.as_path();
-    // Two receipts in one second that say different things are two steps.
+    // Receipts in one second are recorded as they were stored: A, B, then A again.
     let fleet = managed(dir, "fleet");
     std::fs::write(fleet.join("q.json"), CARD).unwrap();
     let token = answer(dir, "fleet", "q", now());
-    for text in ["blocked on CI", "blocked on review"] {
+    for text in ["blocked on CI", "blocked on review", "blocked on CI"] {
         record_receipt(
             dir,
             "fleet/q",
@@ -760,10 +812,12 @@ fn receipts_and_questions_asked_again_each_show() {
         .filter(|event| event.kind == "receipt")
         .map(|event| event.text)
         .collect();
-    assert_eq!(receipts, ["blocked on CI", "blocked on review"]);
+    assert_eq!(
+        receipts,
+        ["blocked on CI", "blocked on review", "blocked on CI"]
+    );
 
-    // A question with no generation asked again under its id is pushed once; the round
-    // asked again still shows it was asked.
+    // A question with no generation asked again under its id is pushed once.
     let kg = plain(dir, "kg");
     let seen = dir.join("seen");
     new_cards(dir, &seen, now());
@@ -776,14 +830,7 @@ fn receipts_and_questions_asked_again_each_show() {
     assert!(new_cards(dir, &seen, later(20)).is_empty());
     let thread = thread_of(dir, "kg", "b", later(20)).unwrap();
     assert_eq!(thread.rounds.len(), 2);
-    let asked: Vec<(Option<u32>, bool)> = thread
-        .events
-        .iter()
-        .filter(|event| event.kind == "asked")
-        .map(|event| (event.round, event.derived))
-        .collect();
-    assert!(asked.contains(&(Some(1), false)), "{asked:?}");
-    assert!(asked.contains(&(Some(2), true)), "{asked:?}");
+    assert_eq!(kinds(dir, "kg", "b", later(20)), ["asked", "answered"]);
 
     let mut ancient = trace("fleet/q", "note", "x");
     ancient.at = Some("0000-01-01T00:00:00+01:00".into());
@@ -821,38 +868,125 @@ fn a_timelines_folder_that_is_not_herdrs_own_is_never_used() {
     let dir = root.0.as_path();
     let a = plain(dir, "a");
     let b = plain(dir, "b");
-    for source in [&a, &b] {
+    let c = plain(dir, "c");
+    for source in [&a, &b, &c] {
         std::fs::write(source.join("q.json"), CARD).unwrap();
     }
     trace_step(dir, &trace("b/q", "note", "b's"), now()).unwrap();
+    // a's timelines' folder is b's; c's herdr folder is b's.
     std::fs::create_dir_all(a.join(STATE_DIR)).unwrap();
     std::os::unix::fs::symlink(
         b.join(STATE_DIR).join("timeline"),
         a.join(STATE_DIR).join("timeline"),
     )
     .unwrap();
+    std::os::unix::fs::symlink(b.join(STATE_DIR), c.join(STATE_DIR)).unwrap();
     // a's card is gone: b's timeline of the same id must not go with it.
     std::fs::remove_file(a.join("q.json")).unwrap();
     std::fs::write(a.join("r.json"), CARD).unwrap();
     let month = std::time::SystemTime::now() + Duration::from_secs(31 * 24 * 60 * 60);
     timeline::prune(dir, month);
     assert!(timeline::path(&b, "q").exists());
-    assert!(thread_of(dir, "a", "r", now())
-        .unwrap()
-        .timeline_error
-        .is_some());
-    assert!(served(dir, "a", "r", now()).thread.unwrap().last.is_none());
+    for (source, id) in [("a", "r"), ("c", "q")] {
+        assert!(thread_of(dir, source, id, now())
+            .unwrap()
+            .timeline_error
+            .is_some());
+        assert!(served(dir, source, id, now())
+            .thread
+            .unwrap()
+            .last
+            .is_none());
+        assert_eq!(
+            trace_step(dir, &trace(&format!("{source}/{id}"), "note", "x"), now())
+                .unwrap_err()
+                .code,
+            "feed_read_failed"
+        );
+    }
+    // Nothing of a's or c's was written into b's.
+    assert_eq!(kinds(dir, "b", "q", now()), ["note"]);
     assert_eq!(
-        trace_step(dir, &trace("a/r", "note", "x"), now())
-            .unwrap_err()
-            .code,
-        "feed_read_failed"
+        std::fs::read_dir(b.join(STATE_DIR).join("timeline"))
+            .unwrap()
+            .count(),
+        1
     );
     // Only herdr's own names are ever removed.
     let stray = b.join(STATE_DIR).join("timeline").join("notes.jsonl");
     std::fs::write(&stray, b"").unwrap();
     timeline::prune(dir, month);
     assert!(stray.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_timeline_linked_from_another_source_is_never_used() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let a = plain(dir, "a");
+    let b = plain(dir, "b");
+    for source in [&a, &b] {
+        std::fs::write(source.join("q.json"), CARD).unwrap();
+    }
+    trace_step(dir, &trace("b/q", "note", "b's"), now()).unwrap();
+    trace_step(dir, &trace("a/r", "note", "a's"), now()).unwrap_err();
+    std::fs::write(a.join("r.json"), CARD).unwrap();
+    trace_step(dir, &trace("a/r", "note", "a's"), now()).unwrap();
+    // b's timeline of q is a's of q too, under another name.
+    std::fs::hard_link(timeline::path(&b, "q"), timeline::path(&a, "q")).unwrap();
+    assert!(thread_of(dir, "a", "q", now())
+        .unwrap()
+        .timeline_error
+        .is_some());
+    assert!(thread_of(dir, "b", "q", now())
+        .unwrap()
+        .timeline_error
+        .is_some());
+    assert!(trace_step(dir, &trace("a/q", "note", "x"), now()).is_err());
+    assert_eq!(kinds(dir, "a", "r", now()), ["note"]);
+    // A link in a timeline's place is refused the same way.
+    std::fs::remove_file(timeline::path(&a, "q")).unwrap();
+    std::os::unix::fs::symlink(timeline::path(&b, "q"), timeline::path(&a, "q")).unwrap();
+    assert!(thread_of(dir, "a", "q", now())
+        .unwrap()
+        .timeline_error
+        .is_some());
+    assert_eq!(kinds(dir, "b", "q", now()), ["note"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_answer_herdr_could_not_save_is_shown_withdrawn() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let fleet = managed(dir, "fleet");
+    std::fs::write(fleet.join("q.json"), CARD).unwrap();
+    // The store takes its lock, and the answer is checked, but can't be written.
+    let store = receipts::store(&fleet);
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(store.join(".lock"), b"").unwrap();
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let refused = act(
+        dir,
+        &FeedActParams {
+            source: "fleet".into(),
+            id: "q".into(),
+            generation: Some("g1".into()),
+            action: Some("yes".into()),
+            text: None,
+        },
+        HANDLER_TIMEOUT,
+        now(),
+    );
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(refused.unwrap_err().code, "feed_write_failed");
+    assert_eq!(kinds(dir, "fleet", "q", now()), ["answered", "withdrawn"]);
+    assert_eq!(
+        served(dir, "fleet", "q", now()).state,
+        FeedState::Unanswered
+    );
 }
 
 #[cfg(unix)]
@@ -892,7 +1026,6 @@ fn an_answer_is_recorded_before_on_reply_hears_of_it() {
         .unwrap()
         .events
         .into_iter()
-        .filter(|event| !event.derived)
         .map(|event| (event.seq, event.kind))
         .collect();
     assert_eq!(
@@ -904,50 +1037,41 @@ fn an_answer_is_recorded_before_on_reply_hears_of_it() {
     );
 }
 
+#[cfg(unix)]
 #[test]
-fn history_is_rebuilt_from_every_answer_kept() {
+fn a_legacy_answer_is_recorded_before_its_handler_runs() {
+    use std::os::unix::fs::PermissionsExt;
     let root = TestDir::new();
     let dir = root.0.as_path();
-    // A managed answer keeps when its question's card was written: its asking shows even
-    // once the publisher has removed the card.
-    let fleet = managed(dir, "fleet");
-    std::fs::write(fleet.join("q.json"), CARD).unwrap();
-    touch(&fleet.join("q.json"), later(-600));
-    answer(dir, "fleet", "q", now());
-    std::fs::remove_file(fleet.join("q.json")).unwrap();
-    let thread = thread_of(dir, "fleet", "q", now()).unwrap();
-    let asked = thread
-        .events
-        .iter()
-        .find(|event| event.kind == "asked")
-        .unwrap();
-    assert!(asked.derived);
-    assert_eq!(asked.round, Some(1));
-    assert_eq!(
-        asked.at,
-        super::time_stamp(later(-600).unix_timestamp()).unwrap()
-    );
-    // A reply an older herdr wrote, with no answer token, still shows.
     let kg = plain(dir, "kg");
-    std::fs::write(kg.join("old.json"), CARD).unwrap();
-    std::fs::write(
-        kg.join("old.reply.json"),
-        r#"{"action":"yes","text":"fine","at":"2027-01-15T07:00:00Z"}"#,
+    std::fs::write(kg.join("q.json"), CARD).unwrap();
+    // A handler that records a step of its own while it runs.
+    let line = r#"{"v":1,"id":"q","at":"2027-01-15T08:00:00Z","recorded_at":"2027-01-15T08:00:00Z","kind":"progress","by":"hook","text":"started"}"#;
+    let script = format!(
+        "#!/bin/sh\ncat > /dev/null\nprintf '%s\\n' '{line}' >> '{}'\n",
+        timeline::path(&kg, "q").display()
+    );
+    std::fs::write(kg.join("on-reply"), script).unwrap();
+    std::fs::set_permissions(kg.join("on-reply"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    act(
+        dir,
+        &FeedActParams {
+            source: "kg".into(),
+            id: "q".into(),
+            generation: None,
+            action: Some("yes".into()),
+            text: None,
+        },
+        HANDLER_TIMEOUT,
+        now(),
     )
     .unwrap();
-    let answered: Vec<(String, Option<String>)> = thread_of(dir, "kg", "old", now())
-        .unwrap()
-        .events
-        .into_iter()
-        .filter(|event| event.kind == "answered")
-        .map(|event| (event.text, event.answer))
-        .collect();
-    assert_eq!(answered, [("Yes: fine".to_owned(), None)]);
+    assert_eq!(kinds(dir, "kg", "q", now()), ["answered", "progress"]);
 }
 
 #[cfg(unix)]
 #[test]
-fn a_receipt_the_timeline_missed_shows_beside_an_earlier_one() {
+fn a_step_kept_from_its_timeline_is_missing_not_made_up() {
     let root = TestDir::new();
     let dir = root.0.as_path();
     let fleet = managed(dir, "fleet");
@@ -977,62 +1101,66 @@ fn a_receipt_the_timeline_missed_shows_beside_an_earlier_one() {
     )
     .unwrap();
     drop(held);
-    let receipts: Vec<(String, bool)> = thread_of(dir, "fleet", "q", later(30))
-        .unwrap()
+    // Taken again, it was stored before: nothing new to record, at a later time least of all.
+    record_receipt(
+        dir,
+        "fleet/q",
+        &token,
+        FeedReceiptStatus::Failed,
+        "blocked on review",
+        "w12",
+        later(60),
+    )
+    .unwrap();
+    let thread = thread_of(dir, "fleet", "q", later(70)).unwrap();
+    let receipts: Vec<&str> = thread
         .events
-        .into_iter()
+        .iter()
         .filter(|event| event.kind == "receipt")
-        .map(|event| (event.text, event.derived))
+        .map(|event| event.text.as_str())
         .collect();
+    assert_eq!(receipts, ["blocked on CI"]);
+    // The round says what the answer's receipt is.
     assert_eq!(
-        receipts,
-        [
-            ("blocked on CI".to_owned(), false),
-            ("blocked on review".to_owned(), true)
-        ]
+        thread.rounds[0].receipt.as_ref().unwrap().text,
+        "blocked on review"
     );
 }
 
 #[test]
-fn a_question_without_a_generation_is_matched_to_its_own_round() {
+fn a_step_names_its_round_only_by_its_answer_or_question() {
     let root = TestDir::new();
     let dir = root.0.as_path();
-    let kg = plain(dir, "kg");
-    let dated = |title: &str, date: &str| {
-        format!(r#"{{"title":"{title}","date":"{date}","actions":[{{"id":"yes","label":"Yes"}}]}}"#)
-    };
-    std::fs::write(kg.join("b.json"), dated("One?", "2027-01-15T07:00:00Z")).unwrap();
-    answer(dir, "kg", "b", now());
-    std::fs::remove_file(kg.join("b.reply.json")).unwrap();
-    std::fs::write(kg.join("b.json"), dated("Two?", "2027-01-15T08:10:00Z")).unwrap();
-    // Round 2 was pushed (recorded); round 1 never was.
-    timeline::record(
-        &kg,
-        &timeline::Step {
-            id: "b",
-            at: later(600),
-            kind: "asked",
-            by: "kg",
-            text: "Two?",
-            generation: None,
-            answer: None,
-            meta: BTreeMap::new(),
-            key: None,
-        },
-        later(600),
-    );
-    let asked: Vec<(Option<u32>, bool, String)> = thread_of(dir, "kg", "b", later(700))
+    let fleet = managed(dir, "fleet");
+    std::fs::write(fleet.join("q.json"), CARD).unwrap();
+    let first = answer(dir, "fleet", "q", now());
+    std::fs::write(fleet.join("q.json"), CARD.replace("\"g1\"", "\"g2\"")).unwrap();
+    let mut named = trace("fleet/q", "note", "of the first answer");
+    named.answer = Some(first.clone());
+    trace_step(dir, &named, later(1)).unwrap();
+    let mut asked = trace("fleet/q", "note", "of the second question");
+    asked.generation = Some("g2".into());
+    trace_step(dir, &asked, later(2)).unwrap();
+    let mut gone = trace("fleet/q", "note", "of an answer no longer kept");
+    gone.answer = Some("1700000000-00000000000000aa".into());
+    trace_step(dir, &gone, later(3)).unwrap();
+    let mut neither = trace("fleet/q", "note", "of nothing named");
+    neither.generation = Some("g9".into());
+    trace_step(dir, &neither, later(4)).unwrap();
+    let rounds: Vec<(String, Option<u32>)> = thread_of(dir, "fleet", "q", later(5))
         .unwrap()
         .events
         .into_iter()
-        .filter(|event| event.kind == "asked")
-        .map(|event| (event.round, event.derived, event.text))
+        .filter(|event| event.kind == "note")
+        .map(|event| (event.text, event.round))
         .collect();
     assert_eq!(
-        asked,
+        rounds,
         [
-            (Some(1), true, "One?".to_owned()),
-            (Some(2), false, "Two?".to_owned())
+            ("of the first answer".to_owned(), Some(1)),
+            ("of the second question".to_owned(), Some(2)),
+            ("of an answer no longer kept".to_owned(), None),
+            ("of nothing named".to_owned(), None),
         ]
     );
 }
@@ -1080,7 +1208,6 @@ fn a_whole_step_left_without_its_line_end_counts_once() {
     let texts: Vec<&str> = thread
         .events
         .iter()
-        .filter(|event| !event.derived)
         .map(|event| event.text.as_str())
         .collect();
     assert_eq!(texts, ["v1", "after"]);
@@ -1106,11 +1233,24 @@ fn only_files_of_exactly_a_card_keep_its_thread() {
     let month = std::time::SystemTime::now() + Duration::from_secs(31 * 24 * 60 * 60);
     timeline::prune(dir, month);
     assert!(!timeline::path(&kg, "q").exists());
-    // Ids as long as file names allow have threads too.
-    let long = "l".repeat(200);
+    // Ids as long as the file system allows have threads too.
+    let long = "中".repeat(80);
     std::fs::write(kg.join(format!("{long}.json")), CARD).unwrap();
     trace_step(dir, &trace(&format!("kg/{long}"), "note", "long"), now()).unwrap();
     assert_eq!(thread_of(dir, "kg", &long, now()).unwrap().id, long);
+    // Names are told from the folder, not from a length or a character the system allows.
+    assert!(super::is_card_name(&"中".repeat(100)));
+    assert!(!super::is_card_name(&"x".repeat(4097)));
+    for bad in ["", ".hidden", "a/b", "a\0b"] {
+        assert!(!super::is_card_name(bad), "{bad:?}");
+    }
+    #[cfg(unix)]
+    {
+        let odd = plain(dir, "k\\g");
+        std::fs::write(odd.join("a\\b.json"), CARD).unwrap();
+        trace_step(dir, &trace("k\\g/a\\b", "note", "odd"), now()).unwrap();
+        assert_eq!(kinds(dir, "k\\g", "a\\b", now()), ["note"]);
+    }
 }
 
 #[test]
@@ -1127,6 +1267,21 @@ fn a_thread_is_as_new_as_its_newest_recorded_step() {
     let mut backdated = trace("fleet/w", "note", "a week ago");
     backdated.at = Some("2027-01-08T08:00:00Z".into());
     trace_step(dir, &backdated, later(200)).unwrap();
+    // A step whose writer read the clock before the last one was recorded is not recorded
+    // before it.
+    trace_step(dir, &trace("fleet/w", "note", "slow"), later(150)).unwrap();
+    let recorded: Vec<String> = thread_of(dir, "fleet", "w", later(300))
+        .unwrap()
+        .events
+        .into_iter()
+        .map(|event| event.recorded_at.unwrap())
+        .collect();
+    let at = |seconds| {
+        later(seconds)
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap()
+    };
+    assert_eq!(recorded, [at(100), at(200), at(200)]);
     let summary = served(dir, "fleet", "w", later(300)).thread.unwrap();
     assert_eq!(
         summary.updated_at,
@@ -1135,4 +1290,64 @@ fn a_thread_is_as_new_as_its_newest_recorded_step() {
     // A scheduled wait's end is not since when it waits.
     assert_eq!(summary.bucket, FeedBucket::Blocked);
     assert_ne!(summary.since.as_deref(), Some("2027-02-01T00:00:00Z"));
+}
+
+#[test]
+fn a_damaged_time_on_a_timeline_holds_nothing_up() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let fleet = managed(dir, "fleet");
+    std::fs::write(fleet.join("q.json"), CARD).unwrap();
+    trace_step(dir, &trace("fleet/q", "note", "one"), now()).unwrap();
+    // A line a writer could never have written: its time can't even be told in UTC, and
+    // another far ahead of any clock.
+    for recorded in ["9999-12-31T23:59:59-23:59", "9000-01-01T00:00:00Z"] {
+        let line = format!(
+            r#"{{"v":1,"id":"q","at":"{recorded}","recorded_at":"{recorded}","kind":"note","by":"x","text":"odd"}}"#
+        );
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(timeline::path(&fleet, "q"))
+            .unwrap()
+            .write_all(format!("{line}\n").as_bytes())
+            .unwrap();
+        let (event, _) = trace_step(dir, &trace("fleet/q", "note", "after"), later(5)).unwrap();
+        assert_eq!(
+            event.recorded_at.as_deref(),
+            Some(
+                later(5)
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .unwrap()
+                    .as_str()
+            )
+        );
+    }
+    // Answering records its step as before.
+    answer(dir, "fleet", "q", later(10));
+    assert_eq!(
+        kinds(dir, "fleet", "q", later(10))
+            .last()
+            .map(String::as_str),
+        Some("answered")
+    );
+}
+
+#[test]
+fn a_long_last_step_is_still_found() {
+    let root = TestDir::new();
+    let dir = root.0.as_path();
+    let kg = plain(dir, "kg");
+    std::fs::write(kg.join("q.json"), CARD).unwrap();
+    trace_step(dir, &trace("kg/q", "note", "short"), now()).unwrap();
+    let long = "x".repeat(8 * 1024);
+    trace_step(dir, &trace("kg/q", "note", &long), later(1)).unwrap();
+    assert_eq!(
+        served(dir, "kg", "q", later(1))
+            .thread
+            .unwrap()
+            .last
+            .unwrap()
+            .text,
+        long
+    );
 }

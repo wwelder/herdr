@@ -29,7 +29,7 @@ pub(super) const CARDS: &str = "cards";
 /// The format of a stored answer. One in another format is listed with an error, refuses
 /// new answers to its id and is never pruned, so nothing it decided is lost or repeated.
 const VERSION: u32 = 1;
-const OVERDUE_SECS: i64 = 15 * 60;
+pub(super) const OVERDUE_SECS: i64 = 15 * 60;
 /// An overdue alert that reached no device is claimed again after this, at most
 /// [`OVERDUE_TRIES`] times in all.
 const OVERDUE_RETRY_SECS: i64 = 2 * 60;
@@ -457,21 +457,7 @@ pub(super) fn answer(
         .and_then(|()| private_dir(&store(source)))
         .map_err(write_failed)?;
     let (question, card_path) = (new.question, new.card_path);
-    let (id, card, reply, generation, answer) =
-        (new.id, new.card, new.reply, new.generation, new.answer);
     let saved = commit(source, new, now)?;
-    // History only, as soon as the answer stands: before `on-reply` is woken, so whatever
-    // it records of the answer comes after it.
-    super::record_answer(
-        source,
-        id,
-        card,
-        reply,
-        Some(generation),
-        answer,
-        "managed",
-        now,
-    );
     if question {
         // The record stands for it now; one left behind is removed on the next tick.
         let _ = std::fs::remove_file(card_path);
@@ -535,14 +521,39 @@ fn commit(source: &Path, new: NewAnswer<'_>, now: OffsetDateTime) -> Result<Save
             card: new.card.to_owned(),
             reply: String::from_utf8_lossy(new.reply).into_owned(),
         };
-        // The wake is due before the answer exists, so no answer is ever left unwoken.
-        if new.wake {
-            write_wake(source, &record, &first_wake(now))?;
+        // History only: recorded before the answer can be read or woken, so every step
+        // taken on it is recorded after it.
+        super::record_answer(
+            source,
+            new.id,
+            new.card,
+            new.reply,
+            Some(new.generation),
+            new.answer,
+            "managed",
+            now,
+        );
+        let saved = (|| {
+            // The wake is due before the answer exists, so no answer is ever left unwoken.
+            if new.wake {
+                write_wake(source, &record, &first_wake(now))?;
+            }
+            write_private(
+                &path(source, new.id, new.answer, ".json"),
+                &serde_json::to_vec(&record)?,
+            )
+        })();
+        if let Err(err) = saved {
+            super::record_withdrawn(
+                source,
+                new.id,
+                Some(new.generation),
+                new.answer,
+                &format!("herdr couldn't save the answer: {err}"),
+                now,
+            );
+            return Err(err);
         }
-        write_private(
-            &path(source, new.id, new.answer, ".json"),
-            &serde_json::to_vec(&record)?,
-        )?;
         Ok(Ok(record))
     })
     .map_err(write_failed)?
@@ -911,7 +922,7 @@ pub(crate) fn record(
     if !store(&source_dir).is_dir() {
         return Err(absent());
     }
-    let (receipt, generation) = with_store_lock(&source_dir, || {
+    with_store_lock(&source_dir, || {
         // An answer this herdr can't read still takes its receipt.
         let generation = match load(&source_dir, source, id, answer) {
             None => return Ok(Err(absent())),
@@ -929,7 +940,7 @@ pub(crate) fn record(
                 && previous.text == receipt.text
                 && previous.by == receipt.by
             {
-                return Ok(Ok((previous, generation)));
+                return Ok(Ok(previous));
             }
             if previous.status == FeedReceiptStatus::Done {
                 return Ok(Err(error(
@@ -942,27 +953,27 @@ pub(crate) fn record(
             &path(&source_dir, id, answer, ".receipt"),
             &serde_json::to_vec(&receipt)?,
         )?;
-        Ok(Ok((receipt, generation)))
+        // History only, once it is stored and still under the lock, so receipts are
+        // recorded in the order they were stored. The same receipt taken again was stored
+        // once and is recorded once.
+        super::timeline::record(
+            &source_dir,
+            &super::timeline::Step {
+                id,
+                at: now,
+                kind: "receipt",
+                by: &receipt.by,
+                text: super::timeline::clipped(&receipt.text),
+                generation: generation.as_deref(),
+                answer: Some(answer),
+                meta: [("status".to_owned(), status_name(receipt.status).to_owned())].into(),
+                key: None,
+            },
+            now,
+        );
+        Ok(Ok(receipt))
     })
-    .map_err(write_failed)??;
-    // History only, once the receipt stands, to the moment; the same receipt taken again is
-    // recorded once.
-    super::timeline::record(
-        &source_dir,
-        &super::timeline::Step {
-            id,
-            at: now,
-            kind: "receipt",
-            by: &receipt.by,
-            text: super::timeline::clipped(&receipt.text),
-            generation: generation.as_deref(),
-            answer: Some(answer),
-            meta: [("status".to_owned(), status_name(receipt.status).to_owned())].into(),
-            key: Some(receipt_key(answer, &receipt)),
-        },
-        now,
-    );
-    Ok(receipt)
+    .map_err(write_failed)?
 }
 
 pub(super) fn status_name(status: FeedReceiptStatus) -> &'static str {
@@ -970,27 +981,6 @@ pub(super) fn status_name(status: FeedReceiptStatus) -> &'static str {
         FeedReceiptStatus::Done => "done",
         FeedReceiptStatus::Failed => "failed",
     }
-}
-
-/// What tells one receipt of `answer` from any other, for its step on the timeline: its
-/// status, when it was stored, and a digest of who wrote it and its words.
-pub(super) fn receipt_key(answer: &str, receipt: &FeedReceipt) -> String {
-    format!(
-        "herdr:receipt:{answer}:{}:{}:{}",
-        status_name(receipt.status),
-        receipt.at,
-        receipt_digest(receipt)
-    )
-}
-
-/// A short digest of what a receipt says, for its step's key.
-fn receipt_digest(receipt: &FeedReceipt) -> String {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(format!("{}\n{}", receipt.by, receipt.text).as_bytes());
-    digest[..8]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
 }
 
 /// Each overdue alert's claim: how often it was claimed, when last, and whether a device

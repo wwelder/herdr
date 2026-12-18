@@ -2,8 +2,8 @@
 //! answers kept as `<id>/<answer>`), and what its timeline recorded ([`super::timeline`]).
 //!
 //! Everything here reads what `feed.list` read, and decides nothing: the bucket a thread
-//! sorts into and the history `feed.thread` shows come from the cards and answers as
-//! listed, and the steps from the timeline only add to what is shown.
+//! sorts into and its rounds come from the cards and answers as listed; its steps are what
+//! the timeline recorded, as it recorded them, and nothing else.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -16,7 +16,7 @@ use super::timeline::{self, Line};
 use super::{answer_of, answer_time, answered_at, error, is_name, names, stamp};
 use crate::api::schema::{
     ErrorBody, FeedBucket, FeedCardInfo, FeedReceiptStatus, FeedRound, FeedState, FeedThread,
-    FeedThreadSummary, FeedTraceEvent, FeedWork, FeedWorkState,
+    FeedThreadSummary, FeedWork, FeedWorkState,
 };
 
 /// How much of a `work` text field is kept.
@@ -192,16 +192,27 @@ fn on_owner(work: &FeedWork) -> bool {
 /// two answers to one id given in the same second, as `feed.reply` orders them.
 pub(super) type Sequences = HashMap<(String, String), u64>;
 
-/// Whether `name` can be a card's (or a source's) name as `feed.list` finds them: a visible
-/// file name.
+/// The longest name taken: past any file system's, within any request.
+const NAME_BYTES_MAX: usize = 4096;
+
+/// Whether `name` can be a card's (or a source's) name as `feed.list` lists them: one
+/// visible name in a folder. Whether it is one is told from the names in its folder.
 pub(super) fn is_card_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 255
-        && !name.starts_with('.')
-        && !name.contains(['/', '\\', '\0'])
+    !(name.is_empty()
+        || name.len() > NAME_BYTES_MAX
+        || name.starts_with('.')
+        || name.contains(['/', '\0'])
+        || (cfg!(windows) && name.contains('\\')))
 }
 
-/// One listed card of a thread.
+/// Whether `folder` holds an entry named exactly `name`: on a file system that takes names
+/// in any case, another spelling is another card.
+pub(super) fn has_entry(folder: &Path, name: &str) -> bool {
+    std::fs::read_dir(folder)
+        .is_ok_and(|entries| entries.flatten().any(|entry| entry.file_name() == name))
+}
+
+/// One card of a thread.
 struct Member<'a> {
     /// Its place in what the thread was built from.
     index: usize,
@@ -209,42 +220,22 @@ struct Member<'a> {
     card: &'a FeedCardInfo,
     /// When it was answered, in Unix seconds.
     answered: Option<i64>,
+    /// Live under the thread's id (not an answer kept as `<id>/<answer>`).
+    live: bool,
 }
 
-/// One thread as listed: its cards in round order (by answer, then by the managed answer's
-/// sequence; an open question last), and which of them is its head.
+/// One thread: its cards in round order (by answer, then by the managed answer's sequence;
+/// an open question last), and which of them is its head.
 struct Group<'a> {
     members: Vec<Member<'a>>,
     head: usize,
 }
 
-impl Group<'_> {
-    /// The time a step of round `index` (0 first) falls in: after the answer before it, up
-    /// to its own answer (Unix seconds).
-    fn window(&self, index: usize) -> (Option<i64>, Option<i64>) {
-        let before = index
-            .checked_sub(1)
-            .and_then(|before| self.members[before].answered);
-        (before, self.members[index].answered)
-    }
-
-    /// The round (0 first) a step at `at` falls in by time: the first answered at or after
-    /// it, else the last.
-    fn round_at(&self, at: i64) -> usize {
-        (0..self.members.len())
-            .find(|index| in_window(Some(at), self.window(*index)))
-            .unwrap_or(self.members.len() - 1)
-    }
-}
-
-fn in_window(at: Option<i64>, (after, until): (Option<i64>, Option<i64>)) -> bool {
-    at.is_some_and(|at| {
-        after.is_none_or(|after| at > after) && until.is_none_or(|until| at <= until)
-    })
-}
-
-/// The listed cards of `found` grouped by `(source, thread id)`.
+/// The cards of `found` grouped by `(source, thread id)`. A thread's head is the live card
+/// `feed.act` answers under its id: a question waiting there before the publisher's own
+/// card; with none live, its newest answer.
 fn groups<'a>(
+    dir: &Path,
     found: &'a [(SystemTime, FeedCardInfo)],
     sequences: &Sequences,
 ) -> HashMap<(&'a str, &'a str), Group<'a>> {
@@ -258,11 +249,12 @@ fn groups<'a>(
                 modified: *modified,
                 card,
                 answered: answered_secs(card),
+                live: !card.id.contains('/'),
             });
     }
     grouped
         .into_iter()
-        .map(|(key, mut members)| {
+        .map(|((source, id), mut members)| {
             members.sort_by_key(|member| {
                 let sequence = sequences
                     .get(&(member.card.source.clone(), member.card.id.clone()))
@@ -274,19 +266,59 @@ fn groups<'a>(
                     member.modified,
                 )
             });
-            let head = members
-                .iter()
-                .position(|member| !member.card.id.contains('/'))
-                .unwrap_or(members.len() - 1);
-            (key, Group { members, head })
+            let live: Vec<usize> = (0..members.len())
+                .filter(|index| members[*index].live)
+                .collect();
+            let head = match live.as_slice() {
+                [] => members.len() - 1,
+                [only] => *only,
+                several => {
+                    let waiting = waiting_question(dir, source, id);
+                    several
+                        .iter()
+                        .copied()
+                        .find(|index| waiting.is_some() && members[*index].card.card == waiting)
+                        .unwrap_or(several[0])
+                }
+            };
+            ((source, id), Group { members, head })
         })
         .collect()
 }
 
-/// The bucket of a thread and since when it is in it, from its listed cards and its head's
-/// work: a question open on any of its cards first.
-fn bucket(group: &Group<'_>, work: Option<&FeedWork>) -> (FeedBucket, Option<String>) {
+/// The question waiting under `id` in `source`, as `feed.list` read it.
+fn waiting_question(dir: &Path, source: &str, id: &str) -> Option<String> {
+    let waiting = super::receipts::waiting_dir(&dir.join(source));
+    let name = format!("{id}.json");
+    has_entry(&waiting, &name)
+        .then(|| super::read_capped(&waiting.join(name)).ok())
+        .flatten()
+}
+
+/// The `work` block of each live card of `group` (an answer's is what it was when answered:
+/// not the thread's now), and why any of it was not taken.
+fn works(group: &Group<'_>) -> Vec<(Option<FeedWork>, Option<String>)> {
+    group
+        .members
+        .iter()
+        .map(|member| {
+            if member.live {
+                work_of(member.card)
+            } else {
+                (None, None)
+            }
+        })
+        .collect()
+}
+
+/// The bucket of a thread and since when it is in it, from its cards and its live cards'
+/// work: a question open on any of them first.
+fn bucket(
+    group: &Group<'_>,
+    works: &[(Option<FeedWork>, Option<String>)],
+) -> (FeedBucket, Option<String>) {
     let head = group.members[group.head].card;
+    let work = || works.iter().filter_map(|(work, _)| work.as_ref());
     let answered = |member: &Member<'_>| member.answered.and_then(time_stamp);
     if let Some(open) = group
         .members
@@ -295,7 +327,7 @@ fn bucket(group: &Group<'_>, work: Option<&FeedWork>) -> (FeedBucket, Option<Str
     {
         return (FeedBucket::NeedsYou, time_stamp(seconds(open.modified)));
     }
-    if let Some(work) = work.filter(|work| on_owner(work)) {
+    if let Some(work) = work().find(|work| on_owner(work)) {
         return (FeedBucket::NeedsYou, work.blocked_since.clone());
     }
     if let Some(owed) = group
@@ -307,18 +339,22 @@ fn bucket(group: &Group<'_>, work: Option<&FeedWork>) -> (FeedBucket, Option<Str
             Some(receipt) if receipt.status == FeedReceiptStatus::Failed => {
                 Some(receipt.at.clone())
             }
-            _ => answered(owed),
+            // Overdue from the moment its receipt was due.
+            _ => answer_token(owed.card)
+                .as_deref()
+                .and_then(answer_time)
+                .and_then(|at| time_stamp(at.saturating_add(super::receipts::OVERDUE_SECS))),
         };
         return (FeedBucket::Blocked, since);
     }
     // A scheduled wait's `until` is when it ends, never since when it is blocked.
-    if let Some(work) = work.filter(|work| work.state == FeedWorkState::Blocked) {
+    if let Some(work) = work().find(|work| work.state == FeedWorkState::Blocked) {
         return (FeedBucket::Blocked, work.blocked_since.clone());
     }
     if head.error.is_some() {
         return (FeedBucket::Blocked, None);
     }
-    if let Some(work) = work.filter(|work| work.state == FeedWorkState::Moving) {
+    if let Some(work) = work().find(|work| work.state == FeedWorkState::Moving) {
         return (FeedBucket::Moving, work.progress_at.clone());
     }
     if let Some(acting) = group
@@ -331,17 +367,21 @@ fn bucket(group: &Group<'_>, work: Option<&FeedWork>) -> (FeedBucket, Option<Str
     (FeedBucket::Settled, None)
 }
 
-/// The newest activity of a thread: answers, receipts, its work's times, when its timeline
-/// last recorded a step (whatever the step says it happened at), and for a card without
-/// work its file's time (a publisher with work rewrites its card on every touch).
-fn updated(group: &Group<'_>, work: Option<&FeedWork>, last: Option<&Line>) -> Option<String> {
+/// The newest activity of a thread: answers, receipts, its live cards' work times, when its
+/// timeline last recorded a step (the newest of its steps), and for a card without work its
+/// file's time (a publisher with work rewrites its card on every touch).
+fn updated(
+    group: &Group<'_>,
+    works: &[(Option<FeedWork>, Option<String>)],
+    last: Option<&Line>,
+) -> Option<String> {
     let mut newest: Option<i64> = None;
     let mut seen = |at: Option<i64>| {
         if let Some(at) = at {
             newest = Some(newest.map_or(at, |newest| newest.max(at)));
         }
     };
-    for member in &group.members {
+    for (member, (work, _)) in group.members.iter().zip(works) {
         seen(member.answered);
         seen(
             member
@@ -350,35 +390,33 @@ fn updated(group: &Group<'_>, work: Option<&FeedWork>, last: Option<&Line>) -> O
                 .as_ref()
                 .and_then(|receipt| parse_secs(&receipt.at)),
         );
-        if work.is_none() {
-            seen(Some(seconds(member.modified)));
-        }
-    }
-    if let Some(work) = work {
-        for at in [
-            &work.ended_at,
-            &work.delivered_at,
-            &work.progress_at,
-            &work.verified_at,
-            &work.blocked_since,
-        ] {
-            seen(at.as_deref().and_then(parse_secs));
+        match work {
+            None => seen(Some(seconds(member.modified))),
+            Some(work) => {
+                for at in [
+                    &work.ended_at,
+                    &work.delivered_at,
+                    &work.progress_at,
+                    &work.verified_at,
+                    &work.blocked_since,
+                ] {
+                    seen(at.as_deref().and_then(parse_secs));
+                }
+            }
         }
     }
     seen(last.and_then(|line| parse_secs(&line.recorded_at)));
     newest.and_then(time_stamp)
 }
 
-/// The head's `work` block, and why any of it was not taken.
-fn work_of(head: &FeedCardInfo) -> (Option<FeedWork>, Option<String>) {
-    card_json(head)
+/// A card's `work` block, and why any of it was not taken.
+fn work_of(card: &FeedCardInfo) -> (Option<FeedWork>, Option<String>) {
+    card_json(card)
         .and_then(|card| card.get("work").filter(|work| !work.is_null()).cloned())
         .map_or((None, None), |work| parse_work(&work))
 }
 
-/// The `thread` summary of each card of `found` (what `feed.list` lists), in its order. A
-/// card live under its thread's id heads it; the head carries the thread's work and last
-/// step.
+/// The `thread` summary of each card of `found` (what `feed.list` lists), in its order.
 pub(super) fn summaries(
     dir: &Path,
     found: &[(SystemTime, FeedCardInfo)],
@@ -386,25 +424,25 @@ pub(super) fn summaries(
 ) -> Vec<Option<FeedThreadSummary>> {
     let mut timelines: HashMap<&str, std::collections::HashSet<String>> = HashMap::new();
     let mut out = vec![None; found.len()];
-    for ((source, id), group) in groups(found, sequences) {
+    for ((source, id), group) in groups(dir, found, sequences) {
         let present = timelines
             .entry(source)
             .or_insert_with(|| timeline::present(&dir.join(source)));
         let last = timeline::has(present, id)
             .then(|| timeline::last(&dir.join(source), id))
             .flatten();
-        let (work, work_error) = work_of(group.members[group.head].card);
-        let (bucket, since) = bucket(&group, work.as_ref());
-        let updated_at = updated(&group, work.as_ref(), last.as_ref());
+        let works = works(&group);
+        let (bucket, since) = bucket(&group, &works);
+        let updated_at = updated(&group, &works, last.as_ref());
         let rounds = u32::try_from(group.members.len()).unwrap_or(u32::MAX);
-        let live = group.members[group.head].card.id == id;
-        for (round, member) in group.members.iter().enumerate() {
-            // A publisher's card and a waiting question under one id are both live as it.
-            let is_head = if live {
-                member.card.id == id
-            } else {
-                round == group.head
-            };
+        let head_priority = works[group.head]
+            .0
+            .as_ref()
+            .and_then(|work| work.priority.clone());
+        for (round, (member, (work, work_error))) in
+            group.members.iter().zip(works.iter()).enumerate()
+        {
+            let is_head = round == group.head;
             out[member.index] = Some(FeedThreadSummary {
                 id: id.to_owned(),
                 head: is_head,
@@ -413,9 +451,13 @@ pub(super) fn summaries(
                 bucket,
                 since: since.clone().or_else(|| updated_at.clone()),
                 updated_at: updated_at.clone(),
-                priority: work.as_ref().and_then(|work| work.priority.clone()),
-                work: is_head.then(|| work.clone()).flatten(),
-                work_error: is_head.then(|| work_error.clone()).flatten(),
+                priority: match work {
+                    Some(work) => work.priority.clone(),
+                    None if !member.live => head_priority.clone(),
+                    None => None,
+                },
+                work: work.clone(),
+                work_error: work_error.clone(),
                 last: is_head
                     .then(|| last.as_ref().map(|line| line.event(None)))
                     .flatten(),
@@ -453,153 +495,6 @@ pub(super) fn answer_text(card: Option<&serde_json::Value>, reply: &serde_json::
     timeline::clipped(&text).to_owned()
 }
 
-/// Who asked the card: its asking agent, else its `by`, else its source.
-fn asker(card: Option<&serde_json::Value>, source: &str) -> String {
-    let named = |value: &serde_json::Value| {
-        value
-            .as_str()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(str::to_owned)
-    };
-    card.and_then(|card| {
-        named(&card["asker"]["agent"])
-            .or_else(|| named(&card["asker"]["pane_id"]))
-            .or_else(|| named(&card["by"]))
-    })
-    .unwrap_or_else(|| source.to_owned())
-}
-
-/// The order steps derived from the files at one time show in: asked, answered, receipt.
-fn rank(kind: &str) -> u8 {
-    match kind {
-        "asked" => 0,
-        "answered" => 1,
-        "receipt" => 2,
-        _ => 3,
-    }
-}
-
-/// The steps the listed cards of a thread tell of that its timeline has no step for: each
-/// matched to what the timeline recorded of that very occurrence (an answer by its token, a
-/// receipt by its identity, a question by its generation, or without one, by the round it
-/// was asked in).
-fn derived(source: &str, group: &Group<'_>, lines: &[Line]) -> Vec<FeedTraceEvent> {
-    let mut events = Vec::new();
-    for (index, member) in group.members.iter().enumerate() {
-        let card = member.card;
-        let round = u32::try_from(index + 1).ok();
-        let json = card_json(card);
-        let question = generation(card);
-        let answer = answer_token(card);
-        let window = group.window(index);
-        let recorded_asked = lines.iter().any(|line| {
-            line.kind == "asked"
-                && line.generation == question
-                && (question.is_some() || in_window(parse_secs(&line.at), window))
-        });
-        let asks = json.as_ref().is_some_and(|json| {
-            json["actions"]
-                .as_array()
-                .is_some_and(|actions| !actions.is_empty())
-                || json.get("input").is_some_and(|input| !input.is_null())
-        });
-        // When the card says it was written; else, for a live card, its file's time; for a
-        // managed answer, the time its question's file had when it was answered. A legacy
-        // answer's copy was written when it was answered, which tells nothing of the asking.
-        let asked_at = json
-            .as_ref()
-            .and_then(|json| json["date"].as_str())
-            .filter(|date| OffsetDateTime::parse(date, &Rfc3339).is_ok())
-            .map(str::to_owned)
-            .or_else(|| {
-                (!card.id.contains('/') || card.answer.is_some())
-                    .then(|| time_stamp(seconds(member.modified)))
-                    .flatten()
-            });
-        if let (false, true, Some(at)) = (recorded_asked, asks, asked_at) {
-            events.push(FeedTraceEvent {
-                seq: None,
-                at,
-                recorded_at: None,
-                kind: "asked".to_owned(),
-                by: asker(json.as_ref(), source),
-                text: json
-                    .as_ref()
-                    .and_then(|json| json["title"].as_str())
-                    .map(|title| timeline::clipped(title).to_owned())
-                    .unwrap_or_default(),
-                round,
-                generation: question.clone(),
-                answer: None,
-                meta: Default::default(),
-                key: None,
-                derived: true,
-            });
-        }
-        let reply = card
-            .reply
-            .as_deref()
-            .and_then(|reply| serde_json::from_str::<serde_json::Value>(reply).ok());
-        if let Some(reply) = &reply {
-            // A reply an older herdr wrote has no token: this herdr never recorded it.
-            let recorded = answer.as_ref().is_some_and(|answer| {
-                lines.iter().any(|line| {
-                    line.kind == "answered" && line.answer.as_deref() == Some(answer.as_str())
-                })
-            });
-            let at = reply["at"]
-                .as_str()
-                .filter(|at| OffsetDateTime::parse(at, &Rfc3339).is_ok())
-                .map(str::to_owned)
-                .or_else(|| answer.as_deref().and_then(answer_time).and_then(time_stamp));
-            if let (false, Some(at)) = (recorded, at) {
-                events.push(FeedTraceEvent {
-                    seq: None,
-                    at,
-                    recorded_at: None,
-                    kind: "answered".to_owned(),
-                    by: "owner".to_owned(),
-                    text: answer_text(json.as_ref(), reply),
-                    round,
-                    generation: question.clone(),
-                    answer: answer.clone(),
-                    meta: Default::default(),
-                    key: None,
-                    derived: true,
-                });
-            }
-        }
-        if let (Some(answer), Some(receipt)) = (&answer, &card.receipt) {
-            let key = super::receipts::receipt_key(answer, receipt);
-            if !lines
-                .iter()
-                .any(|line| line.kind == "receipt" && line.key.as_deref() == Some(key.as_str()))
-            {
-                events.push(FeedTraceEvent {
-                    seq: None,
-                    at: receipt.at.clone(),
-                    recorded_at: None,
-                    kind: "receipt".to_owned(),
-                    by: receipt.by.clone(),
-                    text: timeline::clipped(&receipt.text).to_owned(),
-                    round,
-                    generation: question.clone(),
-                    answer: Some(answer.clone()),
-                    meta: [(
-                        "status".to_owned(),
-                        super::receipts::status_name(receipt.status).to_owned(),
-                    )]
-                    .into(),
-                    key: None,
-                    derived: true,
-                });
-            }
-        }
-    }
-    events
-}
-
 /// `feed.thread`: the thread of card `id` (or of the kept answer `<id>/<answer>`) of
 /// `source`, from `found` (what `feed.list` gathered, before its cap) and its timeline.
 /// `head_info` makes the head card, at its place in `found`, as `feed.list` lists it.
@@ -631,26 +526,29 @@ pub(super) fn thread(
     }
     let source_dir = dir.join(source);
     let read = timeline::read(&source_dir, id);
-    let grouped = groups(found, sequences);
+    let grouped = groups(dir, found, sequences);
     let group = grouped.get(&(source, id));
     if group.is_none()
         && read.lines.is_empty()
         && read.unreadable == 0
         && read.failed.is_none()
-        && !timeline::path(&source_dir, id).exists()
+        && !timeline::exists(&source_dir, id).unwrap_or(true)
     {
         return Err(not_found());
     }
     let mut rounds = Vec::new();
-    // Derived steps first among steps at one time, then recorded ones in recorded order.
-    let mut events: Vec<((u8, u64), FeedTraceEvent)> = Vec::new();
     let mut bucket_of = (FeedBucket::Settled, None);
     let mut head = None;
     if let Some(group) = group {
+        bucket_of = bucket(group, &works(group));
         let head_member = &group.members[group.head];
-        bucket_of = bucket(group, work_of(head_member.card).0.as_ref());
         head = Some(head_info(head_member.index, head_member.card));
         for (index, member) in group.members.iter().enumerate() {
+            let reply = member
+                .card
+                .reply
+                .as_deref()
+                .and_then(|reply| serde_json::from_str::<serde_json::Value>(reply).ok());
             rounds.push(FeedRound {
                 round: u32::try_from(index + 1).unwrap_or(u32::MAX),
                 generation: generation(member.card),
@@ -659,51 +557,47 @@ pub(super) fn thread(
                 state: member.card.state,
                 receipt: member.card.receipt.clone(),
                 answered_at: member.answered.and_then(time_stamp),
+                text: reply
+                    .as_ref()
+                    .map(|reply| answer_text(card_json(member.card).as_ref(), reply)),
             });
         }
-        events.extend(
-            derived(source, group, &read.lines)
-                .into_iter()
-                .map(|event| ((0, u64::from(rank(&event.kind))), event)),
-        );
     }
-    // By the answer or question it names, else by when it happened.
+    // Only by what a step names: the round with its answer, else the only one with its
+    // question.
     let round_of = |line: &Line| -> Option<u32> {
-        if line.answer.is_some() || line.generation.is_some() {
+        if let Some(answer) = &line.answer {
             return rounds
                 .iter()
-                .find(|round| line.answer.is_some() && round.answer == line.answer)
-                .or_else(|| {
-                    rounds.iter().find(|round| {
-                        line.generation.is_some() && round.generation == line.generation
-                    })
-                })
+                .find(|round| round.answer.as_ref() == Some(answer))
                 .map(|round| round.round);
         }
-        let group = group?;
-        let at = parse_secs(&line.at)?;
-        u32::try_from(group.round_at(at) + 1).ok()
+        let generation = line.generation.as_ref()?;
+        let mut asking = rounds
+            .iter()
+            .filter(|round| round.generation.as_ref() == Some(generation));
+        match (asking.next(), asking.next()) {
+            (Some(only), None) => Some(only.round),
+            _ => None,
+        }
     };
-    for (index, line) in read.lines.iter().enumerate() {
-        let seq = u64::try_from(index + 1).unwrap_or(u64::MAX);
-        let mut event = line.event(Some(seq));
-        event.round = round_of(line);
-        events.push(((1, seq), event));
-    }
-    // By when each happened; at one time, derived steps (asked, answered, receipt), then
-    // recorded ones in the order the timeline recorded them.
-    events.sort_by_key(|(order, event)| {
-        let at = OffsetDateTime::parse(&event.at, &Rfc3339)
-            .map_or(i128::MAX, OffsetDateTime::unix_timestamp_nanos);
-        (at, *order)
-    });
+    let events = read
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            let mut event = line.event(Some(u64::try_from(index + 1).unwrap_or(u64::MAX)));
+            event.round = round_of(line);
+            event
+        })
+        .collect();
     Ok(FeedThread {
         source: source.to_owned(),
         id: id.to_owned(),
         head,
         bucket: bucket_of.0,
         rounds,
-        events: events.into_iter().map(|(_, event)| event).collect(),
+        events,
         unreadable: read.unreadable,
         truncated: read.truncated,
         timeline_error: read.failed,

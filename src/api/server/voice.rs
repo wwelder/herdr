@@ -16,7 +16,7 @@ use crate::api::schema::{
 use crate::voice::{self, CallStatus};
 
 const START_TIMEOUT: Duration = Duration::from_secs(2);
-const STOP_TIMEOUT: Duration = Duration::from_secs(4);
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(25);
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
@@ -369,6 +369,7 @@ fn stop(call_id: &str, host: &impl CallHost, timeout: Duration) -> Result<Respon
     Ok(ResponseResult::VoiceCallStopped(VoiceCallStopResult {
         call_id: call.call_id,
         state: call.state,
+        agy_stop_confirmed: call.agy_stop_confirmed,
     }))
 }
 
@@ -420,6 +421,8 @@ fn check_host(dir: &Path, mut call: CallStatus) -> io::Result<CallStatus> {
         call.attached = false;
         call.muted = false;
         call.reason = Some("host_died".into());
+        call.stopping = false;
+        call.agy_stop_confirmed = Some(false);
         call.ended_unix_ms = Some(last_write.unwrap_or(call.started_unix_ms));
         call.save(dir)?;
     }
@@ -489,6 +492,7 @@ impl From<CallStatus> for VoiceCallInfo {
             started_unix_ms: call.started_unix_ms,
             ended_unix_ms: call.ended_unix_ms,
             reason: call.reason,
+            agy_stop_confirmed: call.agy_stop_confirmed,
         }
     }
 }

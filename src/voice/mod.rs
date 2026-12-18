@@ -49,6 +49,7 @@ impl BoundCall {
     pub(crate) fn live(&self) -> bool {
         read_status(&self.dir, &self.call_id).is_ok_and(|status| {
             status.state != "ended"
+                && !status.stopping
                 && status.pid == self.pid
                 && self.pid > 1
                 && crate::platform::process_alive(self.pid)
@@ -71,6 +72,12 @@ pub(crate) struct CallStatus {
     pub(crate) started_unix_ms: u64,
     pub(crate) ended_unix_ms: Option<u64>,
     pub(crate) reason: Option<String>,
+    // Private to the host and PTY guard. Teardown still owns active.lock,
+    // but a queued start may no longer submit or report success.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) stopping: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) agy_stop_confirmed: Option<bool>,
 }
 
 fn validate_id(id: &str) -> io::Result<()> {

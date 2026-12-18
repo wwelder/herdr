@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixListener;
+use tokio::net::{TcpStream, UnixListener};
 use tokio::process::Command;
 use tokio::time::timeout;
 
@@ -72,6 +72,20 @@ fn own_start_token() -> u64 {
     info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
 }
 
+async fn audio_legs(port: u16) -> (TcpStream, TcpStream) {
+    let addr = (std::net::Ipv4Addr::LOCALHOST, port);
+    let mic = TcpStream::connect(addr).await.unwrap();
+    let mut speaker = TcpStream::connect(addr).await.unwrap();
+    speaker
+        .write_all(b"JETSKI-AUDIO/1 speaker rate=24000\n")
+        .await
+        .unwrap();
+    let mut reply = [0; 19];
+    speaker.read_exact(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"\nJETSKI-AUDIO/1 OK\n");
+    (mic, speaker)
+}
+
 async fn voice_commands(root: &Path, agent_changed: bool) {
     let app = if cfg!(debug_assertions) {
         "herdr-dev"
@@ -90,7 +104,7 @@ async fn voice_commands(root: &Path, agent_changed: bool) {
     let expected = json!({
         "terminal_id":"t-stable", "pin":{"pid":pid, "start":start, "executable":exe}
     });
-    let (change, changed) = tokio::sync::watch::channel(false);
+    let (screen, current) = tokio::sync::watch::channel(Some(String::new()));
     let stub = tokio::spawn(async move {
         loop {
             let mut stream = BufReader::new(api.accept().await.unwrap().0);
@@ -99,13 +113,12 @@ async fn voice_commands(root: &Path, agent_changed: bool) {
             let request: Value = serde_json::from_str(&line).unwrap();
             assert_eq!(request["method"], "voice.call.snapshot");
             assert_eq!(request["params"], expected);
-            let _ = requests.try_send(());
-            let result = json!({"pane_id":"w2:p3","text":"● Live 00:01 · listening · You: welcome · f6 mute · f7 hang up","working":true});
-            let reply = if *changed.borrow() {
-                json!({"id": request["id"], "error":{"code":"agent_changed","message":"terminal replaced"}})
+            let reply = if let Some(text) = current.borrow().as_ref() {
+                json!({"id": request["id"], "result":{"pane_id":"w2:p3","text":text,"working":false}})
             } else {
-                json!({"id": request["id"], "result": result})
+                json!({"id": request["id"], "error":{"code":"agent_changed","message":"terminal replaced"}})
             };
+            let _ = requests.try_send(());
             stream
                 .write_all(format!("{reply}\n").as_bytes())
                 .await
@@ -113,33 +126,39 @@ async fn voice_commands(root: &Path, agent_changed: bool) {
         }
     });
 
-    let mut host = command(root)
-        .args([
-            "voice-call-host",
-            "--call-id",
-            &call_id,
-            "--pane",
-            "w1:p1",
-            "--terminal-id",
-            "t-stable",
-            "--agent-pid",
-            &pid.to_string(),
-            "--agent-start",
-            &start.to_string(),
-            "--agent-executable",
-            exe.to_str().unwrap(),
-            "--agent-label",
-            "fleet",
-            "--port",
-            "0",
-            "--dir",
-        ])
-        .arg(&dir)
-        .arg("--api-socket")
-        .arg(&socket)
-        .spawn()
-        .unwrap();
-    seen.recv().await.unwrap();
+    let launch = |id: &str, port: u16| {
+        command(root)
+            .args([
+                "voice-call-host",
+                "--call-id",
+                id,
+                "--pane",
+                "w1:p1",
+                "--terminal-id",
+                "t-stable",
+                "--agent-pid",
+                &pid.to_string(),
+                "--agent-start",
+                &start.to_string(),
+                "--agent-executable",
+                exe.to_str().unwrap(),
+                "--agent-label",
+                "fleet",
+                "--port",
+                &port.to_string(),
+                "--dir",
+            ])
+            .arg(&dir)
+            .arg("--api-socket")
+            .arg(&socket)
+            .spawn()
+            .unwrap()
+    };
+    let mut host = launch(&call_id, 0);
+    seen.recv().await.unwrap(); // pre-write baseline
+    let started = "> /voice\nStarted voice chat · 10:23PM";
+    let live = "● Live 00:01 · listening · You: welcome · f6 mute · f7 hang up";
+    screen.send(Some(format!("{started}\n{live}"))).unwrap();
     // The optional --active lookup uses the host registry. The returned
     // --call command must also work in a fresh SSH environment without it.
     let mut active = command(root)
@@ -179,24 +198,99 @@ async fn voice_commands(root: &Path, agent_changed: bool) {
         .await
         .unwrap();
     while response(&mut stdout, b'S').await["muted"] != true {}
+    let port = status["port"].as_u64().unwrap() as u16;
+    let stopped =
+        format!("{started}\n> /voice\nStopped voice chat · 00:03: the microphone stopped");
     let reason = if agent_changed {
         // The pinned test process remains alive while the app rejects the
         // terminal. The host must honor that response across the API socket.
-        change.send(true).unwrap();
+        screen.send(None).unwrap();
         "agent_changed"
     } else {
+        let (mut mic, mut speaker) = audio_legs(port).await;
+        mic.read_exact(&mut [0; 640]).await.unwrap();
         stdin
             .write_all(b"C\x0f\0\0\0{\"op\":\"hangup\"}")
             .await
             .unwrap();
+        mic.read_to_end(&mut Vec::new()).await.unwrap();
+        speaker.read_to_end(&mut Vec::new()).await.unwrap();
+        // Leave the row live through several fresh post-close snapshots.
+        while seen.try_recv().is_ok() {}
+        for _ in 0..3 {
+            seen.recv().await.unwrap();
+        }
+        assert!(matches!(
+            fs::File::open(dir.join("active.lock"))
+                .unwrap()
+                .try_lock_shared(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        let status: Value =
+            serde_json::from_slice(&fs::read(dir.join(format!("{call_id}.json"))).unwrap())
+                .unwrap();
+        assert_ne!(status["state"], "ended");
+        screen.send(Some(stopped.clone())).unwrap();
         "hangup"
     };
     loop {
         let state = response(&mut stdout, b'S').await;
         if state["state"] == "ended" {
             assert_eq!(state["reason"], reason);
+            if !agent_changed {
+                assert_eq!(state["agy_stop_confirmed"], true);
+            }
             break;
         }
+    }
+    if !agent_changed {
+        // Redial immediately on the same port, before reaping the old host.
+        // The previous stop stays on screen. Both starts have the same time.
+        while seen.try_recv().is_ok() {}
+        let next = format!("{call_id}-redial");
+        let mut redial = launch(&next, port);
+        seen.recv().await.unwrap();
+        let mut second = command(root)
+            .args(["voice-attach", "--call", &next])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = second.stdout.as_mut().unwrap();
+        let initial = response(out, b'S').await;
+        assert_eq!(initial["state"], "starting");
+        assert_eq!(initial["call_id"], next);
+        screen
+            .send(Some(format!("{stopped}\n{started}\n{live}")))
+            .unwrap();
+        let (mut mic, _speaker) = audio_legs(port).await;
+        loop {
+            let state = response(out, b'S').await;
+            assert_ne!(state["state"], "ended", "{state}");
+            if state["state"] == "listening" && state["user_caption"] == "welcome" {
+                break;
+            }
+        }
+        mic.read_exact(&mut [0; 640]).await.unwrap();
+        second
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"C\x0f\0\0\0{\"op\":\"hangup\"}")
+            .await
+            .unwrap();
+        mic.read_to_end(&mut Vec::new()).await.unwrap();
+        screen.send(Some(format!("{stopped}\n{stopped}"))).unwrap();
+        loop {
+            let state = response(out, b'S').await;
+            if state["state"] == "ended" {
+                assert_eq!(state["reason"], "hangup");
+                assert_eq!(state["agy_stop_confirmed"], true);
+                break;
+            }
+        }
+        assert!(redial.wait().await.unwrap().success());
+        assert!(second.wait().await.unwrap().success());
     }
     assert!(host.wait().await.unwrap().success());
     assert!(phone.wait().await.unwrap().success());
@@ -220,7 +314,7 @@ async fn voice_commands(root: &Path, agent_changed: bool) {
 }
 
 #[tokio::test]
-async fn voice_hidden_commands_use_supplied_socket_and_pipe_framed_bytes() {
+async fn voice_hidden_commands_pipe_frames_and_redial_after_the_live_row_clears() {
     isolated_commands(false).await;
 }
 

@@ -24144,6 +24144,13 @@
             "agent": {
               "type": "string"
             },
+            "agy_stop_confirmed": {
+              "description": "False if the host ended without confirming that agy left live mode.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "attached": {
               "type": "boolean"
             },
@@ -24272,6 +24279,13 @@
         },
         "VoiceCallStopResult": {
           "properties": {
+            "agy_stop_confirmed": {
+              "description": "False if the host ended without confirming that agy left live mode.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "call_id": {
               "type": "string"
             },

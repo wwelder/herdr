@@ -42,6 +42,8 @@ fn fixture(id: &str, started: u64) -> CallStatus {
         started_unix_ms: started,
         ended_unix_ms: None,
         reason: None,
+        stopping: false,
+        agy_stop_confirmed: None,
     }
 }
 
@@ -373,6 +375,12 @@ fn voice_bound_call_requires_the_matching_live_host_record_and_lock() {
     host.write(&call);
     assert!(bound.live());
     host.write(&CallStatus {
+        stopping: true,
+        ..call.clone()
+    });
+    assert!(!bound.live());
+    assert_eq!(host.start("llm-opt")["error"]["code"], "voice_busy");
+    host.write(&CallStatus {
         pid: u32::MAX,
         ..call.clone()
     });
@@ -476,6 +484,11 @@ fn status_filters_by_id_and_end_time_and_reports_dead_hosts_newest_first() {
     assert_eq!(calls[0]["call_id"], "gone");
     assert_eq!(calls[0]["state"], "ended");
     assert_eq!(calls[0]["reason"], "host_died");
+    assert_eq!(calls[0]["agy_stop_confirmed"], false);
+    assert_eq!(
+        host.request("stop", json!({"call_id":"gone"}))["result"]["agy_stop_confirmed"],
+        false
+    );
     assert_eq!(calls[0]["attached"], false);
     assert!(calls[0]["ended_unix_ms"].is_u64());
     assert_eq!(calls[1], json!(recent));

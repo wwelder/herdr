@@ -38,6 +38,9 @@ pub struct VoiceCallStartResult {
 pub struct VoiceCallStopResult {
     pub call_id: String,
     pub state: String,
+    /// False if the host ended without confirming that agy left live mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_stop_confirmed: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -62,6 +65,9 @@ pub struct VoiceCallInfo {
     pub started_unix_ms: u64,
     pub ended_unix_ms: Option<u64>,
     pub reason: Option<String>,
+    /// False if the host ended without confirming that agy left live mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_stop_confirmed: Option<bool>,
 }
 
 /// Same-install call host requests. Public pane ids change across workspace

@@ -39,6 +39,8 @@ impl State {
                 started_unix_ms: unix_ms(),
                 ended_unix_ms: None,
                 reason: None,
+                stopping: false,
+                agy_stop_confirmed: None,
             },
             screen: Snapshot::default(),
             mic_connected: false,
@@ -102,6 +104,7 @@ impl State {
     }
 
     pub fn end(&mut self, dir: &Path, reason: &str) -> io::Result<()> {
+        self.status.stopping = false;
         self.status.state = "ended".into();
         self.status.reason = Some(reason.to_owned());
         self.status.attached = false;
@@ -115,15 +118,16 @@ impl State {
 
     pub fn frame_with_reason(&self, reason: Option<&str>) -> io::Result<Vec<u8>> {
         let s = &self.status;
-        frames::json(
-            b'S',
-            &serde_json::json!({
-                "v": s.v, "call_id": s.call_id, "pane_id": s.pane_id, "agent": s.agent,
-                "state": s.state, "muted": s.muted, "reason": reason,
-                "user_caption": self.screen.user_caption, "agent_caption": self.screen.agent_caption,
-                "elapsed_ms": self.started.elapsed().as_millis() as u64,
-                "mic_rate": 16000, "speaker_rate": self.speaker_rate.unwrap_or(24000),
-            }),
-        )
+        let mut frame = serde_json::json!({
+            "v": s.v, "call_id": s.call_id, "pane_id": s.pane_id, "agent": s.agent,
+            "state": s.state, "muted": s.muted, "reason": reason,
+            "user_caption": self.screen.user_caption, "agent_caption": self.screen.agent_caption,
+            "elapsed_ms": self.started.elapsed().as_millis() as u64,
+            "mic_rate": 16000, "speaker_rate": self.speaker_rate.unwrap_or(24000),
+        });
+        if let Some(confirmed) = s.agy_stop_confirmed {
+            frame["agy_stop_confirmed"] = confirmed.into();
+        }
+        frames::json(b'S', &frame)
     }
 }

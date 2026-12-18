@@ -23,13 +23,16 @@ struct Timing {
     connect: Duration,
     grace: Duration,
     poll: Duration,
+    stop: Duration,
 }
 
 const TIMING: Timing = Timing {
     connect: Duration::from_secs(10),
     grace: Duration::from_secs(30),
     poll: Duration::from_millis(500),
+    stop: Duration::from_secs(3),
 };
+const STOP_POLL: Duration = Duration::from_millis(150);
 
 pub(crate) fn run(args: &[String]) -> io::Result<i32> {
     let mut args = clap::Command::new("voice-call-host")
@@ -203,8 +206,20 @@ async fn serve(
         };
         call.state.status.save(dir)?;
         tracing::info!(port = call.state.status.port, "starting voice call");
-        call.drive(tcp, phones, control, CallProgress::new(before))
-            .await
+        let result = call
+            .drive(tcp, &phones, &control, CallProgress::new(before))
+            .await;
+        call.mark_stopping();
+        call.legs.pending.shutdown().await;
+        call.legs.running.shutdown().await;
+        if !matches!(result, Ok("agy_ended" | "agent_changed")) {
+            let confirmed = call.wait_for_stop(&phones).await;
+            call.state.status.agy_stop_confirmed = Some(confirmed);
+            if !confirmed {
+                tracing::warn!("agy did not confirm leaving live mode before timeout");
+            }
+        }
+        result
     }
     .await;
     let (reason, exit) = match result {
@@ -212,8 +227,6 @@ async fn serve(
         Err(err) => (format!("error:{err}"), 1),
     };
     tracing::info!(%reason, "voice call ended");
-    call.legs.pending.shutdown().await;
-    call.legs.running.shutdown().await;
     // Guard the last live record across unlock + atomic rename. An orphan
     // check racing this gap must not overwrite the real reason with host_died.
     // Endpoint setup may have failed before the first record was published.
@@ -309,11 +322,48 @@ impl Call<'_> {
         self.legs.mic.clear();
     }
 
+    fn mark_stopping(&mut self) {
+        if !self.state.status.stopping {
+            self.state.status.stopping = true;
+            if let Err(err) = self.state.status.save(self.dir) {
+                tracing::warn!(%err, "could not mark voice call as stopping");
+            }
+        }
+    }
+
+    /// Closing the mic tells agy to end the call. Keep ownership until a
+    /// fresh snapshot confirms the live row is gone. A failed read proves
+    /// nothing, and even a stuck read must fit inside the total budget.
+    async fn wait_for_stop(&mut self, phones: &Endpoint) -> bool {
+        let wait = timeout(self.timing.stop, async {
+            loop {
+                let api = self.api.clone();
+                match tokio::task::spawn_blocking(move || api.checked_snapshot()).await {
+                    Ok(Ok(Some(screen))) if !screen.live => return,
+                    Ok(Err(PaneError::AgentChanged)) => return,
+                    _ => tokio::time::sleep(STOP_POLL).await,
+                }
+            }
+        });
+        tokio::pin!(wait);
+        loop {
+            tokio::select! {
+                done = &mut wait => return done.is_ok(),
+                // A reconnect during this wait must receive the final state,
+                // not a premature no_such_call from a missing phone socket.
+                result = phones.accept_owner() => match result {
+                    Ok(stream) => self.phone = Some(Phone::new(stream)),
+                    Err(_) => return wait.await.is_ok(),
+                },
+            }
+        }
+    }
+
     async fn drive(
         &mut self,
         tcp: TcpListener,
-        phones: Endpoint,
-        control: Endpoint,
+        phones: &Endpoint,
+        control: &Endpoint,
         mut progress: CallProgress,
     ) -> io::Result<&'static str> {
         let mut terminate = crate::platform::voice_termination_signal()?;
@@ -348,7 +398,14 @@ impl Call<'_> {
                         Err(err) => tracing::warn!(%err, "voice peer refused"),
                     }
                 }
-                Some(_) = self.legs.running.join_next() => break "agy_ended",
+                Some(result) = self.legs.running.join_next() => {
+                    if let Err(err) = result? {
+                        if !matches!(err.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset) {
+                            return Err(err);
+                        }
+                    }
+                    break "agy_ended";
+                }
                 Some(bytes) = self.legs.audio.recv() => {
                     self.state.last_audio = Some(Instant::now());
                     if self.phone.is_some() {
@@ -450,6 +507,7 @@ impl Call<'_> {
         if reason != "agy_ended" {
             return Ok(reason);
         }
+        self.mark_stopping();
         // A mic FIN or stopped screen can beat the speaker FIN. Keep the
         // reader alive and drain concurrently, including frames still in TCP.
         // Continue checking identity during the tail as well as at EOF.

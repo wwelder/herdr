@@ -86,6 +86,8 @@ impl Fixture {
             started_unix_ms: 1,
             ended_unix_ms: None,
             reason: None,
+            stopping: false,
+            agy_stop_confirmed: None,
         }
         .save(&dir.0)
         .unwrap();

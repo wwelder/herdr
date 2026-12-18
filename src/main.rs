@@ -71,6 +71,8 @@ mod terminal_theme;
 mod thread_spawn;
 mod ui;
 mod update;
+#[cfg(unix)]
+mod voice;
 mod workspace;
 mod worktree;
 

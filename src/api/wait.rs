@@ -603,8 +603,9 @@ fn prompt_agent_with_effect_timeout(
 /// The settle deadline of a request started at `started`: the settle window
 /// the app judged for its occupant's screen (Claude and Codex redraw at once,
 /// and agy waits long only where a shrink rewraps), or, once the app asked the
-/// agent to redraw a stale screen, a full window from that nudge if later;
-/// never past the caller's own deadline.
+/// agent to redraw a stale screen, that window from the nudge if later (a
+/// screen that stops rewrapping shortens both); never past the caller's own
+/// deadline.
 fn settle_deadline_for_occupant(
     started: std::time::Instant,
     window: std::time::Duration,
@@ -614,9 +615,7 @@ fn settle_deadline_for_occupant(
     let bound =
         |deadline: std::time::Instant| caller_deadline.map_or(deadline, |c| deadline.min(c));
     let settled_by = bound(started + window);
-    redraw_nudged_at.map_or(settled_by, |at| {
-        settled_by.max(bound(at + crate::terminal::INPUT_BOX_RESIZE_SETTLE))
-    })
+    redraw_nudged_at.map_or(settled_by, |at| settled_by.max(bound(at + window)))
 }
 
 fn remaining_timeout_ms(total_ms: Option<u64>, started: std::time::Instant) -> Option<u64> {
@@ -2212,6 +2211,16 @@ mod tests {
         assert_eq!(
             settle_deadline_for_occupant(started, agy, Some(started + ms(10)), None),
             started + ms(10) + INPUT_BOX_RESIZE_SETTLE
+        );
+        // After a nudge, a screen that stops rewrapping waits only briefly.
+        assert_eq!(
+            settle_deadline_for_occupant(
+                started,
+                INPUT_BOX_FAST_REDRAW_SETTLE,
+                Some(started + ms(100)),
+                None
+            ),
+            started + ms(600)
         );
     }
 

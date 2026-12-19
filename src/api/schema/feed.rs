@@ -102,7 +102,13 @@ pub struct FeedHistoryStep {
 
 /// Parameters for `feed.discuss`: the owner says something about card `id` of `source`
 /// without answering it, on a card still open (a discussion) or one answered or done (a
-/// follow-up). The card, its answer and its state stay as they are, and herdr runs nothing.
+/// follow-up). The card, its answer and its state stay as they are: herdr records no answer
+/// and never runs `on-reply` for it. Once it is kept, herdr wakes the source's `on-message`
+/// program, if it keeps one, on a thread of its own (the reply does not wait for it), with
+/// one line of JSON on stdin: `source`, `card`, `message`, `at`, `text`, `generation` (or
+/// `null`), and when herdr wrote the card for a pane `target_pane` and `target_session`, and
+/// `images` when there are some. Exit 75 wakes it again after 20 s, 1, 2, 5 and 10 minutes;
+/// any other failure, or a run longer than 120 s, is logged and not tried again.
 /// `id` is the card's id as `feed.list` lists it, up to any `/`: herdr must know the card (its
 /// file, its waiting question, an answer herdr kept for it, or the card as herdr kept it with
 /// an answer), or it is `feed_card_not_found`. `text` is at most 4000 characters; `generation` is the question the
@@ -138,9 +144,9 @@ pub struct FeedMessagesParams {
 }
 
 /// One thing the owner said about a card with `feed.discuss`, as herdr keeps it: written
-/// once, never changed, and never an answer. herdr runs nothing for it; a publisher reads
-/// it with `feed.messages` (or `feed.list`) and replies with a step in its card's `history`
-/// whose `re` is `message`. A card's messages are those sent in the last 90 days, and of those
+/// once, never changed, and never an answer. herdr wakes the source's `on-message` with it
+/// (see `feed.discuss`); a publisher reads it with `feed.messages` (or `feed.list`) and
+/// replies with a step in its card's `history` whose `re` is `message`. A card's messages are those sent in the last 90 days, and of those
 /// its newest 200; herdr serves no others and removes them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FeedMessage {

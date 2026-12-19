@@ -290,7 +290,9 @@ fn messages_are_kept_in_herdrs_own_folder_never_a_sources() {
 
 #[cfg(unix)]
 #[test]
-fn herdr_runs_nothing_for_a_message() {
+fn keeping_a_message_runs_nothing_itself() {
+    // feed.discuss wakes on-message once the message is kept (on_message); keeping it runs
+    // nothing, and nothing ever runs on-reply for a message.
     use std::os::unix::fs::PermissionsExt;
     let feed = Feed::new();
     let kg = legacy(&feed, "kg");

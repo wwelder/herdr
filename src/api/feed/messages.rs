@@ -4,9 +4,11 @@
 //! The owner's words are herdr's, what an agent did is its publisher's. herdr keeps each
 //! message once, in its own state folder ([`super::messages_dir`]), never in a source's
 //! folder, and never changes it. A message never answers its card: the card, its answer and
-//! its state stay as they are, and nothing herdr decides reads a message. herdr runs nothing
-//! for one either: a publisher reads its messages (`feed.messages`, `feed.list`) and replies
-//! with a step in its card's `history` whose `re` is the message's token.
+//! its state stay as they are, and nothing herdr decides reads a message. Once a message is
+//! kept, herdr wakes the source's `on-message` program with it, if the source keeps one
+//! ([`super::on_message`]), and nothing else; a publisher also reads its messages
+//! (`feed.messages`, `feed.list`), and replies with a step in its card's `history` whose
+//! `re` is the message's token.
 //!
 //! The store is `<store>/<source>/<token>@<card>.json`, where `<source>` and `<card>` are
 //! digests of the source's name and the card's id ([`key`]): any source and card `feed.list`
@@ -628,7 +630,8 @@ fn remove(folder: &Path, records: &[Record]) {
 }
 
 /// `feed.discuss`: keeps in `store` what the owner said about a card of the Feed's folder
-/// `feeds`, sent `now`. The card and the source's folder are not touched and nothing runs.
+/// `feeds`, sent `now`. The card and the source's folder are not touched and nothing runs
+/// here: `feed.discuss` wakes `on-message` once this returns ([`super::on_message`]).
 /// Once it is written, the card's messages past its newest [`MAX_PER_CARD`] go.
 pub(super) fn discuss(
     feeds: &Path,

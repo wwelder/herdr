@@ -29,7 +29,8 @@
 //! forward, and each answer keeps the card as the owner answered it.
 //!
 //! What the owner says about a card without answering it (`feed.discuss`) is not the
-//! source's: herdr keeps it in its own state folder, never in a source's, see [`messages`].
+//! source's: herdr keeps it in its own state folder, never in a source's, see [`messages`],
+//! then wakes the source's `on-message` program with it, never `on-reply`, see [`on_message`].
 //! So is what the owner asks a source to take on (`feed.create`), see [`requests`], and the
 //! order the owner puts a source's cards in (`feed.order`), see [`orders`].
 //!
@@ -44,6 +45,7 @@ mod changes;
 mod history;
 mod images;
 mod messages;
+mod on_message;
 mod orders;
 mod owner_images;
 mod receipts;
@@ -945,6 +947,8 @@ pub(crate) fn discuss_response(
                 Some(&message.id),
                 FeedChangeKind::Message,
             );
+            // On its own thread: the owner has his answer as soon as the message is kept.
+            on_message::wake(&feeds_dir(), &message);
             serde_json::to_string(&SuccessResponse {
                 id: request_id,
                 result: ResponseResult::FeedDiscussed { message },
@@ -1979,28 +1983,68 @@ fn write_once(path: &Path, bytes: &[u8]) -> Result<(), ErrorBody> {
     }
 }
 
-/// Runs `handler <card>` with `reply` on stdin and stops it after `timeout`. The
-/// deadline covers writing stdin too: it is written on its own thread, so a handler that
-/// never reads a large reply can't hold the caller.
+/// Runs `handler <card>` with `reply` on stdin and stops it after `timeout` ([`run_program`]):
+/// what it printed when it exits 0, otherwise why it failed.
 fn run_handler(
     handler: &Path,
     card: &Path,
     reply: &[u8],
     timeout: Duration,
 ) -> Result<Option<String>, String> {
-    let mut child = Command::new(handler)
-        .arg(card)
-        .current_dir(handler.parent().unwrap_or(Path::new("/")))
+    run_program(handler, Some(card), reply, timeout, "on-reply")?.outcome("on-reply")
+}
+
+/// How a program a source keeps beside its cards ended, once it exited by itself.
+struct Finished {
+    status: std::process::ExitStatus,
+    stdout: String,
+    stderr: String,
+}
+
+impl Finished {
+    /// What `name` printed, trimmed, when it exited 0; otherwise why it failed, from its
+    /// stderr (or its stdout when stderr is empty).
+    fn outcome(&self, name: &str) -> Result<Option<String>, String> {
+        if self.status.success() {
+            let output = tail(&self.stdout);
+            return Ok((!output.is_empty()).then_some(output));
+        }
+        let said = if self.stderr.trim().is_empty() {
+            &self.stdout
+        } else {
+            &self.stderr
+        };
+        Err(format!("{name} failed ({}): {}", self.status, tail(said)))
+    }
+}
+
+/// Runs `program [arg]` in its own folder with `input` on stdin and stops it after
+/// `timeout`; `name` is what errors call it. The deadline covers writing stdin too: it is
+/// written on its own thread, so a program that never reads a large input can't hold the
+/// caller. An error is a program that didn't start, was stopped or can't be waited for.
+fn run_program(
+    program: &Path,
+    arg: Option<&Path>,
+    input: &[u8],
+    timeout: Duration,
+    name: &str,
+) -> Result<Finished, String> {
+    let mut command = Command::new(program);
+    if let Some(arg) = arg {
+        command.arg(arg);
+    }
+    let mut child = command
+        .current_dir(program.parent().unwrap_or(Path::new("/")))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|spawn| format!("on-reply didn't start: {spawn}"))?;
+        .map_err(|spawn| format!("{name} didn't start: {spawn}"))?;
     if let Some(mut stdin) = child.stdin.take() {
-        let reply = reply.to_vec();
-        // Ends when the handler reads it all, exits or is stopped.
+        let input = input.to_vec();
+        // Ends when the program reads it all, exits or is stopped.
         std::thread::spawn(move || {
-            let _ = stdin.write_all(&reply);
+            let _ = stdin.write_all(&input);
         });
     }
     let stdout = drain(child.stdout.take());
@@ -2014,29 +2058,24 @@ fn run_handler(
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!(
-                    "on-reply ran longer than {} s and was stopped",
+                    "{name} ran longer than {} s and was stopped",
                     timeout.as_secs()
                 ));
             }
             Err(wait) => return Err(wait.to_string()),
         }
     };
-    // Something the handler left running in the background may still hold its pipes.
+    // Something the program left running in the background may still hold its pipes.
     let collect = |pipe: mpsc::Receiver<String>| {
         pipe.recv_timeout(Duration::from_secs(2))
             .unwrap_or_default()
     };
     let (stdout, stderr) = (collect(stdout), collect(stderr));
-    if status.success() {
-        let output = tail(&stdout);
-        return Ok((!output.is_empty()).then_some(output));
-    }
-    let said = if stderr.trim().is_empty() {
-        &stdout
-    } else {
-        &stderr
-    };
-    Err(format!("on-reply failed ({status}): {}", tail(said)))
+    Ok(Finished {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 /// Reads a pipe to its end (at most 1 MiB) on its own thread, so a chatty handler never

@@ -406,14 +406,20 @@ mod tests {
         }
         assert_eq!(runs(&dir), 1);
 
+        // A slow one is stopped with what it started: its child never gets to act.
         let dir = Dir::new("slow");
-        dir.install("#!/bin/sh\necho run >> runs\nsleep 5\n");
+        dir.install("#!/bin/sh\necho run >> runs\n(sleep 1; touch acted-after) &\nsleep 5\n");
         let wake = wake_for(&dir.0, &message("q")).unwrap();
         match wake.run(&NO_WAIT, Duration::from_millis(300), &no_sleep) {
             Woke::Failed(1, why) => assert!(why.contains("stopped"), "{why}"),
             other => panic!("{other:?}"),
         }
         assert_eq!(runs(&dir), 1);
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(
+            !dir.source().join("acted-after").exists(),
+            "its child ran on"
+        );
     }
 
     #[test]

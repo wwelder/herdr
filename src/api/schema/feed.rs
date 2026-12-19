@@ -108,7 +108,8 @@ pub struct FeedHistoryStep {
 /// one line of JSON on stdin: `source`, `card`, `message`, `at`, `text`, `generation` (or
 /// `null`), and when herdr wrote the card for a pane `target_pane` and `target_session`, and
 /// `images` when there are some. Exit 75 wakes it again after 20 s, 1, 2, 5 and 10 minutes;
-/// any other failure, or a run longer than 120 s, is logged and not tried again.
+/// any other failure, or a run longer than 120 s (stopped with the processes it started), is
+/// logged and not tried again.
 /// `id` is the card's id as `feed.list` lists it, up to any `/`: herdr must know the card (its
 /// file, its waiting question, an answer herdr kept for it, or the card as herdr kept it with
 /// an answer), or it is `feed_card_not_found`. `text` is at most 4000 characters; `generation` is the question the

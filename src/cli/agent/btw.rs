@@ -29,7 +29,9 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(90);
 /// How often the pane is read while the answer is written.
 const POLL: Duration = Duration::from_millis(700);
 /// How many reads in a row must show the same answer before it is taken as finished.
-const STABLE_READS: usize = 3;
+const STABLE_READS: usize = 4;
+/// How long herdr counts written input as maybe not shown in the box yet, and a little more.
+const RECENT_INPUT: Duration = Duration::from_millis(2200);
 /// The keys that close an open side panel whose input has focus.
 const CLOSE: [&str; 2] = ["ctrl+x", "x"];
 /// The keys that give an open side panel's input focus again.
@@ -194,9 +196,24 @@ pub(crate) fn answer(screen: &str, question: &str) -> Option<String> {
         .find_map(|(rows, width)| answer_in(&rows, width, question))
 }
 
+/// The characters of a question the panel must show to count as it: a whole short question,
+/// else at least this many, so two questions that open alike are told apart.
+const MATCH_CHARS: usize = 60;
+
+/// Whether `said`, a question the panel shows (its wrapped rows joined), is `question`: the
+/// same characters apart from whitespace, all of it or at least [`MATCH_CHARS`] of its start
+/// (the panel may cut a long one short with `…`).
+fn asks(said: &str, question: &str) -> bool {
+    let wanted = squeezed(question);
+    let said = squeezed(said);
+    let said = said.trim_end_matches('…');
+    !said.is_empty()
+        && wanted.starts_with(said)
+        && said.chars().count() >= wanted.chars().count().min(MATCH_CHARS)
+}
+
 fn answer_in(rows: &[String], width: usize, question: &str) -> Option<String> {
-    let wanted: String = squeezed(question).chars().take(24).collect();
-    if wanted.is_empty() {
+    if squeezed(question).is_empty() {
         return None;
     }
     // The newest exchange that asked it: a `❯` row and its wrapped rows.
@@ -212,7 +229,7 @@ fn answer_in(rows: &[String], width: usize, question: &str) -> Option<String> {
                 _ => break,
             }
         }
-        if squeezed(&said).starts_with(&wanted) {
+        if asks(&said, question) {
             asked = Some(index);
         }
     }
@@ -372,6 +389,35 @@ fn error(code: &str, message: impl Into<String>) -> serde_json::Value {
     serde_json::json!({ "id": ID, "error": { "code": code, "message": message.into() } })
 }
 
+/// Reads `target`'s screen until the answer to `question` stops changing ([`STABLE_READS`]
+/// reads alike: complete) or `timeout` runs out (the last answer read, if any: not complete).
+fn wait_for_answer(
+    target: &str,
+    question: &str,
+    started: Instant,
+    timeout: Duration,
+) -> std::io::Result<(Option<String>, bool)> {
+    let mut seen: Vec<String> = Vec::new();
+    loop {
+        std::thread::sleep(POLL);
+        if let Ok(screen) = read(target)? {
+            match answer(&screen, question) {
+                Some(text) => {
+                    seen.push(text);
+                    let tail = &seen[seen.len().saturating_sub(STABLE_READS)..];
+                    if tail.len() == STABLE_READS && tail.iter().all(|text| *text == tail[0]) {
+                        return Ok((Some(tail[0].clone()), true));
+                    }
+                }
+                None => seen.clear(),
+            }
+        }
+        if started.elapsed() >= timeout {
+            return Ok((seen.pop(), false));
+        }
+    }
+}
+
 pub(crate) fn run(params: Btw) -> std::io::Result<i32> {
     let print = super::super::print_response;
     let question = one_line(&params.text);
@@ -418,17 +464,26 @@ pub(crate) fn run(params: Btw) -> std::io::Result<i32> {
         Ok(_) => {}
         Err(response) => return print(&response),
     }
-    let prompted = super::super::send_request(&Request {
-        id: ID.into(),
-        method: Method::AgentPromptIntoEmptyBox(AgentPromptParams {
-            target: target.clone(),
-            text: format!("/btw {question}"),
-            wait: None,
-            input_source: None,
-            guest_prompt: None,
-            resize_settling: None,
-        }),
-    })?;
+    let prompt = || {
+        super::super::send_request(&Request {
+            id: ID.into(),
+            method: Method::AgentPromptIntoEmptyBox(AgentPromptParams {
+                target: target.clone(),
+                text: format!("/btw {question}"),
+                wait: None,
+                input_source: None,
+                guest_prompt: None,
+                resize_settling: None,
+            }),
+        })
+    };
+    let mut prompted = prompt()?;
+    // Input written in the last 2 s refuses too, such as the keys that closed the panel of a
+    // side question just asked: once more after that. A draft in the box still refuses.
+    if prompted["error"]["code"] == "input_box_has_text" {
+        std::thread::sleep(RECENT_INPUT);
+        prompted = prompt()?;
+    }
     if prompted.get("error").is_some() {
         return print(&prompted);
     }
@@ -436,26 +491,10 @@ pub(crate) fn run(params: Btw) -> std::io::Result<i32> {
         .timeout_ms
         .map_or(DEFAULT_TIMEOUT, Duration::from_millis);
     let started = Instant::now();
-    let mut seen: Vec<String> = Vec::new();
-    let found = loop {
-        std::thread::sleep(POLL);
-        if let Ok(screen) = read(&target)? {
-            match answer(&screen, &question) {
-                Some(text) => {
-                    seen.push(text);
-                    let tail = &seen[seen.len().saturating_sub(STABLE_READS)..];
-                    if tail.len() == STABLE_READS && tail.iter().all(|text| *text == tail[0]) {
-                        break Some(tail[0].clone());
-                    }
-                }
-                None => seen.clear(),
-            }
-        }
-        if started.elapsed() >= timeout {
-            break seen.last().cloned();
-        }
-    };
-    let closed = close(&target)?;
+    let polled = wait_for_answer(&target, &question, started, timeout);
+    // The panel takes the agent's keys while it is open: close it whatever the wait ended in.
+    let closed = close(&target).unwrap_or(false);
+    let (found, complete) = polled?;
     let waited_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     match found {
         Some(answer) => print(&serde_json::json!({
@@ -465,7 +504,7 @@ pub(crate) fn run(params: Btw) -> std::io::Result<i32> {
                 "pane_id": target,
                 "question": question,
                 "answer": answer,
-                "complete": seen.len() >= STABLE_READS,
+                "complete": complete,
                 "closed": closed,
                 "waited_ms": waited_ms,
             }
@@ -591,6 +630,36 @@ mod tests {
             )
             .as_deref(),
             Some("第二次的回答。")
+        );
+    }
+
+    #[test]
+    fn questions_that_open_alike_are_told_apart_and_a_cut_question_still_counts() {
+        let rule = "─".repeat(40);
+        let earlier = "[Feed card \"Merge PR 12?\" (q-12)] message 1797640000-aa: How long is CI?";
+        let later = "[Feed card \"Merge PR 12?\" (q-12)] message 1797640999-bb: Who reviews it?";
+        // Reopened, the panel still shows the earlier exchange, and ours has no reply yet.
+        let screen = format!(
+            "╭{rule}──╮\n│ ❯ {earlier} │\n│ ● About ten minutes. │\n│ ❯ {later} │\n│ {rule} │\n│ ❯ Ask a side question ⏎ │\n│   esc to go back · ctrl+x x to close │\n╰{rule}──╯\n"
+        );
+        assert_eq!(answer(&screen, later), None);
+        assert_eq!(
+            answer(&screen, earlier).as_deref(),
+            Some("About ten minutes.")
+        );
+        // A long question the panel shows cut short with … still matches it.
+        let long = format!("{later} {}", "and more words ".repeat(20));
+        let cut: String = long.chars().take(90).collect();
+        let screen = format!(
+            "╭{rule}──╮\n│ ❯ {cut}… │\n│ ● Ana does. │\n│ {rule} │\n│   esc to go back · ctrl+x x to close │\n╰{rule}──╯\n"
+        );
+        assert_eq!(answer(&screen, &long).as_deref(), Some("Ana does."));
+        assert_eq!(
+            answer(
+                &screen,
+                "[Feed card \"Merge PR 12?\" (q-12)] message 1797640000-aa: How"
+            ),
+            None
         );
     }
 

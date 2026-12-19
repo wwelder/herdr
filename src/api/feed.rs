@@ -2033,6 +2033,13 @@ fn run_program(
     if let Some(arg) = arg {
         command.arg(arg);
     }
+    // A group of its own, so that stopping it stops what it started too (an ssh, a model
+    // CLI), which would otherwise run on and could act after herdr gave up on it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     let mut child = command
         .current_dir(program.parent().unwrap_or(Path::new("/")))
         .stdin(Stdio::piped())
@@ -2055,14 +2062,16 @@ fn run_program(
             Ok(Some(status)) => break status,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
             Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop(&mut child);
                 return Err(format!(
                     "{name} ran longer than {} s and was stopped",
                     timeout.as_secs()
                 ));
             }
-            Err(wait) => return Err(wait.to_string()),
+            Err(wait) => {
+                stop(&mut child);
+                return Err(wait.to_string());
+            }
         }
     };
     // Something the program left running in the background may still hold its pipes.
@@ -2076,6 +2085,19 @@ fn run_program(
         stdout,
         stderr,
     })
+}
+
+/// Stops a program [`run_program`] started, with its process group on unix.
+fn stop(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    if let Ok(group) = libc::pid_t::try_from(child.id()) {
+        // SAFETY: killpg only sends a signal; the group is the child's own (process_group(0)).
+        unsafe {
+            libc::killpg(group, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Reads a pipe to its end (at most 1 MiB) on its own thread, so a chatty handler never

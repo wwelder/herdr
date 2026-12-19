@@ -1,5 +1,7 @@
 use clap::{ArgGroup, ArgMatches, Command};
 
+use super::btw::Btw;
+
 use crate::api::schema::agents::{
     AgentPromptProjection, AgentPromptWaitProjection, AgentReadProjection, AgentRenameProjection,
     AgentSendKeysProjection, AgentStartProjection, AgentWaitProjection,
@@ -334,6 +336,15 @@ cli_projection! {
 }
 
 cli_projection! {
+    BtwProjection for Btw {
+        target => Field::new(String::new()).input(target()),
+        text => Field::new(String::new()).input(text_position("text", "TEXT", 1).verbatim()),
+        timeout_ms => Field::new(None).input(timeout()
+            .help("Wait at most this many milliseconds for the answer (default 90000)")),
+    }
+}
+
+cli_projection! {
     RestartProjection for AgentRestartParams {
         target => Field::new(String::new()).input(target()),
         account => Field::new(None).input(account()
@@ -437,6 +448,8 @@ pub(crate) enum Operation {
     Prompt(AgentPromptParams),
     /// `agent prompt --require-empty-composer`: `agent.prompt_into_empty_box`.
     PromptIntoEmptyBox(AgentPromptParams),
+    /// `agent btw`: a Claude Code side question, answered from the screen.
+    Btw(Btw),
     Start(AgentStartParams),
     Restart(AgentRestartParams),
     TransferSession(TransferSession),
@@ -509,6 +522,18 @@ pub(crate) fn command() -> Command {
                 "confirms submission; an unrelated completion of an already-working ",
                 "agent does not. Without --timeout, the settled-state wait is indefinite."
             )))
+        .subcommand(leaf("btw", BtwProjection::arguments(), "Ask a Claude Code agent a side question with /btw and print its answer")
+            .override_usage("herdr agent btw <TARGET> <TEXT> [--timeout MS]")
+            .after_help(concat!(
+                "Claude Code only, working or idle: /btw answers from the agent's whole ",
+                "conversation without interrupting its turn, but has no tools and shows its ",
+                "answer only on screen. Herdr writes /btw TEXT (made one line) only into an ",
+                "empty input box (as agent prompt --require-empty-composer), reads the answer ",
+                "off the screen once it stops changing, closes the side panel (ctrl+x x) and ",
+                "prints {answer, complete, closed}. A side panel already open is refused ",
+                "(agent_btw_panel_open), and so is any other agent (agent_btw_unsupported). ",
+                "No answer in time is agent_btw_no_answer; the panel is closed either way."
+            )))
         .subcommand(leaf("start", AgentStartProjection::arguments(), "Start a supported interactive agent in an existing pane")
             .override_usage("herdr agent start <NAME> --kind <KIND> --pane <ID> [OPTIONS] [-- [AGENT_ARG]...]")
             .after_help("The pane must be at its interactive shell prompt. Success means the expected agent was detected in the same terminal and is ready for input.\n\nnext: herdr agent prompt <TARGET> <TEXT> --wait"))
@@ -563,6 +588,7 @@ pub(crate) fn from_matches(matches: &ArgMatches) -> Result<Operation, ParseError
                 Operation::Prompt(params)
             }
         }
+        "btw" => Operation::Btw(BtwProjection::from_matches(matches)?),
         "start" => Operation::Start(AgentStartProjection::from_matches(matches)?),
         "restart" => Operation::Restart(RestartProjection::from_matches(matches)?),
         "transfer-session" => {

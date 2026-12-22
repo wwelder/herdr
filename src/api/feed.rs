@@ -641,10 +641,7 @@ fn waiting(info: &FeedCardInfo, now: OffsetDateTime) -> Option<Card> {
         return None;
     }
     let card = serde_json::from_str::<Card>(info.card.as_deref()?).ok()?;
-    ((!card.actions.is_empty() || card.input.is_some())
-        && card.outcome.is_none()
-        && !card.expired(now))
-    .then_some(card)
+    (card.asks() && card.outcome.is_none() && !card.expired(now)).then_some(card)
 }
 
 /// A card that appeared since the last look and waits for the owner: HerdrUp's one push.
@@ -1379,7 +1376,7 @@ fn ask_inner(
     if checked.title.trim().is_empty() {
         return Err(error("invalid_params", "card needs a title"));
     }
-    if checked.actions.is_empty() && checked.input.is_none() {
+    if !checked.asks() {
         return Err(error(
             "invalid_params",
             "card must ask something: actions, input, or both",
@@ -1454,7 +1451,7 @@ struct Card {
     title: String,
     #[serde(default)]
     actions: Vec<CardAction>,
-    /// The text field's placeholder: present when the card takes text.
+    /// The text field's placeholder. A card with `actions` takes text without it.
     #[serde(default)]
     input: Option<String>,
     #[serde(default)]
@@ -1486,6 +1483,12 @@ struct Card {
 }
 
 impl Card {
+    /// Whether the card asks the owner something, so it takes an answer: one of its
+    /// `actions`, their own words, images, or a choice with either.
+    fn asks(&self) -> bool {
+        !self.actions.is_empty() || self.input.is_some()
+    }
+
     /// Whether the card was posted to be answered the old way: `receipt_mode: false`, or
     /// an asking pane (receipt mode never writes one; an older herdr wrote no mode).
     fn posted_without_receipts(&self) -> bool {
@@ -1651,6 +1654,9 @@ fn act_with(
         .as_deref()
         .map(str::trim)
         .filter(|text| !text.is_empty());
+    let has_images = claimed.is_some_and(|claimed| !claimed.images.is_empty());
+    // A card that asks anything takes the owner's own words and images, whether or not it
+    // has `input` and whatever answers it: `on-reply` gets them in the reply.
     match &params.action {
         Some(action) if !card.actions.iter().any(|offered| &offered.id == action) => {
             return Err(error(
@@ -1658,39 +1664,18 @@ fn act_with(
                 format!("the card has no action {action:?}"),
             ));
         }
-        None if text.is_none() => {
-            return Err(error("invalid_params", "an action or text is required"));
+        _ if !card.asks() => {
+            return Err(error("invalid_params", "the card asks for no answer"));
+        }
+        None if text.is_none() && !has_images => {
+            return Err(error(
+                "invalid_params",
+                "an action, text or an image is required",
+            ));
         }
         _ => {}
     }
     let handler = source_dir.join("on-reply");
-    if text.is_some() && card.input.is_none() {
-        if card.actions.is_empty() {
-            return Err(error("invalid_params", "the card takes no text"));
-        }
-        // The owner may answer a card that offered only choices in their own words: an
-        // asking agent reads them, and so does a script that reads the reply file. A
-        // handler was written for the choices alone; it would report success and the
-        // words would be lost.
-        if !blocking && is_executable(&handler) {
-            return Err(error(
-                "invalid_params",
-                "this card is answered by a script that takes only its choices",
-            ));
-        }
-    }
-    // The owner's images, like their words: a handler written for the choices alone would
-    // report success and drop them.
-    if claimed.is_some_and(|claimed| !claimed.images.is_empty())
-        && card.input.is_none()
-        && !blocking
-        && is_executable(&handler)
-    {
-        return Err(error(
-            "invalid_params",
-            "this card is answered by a script that takes only its choices, not images",
-        ));
-    }
     if let Some(expires) = &card.expires {
         let expires = OffsetDateTime::parse(expires, &Rfc3339)
             .map_err(|parse| error("feed_card_invalid", format!("expires: {parse}")))?;
@@ -2879,22 +2864,25 @@ mod tests {
         );
         assert!(!kg.join("a.reply.json").exists());
 
-        // A handler takes text only on a card that asked for it.
+        // A choice card without `input` hands the handler the owner's words too.
         std::fs::write(
             kg.join("pick.json"),
             r#"{"title":"Which?","actions":[{"id":"a","label":"A"}]}"#,
         )
         .unwrap();
-        install("#!/bin/sh\nexit 0\n");
-        let refused = act(
+        install("#!/bin/sh\ncat\n");
+        let output = act(
             &dir,
             &params("pick", None, Some("neither")),
             HANDLER_TIMEOUT,
             at(NOW),
         )
-        .unwrap_err();
-        assert_eq!(refused.code, "invalid_params");
-        assert!(!kg.join("pick.reply.json").exists());
+        .unwrap()
+        .unwrap();
+        let taken: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(taken["text"], "neither");
+        assert_eq!(taken["action"], serde_json::Value::Null);
+        assert!(kg.join("pick.reply.json").exists());
 
         install("#!/bin/sh\nread reply\necho \"$1\" >/dev/null\necho \"ordered: $reply\"\n");
         let output = run(HANDLER_TIMEOUT).unwrap().unwrap();

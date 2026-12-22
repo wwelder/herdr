@@ -856,40 +856,84 @@ fn the_owners_images_go_with_what_they_were_sent_with() {
     assert_eq!(tokens(&kept), before);
     assert!(uploads.join("u5").is_file());
 
-    // A card answered by a script that takes only its choices takes no images, as it takes
-    // no words: nothing is kept, and the upload stays.
+    // A card that asks nothing takes no images: nothing is kept, and the upload stays.
+    std::fs::write(plain.join("info.json"), r#"{"title":"News"}"#).unwrap();
+    let images_alone = |source: &str, id: &str, generation: Option<&str>, upload: &str| {
+        super::super::act_response(
+            "9a".into(),
+            &FeedActParams {
+                source: source.into(),
+                id: id.into(),
+                generation: generation.map(str::to_owned),
+                action: None,
+                text: None,
+                images: images(upload),
+            },
+            &hub,
+        )
+    };
+    assert_eq!(
+        refused(images_alone("plain", "info", None, "u5")),
+        "invalid_params"
+    );
+    assert!(!plain.join("info.reply.json").exists());
+    assert_eq!(tokens(&kept), before);
+    assert!(uploads.join("u5").is_file());
+
+    // A card with one choice and no `input` takes images alone, in receipt mode too.
+    std::fs::write(
+        kg.join("ack.json"),
+        r#"{"title":"Done","receipt_generation":"g2","actions":[{"id":"ack","label":"OK"}]}"#,
+    )
+    .unwrap();
+    stage("u6");
+    result(images_alone("kg", "ack", Some("g2"), "u6"));
+    assert_eq!(tokens(&kept).len(), 5);
+    assert!(!uploads.join("u6").exists());
+
+    // So does one whose answer a script takes: the script gets them, and the owner's words.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         let scripted = feed.join("scripted");
         std::fs::create_dir_all(&scripted).unwrap();
-        std::fs::write(
-            scripted.join("a.json"),
-            r#"{"title":"Add?","actions":[{"id":"add","label":"Add"}]}"#,
-        )
-        .unwrap();
         let handler = scripted.join("on-reply");
-        std::fs::write(&handler, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(&handler, "#!/bin/sh\ncat > \"$1.got\"\n").unwrap();
         std::fs::set_permissions(&handler, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(
-            refused(super::super::act_response(
-                "9a".into(),
+        for (id, action, text) in [
+            ("alone", None, None),
+            ("words", None, Some("like this")),
+            ("both", Some("ack"), Some("noted")),
+        ] {
+            let card = scripted.join(format!("{id}.json"));
+            std::fs::write(
+                &card,
+                r#"{"title":"Done","actions":[{"id":"ack","label":"OK"}]}"#,
+            )
+            .unwrap();
+            stage(id);
+            result(super::super::act_response(
+                "9b".into(),
                 &FeedActParams {
                     source: "scripted".into(),
-                    id: "a".into(),
+                    id: id.into(),
                     generation: None,
-                    action: Some("add".into()),
-                    text: None,
-                    images: images("u5"),
+                    action: action.map(str::to_owned),
+                    text: text.map(str::to_owned),
+                    images: images(id),
                 },
                 &hub,
-            )),
-            "invalid_params"
-        );
-        assert!(!scripted.join("a.reply.json").exists());
-        assert_eq!(tokens(&kept), before);
-        assert!(uploads.join("u5").is_file());
+            ));
+            let got: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(scripted.join(format!("{id}.json.got"))).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(got["action"].as_str(), action, "{id}");
+            assert_eq!(got["text"].as_str(), text, "{id}");
+            assert_eq!(got["images"][0]["sha256"], sha(PNG), "{id}");
+        }
     }
+    let before = tokens(&kept);
 
     // An upload discarded is not there to send.
     let discarded = result(super::super::upload_discard_response(

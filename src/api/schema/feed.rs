@@ -436,8 +436,9 @@ pub struct FeedAskWaitParams {
 }
 
 /// Parameters for `feed.act` — the owner answers card `id` of `source`: one of the
-/// card's `actions` by id, and/or `text` when the card takes `input`. The reply herdr writes
-/// carries `revision`, the SHA-256 of the card as it was answered: every delivery of it
+/// card's `actions` by id, `text` in their own words, `images`, or an action with either. Any
+/// card that asks something (`actions` or `input`) takes all of them, `input` or not; one that
+/// asks nothing takes no answer. The reply herdr writes carries `revision`, the SHA-256 of the card as it was answered: every delivery of it
 /// (`reply` in `feed.list`, `feed.reply`, `<id>.reply.json`, `on-reply`'s stdin) says which
 /// card it answers, and a source that rewrote the card since compares it with the one it has.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -455,9 +456,8 @@ pub struct FeedActParams {
     /// Images the owner answers with. The reply (`reply` in `feed.list`, what `on-reply` and
     /// `feed.reply` get) lists them as `images: [{sha256, mime, size, name, path}]`, `path`
     /// where herdr keeps each on this machine; `feed.image` serves them with `token` the
-    /// answer's and `id` the card's (or the answer's `<id>/<answer>`). A card answered by a
-    /// script that takes only its choices takes no images (`invalid_params`), as it takes no
-    /// text. At most 4 uploads made with `feed.upload_chunk`, each a
+    /// answer's and `id` the card's (or the answer's `<id>/<answer>`). They need no action or
+    /// text beside them. At most 4 uploads made with `feed.upload_chunk`, each a
     /// whole PNG or JPEG of at most 5 MiB. herdr keeps them in its own state folder before the
     /// record that names them is written, and as long as a record names them; the uploads go
     /// once it is done, and stay staged when it is refused, to be sent again. A client has an

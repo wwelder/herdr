@@ -3480,7 +3480,7 @@
           "type": "object"
         },
         "FeedActParams": {
-          "description": "Parameters for `feed.act` — the owner answers card `id` of `source`: one of the\ncard's `actions` by id, and/or `text` when the card takes `input`. The reply herdr writes\ncarries `revision`, the SHA-256 of the card as it was answered: every delivery of it\n(`reply` in `feed.list`, `feed.reply`, `<id>.reply.json`, `on-reply`'s stdin) says which\ncard it answers, and a source that rewrote the card since compares it with the one it has.",
+          "description": "Parameters for `feed.act` — the owner answers card `id` of `source`: one of the\ncard's `actions` by id, `text` in their own words, `images`, or an action with either. Any\ncard that asks something (`actions` or `input`) takes all of them, `input` or not; one that\nasks nothing takes no answer. The reply herdr writes carries `revision`, the SHA-256 of the card as it was answered: every delivery of it\n(`reply` in `feed.list`, `feed.reply`, `<id>.reply.json`, `on-reply`'s stdin) says which\ncard it answers, and a source that rewrote the card since compares it with the one it has.",
           "properties": {
             "action": {
               "type": [
@@ -3499,7 +3499,7 @@
               "type": "string"
             },
             "images": {
-              "description": "Images the owner answers with. The reply (`reply` in `feed.list`, what `on-reply` and\n`feed.reply` get) lists them as `images: [{sha256, mime, size, name, path}]`, `path`\nwhere herdr keeps each on this machine; `feed.image` serves them with `token` the\nanswer's and `id` the card's (or the answer's `<id>/<answer>`). A card answered by a\nscript that takes only its choices takes no images (`invalid_params`), as it takes no\ntext. At most 4 uploads made with `feed.upload_chunk`, each a\nwhole PNG or JPEG of at most 5 MiB. herdr keeps them in its own state folder before the\nrecord that names them is written, and as long as a record names them; the uploads go\nonce it is done, and stay staged when it is refused, to be sent again. A client has an\nupload only from a server that answered `feed.upload_chunk`, which an older server\nrefuses, so an older server never gets images it would ignore. What was kept is in the\nresult, should the server change between the upload and the action.",
+              "description": "Images the owner answers with. The reply (`reply` in `feed.list`, what `on-reply` and\n`feed.reply` get) lists them as `images: [{sha256, mime, size, name, path}]`, `path`\nwhere herdr keeps each on this machine; `feed.image` serves them with `token` the\nanswer's and `id` the card's (or the answer's `<id>/<answer>`). They need no action or\ntext beside them. At most 4 uploads made with `feed.upload_chunk`, each a\nwhole PNG or JPEG of at most 5 MiB. herdr keeps them in its own state folder before the\nrecord that names them is written, and as long as a record names them; the uploads go\nonce it is done, and stay staged when it is refused, to be sent again. A client has an\nupload only from a server that answered `feed.upload_chunk`, which an older server\nrefuses, so an older server never gets images it would ignore. What was kept is in the\nresult, should the server change between the upload and the action.",
               "items": {
                 "$ref": "#/schemas/request/$defs/FeedImageUpload"
               },

@@ -17031,7 +17031,7 @@
           "type": "string"
         },
         "FeedRequest": {
-          "description": "One request the owner opened with `feed.create`, as herdr keeps it: written once and never\nchanged. Its reference is `owner/<request>`, which the card a source publishes for it\ncarries as its `from`; herdr serves that card as it serves any other and decides nothing\nfrom `from`.",
+          "description": "One request the owner opened with `feed.create`, as herdr keeps it: written once and never\nchanged. Its reference is `owner/<request>`, which the card a source publishes for it\ncarries as its `from`; herdr serves that card as it serves any other, and `feed.list` leaves\nthe request out while such a card is on disk.",
           "properties": {
             "at": {
               "description": "When the owner sent it (RFC 3339, UTC).",
@@ -20961,7 +20961,7 @@
                   ]
                 },
                 "requests": {
-                  "description": "The requests the owner opened (`feed.create`), the newest 50 kept, newest first;\n`feed.requests` serves all kept. Sent, empty or not, by a server that keeps them,\nwhich also serves `feed.create`, `feed.requests` and the `feed.changed`\nsubscription: a client offers them only then. Absent from an older server.",
+                  "description": "The requests the owner opened (`feed.create`) that no card on disk was published for\n(its `from` is `owner/<request>`), whether or not that card is in `cards`: the newest\n50, newest first. `feed.requests` serves all kept. Sent, empty or not, by a server that keeps them,\nwhich also serves `feed.create`, `feed.requests` and the `feed.changed`\nsubscription: a client offers them only then. Absent from an older server.",
                   "items": {
                     "$ref": "#/schemas/success_response/$defs/FeedRequest"
                   },
@@ -21006,7 +21006,7 @@
               "type": "object"
             },
             {
-              "description": "`feed.requests`: every request kept, newest first.",
+              "description": "`feed.requests`: every request kept, newest first, taken on by a card or not.",
               "properties": {
                 "requests": {
                   "items": {

@@ -210,8 +210,9 @@ pub enum ResponseResult {
         /// absent when all are listed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         messages_error: Option<String>,
-        /// The requests the owner opened (`feed.create`), the newest 50 kept, newest first;
-        /// `feed.requests` serves all kept. Sent, empty or not, by a server that keeps them,
+        /// The requests the owner opened (`feed.create`) that no card on disk was published for
+        /// (its `from` is `owner/<request>`), whether or not that card is in `cards`: the newest
+        /// 50, newest first. `feed.requests` serves all kept. Sent, empty or not, by a server that keeps them,
         /// which also serves `feed.create`, `feed.requests` and the `feed.changed`
         /// subscription: a client offers them only then. Absent from an older server.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -235,7 +236,7 @@ pub enum ResponseResult {
     FeedCreated {
         request: FeedRequest,
     },
-    /// `feed.requests`: every request kept, newest first.
+    /// `feed.requests`: every request kept, newest first, taken on by a card or not.
     FeedRequests {
         requests: Vec<FeedRequest>,
     },

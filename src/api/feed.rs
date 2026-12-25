@@ -180,10 +180,21 @@ pub(crate) fn start_ticker(hub: EventHub) {
 /// file names the same id): then the card is the one served.
 /// Active answers do not age out. Done receipts and legacy answers are listed for
 /// [`ANSWERED_KEEP`]. The cap on ordinary timeline cards does not hide unresolved answers.
-pub(crate) fn list(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
+///
+/// Also the owner's requests some card on disk was published for ([`requests::Taken`]): any
+/// card, one too old or past [`MAX_CARDS`] to be listed too.
+fn list_and_taken(dir: &Path, now: OffsetDateTime) -> (Vec<FeedCardInfo>, requests::Taken) {
     let oldest = now.unix_timestamp() - ANSWERED_KEEP.as_secs() as i64;
     let mut found = scan_dated(dir);
     let managed = receipts::all(dir);
+    let mut taken = requests::Taken::default();
+    for text in found
+        .iter()
+        .filter_map(|(_, card)| card.card.as_deref())
+        .chain(managed.saved.iter().map(receipts::Saved::card))
+    {
+        taken.note(text);
+    }
     let answered = receipts::reconcile(dir, &managed, &mut found, now);
     // The answers the scripts' own cards carry now, by source, card and answer id.
     let live: std::collections::HashSet<(String, String, String)> = found
@@ -203,6 +214,9 @@ pub(crate) fn list(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
     for source in names(dir) {
         let source_dir = dir.join(&source);
         for (modified, mut card, answer) in scan_kept(&source_dir, &source) {
+            if let Some(text) = &card.card {
+                taken.note(text);
+            }
             let fresh = answer_time(&answer).is_some_and(|at| at > oldest);
             if fresh && !live.contains(&(source.clone(), card.id.clone(), answer.clone())) {
                 card.id = format!("{}/{answer}", card.id);
@@ -236,7 +250,7 @@ pub(crate) fn list(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
     }
     found.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
     let mut ordinary = 0;
-    found
+    let cards = found
         .into_iter()
         .filter(|(_, card)| {
             if receipts::active(card.state) {
@@ -260,7 +274,14 @@ pub(crate) fn list(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
             }
             card
         })
-        .collect()
+        .collect();
+    (cards, taken)
+}
+
+/// The cards of [`list_and_taken`].
+#[cfg(test)]
+fn list(dir: &Path, now: OffsetDateTime) -> Vec<FeedCardInfo> {
+    list_and_taken(dir, now).0
 }
 
 /// The answered cards herdr kept for the source in `source_dir`, each with when its card was
@@ -984,11 +1005,11 @@ pub(crate) fn messages_response(request_id: String, params: &FeedMessagesParams)
 pub(crate) fn list_response(request_id: String) -> String {
     let dir = feeds_dir();
     let now = OffsetDateTime::now_utc();
-    let cards = list(&dir, now);
+    let (cards, taken) = list_and_taken(&dir, now);
     // One wait, a few seconds, for all the owner's words the listing carries.
     let deadline = Instant::now() + messages::LOCK_WAIT;
     let (messages, messages_error) = messages::listed(&messages_dir(), &cards, now, deadline);
-    let (requests, requests_error) = requests::listed(&requests_dir(), now, deadline);
+    let (requests, requests_error) = requests::listed(&requests_dir(), &taken, now, deadline);
     let (orders, orders_error) = orders::listed(&orders_dir(), deadline);
     serde_json::to_string(&SuccessResponse {
         id: request_id,
@@ -1151,7 +1172,8 @@ pub(crate) fn orders_response(request_id: String) -> String {
     .expect("feed.orders response serializes")
 }
 
-/// `feed.requests`: every request the owner opened that herdr keeps ([`requests`]).
+/// `feed.requests`: every request the owner opened that herdr keeps, taken on or not
+/// ([`requests`]).
 pub(crate) fn requests_response(request_id: String) -> String {
     match requests::all(&requests_dir(), OffsetDateTime::now_utc()) {
         Ok(requests) => serde_json::to_string(&SuccessResponse {

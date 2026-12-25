@@ -5,8 +5,10 @@
 //! keeps it once, in its own state folder ([`super::requests_dir`]), never in a source's
 //! folder, and never changes it. herdr runs and wakes nothing for one: a source reads the
 //! requests (`feed.requests`, `feed.list`) and takes one on by publishing a card of its own
-//! whose `from` is `owner/<request>`. herdr serves that card as any other and decides nothing
-//! from it, so a request is never marked taken: it stays as the owner sent it.
+//! whose `from` is `owner/<request>`. herdr serves that card as any other and marks nothing on
+//! the request, which stays as the owner sent it; `feed.list` leaves out a request while any
+//! card on disk was published for it ([`Taken`]), listed or not, and `feed.requests` serves
+//! it all the same.
 //!
 //! The store is one folder of the owner's, `<store>/<token>.json`, made and checked as the
 //! message store is ([`own_store`]), with one lock, `.lock`, taken the same way
@@ -16,9 +18,10 @@
 //!
 //! The requests kept are those sent within [`KEEP_SECS`](super::messages::KEEP_SECS), and
 //! of those the newest [`MAX_KEPT`] ([`current`]); `feed.list` carries the newest
-//! [`LIST_MAX`] of them. Those past the newest go when a request is next opened, and every
+//! [`LIST_MAX`] of them no card has taken on. Those past the newest go when a request is next opened, and every
 //! other on the tick.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -39,7 +42,7 @@ const TITLE_MAX_CHARS: usize = 200;
 const BODY_MAX_CHARS: usize = 4000;
 /// The most requests kept: the newest.
 const MAX_KEPT: usize = 200;
-/// The most requests `feed.list` carries: the newest. `feed.requests` serves all kept.
+/// The most requests `feed.list` carries: the newest not taken on. `feed.requests` serves all kept.
 const LIST_MAX: usize = 50;
 /// The largest record read back: the title and body fit well within it.
 const RECORD_MAX_BYTES: u64 = 64 * 1024;
@@ -227,11 +230,38 @@ fn unreadable(err: std::io::Error) -> String {
     format!("requests can't be read: {err}")
 }
 
-/// What `feed.list` carries of the requests at `now`: the newest [`LIST_MAX`], newest first,
-/// and why they can't be listed, when they can't, read by `deadline`. Always some: this host
+/// The requests cards were published for: the `<request>` of each card's `from`,
+/// `owner/<request>`.
+#[derive(Debug, Default)]
+pub(super) struct Taken(HashSet<String>);
+
+impl Taken {
+    /// Notes the request the card `text` was published for, when it names one. Space around
+    /// `from` is not part of it.
+    pub(super) fn note(&mut self, text: &str) {
+        // Most cards name none: they are not parsed.
+        if !text.contains("\"from\"") {
+            return;
+        }
+        let Ok(card) = serde_json::from_str::<serde_json::Value>(text) else {
+            return;
+        };
+        let request = card["from"]
+            .as_str()
+            .and_then(|from| from.trim().split_once('/'))
+            .filter(|(owner, _)| *owner == super::changes::OWNER);
+        if let Some((_, request)) = request {
+            self.0.insert(request.to_owned());
+        }
+    }
+}
+
+/// What `feed.list` carries of the requests at `now`: the newest [`LIST_MAX`] not `taken`,
+/// newest first, and why they can't be listed, when they can't, read by `deadline`. Always some: this host
 /// keeps requests.
 pub(super) fn listed(
     store: &Path,
+    taken: &Taken,
     now: OffsetDateTime,
     deadline: Instant,
 ) -> (Option<Vec<FeedRequest>>, Option<String>) {
@@ -240,6 +270,7 @@ pub(super) fn listed(
             Some(
                 records
                     .into_iter()
+                    .filter(|record| !taken.0.contains(&record.request))
                     .take(LIST_MAX)
                     .map(Record::info)
                     .collect(),

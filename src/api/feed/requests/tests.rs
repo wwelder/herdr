@@ -39,7 +39,21 @@ impl Feed {
     }
 
     fn listing(&self, at: OffsetDateTime) -> (Option<Vec<FeedRequest>>, Option<String>) {
-        listed(&self.store, at, Instant::now() + LOCK_WAIT)
+        let (_, taken) = crate::api::feed::list_and_taken(&self.feeds, at);
+        listed(&self.store, &taken, at, Instant::now() + LOCK_WAIT)
+    }
+
+    /// Writes `text` at `path` in source `fleet`'s folder, last written `at`.
+    fn write(&self, path: &str, text: &str, at: OffsetDateTime) {
+        let path = self.feeds.join("fleet").join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(at.into())
+            .unwrap();
     }
 
     fn all(&self, at: OffsetDateTime) -> Result<Vec<FeedRequest>, ErrorBody> {
@@ -233,6 +247,86 @@ fn requests_are_served_newest_first_and_the_listing_carries_the_newest() {
     let (listed, error) = feed.listing(later(1));
     assert_eq!(error, None);
     assert_eq!(listed.unwrap(), all[..LIST_MAX]);
+}
+
+#[test]
+fn the_listing_leaves_out_a_request_any_card_on_disk_took_on() {
+    let feed = Feed::new();
+    let [live, spaced, kept, aged, receipt, waiting] =
+        ["live", "spaced", "kept", "aged", "receipt", "waiting"]
+            .map(|title| feed.open(title, now()));
+    let card = |from: &str| serde_json::json!({"title": "t", "from": from}).to_string();
+    let of = |request: &FeedRequest| card(&format!("owner/{}", request.request));
+    let old = later(-3600);
+    // The publishers' own cards.
+    feed.write("live.json", &of(&live), old);
+    let padded = card(&format!(" owner/{}\n", spaced.request));
+    feed.write("spaced.json", &padded, old);
+    // herdr's copies of answered cards, one answered too long ago to be listed.
+    for (request, id, answered) in [(&kept, "kept", -3600), (&aged, "aged", -40 * 24 * 3600)] {
+        let answer = format!("{}-{:016x}", later(answered).unix_timestamp(), 1);
+        let reply = serde_json::json!({"answer": answer, "at": stamp(later(answered))});
+        let name = format!(".herdr/{answer}@{id}");
+        feed.write(&format!("{name}.json"), &of(request), old);
+        feed.write(&format!("{name}.reply.json"), &reply.to_string(), old);
+    }
+    // An answer in receipt mode, done.
+    let answer = format!("{}-{:016x}", old.unix_timestamp(), 2);
+    let name = format!(".herdr/receipts/{answer}@receipt");
+    let saved = serde_json::json!({
+        "v": 1, "source": "fleet", "id": "receipt", "generation": "g1", "answer": answer,
+        "sequence": 1, "wake": false, "modified": std::time::SystemTime::from(old),
+        "card": of(&receipt),
+        "reply": serde_json::json!({"answer": answer, "at": stamp(old)}).to_string(),
+    });
+    feed.write(&format!("{name}.json"), &saved.to_string(), old);
+    let done = serde_json::json!({
+        "status": "done", "text": "done", "by": "fleet", "at": stamp(old),
+    });
+    feed.write(&format!("{name}.receipt"), &done.to_string(), old);
+    // Cards that take on nothing: no owner's request, no text, no JSON.
+    let bare = card(&waiting.request);
+    let other = card(&format!("fleet/{}", waiting.request));
+    for (id, text) in [
+        ("bare", bare.as_str()),
+        ("other", other.as_str()),
+        ("number", r#"{"from":7}"#),
+        ("broken", r#"{"from":"#),
+    ] {
+        feed.write(&format!("{id}.json"), text, old);
+    }
+    let cards = || crate::api::feed::list(&feed.feeds, now());
+    let served = |id: &str| cards().iter().any(|card| card.id.starts_with(id));
+    assert!(["live", "spaced", "kept", "receipt"]
+        .into_iter()
+        .all(served));
+    assert!(!served("aged"));
+    assert_eq!(titles(&feed.listing(now()).0.unwrap()), ["waiting"]);
+    // Newer cards push every one of them out of the listing: the requests stay taken.
+    for n in 0..crate::api::feed::MAX_CARDS {
+        feed.write(&format!("new{n}.json"), r#"{"title":"new"}"#, now());
+    }
+    assert_eq!(cards().len(), crate::api::feed::MAX_CARDS);
+    assert!(cards().iter().all(|card| card.id.starts_with("new")));
+    assert_eq!(titles(&feed.listing(now()).0.unwrap()), ["waiting"]);
+    // `feed.requests` serves them all.
+    assert_eq!(feed.all(now()).unwrap().len(), 6);
+    // A request no card on disk names any more waits again.
+    std::fs::remove_file(feed.feeds.join("fleet").join("live.json")).unwrap();
+    assert_eq!(feed.listing(now()).0.unwrap().len(), 2);
+}
+
+#[test]
+fn requests_taken_on_leave_room_in_the_listing_for_older_ones() {
+    let feed = Feed::new();
+    feed.open("waiting", now());
+    for n in 0..LIST_MAX {
+        let request = feed.open("taken", later(n as i64 + 1));
+        let card = serde_json::json!({"from": format!("owner/{}", request.request)});
+        feed.write(&format!("c{n}.json"), &card.to_string(), now());
+    }
+    let at = later(LIST_MAX as i64 + 1);
+    assert_eq!(titles(&feed.listing(at).0.unwrap()), ["waiting"]);
 }
 
 #[test]

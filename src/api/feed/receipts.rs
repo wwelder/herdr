@@ -83,6 +83,11 @@ pub(super) struct Store {
 pub(super) type Answered = std::collections::HashMap<(String, String, String), String>;
 
 impl Saved {
+    /// The card as the owner answered it.
+    pub(super) fn card(&self) -> &str {
+        &self.card
+    }
+
     /// The card text its history is read from: the live card while its publisher keeps it
     /// under the generation answered, as current as the publisher wrote it, so a step written
     /// after the answer (a reply to the owner's message, say) shows; otherwise the card as the

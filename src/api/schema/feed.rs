@@ -196,8 +196,8 @@ pub struct FeedCreateParams {
 
 /// One request the owner opened with `feed.create`, as herdr keeps it: written once and never
 /// changed. Its reference is `owner/<request>`, which the card a source publishes for it
-/// carries as its `from`; herdr serves that card as it serves any other and decides nothing
-/// from `from`.
+/// carries as its `from`; herdr serves that card as it serves any other, and `feed.list` leaves
+/// the request out while such a card is on disk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FeedRequest {
     /// The request's token, unique to it.

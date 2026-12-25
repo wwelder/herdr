@@ -48,10 +48,16 @@ pub(super) fn payload_body(notification: &PushNotification) -> String {
         session
             .as_deref()
             .unwrap_or(crate::session::DEFAULT_SESSION_NAME),
+        crate::persist::machine::get_or_create,
     )
 }
 
-fn payload_body_in(notification: &PushNotification, session: &str) -> String {
+/// `machine_id` is read only for a `Feed` alert.
+fn payload_body_in(
+    notification: &PushNotification,
+    session: &str,
+    machine_id: impl FnOnce() -> String,
+) -> String {
     let mut payload = serde_json::json!({
         "aps": {
             "alert": {
@@ -80,6 +86,9 @@ fn payload_body_in(notification: &PushNotification, session: &str) -> String {
         None if notification.kind == PushKind::Feed => {
             if let Some(feed) = &notification.feed {
                 payload["feed"] = serde_json::json!(feed.card);
+                // The `origin_machine_id` this server reports in `agent.list`, so HerdrUp
+                // opens the card on the machine that sent it.
+                payload["feed_machine"] = serde_json::json!(machine_id());
                 if let Some(generation) = &feed.generation {
                     payload["feed_generation"] = serde_json::json!(generation);
                 }
@@ -466,6 +475,10 @@ mod tests {
         }
     }
 
+    fn machine() -> String {
+        "machine_test".into()
+    }
+
     #[test]
     fn payload_body_carries_alert_sound_and_public_ids() {
         let payload: serde_json::Value =
@@ -533,11 +546,13 @@ mod tests {
     #[test]
     fn payload_body_names_the_sending_session() {
         let named: serde_json::Value =
-            serde_json::from_str(&payload_body_in(&sample_notification(), "bot-r")).unwrap();
+            serde_json::from_str(&payload_body_in(&sample_notification(), "bot-r", machine))
+                .unwrap();
         assert_eq!(named["session"], "bot-r");
         assert_eq!(named["pane_id"], "w1-1");
         let default: serde_json::Value =
-            serde_json::from_str(&payload_body_in(&sample_notification(), "default")).unwrap();
+            serde_json::from_str(&payload_body_in(&sample_notification(), "default", machine))
+                .unwrap();
         assert_eq!(default["session"], "default");
     }
 
@@ -624,9 +639,10 @@ mod tests {
             overdue_answer: None,
         });
         let normal: serde_json::Value =
-            serde_json::from_str(&payload_body_in(&notification, "default")).unwrap();
+            serde_json::from_str(&payload_body_in(&notification, "default", machine)).unwrap();
         assert_eq!(normal["feed"], "fleet/q-1");
         assert_eq!(normal["feed_generation"], "g-7");
+        assert_eq!(normal["feed_machine"], "machine_test");
         assert!(normal.get("feed_overdue").is_none());
         assert_eq!(normal["pending_cards"], 3);
         assert_eq!(
@@ -642,11 +658,33 @@ mod tests {
         assert!(normal["aps"].get("interruption-level").is_none());
         notification.feed.as_mut().unwrap().urgent = true;
         let payload: serde_json::Value =
-            serde_json::from_str(&payload_body_in(&notification, "default")).unwrap();
+            serde_json::from_str(&payload_body_in(&notification, "default", machine)).unwrap();
         assert_eq!(payload["feed"], "fleet/q-1");
         assert_eq!(payload["aps"]["interruption-level"], "time-sensitive");
         assert!(payload.get("gram").is_none());
         assert!(payload.get("kind").is_none());
+    }
+
+    #[test]
+    fn only_feed_alerts_name_this_servers_origin_machine_id() {
+        let mut notification = sample_notification();
+        let agent: serde_json::Value = serde_json::from_str(&payload_body(&notification)).unwrap();
+        assert!(agent.get("feed_machine").is_none());
+        notification.kind = PushKind::Feed;
+        notification.feed = Some(super::super::PushFeed {
+            card: "fleet/q-1".into(),
+            generation: None,
+            urgent: false,
+            pending: 1,
+            overdue_answer: None,
+        });
+        let feed: serde_json::Value = serde_json::from_str(&payload_body(&notification)).unwrap();
+        assert_eq!(
+            feed["feed_machine"],
+            crate::persist::machine::get_or_create()
+        );
+        assert_eq!(feed["feed"], "fleet/q-1");
+        assert!(feed.get("feed_generation").is_none());
     }
 
     #[test]
@@ -661,11 +699,12 @@ mod tests {
             overdue_answer: Some("answer".into()),
         });
         let payload: serde_json::Value =
-            serde_json::from_str(&payload_body_in(&notification, "default")).unwrap();
+            serde_json::from_str(&payload_body_in(&notification, "default", machine)).unwrap();
         assert_eq!(payload["feed"], "fleet/q/answer");
         assert_eq!(payload["feed_overdue"], true);
         assert_eq!(payload["feed_answer"], "answer");
         assert_eq!(payload["feed_generation"], "g-1");
+        assert_eq!(payload["feed_machine"], "machine_test");
         assert_eq!(payload["aps"]["badge"], 0);
         assert!(payload["aps"].get("category").is_none());
         assert!(payload.get("herdr_ask").is_none());

@@ -239,21 +239,32 @@ impl Taken {
     /// Notes the request the card `text` was published for, when it names one. Space around
     /// `from` is not part of it.
     pub(super) fn note(&mut self, text: &str) {
-        // Most cards name none: they are not parsed.
-        if !text.contains("\"from\"") {
-            return;
-        }
-        let Ok(card) = serde_json::from_str::<serde_json::Value>(text) else {
-            return;
-        };
-        let request = card["from"]
-            .as_str()
-            .and_then(|from| from.trim().split_once('/'))
-            .filter(|(owner, _)| *owner == super::changes::OWNER);
-        if let Some((_, request)) = request {
-            self.0.insert(request.to_owned());
-        }
+        self.0.extend(taken_by(text));
     }
+}
+
+/// The request the card `text` was published for, when it names one: its token.
+pub(super) fn taken_by(text: &str) -> Option<String> {
+    // Most cards name none: they are not parsed.
+    if !text.contains("\"from\"") {
+        return None;
+    }
+    let card = serde_json::from_str::<serde_json::Value>(text).ok()?;
+    let (owner, request) = card["from"].as_str()?.trim().split_once('/')?;
+    (owner == super::changes::OWNER).then(|| request.to_owned())
+}
+
+/// The source request `token` was sent to, while it is kept in `store`; none for anything
+/// else. Read without the store's lock: a record is written whole and never changed.
+pub(super) fn sent_to(
+    store: &Path,
+    token: &str,
+    now: OffsetDateTime,
+) -> std::io::Result<Option<String>> {
+    if !is_token(token) || expired(token, now) || !crate::platform::own_folder(store)? {
+        return Ok(None);
+    }
+    Ok(read(&store.join(record_name(token)), token)?.map(|record| record.source))
 }
 
 /// What `feed.list` carries of the requests at `now`: the newest [`LIST_MAX`] not `taken`,

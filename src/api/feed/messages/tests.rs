@@ -26,6 +26,7 @@ impl Feed {
         discuss(
             &self.feeds,
             &self.store,
+            &self.requests(),
             &params(source, id, text),
             None,
             at,
@@ -33,10 +34,22 @@ impl Feed {
         .unwrap()
     }
 
+    /// herdr's request store.
+    fn requests(&self) -> PathBuf {
+        self.root.join("state").join("feed-requests")
+    }
+
     fn refused(&self, params: &FeedDiscussParams) -> String {
-        discuss(&self.feeds, &self.store, params, None, now())
-            .unwrap_err()
-            .code
+        discuss(
+            &self.feeds,
+            &self.store,
+            &self.requests(),
+            params,
+            None,
+            now(),
+        )
+        .unwrap_err()
+        .code
     }
 
     fn about(
@@ -45,14 +58,16 @@ impl Feed {
         id: &str,
         at: OffsetDateTime,
     ) -> Result<Vec<FeedMessage>, ErrorBody> {
-        about(&self.store, source, id, at)
+        about(&self.feeds, &self.store, &self.requests(), source, id, at)
     }
 
     /// What `feed.list` says of messages at `at`.
     fn listing(&self, at: OffsetDateTime) -> (Option<Vec<FeedMessage>>, Option<String>) {
         listed(
             &self.store,
+            &self.requests(),
             &list(&self.feeds, at),
+            &[],
             at,
             Instant::now() + LOCK_WAIT,
         )
@@ -222,6 +237,7 @@ fn a_message_answers_nothing_and_changes_no_card() {
     let message = discuss(
         &feed.feeds,
         &feed.store,
+        &feed.requests(),
         &FeedDiscussParams {
             generation: Some("g1".to_owned()),
             ..params("fleet", "q", "Why staging first?")
@@ -566,7 +582,14 @@ fn only_the_listed_cards_messages_are_listed() {
     feed.say("kg", "r", "about r", later(1));
     feed.say("fleet", "q", "about fleet's q", later(2));
     let cards = list(&feed.feeds, now());
-    let (messages, error) = listed(&feed.store, &cards, now(), Instant::now() + LOCK_WAIT);
+    let (messages, error) = listed(
+        &feed.store,
+        &feed.requests(),
+        &cards,
+        &[],
+        now(),
+        Instant::now() + LOCK_WAIT,
+    );
     assert_eq!(error, None);
     assert_eq!(
         texts(&messages.unwrap()),
@@ -581,9 +604,16 @@ fn only_the_listed_cards_messages_are_listed() {
     only.id = "q/1800000000-00000000000000ab".to_owned();
     assert_eq!(
         texts(
-            &listed(&feed.store, &[only], now(), Instant::now() + LOCK_WAIT)
-                .0
-                .unwrap()
+            &listed(
+                &feed.store,
+                &feed.requests(),
+                &[only],
+                &[],
+                now(),
+                Instant::now() + LOCK_WAIT
+            )
+            .0
+            .unwrap()
         ),
         ["about q"]
     );
@@ -796,6 +826,7 @@ fn a_store_that_cant_be_read_is_said_and_takes_no_message() {
     assert!(discuss(
         &feed.feeds,
         &feed.store,
+        &feed.requests(),
         &params("kg", "q", "hi"),
         None,
         now()
@@ -878,7 +909,14 @@ fn any_card_feed_list_lists_takes_messages_however_long_its_id() {
         assert_eq!((message.source.as_str(), message.id.as_str()), (source, id));
         assert_eq!(texts(&feed.about(source, id, now()).unwrap()), ["about it"]);
     }
-    let (messages, error) = listed(&feed.store, &cards, now(), Instant::now() + LOCK_WAIT);
+    let (messages, error) = listed(
+        &feed.store,
+        &feed.requests(),
+        &cards,
+        &[],
+        now(),
+        Instant::now() + LOCK_WAIT,
+    );
     assert_eq!(error, None);
     assert_eq!(messages.unwrap().len(), 2);
     // Each name in the store is short whatever the source or card.
@@ -924,6 +962,7 @@ fn a_card_shows_only_its_newest_messages_wherever_they_are_read() {
         discuss(
             &feed.feeds,
             &feed.store,
+            &feed.requests(),
             &params("kg", "q", "late"),
             None,
             later(-60)
@@ -1006,9 +1045,9 @@ fn a_reader_reads_the_store_whole_never_halfway_through_a_change() {
     let held = feed.hold("kg");
     let (sent, read) = std::sync::mpsc::channel();
     let reader = {
-        let store = feed.store.clone();
+        let (feeds, store, requests) = (feed.feeds.clone(), feed.store.clone(), feed.requests());
         std::thread::spawn(move || {
-            let _ = sent.send(about(&store, "kg", "q", now()));
+            let _ = sent.send(about(&feeds, &store, &requests, "kg", "q", now()));
         })
     };
     assert!(
@@ -1097,7 +1136,14 @@ fn only_a_regular_file_of_the_owners_is_opened_as_a_record() {
 fn a_host_that_keeps_messages_always_says_so_in_the_listing() {
     let feed = Feed::new();
     assert_eq!(
-        listed(&feed.store, &[], now(), Instant::now() + LOCK_WAIT),
+        listed(
+            &feed.store,
+            &feed.requests(),
+            &[],
+            &[],
+            now(),
+            Instant::now() + LOCK_WAIT
+        ),
         (Some(Vec::new()), None)
     );
     legacy(&feed, "kg");
@@ -1301,4 +1347,59 @@ fn a_lock_restored_read_only_still_lets_messages_be_read() {
         assert_eq!(feed.refused(&params("kg", "q", "hi")), "feed_write_failed");
     }
     assert_eq!(texts(&feed.about("kg", "q", now()).unwrap()), ["kept"]);
+}
+
+#[test]
+fn a_message_on_a_request_waits_with_it_and_goes_with_the_card_that_takes_it_on() {
+    let feed = Feed::new();
+    for source in ["fleet", "kg"] {
+        std::fs::create_dir_all(feed.feeds.join(source)).unwrap();
+    }
+    let request = requests::create(
+        &feed.feeds,
+        &feed.requests(),
+        &crate::api::schema::FeedCreateParams {
+            source: "fleet".into(),
+            title: "look into it".into(),
+            body: String::new(),
+            images: None,
+        },
+        None,
+        now(),
+    )
+    .unwrap();
+    let token = request.request.clone();
+    // Nothing has taken it on: it takes a message, listed while the request is.
+    let early = feed.say("fleet", &token, "and this too", later(1));
+    assert_eq!((&early.source, &early.id), (&request.source, &token));
+    assert_eq!(feed.about("fleet", &token, now()).unwrap(), [early.clone()]);
+    let listing = |waiting: &[FeedRequest]| {
+        let cards = list(&feed.feeds, now());
+        let by = Instant::now() + LOCK_WAIT;
+        let (messages, error) = listed(&feed.store, &feed.requests(), &cards, waiting, now(), by);
+        assert_eq!(error, None);
+        messages.unwrap()
+    };
+    assert_eq!(listing(std::slice::from_ref(&request)), [early.clone()]);
+    assert!(listing(&[]).is_empty());
+    // Not one of another source, nor one herdr never kept.
+    let gone = "1800000000-0123456789abcdef";
+    for (source, id) in [
+        ("kg", token.as_str()),
+        ("fleet", gone),
+        ("fleet", "../fleet"),
+    ] {
+        assert!(["feed_card_not_found", "invalid_params"]
+            .contains(&feed.refused(&params(source, id, "x")).as_str()));
+    }
+    // A card takes it on, here another source's: the message is read with the card's own, and
+    // so is one a device that still showed the request sends after.
+    let card = serde_json::json!({"title": "on it", "from": format!("owner/{token}")});
+    std::fs::write(feed.feeds.join("kg").join("q.json"), card.to_string()).unwrap();
+    let own = feed.say("kg", "q", "about the card", later(2));
+    let late = feed.say("fleet", &token, "sent as it was taken", later(3));
+    let all = [early.clone(), own, late.clone()];
+    assert_eq!(feed.about("kg", "q", now()).unwrap(), all);
+    assert_eq!(listing(&[]), all);
+    assert_eq!(feed.about("fleet", &token, now()).unwrap(), [early, late]);
 }

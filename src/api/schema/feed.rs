@@ -112,7 +112,9 @@ pub struct FeedHistoryStep {
 /// logged and not tried again.
 /// `id` is the card's id as `feed.list` lists it, up to any `/`: herdr must know the card (its
 /// file, its waiting question, an answer herdr kept for it, or the card as herdr kept it with
-/// an answer), or it is `feed_card_not_found`. `text` is at most 4000 characters; `generation` is the question the
+/// an answer), or it is `feed_card_not_found`. It may also be the token of a request herdr keeps
+/// (`feed.create`), with the source it was sent to: the message keeps that `id`, and is served
+/// with the request while it waits and with the card published for it after. `text` is at most 4000 characters; `generation` is the question the
 /// owner saw, when the card has one. A card keeps its newest 200 messages: the 201st takes
 /// the oldest's place, and one sent with the clock behind 200 newer ones is refused
 /// (`feed_write_failed`), as is one whose store is busy for more than a few seconds. herdr
@@ -136,7 +138,8 @@ pub struct FeedDiscussParams {
 }
 
 /// Parameters for `feed.messages`: the owner's messages about card `id` of `source`,
-/// oldest first. A source whose messages can't be read, or are busy for more than a few
+/// oldest first, with those about the request its file says it was published for; or about
+/// request `id` alone. A source whose messages can't be read, or are busy for more than a few
 /// seconds, is `feed_read_failed`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FeedMessagesParams {
@@ -152,7 +155,8 @@ pub struct FeedMessagesParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FeedMessage {
     pub source: String,
-    /// The card's own id (`id` in `feed.list`, up to any `/`).
+    /// The card's own id (`id` in `feed.list`, up to any `/`), or the token of the request the
+    /// owner said it about.
     pub id: String,
     /// The message's token, unique to it.
     pub message: String,

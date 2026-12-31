@@ -1,5 +1,6 @@
 //! The owner's messages about a card: what the owner says with `feed.discuss` without
-//! answering it, a discussion on a card still open or a follow-up on one answered or done.
+//! answering it, a discussion on a card still open or a follow-up on one answered or done,
+//! or on a request of his no card has taken on yet ([`super::requests`]).
 //!
 //! The owner's words are herdr's, what an agent did is its publisher's. herdr keeps each
 //! message once, in its own state folder ([`super::messages_dir`]), never in a source's
@@ -9,6 +10,11 @@
 //! ([`super::on_message`]), and nothing else; a publisher also reads its messages
 //! (`feed.messages`, `feed.list`), and replies with a step in its card's `history` whose
 //! `re` is the message's token.
+//!
+//! A message on a request is kept as one about a card is, its card's id the request's token
+//! and its source the request's, and stays so: wherever a card published for the request
+//! (`from` is `owner/<request>`) has its messages read, those of the request are with them
+//! ([`of_request`]).
 //!
 //! The store is `<store>/<source>/<token>@<card>.json`, where `<source>` and `<card>` are
 //! digests of the source's name and the card's id ([`key`]): any source and card `feed.list`
@@ -44,10 +50,12 @@ use time::OffsetDateTime;
 
 use super::owner_images::Claimed;
 use super::{
-    answer_id, create_private, error, is_name, private_dir, receipts, stamp, write_private,
-    REPLY_SUFFIX, STATE_DIR,
+    answer_id, create_private, error, is_name, private_dir, receipts, requests, stamp,
+    write_private, REPLY_SUFFIX, STATE_DIR,
 };
-use crate::api::schema::{ErrorBody, FeedCardImage, FeedCardInfo, FeedDiscussParams, FeedMessage};
+use crate::api::schema::{
+    ErrorBody, FeedCardImage, FeedCardInfo, FeedDiscussParams, FeedMessage, FeedRequest,
+};
 
 /// A source's folder's lock.
 pub(super) const LOCK: &str = ".lock";
@@ -445,15 +453,42 @@ fn unreadable(errors: &[String]) -> String {
     format!("messages can't be read for {}", errors.join("; "))
 }
 
+/// Whose messages are also those of the card `text`: the request in the store `requests` it
+/// was published for, as the source it was sent to and its token.
+// ponytail: found by the request's own record, so messages sent on one in its last days stop
+// showing on its card when it goes (after 90 days, or past the newest kept), before they do.
+fn of_request(
+    requests: &Path,
+    text: &str,
+    now: OffsetDateTime,
+) -> std::io::Result<Option<(String, String)>> {
+    let Some(token) = requests::taken_by(text) else {
+        return Ok(None);
+    };
+    Ok(requests::sent_to(requests, &token, now)?.map(|source| (source, token)))
+}
+
 /// The messages at `now` about the cards `feed.list` lists (an entry's card is its `id` up
-/// to any `/`), each card's newest [`LIST_PER_CARD`], oldest first, and why any source's
-/// can't be listed, its sources read by `deadline`. Always some: this host keeps messages.
+/// to any `/`), about the requests of the store `requests` they were published for, and about
+/// those it lists as `waiting`: each card's and request's newest [`LIST_PER_CARD`], oldest
+/// first, and why any source's can't be listed, its sources read by `deadline`. Always some:
+/// this host keeps messages.
 pub(super) fn listed(
     store: &Path,
+    requests: &Path,
     cards: &[FeedCardInfo],
+    waiting: &[FeedRequest],
     now: OffsetDateTime,
     deadline: Instant,
 ) -> (Option<Vec<FeedMessage>>, Option<String>) {
+    let mut taken: Vec<(String, String)> = Vec::new();
+    let mut unlinked = Vec::new();
+    for card in cards {
+        match of_request(requests, card.card.as_deref().unwrap_or_default(), now) {
+            Ok(request) => taken.extend(request),
+            Err(err) => unlinked.push(format!("{}/{}'s request: {err}", card.source, card.id)),
+        }
+    }
     let wanted: HashSet<(&str, &str)> = cards
         .iter()
         .map(|card| {
@@ -463,18 +498,33 @@ pub(super) fn listed(
                 .map_or(card.id.as_str(), |(id, _)| id);
             (card.source.as_str(), id)
         })
+        .chain(
+            taken
+                .iter()
+                .map(|(source, id)| (source.as_str(), id.as_str())),
+        )
+        .chain(
+            waiting
+                .iter()
+                .map(|request| (request.source.as_str(), request.request.as_str())),
+        )
         .collect();
-    let (messages, errors) = gather(store, &wanted, now, deadline, LIST_PER_CARD);
+    let (messages, mut errors) = gather(store, &wanted, now, deadline, LIST_PER_CARD);
+    errors.extend(unlinked);
     (
         Some(messages),
         (!errors.is_empty()).then(|| unreadable(&errors)),
     )
 }
 
-/// `feed.messages`: the messages at `now` about card `id` of `source`, oldest first. A
-/// source whose messages can't be read is an error, never an empty list.
+/// `feed.messages`: the messages at `now` about card `id` of `source` under the Feed's folder
+/// `feeds`, or request `id`, oldest first; a card's with those of the request in `requests` it
+/// was published for, as any file of it says ([`card_files`]). A source whose messages can't be
+/// read is an error, never an empty list.
 pub(super) fn about(
+    feeds: &Path,
     store: &Path,
+    requests: &Path,
     source: &str,
     id: &str,
     now: OffsetDateTime,
@@ -485,7 +535,32 @@ pub(super) fn about(
             "source must be a source's name and id a card's",
         ));
     }
-    let wanted = HashSet::from([(source, id)]);
+    let failed = |err: std::io::Error| {
+        error(
+            "feed_read_failed",
+            format!("couldn't look for the request of {source}/{id}: {err}"),
+        )
+    };
+    let mut taken = HashSet::new();
+    for file in card_files(feeds, source, id).map_err(failed)? {
+        // One that can't be read, or went meanwhile, names no request; `feed.list` says so.
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        // An answer kept in receipt mode holds its card's text as a field.
+        let kept = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|kept| kept["card"].as_str().map(str::to_owned));
+        for text in kept.iter().chain([&text]) {
+            taken.extend(of_request(requests, text, now).map_err(failed)?);
+        }
+    }
+    let mut wanted = HashSet::from([(source, id)]);
+    wanted.extend(
+        taken
+            .iter()
+            .map(|(source, id)| (source.as_str(), id.as_str())),
+    );
     let deadline = Instant::now() + LOCK_WAIT;
     let (messages, errors) = gather(store, &wanted, now, deadline, MAX_PER_CARD);
     if !errors.is_empty() {
@@ -549,14 +624,20 @@ pub(super) fn holds(
 /// are folders.
 type Lookup<'a> = (PathBuf, &'a dyn Fn(&str) -> bool, bool);
 
-/// Whether herdr knows card `id` of `source` under the Feed's folder `feeds`: the card's
-/// file, its waiting question, an answer kept for it (old-style or in receipt mode) or the card's snapshot
-/// (`<token>@<id>.json`, `<token>@<id>`). Which cards take messages. Only reads; an error is
-/// said, not taken for either.
+/// Whether herdr knows card `id` of `source` ([`card_files`]). Which cards take messages.
 fn card_known(feeds: &Path, source: &str, id: &str) -> std::io::Result<bool> {
+    Ok(!card_files(feeds, source, id)?.is_empty())
+}
+
+/// What there is of card `id` of `source` under the Feed's folder `feeds`: the card's
+/// file, its waiting question, the answers kept for it (old-style or in receipt mode) and the card's snapshots
+/// (`<token>@<id>.json`, `<token>@<id>`, a folder). Only reads; an error is said, not taken
+/// for nothing there.
+fn card_files(feeds: &Path, source: &str, id: &str) -> std::io::Result<Vec<PathBuf>> {
     use receipts::{CARDS, QUESTIONS, STORE as RECEIPTS};
+    let mut found = Vec::new();
     if !holds(feeds, &|name| name == source, true)? {
-        return Ok(false);
+        return Ok(found);
     }
     let folder = feeds.join(source);
     let card = format!("{id}.json");
@@ -576,11 +657,14 @@ fn card_known(feeds: &Path, source: &str, id: &str) -> std::io::Result<bool> {
         (receipts.join(CARDS), &of_card, true),
     ];
     for (folder, matches, is_folder) in lists {
-        if holds(&folder, matches, is_folder)? {
-            return Ok(true);
+        for name in names(&folder)?.into_iter().filter(|name| matches(name)) {
+            let path = folder.join(name);
+            if kind(&path)? == Some(is_folder) {
+                found.push(path);
+            }
         }
     }
-    Ok(false)
+    Ok(found)
 }
 
 /// Makes `store` a folder for the owner alone, with the folders above it, if it isn't there;
@@ -630,12 +714,14 @@ fn remove(folder: &Path, records: &[Record]) {
 }
 
 /// `feed.discuss`: keeps in `store` what the owner said about a card of the Feed's folder
-/// `feeds`, sent `now`. The card and the source's folder are not touched and nothing runs
+/// `feeds`, or about a request in `requests` sent to that source, whether or not a card has
+/// taken it on by now, sent `now`. The card and the source's folder are not touched and nothing runs
 /// here: `feed.discuss` wakes `on-message` once this returns ([`super::on_message`]).
 /// Once it is written, the card's messages past its newest [`MAX_PER_CARD`] go.
 pub(super) fn discuss(
     feeds: &Path,
     store: &Path,
+    requests: &Path,
     params: &FeedDiscussParams,
     images: Option<&Claimed>,
     now: OffsetDateTime,
@@ -660,7 +746,12 @@ pub(super) fn discuss(
         return Err(invalid("generation must be a receipt_generation"));
     }
     let shown = format!("{}/{}", params.source, params.id);
-    let known = card_known(feeds, &params.source, &params.id).map_err(|err| {
+    let known = card_known(feeds, &params.source, &params.id).and_then(|known| {
+        Ok(known
+            || requests::sent_to(requests, &params.id, now)?
+                .is_some_and(|source| source == params.source))
+    });
+    let known = known.map_err(|err| {
         error(
             "feed_read_failed",
             format!("couldn't look for card {shown}: {err}"),

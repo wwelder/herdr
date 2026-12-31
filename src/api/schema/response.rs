@@ -199,8 +199,8 @@ pub enum ResponseResult {
     },
     FeedList {
         cards: Vec<FeedCardInfo>,
-        /// The owner's messages about the listed cards (`feed.discuss`), each card's newest
-        /// 20, oldest first; `feed.messages` serves all a card keeps. Sent, empty or not, by a
+        /// The owner's messages about the listed cards (`feed.discuss`), the requests they were
+        /// published for and the listed `requests`, each one's newest 20, oldest first; `feed.messages` serves all a card keeps. Sent, empty or not, by a
         /// server that keeps them: a client offers `feed.discuss` only then. Absent from an
         /// older server, which keeps none.
         #[serde(default, skip_serializing_if = "Option::is_none")]

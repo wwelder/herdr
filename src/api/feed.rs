@@ -950,6 +950,7 @@ pub(crate) fn discuss_response(
         let discussed = messages::discuss(
             &feeds_dir(),
             &messages_dir(),
+            &requests_dir(),
             params,
             claimed.as_ref(),
             OffsetDateTime::now_utc(),
@@ -983,7 +984,9 @@ pub(crate) fn discuss_response(
 /// `feed.messages`: what the owner said about one card ([`messages`]).
 pub(crate) fn messages_response(request_id: String, params: &FeedMessagesParams) -> String {
     match messages::about(
+        &feeds_dir(),
         &messages_dir(),
+        &requests_dir(),
         &params.source,
         &params.id,
         OffsetDateTime::now_utc(),
@@ -1008,8 +1011,15 @@ pub(crate) fn list_response(request_id: String) -> String {
     let (cards, taken) = list_and_taken(&dir, now);
     // One wait, a few seconds, for all the owner's words the listing carries.
     let deadline = Instant::now() + messages::LOCK_WAIT;
-    let (messages, messages_error) = messages::listed(&messages_dir(), &cards, now, deadline);
     let (requests, requests_error) = requests::listed(&requests_dir(), &taken, now, deadline);
+    let (messages, messages_error) = messages::listed(
+        &messages_dir(),
+        &requests_dir(),
+        &cards,
+        requests.as_deref().unwrap_or_default(),
+        now,
+        deadline,
+    );
     let (orders, orders_error) = orders::listed(&orders_dir(), deadline);
     serde_json::to_string(&SuccessResponse {
         id: request_id,

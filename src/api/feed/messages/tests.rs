@@ -1372,7 +1372,10 @@ fn a_message_on_a_request_waits_with_it_and_goes_with_the_card_that_takes_it_on(
     // Nothing has taken it on: it takes a message, listed while the request is.
     let early = feed.say("fleet", &token, "and this too", later(1));
     assert_eq!((&early.source, &early.id), (&request.source, &token));
-    assert_eq!(feed.about("fleet", &token, now()).unwrap(), [early.clone()]);
+    assert_eq!(
+        texts(&feed.about("fleet", &token, now()).unwrap()),
+        ["and this too"]
+    );
     let listing = |waiting: &[FeedRequest]| {
         let cards = list(&feed.feeds, now());
         let by = Instant::now() + LOCK_WAIT;
@@ -1380,7 +1383,10 @@ fn a_message_on_a_request_waits_with_it_and_goes_with_the_card_that_takes_it_on(
         assert_eq!(error, None);
         messages.unwrap()
     };
-    assert_eq!(listing(std::slice::from_ref(&request)), [early.clone()]);
+    assert_eq!(
+        texts(&listing(std::slice::from_ref(&request))),
+        ["and this too"]
+    );
     assert!(listing(&[]).is_empty());
     // Not one of another source, nor one herdr never kept.
     let gone = "1800000000-0123456789abcdef";
@@ -1402,4 +1408,27 @@ fn a_message_on_a_request_waits_with_it_and_goes_with_the_card_that_takes_it_on(
     assert_eq!(feed.about("kg", "q", now()).unwrap(), all);
     assert_eq!(listing(&[]), all);
     assert_eq!(feed.about("fleet", &token, now()).unwrap(), [early, late]);
+    // So are they once the card is answered and its publisher takes its file away, in receipt
+    // mode or not.
+    for (source, generation) in [("old", None), ("managed", Some("g1"))] {
+        let folder = feed.feeds.join(source);
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut card: serde_json::Value = serde_json::from_str(CARD).unwrap();
+        card["from"] = format!("owner/{token}").into();
+        if generation.is_some() {
+            std::fs::write(folder.join(".receipt-mode"), b"").unwrap();
+        } else {
+            card.as_object_mut().unwrap().remove("receipt_generation");
+        }
+        std::fs::write(folder.join("q.json"), card.to_string()).unwrap();
+        answer(&feed, source, generation, now());
+        for file in ["q.json", "q.reply.json"] {
+            let _ = std::fs::remove_file(folder.join(file));
+        }
+        assert_eq!(
+            texts(&feed.about(source, "q", now()).unwrap()),
+            ["and this too", "sent as it was taken"],
+            "{source}"
+        );
+    }
 }

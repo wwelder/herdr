@@ -454,17 +454,18 @@ fn unreadable(errors: &[String]) -> String {
 }
 
 /// Whose messages are also those of the card `text`: the request in the store `requests` it
-/// was published for, as the source it was sent to and its token. One that can't be read is
-/// said in the log.
-fn of_request(requests: &Path, text: &str, now: OffsetDateTime) -> Option<(String, String)> {
-    let token = requests::taken_by(text)?;
-    match requests::sent_to(requests, &token, now) {
-        Ok(source) => source.map(|source| (source, token)),
-        Err(err) => {
-            tracing::warn!(request = %token, error = %err, "feed: a request's messages can't be looked for");
-            None
-        }
-    }
+/// was published for, as the source it was sent to and its token.
+// ponytail: found by the request's own record, so messages sent on one in its last days stop
+// showing on its card when it goes (after 90 days, or past the newest kept), before they do.
+fn of_request(
+    requests: &Path,
+    text: &str,
+    now: OffsetDateTime,
+) -> std::io::Result<Option<(String, String)>> {
+    let Some(token) = requests::taken_by(text) else {
+        return Ok(None);
+    };
+    Ok(requests::sent_to(requests, &token, now)?.map(|source| (source, token)))
 }
 
 /// The messages at `now` about the cards `feed.list` lists (an entry's card is its `id` up
@@ -480,10 +481,14 @@ pub(super) fn listed(
     now: OffsetDateTime,
     deadline: Instant,
 ) -> (Option<Vec<FeedMessage>>, Option<String>) {
-    let taken: Vec<(String, String)> = cards
-        .iter()
-        .filter_map(|card| of_request(requests, card.card.as_deref()?, now))
-        .collect();
+    let mut taken: Vec<(String, String)> = Vec::new();
+    let mut unlinked = Vec::new();
+    for card in cards {
+        match of_request(requests, card.card.as_deref().unwrap_or_default(), now) {
+            Ok(request) => taken.extend(request),
+            Err(err) => unlinked.push(format!("{}/{}'s request: {err}", card.source, card.id)),
+        }
+    }
     let wanted: HashSet<(&str, &str)> = cards
         .iter()
         .map(|card| {
@@ -504,7 +509,8 @@ pub(super) fn listed(
                 .map(|request| (request.source.as_str(), request.request.as_str())),
         )
         .collect();
-    let (messages, errors) = gather(store, &wanted, now, deadline, LIST_PER_CARD);
+    let (messages, mut errors) = gather(store, &wanted, now, deadline, LIST_PER_CARD);
+    errors.extend(unlinked);
     (
         Some(messages),
         (!errors.is_empty()).then(|| unreadable(&errors)),
@@ -513,9 +519,8 @@ pub(super) fn listed(
 
 /// `feed.messages`: the messages at `now` about card `id` of `source` under the Feed's folder
 /// `feeds`, or request `id`, oldest first; a card's with those of the request in `requests` it
-/// was published for. A source whose messages can't be read is an error, never an empty list.
-// ponytail: the request is read from the card's own file, so a card only herdr still keeps
-// (answered, its file gone) has its own messages alone here; `feed.list` has both.
+/// was published for, as any file of it says ([`card_files`]). A source whose messages can't be
+/// read is an error, never an empty list.
 pub(super) fn about(
     feeds: &Path,
     store: &Path,
@@ -530,13 +535,32 @@ pub(super) fn about(
             "source must be a source's name and id a card's",
         ));
     }
-    let request = super::read_capped(&feeds.join(source).join(format!("{id}.json")))
-        .ok()
-        .and_then(|text| of_request(requests, &text, now));
-    let mut wanted = HashSet::from([(source, id)]);
-    if let Some((source, token)) = &request {
-        wanted.insert((source, token));
+    let failed = |err: std::io::Error| {
+        error(
+            "feed_read_failed",
+            format!("couldn't look for the request of {source}/{id}: {err}"),
+        )
+    };
+    let mut taken = HashSet::new();
+    for file in card_files(feeds, source, id).map_err(failed)? {
+        // One that can't be read, or went meanwhile, names no request; `feed.list` says so.
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        // An answer kept in receipt mode holds its card's text as a field.
+        let kept = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|kept| kept["card"].as_str().map(str::to_owned));
+        for text in kept.iter().chain([&text]) {
+            taken.extend(of_request(requests, text, now).map_err(failed)?);
+        }
     }
+    let mut wanted = HashSet::from([(source, id)]);
+    wanted.extend(
+        taken
+            .iter()
+            .map(|(source, id)| (source.as_str(), id.as_str())),
+    );
     let deadline = Instant::now() + LOCK_WAIT;
     let (messages, errors) = gather(store, &wanted, now, deadline, MAX_PER_CARD);
     if !errors.is_empty() {
@@ -600,14 +624,20 @@ pub(super) fn holds(
 /// are folders.
 type Lookup<'a> = (PathBuf, &'a dyn Fn(&str) -> bool, bool);
 
-/// Whether herdr knows card `id` of `source` under the Feed's folder `feeds`: the card's
-/// file, its waiting question, an answer kept for it (old-style or in receipt mode) or the card's snapshot
-/// (`<token>@<id>.json`, `<token>@<id>`). Which cards take messages. Only reads; an error is
-/// said, not taken for either.
+/// Whether herdr knows card `id` of `source` ([`card_files`]). Which cards take messages.
 fn card_known(feeds: &Path, source: &str, id: &str) -> std::io::Result<bool> {
+    Ok(!card_files(feeds, source, id)?.is_empty())
+}
+
+/// What there is of card `id` of `source` under the Feed's folder `feeds`: the card's
+/// file, its waiting question, the answers kept for it (old-style or in receipt mode) and the card's snapshots
+/// (`<token>@<id>.json`, `<token>@<id>`, a folder). Only reads; an error is said, not taken
+/// for nothing there.
+fn card_files(feeds: &Path, source: &str, id: &str) -> std::io::Result<Vec<PathBuf>> {
     use receipts::{CARDS, QUESTIONS, STORE as RECEIPTS};
+    let mut found = Vec::new();
     if !holds(feeds, &|name| name == source, true)? {
-        return Ok(false);
+        return Ok(found);
     }
     let folder = feeds.join(source);
     let card = format!("{id}.json");
@@ -627,11 +657,14 @@ fn card_known(feeds: &Path, source: &str, id: &str) -> std::io::Result<bool> {
         (receipts.join(CARDS), &of_card, true),
     ];
     for (folder, matches, is_folder) in lists {
-        if holds(&folder, matches, is_folder)? {
-            return Ok(true);
+        for name in names(&folder)?.into_iter().filter(|name| matches(name)) {
+            let path = folder.join(name);
+            if kind(&path)? == Some(is_folder) {
+                found.push(path);
+            }
         }
     }
-    Ok(false)
+    Ok(found)
 }
 
 /// Makes `store` a folder for the owner alone, with the folders above it, if it isn't there;

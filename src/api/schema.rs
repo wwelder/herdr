@@ -198,6 +198,8 @@ operations::define_operations! {
     FeedList(EmptyParams) => "feed.list", false, false;
     /// `feed.list` as what changed since the listing the client has.
     FeedListSince(FeedListSinceParams) => "feed.list_since", false, false;
+    /// The cards `feed.list` leaves out, a page at a time.
+    FeedOlder(FeedOlderParams) => "feed.older", false, false;
     FeedAct(FeedActParams) => "feed.act", false, false;
     FeedAsk(FeedAskParams) => "feed.ask", false, false;
     FeedAskWait(FeedAskWaitParams) => "feed.ask_wait", false, false;

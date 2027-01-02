@@ -246,6 +246,20 @@ pub(crate) fn detach(source_dir: &Path, id: &str) {
     let _ = std::fs::remove_dir_all(source_dir.join(STATE_DIR).join(IMAGES_DIR).join(id));
 }
 
+/// The folder of question `id`'s images under a source's `state`, or where they are put away;
+/// none that is a link.
+fn folder_of(state: &Path, id: &str) -> Option<PathBuf> {
+    let archive = super::archive::images_dir(state.parent()?);
+    [state.join(IMAGES_DIR), archive]
+        .into_iter()
+        .find_map(|images| {
+            let folder = images.join(id);
+            let inside = images.ancestors().take_while(|dir| *dir != state);
+            (is_real_dir(state) && is_real_dir(&folder) && inside.into_iter().all(is_real_dir))
+                .then_some(folder)
+        })
+}
+
 /// One chunk of image `sha256` of question `id` of `source`: its type, whole size, and the
 /// bytes from `offset`, at most [`CHUNK_BYTES`].
 pub(crate) fn chunk(
@@ -264,13 +278,7 @@ pub(crate) fn chunk(
     let gone = || error("not_found", "no such image on this machine");
     // The source folder may be a link, as `feed.list` takes it; herdr's own are not.
     let state = feeds.join(source).join(STATE_DIR);
-    let folder = state.join(IMAGES_DIR).join(id);
-    if ![&state, &state.join(IMAGES_DIR), &folder]
-        .iter()
-        .all(|dir| is_real_dir(dir))
-    {
-        return Err(gone());
-    }
+    let folder = folder_of(&state, id).ok_or_else(gone)?;
     let path = folder.join(sha256);
     if !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
         return Err(gone());
@@ -323,13 +331,9 @@ pub(crate) fn held(feeds: &Path, card: &FeedCardInfo) -> Vec<FeedCardImage> {
         return Vec::new();
     }
     let state = feeds.join(&card.source).join(STATE_DIR);
-    let folder = state.join(IMAGES_DIR).join(id);
-    if ![&state, &state.join(IMAGES_DIR), &folder]
-        .iter()
-        .all(|dir| is_real_dir(dir))
-    {
+    let Some(folder) = folder_of(&state, id) else {
         return Vec::new();
-    }
+    };
     // Shown names and order, from the card: display only.
     let listed: Vec<(String, String)> = text
         .get("images")

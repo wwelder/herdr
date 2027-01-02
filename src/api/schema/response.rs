@@ -233,6 +233,20 @@ pub enum ResponseResult {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         orders_error: Option<String>,
     },
+    /// `feed.older`: cards `feed.list` leaves out, past its newest or answered long ago, newest
+    /// first. An older server does not know the method (`invalid_request`).
+    FeedOlder {
+        /// As in `feed.list_since`.
+        cards: Vec<FeedCardInfo>,
+        /// For the next page; absent when this is the last.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<String>,
+        /// Those about these cards.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        messages: Option<Vec<FeedMessage>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        messages_error: Option<String>,
+    },
     /// `feed.list_since`: `feed.list` for a client that keeps the cards. It drops
     /// every card it has under a `source` and `id` in `gone` or `cards`, adds `cards`, and then
     /// has the listing named `revision`.

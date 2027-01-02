@@ -41,6 +41,7 @@
 //! A `feed.changed` event tells the owner's devices when anything the Feed shows changed,
 //! see [`changes`].
 
+mod archive;
 mod changes;
 mod history;
 mod images;
@@ -72,9 +73,9 @@ use time::OffsetDateTime;
 use crate::api::schema::{
     ErrorBody, ErrorResponse, FeedActParams, FeedActShownParams, FeedAskWaitParams, FeedCardInfo,
     FeedChangeKind, FeedCreateParams, FeedDiscussParams, FeedImageParams, FeedListSinceParams,
-    FeedMarkParams, FeedMessage, FeedMessagesParams, FeedOrder, FeedOrderParams, FeedReceiptParams,
-    FeedRecoverParams, FeedReplyParams, FeedRequest, FeedState, FeedUploadChunkParams,
-    FeedUploadDiscardParams, FeedWake, ResponseResult, SuccessResponse,
+    FeedMarkParams, FeedMessage, FeedMessagesParams, FeedOlderParams, FeedOrder, FeedOrderParams,
+    FeedReceiptParams, FeedRecoverParams, FeedReplyParams, FeedRequest, FeedState,
+    FeedUploadChunkParams, FeedUploadDiscardParams, FeedWake, ResponseResult, SuccessResponse,
 };
 use crate::api::EventHub;
 
@@ -88,9 +89,12 @@ const HANDLER_TIMEOUT: Duration = Duration::from_secs(60);
 /// The most of the handler's output kept, from its end.
 const OUTPUT_MAX_CHARS: usize = 2000;
 const REPLY_SUFFIX: &str = ".reply.json";
-/// How long completed cards stay after their done receipt (legacy cards: the answer).
-/// Keeping more lists no more: see [`MAX_CARDS`].
-const ANSWERED_KEEP: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+/// How long completed cards stay after their done receipt (legacy cards: the answer); then
+/// they are put away for good ([`archive`]), where `feed.older` still finds them.
+/// A day less than 30: an older herdr that shares the folder deletes them at 30.
+const ANSWERED_KEEP: Duration = Duration::from_secs(29 * 24 * 60 * 60);
+/// The most cards one `feed.older` answers with.
+const OLDER_PAGE: usize = 50;
 /// herdr's own folder inside a source's folder. Hidden, so nothing in it is a card of the
 /// source, and it is exactly as private as the script made its folder.
 const STATE_DIR: &str = ".herdr";
@@ -137,6 +141,11 @@ pub(crate) fn owner_images_dir() -> PathBuf {
     crate::config::state_dir().join("feed-owner-images")
 }
 
+/// Those of answers put away ([`archive`]): beside the folder that is tidied, never in it.
+pub(crate) fn owner_images_away_dir() -> PathBuf {
+    crate::config::state_dir().join("feed-owner-images-archive")
+}
+
 /// herdr's own folder for the owner's orders of the sources' cards ([`orders`]): in its state
 /// folder, never a source's.
 pub(crate) fn orders_dir() -> PathBuf {
@@ -149,7 +158,18 @@ pub(crate) fn orders_dir() -> PathBuf {
 /// announces on `hub` what changed ([`changes`]).
 pub(crate) fn start_ticker(hub: EventHub) {
     let spawned = crate::thread_spawn::spawn_named("herdr-feed", || loop {
-        receipts::tick(&feeds_dir(), OffsetDateTime::now_utc());
+        let owners = archive::Owners {
+            kept: &owner_images_dir(),
+            away: &owner_images_away_dir(),
+        };
+        receipts::tick_with(&feeds_dir(), &owners, OffsetDateTime::now_utc());
+        for source in names(&feeds_dir()) {
+            archive::tick(
+                &feeds_dir().join(source),
+                &owners,
+                OffsetDateTime::now_utc(),
+            );
+        }
         messages::tick(&messages_dir(), OffsetDateTime::now_utc());
         requests::tick(&requests_dir(), OffsetDateTime::now_utc());
         orders::tick(&orders_dir());
@@ -189,6 +209,30 @@ pub(crate) fn start_ticker(hub: EventHub) {
 /// card, one too old or past [`MAX_CARDS`] to be listed too.
 fn list_and_taken(dir: &Path, now: OffsetDateTime) -> (Vec<FeedCardInfo>, requests::Taken) {
     let oldest = now.unix_timestamp() - ANSWERED_KEEP.as_secs() as i64;
+    let mut ordinary = 0;
+    let (found, taken) = gather(dir, now, oldest, |found| {
+        found.retain(|(_, card)| {
+            if receipts::active(card.state) {
+                true
+            } else {
+                ordinary += 1;
+                // A question that waits is listed however many newer cards there are.
+                ordinary <= MAX_CARDS || card.state == FeedState::Unanswered
+            }
+        });
+    });
+    (found.into_iter().map(|(_, card)| card).collect(), taken)
+}
+
+/// The cards of `dir` but those put away, as they are listed; none that was completed at `oldest`
+/// or before. `pick` leaves those wanted of them, which come newest-written first: only these
+/// cost their pictures and history.
+fn gather(
+    dir: &Path,
+    now: OffsetDateTime,
+    oldest: i64,
+    pick: impl FnOnce(&mut Vec<(SystemTime, FeedCardInfo)>),
+) -> (Vec<(SystemTime, FeedCardInfo)>, requests::Taken) {
     let mut found = scan_dated(dir);
     let managed = receipts::all(dir);
     let mut taken = requests::Taken::default();
@@ -217,6 +261,13 @@ fn list_and_taken(dir: &Path, now: OffsetDateTime) -> (Vec<FeedCardInfo>, reques
     let mut marks = std::collections::HashSet::new();
     for source in names(dir) {
         let source_dir = dir.join(&source);
+        let put_away = archive::taken(&source_dir).unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "feed: the requests of old answers can't be read");
+            Vec::new()
+        });
+        for request in put_away {
+            taken.add(request);
+        }
         for (modified, mut card, answer) in scan_kept(&source_dir, &source) {
             if let Some(text) = &card.card {
                 taken.note(text);
@@ -239,7 +290,7 @@ fn list_and_taken(dir: &Path, now: OffsetDateTime) -> (Vec<FeedCardInfo>, reques
     // The text each managed answer's history is read from, by source and listed id.
     let mut history_text = std::collections::HashMap::new();
     for saved in &managed.saved {
-        if let Some(card) = saved.info(dir, now, oldest) {
+        if let Some(card) = saved.info(&dir.join(&saved.source), now, oldest) {
             history_text.insert(
                 (card.source.clone(), card.id.clone()),
                 saved.history_text(&answered),
@@ -248,39 +299,211 @@ fn list_and_taken(dir: &Path, now: OffsetDateTime) -> (Vec<FeedCardInfo>, reques
         }
     }
     for unreadable in &managed.unreadable {
-        if let Some(card) = unreadable.info(dir, now, oldest) {
+        if let Some(card) = unreadable.info(&dir.join(&unreadable.source), now, oldest) {
             found.push((unreadable.modified, card));
         }
     }
     found.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
-    let mut ordinary = 0;
-    let cards = found
+    pick(&mut found);
+    for (_, card) in &mut found {
+        card.read = card.reply.is_some() || marks.contains(&(card.source.clone(), card.id.clone()));
+        let text = history_text
+            .get(&(card.source.clone(), card.id.clone()))
+            .copied();
+        finish(dir, card, text);
+    }
+    (found, taken)
+}
+
+/// What a listed card carries that is made from its text, `history` its history's when that is
+/// another.
+fn finish(dir: &Path, card: &mut FeedCardInfo, history: Option<&str>) {
+    card.images = images::held(dir, card);
+    card.revision = card.card.as_deref().map(revision);
+    if let Some(text) = history.or(card.card.as_deref()) {
+        (card.history, card.history_error) = history::of(text);
+    }
+}
+
+/// Where a card stands among the older ones, newest first: when it was answered, or written when
+/// it never was, and its name.
+type Place = (i64, String, String);
+
+fn place(modified: SystemTime, card: &FeedCardInfo) -> Place {
+    let kept = card.id.split_once('/');
+    // The answer's own second first: it names the month the card is put away under.
+    let at = kept
+        .and_then(|(_, answer)| answer_time(answer))
+        .or_else(|| card.reply.as_deref().and_then(answered_at))
+        .unwrap_or_else(|| {
+            modified
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs() as i64)
+        });
+    (at, card.source.clone(), card.id.clone())
+}
+
+/// `feed.older`: the next [`OLDER_PAGE`] cards `feed.list` leaves out, newest first, from
+/// `before` on, and where the page after them starts, when there is one.
+fn older(
+    dir: &Path,
+    before: Option<&Place>,
+    now: OffsetDateTime,
+) -> std::io::Result<(Vec<FeedCardInfo>, Option<Place>)> {
+    // What is listed now, by its own rules: the cards there are not served twice.
+    let listed: std::collections::HashSet<(String, String)> = list_and_taken(dir, now)
+        .0
         .into_iter()
-        .filter(|(_, card)| {
-            if receipts::active(card.state) {
-                true
-            } else {
-                ordinary += 1;
-                // A question that waits is listed however many newer cards there are.
-                ordinary <= MAX_CARDS || card.state == FeedState::Unanswered
-            }
-        })
-        .map(|(_, mut card)| {
-            card.read =
-                card.reply.is_some() || marks.contains(&(card.source.clone(), card.id.clone()));
-            card.images = images::held(dir, &card);
-            card.revision = card.card.as_deref().map(revision);
-            let text = history_text
-                .get(&(card.source.clone(), card.id.clone()))
-                .copied()
-                .or(card.card.as_deref());
-            if let Some(text) = text {
-                (card.history, card.history_error) = history::of(text);
-            }
-            card
-        })
+        .map(|card| (card.source, card.id))
         .collect();
-    (cards, taken)
+    let wanted = |place: &Place| {
+        before.is_none_or(|before| place < before)
+            && !listed.contains(&(place.1.clone(), place.2.clone()))
+    };
+    let mut live = std::collections::HashSet::new();
+    let (found, _) = gather(dir, now, i64::MIN, |found| {
+        // An answer its script's own card still carries is that card, not the copy put away.
+        live.extend(found.iter().filter_map(|(_, card)| {
+            let answer = answer_of(card.reply.as_deref()?)?;
+            (!card.id.contains('/')).then(|| (card.source.clone(), format!("{}/{answer}", card.id)))
+        }));
+        found.retain(|(modified, card)| wanted(&place(*modified, card)));
+        found.sort_by_cached_key(|(modified, card)| std::cmp::Reverse(place(*modified, card)));
+        found.truncate(OLDER_PAGE + 1);
+    });
+    // With whether it comes from the archive.
+    let mut page: Vec<(Place, FeedCardInfo, bool)> = found
+        .into_iter()
+        .map(|(modified, card)| (place(modified, &card), card, false))
+        .collect();
+    let last = before.and_then(|(at, ..)| archive::month(*at));
+    let mut months: Vec<(String, String, PathBuf)> = Vec::new();
+    for source in names(dir) {
+        for (month, folder) in archive::months(&dir.join(&source))? {
+            if last.as_ref().is_none_or(|last| month <= *last) {
+                months.push((month, source.clone(), folder));
+            }
+        }
+    }
+    months.sort_by(|a, b| b.cmp(a));
+    // In both places while it is being put away.
+    let sort = |page: &mut Vec<(Place, FeedCardInfo, bool)>| {
+        page.sort_by(|(a, ..), (b, ..)| b.cmp(a));
+        page.dedup_by(|(a, ..), (b, ..)| a == b);
+    };
+    let mut open: Option<String> = None;
+    for (month, source, folder) in months {
+        if open.as_ref() != Some(&month) {
+            sort(&mut page);
+            // Every card of a later month is before all of this one's.
+            let full = page
+                .iter()
+                .filter(|((at, ..), ..)| archive::month(*at).is_some_and(|of| of > month))
+                .count();
+            if full > OLDER_PAGE {
+                break;
+            }
+            open = Some(month);
+        }
+        // Read leniently below, so that they can be is asked first.
+        for records in archive::records(&folder) {
+            match std::fs::read_dir(records) {
+                Ok(entries) => entries
+                    .into_iter()
+                    .try_for_each(|entry| entry.map(|_| ()))?,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
+        let mut put = Vec::new();
+        for (modified, mut card, answer) in scan_kept(&folder, &source) {
+            card.id = format!("{}/{answer}", card.id);
+            receipts::decorate_legacy(&mut card, now);
+            put.push((modified, card));
+        }
+        put.extend(receipts::put_away(&folder, &source, now));
+        for (modified, card) in put {
+            let place = place(modified, &card);
+            if wanted(&place) && !live.contains(&(card.source.clone(), card.id.clone())) {
+                page.push((place, card, true));
+            }
+        }
+    }
+    sort(&mut page);
+    let more = page.len() > OLDER_PAGE;
+    page.truncate(OLDER_PAGE);
+    let next = page
+        .last()
+        .filter(|_| more)
+        .map(|(place, ..)| place.clone());
+    for (_, card, archived) in &mut page {
+        if *archived {
+            card.read = true;
+            finish(dir, card, None);
+        }
+    }
+    Ok((page.into_iter().map(|(_, card, _)| card).collect(), next))
+}
+
+/// `feed.older`. Its `before` is a [`Place`] as JSON; a client only hands it back.
+pub(crate) fn older_response(request_id: String, params: &FeedOlderParams) -> String {
+    let before = match params.before.as_deref().map(serde_json::from_str::<Place>) {
+        None => None,
+        Some(Ok(place)) => Some(place),
+        Some(Err(_)) => {
+            return serde_json::to_string(&ErrorResponse {
+                id: request_id,
+                error: error("invalid_params", "before is not one feed.older gave"),
+            })
+            .expect("error response serializes")
+        }
+    };
+    let now = OffsetDateTime::now_utc();
+    let (mut cards, next) = match older(&feeds_dir(), before.as_ref(), now) {
+        Ok(page) => page,
+        Err(err) => {
+            return serde_json::to_string(&ErrorResponse {
+                id: request_id,
+                error: error(
+                    "feed_unreadable",
+                    format!("older cards can't be read: {err}"),
+                ),
+            })
+            .expect("error response serializes")
+        }
+    };
+    let (messages, messages_error) = messages::listed(
+        &messages_dir(),
+        &requests_dir(),
+        &cards,
+        &[],
+        now,
+        Instant::now() + messages::LOCK_WAIT,
+    );
+    since::leave_history_out(&mut cards);
+    // A reply says where the owner's images are: for one put away, where they are now.
+    for card in &mut cards {
+        let Some((_, answer)) = card.id.split_once('/') else {
+            continue;
+        };
+        let (kept, away) = (
+            owner_images_dir().join(answer),
+            owner_images_away_dir().join(answer),
+        );
+        if let Some(reply) = card.reply.as_mut().filter(|_| !kept.exists()) {
+            *reply = reply.replace(&*kept.to_string_lossy(), &away.to_string_lossy());
+        }
+    }
+    serde_json::to_string(&SuccessResponse {
+        id: request_id,
+        result: ResponseResult::FeedOlder {
+            cards,
+            before: next.map(|place| serde_json::to_string(&place).expect("a place serializes")),
+            messages,
+            messages_error,
+        },
+    })
+    .expect("feed.older response serializes")
 }
 
 /// The cards of [`list_and_taken`].
@@ -562,27 +785,14 @@ struct Kept {
 
 impl Kept {
     /// Writes the copies. Each is created new, never over another; one that fails takes
-    /// back what it wrote. Kept answers older than [`ANSWERED_KEEP`] are deleted on the way.
+    /// back what it wrote.
     fn stage(
         dir: &Path,
         params: &FeedActParams,
         answer: &str,
         card: &[u8],
         reply: &[u8],
-        now: OffsetDateTime,
     ) -> std::io::Result<Self> {
-        let oldest = now.unix_timestamp() - ANSWERED_KEEP.as_secs() as i64;
-        for source in names(dir) {
-            let state = dir.join(&source).join(STATE_DIR);
-            for file in names(&state) {
-                let answered = file
-                    .split_once('@')
-                    .and_then(|(answer, _)| answer_time(answer));
-                if answered.is_some_and(|at| at <= oldest) {
-                    let _ = std::fs::remove_file(state.join(&file));
-                }
-            }
-        }
         let state = dir.join(&params.source).join(STATE_DIR);
         private_dir(&state)?;
         let name = format!("{answer}@{}", params.id);
@@ -894,14 +1104,22 @@ pub(crate) fn pending_response(request_id: String) -> String {
 /// `feed.image`: a chunk of an image a card lists ([`images`]).
 pub(crate) fn image_response(request_id: String, params: &FeedImageParams) -> String {
     let served = match &params.token {
-        Some(token) => owner_images::chunk(
-            &owner_images_dir(),
-            token,
-            &params.source,
-            &params.id,
-            &params.sha256,
-            params.offset,
-        ),
+        Some(token) => {
+            let of = |kept: &Path| {
+                owner_images::chunk(
+                    kept,
+                    token,
+                    &params.source,
+                    &params.id,
+                    &params.sha256,
+                    params.offset,
+                )
+            };
+            of(&owner_images_dir()).or_else(|refused| match refused.code.as_str() {
+                "not_found" => of(&owner_images_away_dir()),
+                _ => Err(refused),
+            })
+        }
         None => images::chunk(
             &feeds_dir(),
             &params.source,
@@ -1855,7 +2073,7 @@ fn act_with(
     };
     // The answer is recorded either way; without what herdr keeps, the card only leaves the
     // Feed when its script removes it, as it did before.
-    let mut kept = Kept::stage(dir, params, &answer, card_text.as_bytes(), &reply, now)
+    let mut kept = Kept::stage(dir, params, &answer, card_text.as_bytes(), &reply)
         .inspect_err(|err| tracing::warn!(error = %err, "feed: couldn't keep the answered card"))
         .ok();
     let reply_path = source_dir.join(format!("{}{REPLY_SUFFIX}", params.id));
@@ -2641,15 +2859,15 @@ mod tests {
         answers.sort();
         assert_eq!(ids(NOW), answers);
 
-        assert_eq!(ids("2027-11-05T11:59:59Z"), answers);
-        assert!(ids("2027-11-05T12:00:00Z").is_empty(), "a year on");
+        assert_eq!(ids("2026-12-04T11:59:59Z"), answers);
+        assert!(ids("2026-12-04T12:00:00Z").is_empty(), "29 days on");
 
-        // A card its script keeps is no longer listed either, and the next answer deletes
-        // what herdr kept.
+        // A card its script keeps is no longer listed either. What herdr kept is put away by
+        // the tick, and is served as an older card before it and after.
         std::fs::write(kg.join("old.json"), CARD).unwrap();
         std::fs::write(kg.join("old.reply.json"), format!(r#"{{"at":"{NOW}"}}"#)).unwrap();
         std::fs::write(kg.join("r.json"), r#"{"input":"?"}"#).unwrap();
-        let later = "2027-11-06T12:00:00Z";
+        let later = "2026-12-05T12:00:00Z";
         act(
             &dir,
             &params("r", None, Some("yes")),
@@ -2658,7 +2876,27 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ids(later), vec!["r"]);
-        let kept = names(&kg.join(".herdr"));
+        let older = || {
+            let (cards, next) = older(&dir, None, at(later)).unwrap();
+            assert_eq!(next, None);
+            let mut ids: Vec<String> = cards.into_iter().map(|card| card.id).collect();
+            ids.sort();
+            ids
+        };
+        let mut all = answers.clone();
+        all.push("old".to_owned());
+        all.sort();
+        assert_eq!(older(), all);
+        let owners = archive::Owners {
+            kept: &dir.join(".owner"),
+            away: &dir.join(".owner-away"),
+        };
+        archive::tick(&kg, &owners, at(later));
+        assert_eq!(older(), all);
+        let kept: Vec<String> = names(&kg.join(".herdr"))
+            .into_iter()
+            .filter(|name| name.contains('@'))
+            .collect();
         assert_eq!(kept.len(), 2, "{kept:?}");
         let stamp = format!("{}-", at(later).unix_timestamp());
         assert!(kept

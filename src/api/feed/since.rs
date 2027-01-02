@@ -34,14 +34,19 @@ pub(super) struct Changes {
     pub gone: Vec<FeedCardKey>,
 }
 
+/// Leaves out of each card's text its history, listed beside it.
+pub(super) fn leave_history_out(cards: &mut [FeedCardInfo]) {
+    for card in cards {
+        if let Some(text) = card.card.as_deref().and_then(history::without) {
+            card.card = Some(text);
+        }
+    }
+}
+
 impl Listings {
     /// What the client that has `known` needs to have `cards`.
     pub(super) fn changes(&mut self, mut cards: Vec<FeedCardInfo>, known: Option<&str>) -> Changes {
-        for card in &mut cards {
-            if let Some(text) = card.card.as_deref().and_then(history::without) {
-                card.card = Some(text);
-            }
-        }
+        leave_history_out(&mut cards);
         let listed = listed(&cards);
         let revision = revision(&listed);
         // After a restart none is kept, but the same cards still have the same revision.

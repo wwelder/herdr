@@ -1971,6 +1971,7 @@ impl App {
             Method::FsListDir(params) => return self.handle_fs_list_dir(request.id, params),
             Method::FeedList(_)
             | Method::FeedListSince(_)
+            | Method::FeedOlder(_)
             | Method::FeedAct(_)
             | Method::FeedMark(_)
             | Method::FeedPending(_)

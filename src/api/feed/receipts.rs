@@ -65,7 +65,7 @@ pub(super) struct Saved {
 
 /// A stored answer this herdr can't read: another format, or damaged.
 pub(super) struct Unreadable {
-    source: String,
+    pub(super) source: String,
     id: String,
     answer: String,
     why: String,
@@ -103,12 +103,11 @@ impl Saved {
 
     pub(super) fn info(
         &self,
-        dir: &Path,
+        source: &Path,
         now: OffsetDateTime,
         oldest: i64,
     ) -> Option<FeedCardInfo> {
-        let source = dir.join(&self.source);
-        let (state, receipt) = state_of(&source, &self.id, &self.answer, now, oldest)?;
+        let (state, receipt) = state_of(source, &self.id, &self.answer, now, oldest)?;
         Some(FeedCardInfo {
             source: self.source.clone(),
             id: format!("{}/{}", self.id, self.answer),
@@ -123,9 +122,7 @@ impl Saved {
                 generation: self.generation.clone(),
             }),
             answer: Some(self.answer.clone()),
-            wake: self
-                .wake
-                .then(|| read_wake(&source, &self.id, &self.answer)),
+            wake: self.wake.then(|| read_wake(source, &self.id, &self.answer)),
             ..Default::default()
         })
     }
@@ -134,12 +131,11 @@ impl Saved {
 impl Unreadable {
     pub(super) fn info(
         &self,
-        dir: &Path,
+        source: &Path,
         now: OffsetDateTime,
         oldest: i64,
     ) -> Option<FeedCardInfo> {
-        let (state, receipt) =
-            state_of(&dir.join(&self.source), &self.id, &self.answer, now, oldest)?;
+        let (state, receipt) = state_of(source, &self.id, &self.answer, now, oldest)?;
         Some(FeedCardInfo {
             source: self.source.clone(),
             id: format!("{}/{}", self.id, self.answer),
@@ -302,16 +298,22 @@ pub(super) fn all(dir: &Path) -> Store {
         unreadable: Vec::new(),
     };
     for source in names(dir) {
-        let source_dir = dir.join(&source);
-        for (answer, id) in saved_keys(&source_dir) {
-            match load(&source_dir, &source, &id, &answer) {
+        all.add(&dir.join(&source), &source);
+    }
+    all
+}
+
+impl Store {
+    fn add(&mut self, source_dir: &Path, source: &str) {
+        for (answer, id) in saved_keys(source_dir) {
+            match load(source_dir, source, &id, &answer) {
                 None => {}
-                Some(Ok(saved)) => all.saved.push(saved),
-                Some(Err(why)) => all.unreadable.push(Unreadable {
-                    modified: std::fs::metadata(path(&source_dir, &id, &answer, ".json"))
+                Some(Ok(saved)) => self.saved.push(saved),
+                Some(Err(why)) => self.unreadable.push(Unreadable {
+                    modified: std::fs::metadata(path(source_dir, &id, &answer, ".json"))
                         .and_then(|meta| meta.modified())
                         .unwrap_or(SystemTime::UNIX_EPOCH),
-                    source: source.clone(),
+                    source: source.to_owned(),
                     id,
                     answer,
                     why,
@@ -319,7 +321,28 @@ pub(super) fn all(dir: &Path) -> Store {
             }
         }
     }
-    all
+}
+
+/// The answers put away in `folder`, a month of `source` ([`super::archive`]), as they are listed.
+pub(super) fn put_away(
+    folder: &Path,
+    source: &str,
+    now: OffsetDateTime,
+) -> Vec<(SystemTime, FeedCardInfo)> {
+    let mut all = Store {
+        saved: Vec::new(),
+        unreadable: Vec::new(),
+    };
+    all.add(folder, source);
+    let read = all
+        .saved
+        .iter()
+        .filter_map(|saved| Some((saved.modified, saved.info(folder, now, i64::MIN)?)));
+    let not = all
+        .unreadable
+        .iter()
+        .filter_map(|bad| Some((bad.modified, bad.info(folder, now, i64::MIN)?)));
+    read.chain(not).collect()
 }
 
 fn saved_for<'a>(
@@ -768,14 +791,23 @@ pub(crate) fn recover(
 /// every wake that is due. Servers sharing the folder never wake one answer at once.
 // ponytail: wakes run one after another, so a slow on-reply delays the rest by up to its
 // timeout; a thread per source if that ever matters.
+#[cfg(test)]
 pub(crate) fn tick(dir: &Path, now: OffsetDateTime) {
+    let owners = super::archive::Owners {
+        kept: &dir.join(".owner"),
+        away: &dir.join(".owner-away"),
+    };
+    tick_with(dir, &owners, now);
+}
+
+pub(crate) fn tick_with(dir: &Path, owners: &super::archive::Owners, now: OffsetDateTime) {
     for source in names(dir) {
         let source_dir = dir.join(&source);
         if !store(&source_dir).is_dir() {
             continue;
         }
         if let Err(err) = with_store_lock(&source_dir, || {
-            prune(&source_dir, &source, now);
+            prune(&source_dir, &source, owners, now);
             Ok(())
         }) {
             tracing::warn!(error = %err, "feed: couldn't prune old answers");
@@ -831,11 +863,11 @@ pub(super) fn active(state: FeedState) -> bool {
     )
 }
 
-/// Under the store lock: drops answers whose done receipt is older than [`ANSWERED_KEEP`],
-/// unless the same generation is still live (it would read as unanswered again), and the
-/// `feed ask --wait` questions whose generation has an answer. An answer that can't be
-/// read is never dropped.
-fn prune(source: &Path, source_name: &str, now: OffsetDateTime) {
+/// Under the store lock: puts away answers whose done receipt is older than [`ANSWERED_KEEP`],
+/// unless the same generation is still live (it would read as unanswered again), and
+/// drops the `feed ask --wait` questions whose generation has an answer. An answer that can't be
+/// read is left where it is.
+fn prune(source: &Path, source_name: &str, owners: &super::archive::Owners, now: OffsetDateTime) {
     let oldest = now.unix_timestamp() - ANSWERED_KEEP.as_secs() as i64;
     let mut answered = std::collections::HashSet::new();
     for (answer, id) in saved_keys(source).collect::<Vec<_>>() {
@@ -850,7 +882,29 @@ fn prune(source: &Path, source_name: &str, now: OffsetDateTime) {
             .iter()
             .any(|live| generation_at(live).as_deref() == Some(saved.generation.as_str()));
         if expired && !live {
-            for suffix in [".json", ".receipt", ".wake", ".overdue", ".lock"] {
+            let files: Vec<String> = [".json", ".receipt", ".wake"]
+                .into_iter()
+                // Only a wake that is not there is none: any other error stops the move.
+                .filter(|suffix| {
+                    *suffix != ".wake"
+                        || std::fs::symlink_metadata(path(source, &id, &answer, suffix))
+                            .map_or_else(|err| err.kind() != std::io::ErrorKind::NotFound, |_| true)
+                })
+                .map(|suffix| format!("{answer}@{id}{suffix}"))
+                .collect();
+            let record = super::archive::Record {
+                id: &id,
+                answer: &answer,
+                card: &saved.card,
+                reply: &saved.reply,
+                files: &files,
+            };
+            if let Err(err) = super::archive::put_away(source, owners, Some(STORE), &record, now) {
+                tracing::warn!(error = %err, "feed: couldn't put an old answer away");
+                answered.insert((saved.id, saved.generation));
+                continue;
+            }
+            for suffix in [".overdue", ".lock"] {
                 let _ = std::fs::remove_file(path(source, &id, &answer, suffix));
             }
             let _ = std::fs::remove_dir_all(snapshot_dir(source, &id, &answer));

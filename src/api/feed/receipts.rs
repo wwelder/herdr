@@ -870,13 +870,21 @@ fn prune(source: &Path, source_name: &str, now: OffsetDateTime) {
         if expired && !live {
             let files: Vec<String> = [".json", ".receipt", ".wake"]
                 .into_iter()
-                .filter(|suffix| path(source, &id, &answer, suffix).exists())
+                .filter(|suffix| *suffix != ".wake" || path(source, &id, &answer, suffix).exists())
                 .map(|suffix| format!("{answer}@{id}{suffix}"))
                 .collect();
-            let at = answer_time(&answer).unwrap_or_default();
-            if let Err(err) = super::archive::put_away(source, Some(STORE), at, &saved.card, &files)
-            {
+            let record = super::archive::Record {
+                id: &id,
+                answer: &answer,
+                card: &saved.card,
+                reply: &saved.reply,
+                files: &files,
+            };
+            let moved = super::archive::put_away(source, Some(STORE), &record);
+            if let Err(err) = &moved {
                 tracing::warn!(error = %err, "feed: couldn't put an old answer away");
+            }
+            if !matches!(moved, Ok(true)) {
                 answered.insert((saved.id, saved.generation));
                 continue;
             }

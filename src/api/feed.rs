@@ -153,6 +153,7 @@ pub(crate) fn orders_dir() -> PathBuf {
 /// announces on `hub` what changed ([`changes`]).
 pub(crate) fn start_ticker(hub: EventHub) {
     let spawned = crate::thread_spawn::spawn_named("herdr-feed", || loop {
+        archive::keep_owners_images(&owner_images_dir(), &feeds_dir(), OffsetDateTime::now_utc());
         receipts::tick(&feeds_dir(), OffsetDateTime::now_utc());
         for source in names(&feeds_dir()) {
             archive::tick(&feeds_dir().join(source), OffsetDateTime::now_utc());
@@ -332,7 +333,7 @@ fn older(
     dir: &Path,
     before: Option<&Place>,
     now: OffsetDateTime,
-) -> (Vec<FeedCardInfo>, Option<Place>) {
+) -> std::io::Result<(Vec<FeedCardInfo>, Option<Place>)> {
     // What is listed now, by its own rules: the cards there are not served twice.
     let listed: std::collections::HashSet<(String, String)> = list_and_taken(dir, now)
         .0
@@ -359,30 +360,25 @@ fn older(
         .into_iter()
         .map(|(modified, card)| (place(modified, &card), card, false))
         .collect();
-    let sources: Vec<(String, PathBuf)> = names(dir)
-        .into_iter()
-        .map(|source| {
-            let source_dir = dir.join(&source);
-            (source, source_dir)
-        })
-        .collect();
-    let mut months: Vec<(String, &str, PathBuf)> = sources
-        .iter()
-        .flat_map(|(source, source_dir)| {
-            archive::months(source_dir)
-                .into_iter()
-                .map(move |(month, folder)| (month, source.as_str(), folder))
-        })
-        .filter(|(month, ..)| {
-            before
-                .and_then(|(at, ..)| archive::month(*at))
-                .is_none_or(|last| *month <= last)
-        })
-        .collect();
+    let last = before.and_then(|(at, ..)| archive::month(*at));
+    let mut months: Vec<(String, String, PathBuf)> = Vec::new();
+    for source in names(dir) {
+        for (month, folder) in archive::months(&dir.join(&source))? {
+            if last.as_ref().is_none_or(|last| month <= *last) {
+                months.push((month, source.clone(), folder));
+            }
+        }
+    }
     months.sort_by(|a, b| b.cmp(a));
+    // In both places while it is being put away.
+    let sort = |page: &mut Vec<(Place, FeedCardInfo, bool)>| {
+        page.sort_by(|(a, ..), (b, ..)| b.cmp(a));
+        page.dedup_by(|(a, ..), (b, ..)| a == b);
+    };
     let mut open: Option<String> = None;
     for (month, source, folder) in months {
         if open.as_ref() != Some(&month) {
+            sort(&mut page);
             // Every card of a later month is before all of this one's.
             let full = page
                 .iter()
@@ -394,12 +390,12 @@ fn older(
             open = Some(month);
         }
         let mut put = Vec::new();
-        for (modified, mut card, answer) in scan_kept(&folder, source) {
+        for (modified, mut card, answer) in scan_kept(&folder, &source) {
             card.id = format!("{}/{answer}", card.id);
             receipts::decorate_legacy(&mut card, now);
             put.push((modified, card));
         }
-        put.extend(receipts::put_away(&folder, source, now));
+        put.extend(receipts::put_away(&folder, &source, now));
         for (modified, card) in put {
             let place = place(modified, &card);
             if wanted(&place) && !live.contains(&(card.source.clone(), card.id.clone())) {
@@ -407,9 +403,7 @@ fn older(
             }
         }
     }
-    page.sort_by(|(a, ..), (b, ..)| b.cmp(a));
-    // In both places while it is being put away.
-    page.dedup_by(|(a, ..), (b, ..)| a == b);
+    sort(&mut page);
     let more = page.len() > OLDER_PAGE;
     page.truncate(OLDER_PAGE);
     let next = page
@@ -422,7 +416,7 @@ fn older(
             finish(dir, card, None);
         }
     }
-    (page.into_iter().map(|(_, card, _)| card).collect(), next)
+    Ok((page.into_iter().map(|(_, card, _)| card).collect(), next))
 }
 
 /// `feed.older`. Its `before` is a [`Place`] as JSON; a client only hands it back.
@@ -439,7 +433,19 @@ pub(crate) fn older_response(request_id: String, params: &FeedOlderParams) -> St
         }
     };
     let now = OffsetDateTime::now_utc();
-    let (mut cards, next) = older(&feeds_dir(), before.as_ref(), now);
+    let (mut cards, next) = match older(&feeds_dir(), before.as_ref(), now) {
+        Ok(page) => page,
+        Err(err) => {
+            return serde_json::to_string(&ErrorResponse {
+                id: request_id,
+                error: error(
+                    "feed_unreadable",
+                    format!("older cards can't be read: {err}"),
+                ),
+            })
+            .expect("error response serializes")
+        }
+    };
     let (messages, messages_error) = messages::listed(
         &messages_dir(),
         &requests_dir(),
@@ -1059,14 +1065,24 @@ pub(crate) fn pending_response(request_id: String) -> String {
 /// `feed.image`: a chunk of an image a card lists ([`images`]).
 pub(crate) fn image_response(request_id: String, params: &FeedImageParams) -> String {
     let served = match &params.token {
-        Some(token) => owner_images::chunk(
-            &owner_images_dir(),
-            token,
-            &params.source,
-            &params.id,
-            &params.sha256,
-            params.offset,
-        ),
+        Some(token) => {
+            let of = |kept: &Path| {
+                owner_images::chunk(
+                    kept,
+                    token,
+                    &params.source,
+                    &params.id,
+                    &params.sha256,
+                    params.offset,
+                )
+            };
+            of(&owner_images_dir()).or_else(|refused| {
+                if !is_name(&params.source) {
+                    return Err(refused);
+                }
+                of(&archive::owners_images(&feeds_dir().join(&params.source)))
+            })
+        }
         None => images::chunk(
             &feeds_dir(),
             &params.source,
@@ -2824,7 +2840,7 @@ mod tests {
         .unwrap();
         assert_eq!(ids(later), vec!["r"]);
         let older = || {
-            let (cards, next) = older(&dir, None, at(later));
+            let (cards, next) = older(&dir, None, at(later)).unwrap();
             assert_eq!(next, None);
             let mut ids: Vec<String> = cards.into_iter().map(|card| card.id).collect();
             ids.sort();

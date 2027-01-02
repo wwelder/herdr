@@ -570,7 +570,7 @@ pub(super) fn about(
 }
 
 /// The names in `folder`; none when it isn't there or is no folder. Any other error is said.
-fn names(folder: &Path) -> std::io::Result<Vec<String>> {
+pub(super) fn names(folder: &Path) -> std::io::Result<Vec<String>> {
     let read = match std::fs::read_dir(folder) {
         Ok(read) => read,
         Err(err)
@@ -626,7 +626,11 @@ type Lookup<'a> = (PathBuf, &'a dyn Fn(&str) -> bool, bool);
 
 /// Whether herdr knows card `id` of `source` ([`card_files`]). Which cards take messages.
 fn card_known(feeds: &Path, source: &str, id: &str) -> std::io::Result<bool> {
-    Ok(!card_files(feeds, source, id)?.is_empty())
+    if !holds(feeds, &|name| name == source, true)? {
+        return Ok(false);
+    }
+    Ok(!card_files(feeds, source, id)?.is_empty()
+        || super::archive::holds(&feeds.join(source), id)?)
 }
 
 /// What there is of card `id` of `source` under the Feed's folder `feeds`: the card's
@@ -649,18 +653,13 @@ fn card_files(feeds: &Path, source: &str, id: &str) -> std::io::Result<Vec<PathB
     let waiting = |name: &str| name == card;
     let state = folder.join(STATE_DIR);
     let receipts = state.join(RECEIPTS);
-    let months = super::archive::months(&folder);
-    let mut lists: Vec<Lookup> = vec![
+    let lists: [Lookup; 5] = [
         (folder, &waiting, false),
         (receipts.join(QUESTIONS), &waiting, false),
         (state, &answer, false),
         (receipts.clone(), &answer, false),
         (receipts.join(CARDS), &of_card, true),
     ];
-    for (_, month) in &months {
-        lists.push((month.join(STATE_DIR), &answer, false));
-        lists.push((receipts::store(month), &answer, false));
-    }
     for (folder, matches, is_folder) in lists {
         for name in names(&folder)?.into_iter().filter(|name| matches(name)) {
             let path = folder.join(name);

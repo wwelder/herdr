@@ -61,7 +61,7 @@ const SERVE_BYTES: usize = 512 * 1024;
 const ATTACH_GRACE: Duration = Duration::from_secs(10 * 60);
 const PENDING_PREFIX: &str = ".pending-";
 /// In a token's folder: what its images are for.
-const NOTE: &str = ".of.json";
+pub(super) const NOTE: &str = ".of.json";
 const UPLOADS_GONE: &str = "the upload store is gone";
 const IMAGES_GONE: &str = "the image store is gone";
 
@@ -397,7 +397,7 @@ fn detach(kept: &Path, token: &str) {
 }
 
 /// The note in `folder`: what its images are for; none when there is none herdr wrote.
-fn note(folder: &Path) -> Option<Of> {
+pub(super) fn note(folder: &Path) -> Option<Of> {
     let mut bytes = Vec::new();
     crate::platform::open_own_file(&folder.join(NOTE), false)
         .ok()?
@@ -521,7 +521,6 @@ fn named(records: &Records, listings: &mut Listings, of: &Of, token: &str) -> bo
             listings.any(&store, &of_token)
                 || listings.any(&store.join(super::receipts::CARDS), &of_token)
                 || listings.any(&source.join(super::STATE_DIR), &of_token)
-                || super::archive::any(&source, &|name| name.starts_with(&of_token))
                 || replied(
                     &source.join(format!("{}{}", of.id, super::REPLY_SUFFIX)),
                     token,

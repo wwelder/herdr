@@ -334,10 +334,15 @@ pub(super) fn put_away(
         unreadable: Vec::new(),
     };
     all.add(folder, source);
-    all.saved
+    let read = all
+        .saved
         .iter()
-        .filter_map(|saved| Some((saved.modified, saved.info(folder, now, i64::MIN)?)))
-        .collect()
+        .filter_map(|saved| Some((saved.modified, saved.info(folder, now, i64::MIN)?)));
+    let not = all
+        .unreadable
+        .iter()
+        .filter_map(|bad| Some((bad.modified, bad.info(folder, now, i64::MIN)?)));
+    read.chain(not).collect()
 }
 
 fn saved_for<'a>(
@@ -786,14 +791,23 @@ pub(crate) fn recover(
 /// every wake that is due. Servers sharing the folder never wake one answer at once.
 // ponytail: wakes run one after another, so a slow on-reply delays the rest by up to its
 // timeout; a thread per source if that ever matters.
+#[cfg(test)]
 pub(crate) fn tick(dir: &Path, now: OffsetDateTime) {
+    let owners = super::archive::Owners {
+        kept: &dir.join(".owner"),
+        away: &dir.join(".owner-away"),
+    };
+    tick_with(dir, &owners, now);
+}
+
+pub(crate) fn tick_with(dir: &Path, owners: &super::archive::Owners, now: OffsetDateTime) {
     for source in names(dir) {
         let source_dir = dir.join(&source);
         if !store(&source_dir).is_dir() {
             continue;
         }
         if let Err(err) = with_store_lock(&source_dir, || {
-            prune(&source_dir, &source, now);
+            prune(&source_dir, &source, owners, now);
             Ok(())
         }) {
             tracing::warn!(error = %err, "feed: couldn't prune old answers");
@@ -853,7 +867,7 @@ pub(super) fn active(state: FeedState) -> bool {
 /// unless the same generation is still live (it would read as unanswered again), and
 /// drops the `feed ask --wait` questions whose generation has an answer. An answer that can't be
 /// read is left where it is.
-fn prune(source: &Path, source_name: &str, now: OffsetDateTime) {
+fn prune(source: &Path, source_name: &str, owners: &super::archive::Owners, now: OffsetDateTime) {
     let oldest = now.unix_timestamp() - ANSWERED_KEEP.as_secs() as i64;
     let mut answered = std::collections::HashSet::new();
     for (answer, id) in saved_keys(source).collect::<Vec<_>>() {
@@ -870,7 +884,12 @@ fn prune(source: &Path, source_name: &str, now: OffsetDateTime) {
         if expired && !live {
             let files: Vec<String> = [".json", ".receipt", ".wake"]
                 .into_iter()
-                .filter(|suffix| *suffix != ".wake" || path(source, &id, &answer, suffix).exists())
+                // Only a wake that is not there is none: any other error stops the move.
+                .filter(|suffix| {
+                    *suffix != ".wake"
+                        || std::fs::symlink_metadata(path(source, &id, &answer, suffix))
+                            .map_or_else(|err| err.kind() != std::io::ErrorKind::NotFound, |_| true)
+                })
                 .map(|suffix| format!("{answer}@{id}{suffix}"))
                 .collect();
             let record = super::archive::Record {
@@ -880,11 +899,8 @@ fn prune(source: &Path, source_name: &str, now: OffsetDateTime) {
                 reply: &saved.reply,
                 files: &files,
             };
-            let moved = super::archive::put_away(source, Some(STORE), &record);
-            if let Err(err) = &moved {
+            if let Err(err) = super::archive::put_away(source, owners, Some(STORE), &record, now) {
                 tracing::warn!(error = %err, "feed: couldn't put an old answer away");
-            }
-            if !matches!(moved, Ok(true)) {
                 answered.insert((saved.id, saved.generation));
                 continue;
             }

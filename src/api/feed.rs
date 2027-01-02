@@ -141,6 +141,11 @@ pub(crate) fn owner_images_dir() -> PathBuf {
     crate::config::state_dir().join("feed-owner-images")
 }
 
+/// Those of answers put away ([`archive`]): beside the folder that is tidied, never in it.
+pub(crate) fn owner_images_away_dir() -> PathBuf {
+    crate::config::state_dir().join("feed-owner-images-archive")
+}
+
 /// herdr's own folder for the owner's orders of the sources' cards ([`orders`]): in its state
 /// folder, never a source's.
 pub(crate) fn orders_dir() -> PathBuf {
@@ -153,10 +158,17 @@ pub(crate) fn orders_dir() -> PathBuf {
 /// announces on `hub` what changed ([`changes`]).
 pub(crate) fn start_ticker(hub: EventHub) {
     let spawned = crate::thread_spawn::spawn_named("herdr-feed", || loop {
-        archive::keep_owners_images(&owner_images_dir(), &feeds_dir(), OffsetDateTime::now_utc());
-        receipts::tick(&feeds_dir(), OffsetDateTime::now_utc());
+        let owners = archive::Owners {
+            kept: &owner_images_dir(),
+            away: &owner_images_away_dir(),
+        };
+        receipts::tick_with(&feeds_dir(), &owners, OffsetDateTime::now_utc());
         for source in names(&feeds_dir()) {
-            archive::tick(&feeds_dir().join(source), OffsetDateTime::now_utc());
+            archive::tick(
+                &feeds_dir().join(source),
+                &owners,
+                OffsetDateTime::now_utc(),
+            );
         }
         messages::tick(&messages_dir(), OffsetDateTime::now_utc());
         requests::tick(&requests_dir(), OffsetDateTime::now_utc());
@@ -389,6 +401,16 @@ fn older(
             }
             open = Some(month);
         }
+        // Read leniently below, so that they can be is asked first.
+        for records in archive::records(&folder) {
+            match std::fs::read_dir(records) {
+                Ok(entries) => entries
+                    .into_iter()
+                    .try_for_each(|entry| entry.map(|_| ()))?,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
         let mut put = Vec::new();
         for (modified, mut card, answer) in scan_kept(&folder, &source) {
             card.id = format!("{}/{answer}", card.id);
@@ -455,6 +477,19 @@ pub(crate) fn older_response(request_id: String, params: &FeedOlderParams) -> St
         Instant::now() + messages::LOCK_WAIT,
     );
     since::leave_history_out(&mut cards);
+    // A reply says where the owner's images are: for one put away, where they are now.
+    for card in &mut cards {
+        let Some((_, answer)) = card.id.split_once('/') else {
+            continue;
+        };
+        let (kept, away) = (
+            owner_images_dir().join(answer),
+            owner_images_away_dir().join(answer),
+        );
+        if let Some(reply) = card.reply.as_mut().filter(|_| !kept.exists()) {
+            *reply = reply.replace(&*kept.to_string_lossy(), &away.to_string_lossy());
+        }
+    }
     serde_json::to_string(&SuccessResponse {
         id: request_id,
         result: ResponseResult::FeedOlder {
@@ -1076,11 +1111,9 @@ pub(crate) fn image_response(request_id: String, params: &FeedImageParams) -> St
                     params.offset,
                 )
             };
-            of(&owner_images_dir()).or_else(|refused| {
-                if !is_name(&params.source) {
-                    return Err(refused);
-                }
-                of(&archive::owners_images(&feeds_dir().join(&params.source)))
+            of(&owner_images_dir()).or_else(|refused| match refused.code.as_str() {
+                "not_found" => of(&owner_images_away_dir()),
+                _ => Err(refused),
             })
         }
         None => images::chunk(
@@ -2850,7 +2883,11 @@ mod tests {
         all.push("old".to_owned());
         all.sort();
         assert_eq!(older(), all);
-        archive::tick(&kg, at(later));
+        let owners = archive::Owners {
+            kept: &dir.join(".owner"),
+            away: &dir.join(".owner-away"),
+        };
+        archive::tick(&kg, &owners, at(later));
         assert_eq!(older(), all);
         let kept: Vec<String> = names(&kg.join(".herdr"))
             .into_iter()

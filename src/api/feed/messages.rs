@@ -625,17 +625,13 @@ pub(super) fn holds(
 type Lookup<'a> = (PathBuf, &'a dyn Fn(&str) -> bool, bool);
 
 /// Whether herdr knows card `id` of `source` ([`card_files`]). Which cards take messages.
-fn card_known(feeds: &Path, source: &str, id: &str) -> std::io::Result<bool> {
-    if !holds(feeds, &|name| name == source, true)? {
-        return Ok(false);
-    }
-    Ok(!card_files(feeds, source, id)?.is_empty()
-        || super::archive::holds(&feeds.join(source), id)?)
+pub(super) fn card_known(feeds: &Path, source: &str, id: &str) -> std::io::Result<bool> {
+    Ok(!card_files(feeds, source, id)?.is_empty())
 }
 
 /// What there is of card `id` of `source` under the Feed's folder `feeds`: the card's
 /// file, its waiting question, the answers kept for it (old-style or in receipt mode) and the card's snapshots
-/// (`<token>@<id>.json`, `<token>@<id>`, a folder). Only reads; an error is said, not taken
+/// (`<token>@<id>.json`, `<token>@<id>`, a folder); with none of them, its answers put away. Only reads; an error is said, not taken
 /// for nothing there.
 fn card_files(feeds: &Path, source: &str, id: &str) -> std::io::Result<Vec<PathBuf>> {
     use receipts::{CARDS, QUESTIONS, STORE as RECEIPTS};
@@ -660,11 +656,23 @@ fn card_files(feeds: &Path, source: &str, id: &str) -> std::io::Result<Vec<PathB
         (receipts.clone(), &answer, false),
         (receipts.join(CARDS), &of_card, true),
     ];
-    for (folder, matches, is_folder) in lists {
+    let mut look = |(folder, matches, is_folder): Lookup| {
         for name in names(&folder)?.into_iter().filter(|name| matches(name)) {
             let path = folder.join(name);
             if kind(&path)? == Some(is_folder) {
                 found.push(path);
+            }
+        }
+        std::io::Result::Ok(found.len())
+    };
+    let mut count = 0;
+    for list in lists {
+        count = look(list)?;
+    }
+    if count == 0 {
+        for (_, month) in super::archive::months(&feeds.join(source))? {
+            for folder in super::archive::records(&month) {
+                look((folder, &answer, false))?;
             }
         }
     }

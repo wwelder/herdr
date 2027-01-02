@@ -249,7 +249,7 @@ pub(crate) fn detach(source_dir: &Path, id: &str) {
 /// The folder of question `id`'s images under a source's `state`, or where they are put away;
 /// none that is a link.
 fn folder_of(state: &Path, id: &str) -> Option<PathBuf> {
-    let archive = super::archive::images(state.parent()?);
+    let archive = super::archive::images_dir(state.parent()?);
     [state.join(IMAGES_DIR), archive]
         .into_iter()
         .find_map(|images| {

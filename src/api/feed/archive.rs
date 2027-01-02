@@ -4,9 +4,10 @@
 //!
 //! A month's folder (UTC, of the answer) is laid out as a source's own, so what reads a source
 //! reads it too: `.herdr/<answer>@<id>.json` + `.reply.json`, and `.herdr/receipts/`. The
-//! images of its cards are beside the months, the question's in `images/<id>/` and the owner's
-//! in `owner-images/<answer>/`, put there before the records go: what tidies the live folders,
-//! an older herdr's too, knows nothing of the archive and removes what no live record names.
+//! images of its questions are beside the months, in `images/<id>/`, and those the owner sent in
+//! herdr's own state ([`Owners`]). What tidies the live folders, an older herdr's too, knows
+//! nothing of either and removes what no live record names, so [`put_away`] is the one place
+//! that takes a record out, and only once every file it needs is there and compared.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -14,15 +15,23 @@ use std::path::{Path, PathBuf};
 use time::OffsetDateTime;
 
 use super::{
-    answer_time, images::IMAGES_DIR, is_name, messages, names, owner_images, private_dir,
-    read_capped, receipts, requests, write_private, ANSWERED_KEEP, REPLY_SUFFIX, STATE_DIR,
+    answer_time, images, messages, names, owner_images, private_dir, read_capped, receipts,
+    requests, with_lock, write_private, ANSWERED_KEEP, REPLY_SUFFIX, STATE_DIR,
 };
 
 const DIR: &str = "archive";
 /// Beside the months: the owner's requests the cards put away were published for, one a line,
 /// so none of them is taken for one no card has taken on.
 const TAKEN: &str = "taken";
-const OWNERS: &str = "owner-images";
+/// How long a request is remembered there: longer than one is kept (90 days).
+const TAKEN_KEEP_SECS: i64 = 120 * 24 * 60 * 60;
+
+/// Where the images the owner sent with answers are, a folder an answer: as they are kept, and
+/// put away.
+pub(crate) struct Owners<'a> {
+    pub(crate) kept: &'a Path,
+    pub(crate) away: &'a Path,
+}
 
 fn root(source_dir: &Path) -> PathBuf {
     source_dir.join(STATE_DIR).join(DIR)
@@ -43,13 +52,6 @@ pub(super) fn months(source_dir: &Path) -> std::io::Result<Vec<(String, PathBuf)
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.len() == 7 && name.starts_with(|first: char| first.is_ascii_digit()) {
-            // Its records are read leniently after this, so that they can be is asked here.
-            for dir in [entry.path().join(STATE_DIR), receipts::store(&entry.path())] {
-                match std::fs::read_dir(&dir) {
-                    Err(err) if err.kind() != ErrorKind::NotFound => return Err(err),
-                    _ => {}
-                }
-            }
             months.push((name, entry.path()));
         }
     }
@@ -57,12 +59,14 @@ pub(super) fn months(source_dir: &Path) -> std::io::Result<Vec<(String, PathBuf)
     Ok(months)
 }
 
-/// The folders of a source's archive that hold images: of questions, and the owner's.
-pub(super) fn images(source_dir: &Path) -> PathBuf {
-    root(source_dir).join(IMAGES_DIR)
+/// The folders of a month that hold records.
+pub(super) fn records(month: &Path) -> [PathBuf; 2] {
+    [month.join(STATE_DIR), receipts::store(month)]
 }
-pub(super) fn owners_images(source_dir: &Path) -> PathBuf {
-    root(source_dir).join(OWNERS)
+
+/// Where a source's questions' images are put away, a folder a question.
+pub(super) fn images_dir(source_dir: &Path) -> PathBuf {
+    root(source_dir).join(images::IMAGES_DIR)
 }
 
 /// The month an answer given at `at` is put away under.
@@ -78,91 +82,53 @@ pub(super) fn taken(source_dir: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn note_taken(source_dir: &Path, card: &str) -> std::io::Result<()> {
-    use std::io::Write as _;
-    let Some(token) = requests::taken_by(card).filter(|token| !token.contains(['\n', '\r'])) else {
+fn note_taken(source_dir: &Path, card: &str, now: OffsetDateTime) -> std::io::Result<()> {
+    let recent = |token: &String| {
+        messages::minted(token).is_some_and(|at| at > now.unix_timestamp() - TAKEN_KEEP_SECS)
+    };
+    let Some(token) = requests::taken_by(card).filter(recent) else {
         return Ok(());
     };
-    if taken(source_dir).contains(&token) {
-        return Ok(());
+    let path = root(source_dir).join(TAKEN);
+    with_lock(&path.with_file_name(".taken.lock"), || {
+        let mut all = taken(source_dir);
+        if all.contains(&token) {
+            return Ok(());
+        }
+        all.retain(recent);
+        all.push(token);
+        write_private(&path, (all.join("\n") + "\n").as_bytes())
+    })
+}
+
+/// Whether a regular file is at `path`, no link.
+fn is_file(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(true),
+        Ok(_) => Err(std::io::Error::new(ErrorKind::InvalidData, "not a file")),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
     }
-    private_dir(&root(source_dir))?;
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(root(source_dir).join(TAKEN))?
-        .write_all(format!("{token}\n").as_bytes())
 }
 
 /// Gives the file `from` a second name `to`. One there already counts only when it holds the
-/// same, and one gone from `from` only when it is at `to`: put there by a tick that died, or by
-/// another server.
+/// same. Nothing is done when `from` is gone: a tick that died, or another server, moved it.
 fn second(from: &Path, to: &Path) -> std::io::Result<()> {
-    let linked = std::fs::hard_link(from, to);
-    let Err(err) = linked else { return Ok(()) };
-    let here = match std::fs::read(from) {
-        Ok(here) => here,
-        Err(gone) if gone.kind() == ErrorKind::NotFound && to.is_file() => return Ok(()),
-        Err(err) => return Err(err),
-    };
-    match std::fs::read(to) {
-        Ok(there) if there == here => Ok(()),
-        // Another volume, or no links there.
-        Err(none) if none.kind() == ErrorKind::NotFound => write_private(to, &here),
-        _ => Err(err),
+    if !is_file(from)? {
+        return Ok(());
     }
-}
-
-/// Gives every file of the folder `from`, if there is one, a second name in `parent/<name>/`,
-/// the owner's images' note ([`owner_images::NOTE`]) last: once it is there, all are.
-fn second_folder(from: &Path, parent: &Path, name: &str) -> std::io::Result<()> {
-    let mut files = match std::fs::read_dir(from) {
-        Ok(files) => files.collect::<std::io::Result<Vec<_>>>()?,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(err),
-    };
-    files.sort_by_key(|file| file.file_name() == owner_images::NOTE);
-    private_dir(parent)?;
-    private_dir(&parent.join(name))?;
-    for file in files {
-        second(&file.path(), &parent.join(name).join(file.file_name()))?;
+    if !is_file(to)? {
+        // Another volume, or no links there.
+        return std::fs::hard_link(from, to)
+            .or_else(|_| std::fs::read(from).and_then(|bytes| write_private(to, &bytes)));
+    }
+    if std::fs::read(from)? != std::fs::read(to)? {
+        return Err(std::io::Error::new(
+            ErrorKind::AlreadyExists,
+            format!("{} holds something else", to.display()),
+        ));
     }
     Ok(())
-}
-
-/// Puts the images the owner sent with answers about to be put away (two days before) into the
-/// archive of their card's source. Before [`put_away`], which waits for them.
-pub(super) fn keep_owners_images(kept: &Path, feeds: &Path, now: OffsetDateTime) {
-    let soon = now.unix_timestamp() - ANSWERED_KEEP.as_secs() as i64 + 2 * 24 * 60 * 60;
-    for token in names(kept) {
-        if messages::minted(&token).is_none_or(|at| at > soon) {
-            continue;
-        }
-        let Some(of) = owner_images::note(&kept.join(&token)).filter(|of| of.kind == "answer")
-        else {
-            continue;
-        };
-        let source_dir = feeds.join(&of.source);
-        if !is_name(&of.source) || !source_dir.join(STATE_DIR).is_dir() {
-            continue;
-        }
-        let parent = owners_images(&source_dir);
-        if has_owners_images(&source_dir, &token) {
-            continue;
-        }
-        let done = private_dir(&root(&source_dir))
-            .and_then(|()| second_folder(&kept.join(&token), &parent, &token));
-        if let Err(err) = done {
-            tracing::warn!(error = %err, "feed: couldn't put the owner's images away");
-        }
-    }
-}
-
-fn has_owners_images(source_dir: &Path, answer: &str) -> bool {
-    owners_images(source_dir)
-        .join(answer)
-        .join(owner_images::NOTE)
-        .is_file()
 }
 
 /// One answer's record, on its way to the archive.
@@ -175,34 +141,59 @@ pub(super) struct Record<'a> {
     pub(super) files: &'a [String],
 }
 
-/// Moves a record from the source's `.herdr`, or `inside` it. All of it is in both places before
-/// the first file leaves the old one, its images too, so an answer is never half there, whenever
-/// herdr dies; the next tick goes on from any point. False when its images are not there yet.
+/// Moves a record from the source's `.herdr`, or `inside` it. Every file it needs, its images
+/// too, is given its place in the archive and compared there, each time, before the first file
+/// leaves the old one: whatever a tick that died, another server or a restore left there, an
+/// answer is never half in the archive, and the next tick goes on from any point.
 pub(super) fn put_away(
     source_dir: &Path,
+    owners: &Owners,
     inside: Option<&str>,
     record: &Record,
-) -> std::io::Result<bool> {
-    let Some(month) = answer_time(record.answer).and_then(month) else {
-        return Ok(false);
-    };
-    let with_images = serde_json::from_str::<serde_json::Value>(record.reply).is_ok_and(|reply| {
-        reply["images"]
-            .as_array()
-            .is_some_and(|images| !images.is_empty())
-    });
-    if with_images && !has_owners_images(source_dir, record.answer) {
-        return Ok(false);
-    }
+    now: OffsetDateTime,
+) -> std::io::Result<()> {
+    let month = answer_time(record.answer)
+        .and_then(month)
+        .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidData, "no time in its name"))?;
     let mut from = source_dir.join(STATE_DIR);
     let mut to = root(source_dir);
     private_dir(&to)?;
-    note_taken(source_dir, record.card)?;
-    second_folder(
-        &from.join(IMAGES_DIR).join(record.id),
-        &images(source_dir),
-        record.id,
-    )?;
+    note_taken(source_dir, record.card, now)?;
+
+    let asked = from.join(images::IMAGES_DIR).join(record.id);
+    match std::fs::read_dir(&asked) {
+        Ok(files) => {
+            let away = images_dir(source_dir);
+            private_dir(&away)?;
+            private_dir(&away.join(record.id))?;
+            for file in files {
+                let name = file?.file_name();
+                second(&asked.join(&name), &away.join(record.id).join(&name))?;
+            }
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let sent: Vec<String> = serde_json::from_str::<serde_json::Value>(record.reply)
+        .ok()
+        .and_then(|reply| Some(reply["images"].as_array()?.clone()))
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|image| Some(image["sha256"].as_str()?.to_owned()))
+        .filter(|name| images::is_sha256(name))
+        .collect();
+    if !sent.is_empty() {
+        let (kept, away) = (
+            owners.kept.join(record.answer),
+            owners.away.join(record.answer),
+        );
+        private_dir(owners.away)?;
+        private_dir(&away)?;
+        for name in sent.iter().map(String::as_str).chain([owner_images::NOTE]) {
+            second(&kept.join(name), &away.join(name))?;
+        }
+    }
+
     for part in [month.as_str(), STATE_DIR].into_iter().chain(inside) {
         to.push(part);
         private_dir(&to)?;
@@ -217,11 +208,11 @@ pub(super) fn put_away(
             _ => {}
         }
     }
-    Ok(true)
+    Ok(())
 }
 
 /// Puts away the old-style answers of a source that are older than [`ANSWERED_KEEP`].
-pub(super) fn tick(source_dir: &Path, now: OffsetDateTime) {
+pub(super) fn tick(source_dir: &Path, owners: &Owners, now: OffsetDateTime) {
     let oldest = now.unix_timestamp() - ANSWERED_KEEP.as_secs() as i64;
     let state = source_dir.join(STATE_DIR);
     for file in names(&state) {
@@ -236,9 +227,9 @@ pub(super) fn tick(source_dir: &Path, now: OffsetDateTime) {
         let name = format!("{answer}@{id}{REPLY_SUFFIX}");
         // The reply leaves first: gone here it is in the archive, or the answer never stood, and
         // then it stays where it is, listed nowhere.
-        let reply = read_capped(&state.join(&name)).or_else(|_| {
+        let reply = std::fs::read_to_string(state.join(&name)).or_else(|_| {
             let month = answer_time(answer).and_then(month).unwrap_or_default();
-            read_capped(&root(source_dir).join(month).join(STATE_DIR).join(&name))
+            std::fs::read_to_string(root(source_dir).join(month).join(STATE_DIR).join(&name))
         });
         let (Ok(card), Ok(reply)) = (read_capped(&state.join(&file)), reply) else {
             continue;
@@ -250,27 +241,10 @@ pub(super) fn tick(source_dir: &Path, now: OffsetDateTime) {
             reply: &reply,
             files: &[name, file.clone()],
         };
-        if let Err(err) = put_away(source_dir, None, &record) {
+        if let Err(err) = put_away(source_dir, owners, None, &record, now) {
             tracing::warn!(error = %err, "feed: couldn't put an old answer away");
         }
     }
-}
-
-/// Whether an answer of card `id` of `source_dir` is put away.
-pub(super) fn holds(source_dir: &Path, id: &str) -> std::io::Result<bool> {
-    let of_card = |name: &String| {
-        name.strip_suffix(".json")
-            .and_then(|stem| stem.split_once('@'))
-            .is_some_and(|(answer, of)| of == id && messages::is_token(answer))
-    };
-    for (_, month) in months(source_dir)? {
-        for dir in [month.join(STATE_DIR), receipts::store(&month)] {
-            if messages::names(&dir)?.iter().any(of_card) {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
 }
 
 #[cfg(test)]
@@ -329,16 +303,23 @@ mod tests {
         [format!("{old}@a"), format!("{new}@b")]
     }
 
+    fn owners(feeds: &Path) -> Owners<'static> {
+        // As `receipts::tick` has them in tests.
+        let kept = Box::leak(feeds.join(".owner").into_boxed_path());
+        let away = Box::leak(feeds.join(".owner-away").into_boxed_path());
+        Owners { kept, away }
+    }
+
     fn tick_all(feeds: &Path) {
         receipts::tick(feeds, now());
-        tick(&feeds.join("fleet"), now());
+        tick(&feeds.join("fleet"), &owners(feeds), now());
     }
 
     #[test]
     fn old_answers_are_put_away_whole_and_every_card_is_on_exactly_one_page() {
         let root = std::env::temp_dir().join(crate::persist::gram::new_id());
         let (feeds, source) = (root.join("feeds"), root.join("feeds").join("fleet"));
-        let card = r#"{"title":"t","from":"owner/req-1","history":[{"at":"2026-01-01T00:00:00Z","kind":"note","text":"h"}]}"#;
+        let card = r#"{"title":"t","from":"owner/1799999999-00000000000000aa","history":[{"at":"2026-01-01T00:00:00Z","kind":"note","text":"h"}]}"#;
         let t = now().unix_timestamp();
         let mut records = Vec::new();
         for n in 0..80 {
@@ -415,71 +396,79 @@ mod tests {
         assert_eq!(everything(), before);
 
         // What belongs to a card put away is still known to.
-        assert!(holds(&source, "a").unwrap() && holds(&source, "b").unwrap());
-        assert!(!holds(&source, "other").unwrap());
-        assert_eq!(taken(&source), ["req-1"]);
+        for (id, known) in [("a", true), ("b", true), ("other", false)] {
+            assert_eq!(
+                messages::card_known(&feeds, "fleet", id).unwrap(),
+                known,
+                "{id}"
+            );
+        }
+        assert_eq!(taken(&source), ["1799999999-00000000000000aa"]);
         let (_, known) = gather(&feeds, now(), 0, |_| ());
-        assert!(known.has("req-1"));
+        assert!(known.has("1799999999-00000000000000aa"));
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn images_are_put_away_first_and_no_record_goes_over_another() {
+    fn a_record_moves_only_when_all_of_it_is_there_and_equal() {
         let root = std::env::temp_dir().join(crate::persist::gram::new_id());
         let (feeds, source) = (root.join("feeds"), root.join("feeds").join("fleet"));
-        let kept = root.join("owner");
+        let (kept, away) = (root.join("kept"), root.join("away"));
+        let owners = Owners {
+            kept: &kept,
+            away: &away,
+        };
         let at = now().unix_timestamp() - 40 * DAY;
-        let state = source.join(STATE_DIR);
+        let (state, folder) = (source.join(STATE_DIR), root_of(&source, at).join(STATE_DIR));
         let answer = format!("{at}-{:016x}", 7);
-        let record = format!("{answer}@ask-1");
-        let reply = serde_json::json!({"answer": answer, "text": "yes", "at": stamp(at), "images": [{"sha256": "x"}]});
-        write(state.join(format!("{record}.json")), r#"{"title":"t"}"#, at);
-        write(
-            state.join(format!("{record}.reply.json")),
-            &reply.to_string(),
-            at,
+        let (card, reply) = (
+            format!("{answer}@ask-1.json"),
+            format!("{answer}@ask-1{REPLY_SUFFIX}"),
         );
-        write(
-            state.join(IMAGES_DIR).join("ask-1").join("question"),
-            "q",
-            at,
-        );
-        write(kept.join(&answer).join("image"), "o", at);
-        let of = serde_json::json!({"kind": "answer", "source": "fleet", "id": "ask-1"});
-        write(kept.join(&answer).join(".of.json"), &of.to_string(), at);
+        let sent = "a".repeat(64);
+        let text = serde_json::json!({"answer": answer, "text": "yes", "at": stamp(at), "images": [{"sha256": sent}]});
+        write(state.join(&card), r#"{"title":"t"}"#, at);
+        write(state.join(&reply), &text.to_string(), at);
+        write(state.join("images").join("ask-1").join("q"), "asked", at);
+        write(kept.join(&answer).join(&sent), "sent", at);
+        write(kept.join(&answer).join(owner_images::NOTE), "{}", at);
 
-        // Not before the owner's images are safe.
-        tick(&source, now());
-        assert!(state.join(format!("{record}.json")).is_file());
-        keep_owners_images(&kept, &feeds, now());
+        // Whatever a restore cut short left in the archive, next to a note that says all is well:
+        // nothing leaves the live folders.
+        write(away.join(&answer).join(owner_images::NOTE), "{}", at);
+        for broken in [
+            away.join(&answer).join(&sent),
+            images_dir(&source).join("ask-1").join("q"),
+            folder.join(&card),
+            folder.join(&reply),
+        ] {
+            // A new file: written over, a linked one would change the live one too.
+            let _ = std::fs::remove_file(&broken);
+            write(broken.clone(), "half", at);
+            tick(&source, &owners, now());
+            for file in [&card, &reply] {
+                assert!(state.join(file).is_file(), "{broken:?}");
+            }
+            std::fs::remove_file(&broken).unwrap();
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(root.join("elsewhere"), &broken).unwrap();
+                tick(&source, &owners, now());
+                assert!(state.join(&card).is_file(), "a link at {broken:?}");
+                std::fs::remove_file(&broken).unwrap();
+            }
+        }
 
-        // Nor over a record that is there and says something else.
-        let folder = root_of(&source, at).join(STATE_DIR);
-        write(folder.join(format!("{record}.json")), "{", at);
-        tick(&source, now());
-        assert!(state.join(format!("{record}.json")).is_file());
-        assert!(state.join(format!("{record}.reply.json")).is_file());
-        std::fs::remove_file(folder.join(format!("{record}.json"))).unwrap();
-
-        // And one cut short after its reply left goes on.
-        std::fs::rename(
-            state.join(format!("{record}.reply.json")),
-            folder.join(format!("{record}.reply.json")),
-        )
-        .unwrap();
-        tick(&source, now());
-        assert!(!state.join(format!("{record}.json")).exists());
-        assert!(folder.join(format!("{record}.json")).is_file());
-
-        // Whatever tidies the live folders now, both are still there.
-        std::fs::remove_dir_all(state.join(IMAGES_DIR)).unwrap();
-        std::fs::remove_dir_all(&kept).unwrap();
+        // One cut short after its reply left goes on, and a missing image is put there.
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::rename(state.join(&reply), folder.join(&reply)).unwrap();
+        tick(&source, &owners, now());
+        assert!(!state.join(&card).exists());
+        assert!(folder.join(&card).is_file());
         let read = |path: PathBuf| std::fs::read_to_string(path).unwrap();
-        assert_eq!(read(images(&source).join("ask-1").join("question")), "q");
-        assert_eq!(
-            read(owners_images(&source).join(&answer).join("image")),
-            "o"
-        );
+        assert_eq!(read(away.join(&answer).join(&sent)), "sent");
+        assert_eq!(read(images_dir(&source).join("ask-1").join("q")), "asked");
+        assert!(feeds.is_dir());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -491,7 +480,7 @@ mod tests {
         use sha2::{Digest as _, Sha256};
         let root = std::env::temp_dir().join(crate::persist::gram::new_id());
         let (feeds, source) = (root.join("feeds"), root.join("feeds").join("fleet"));
-        let (kept, uploads) = (root.join("owner"), root.join("uploads"));
+        let (kept, uploads) = (owners(&feeds).kept, root.join("uploads"));
         let at = now().unix_timestamp() - 40 * DAY;
         let state = source.join(STATE_DIR);
         let picture = |path: &Path, what: &str| {
@@ -504,7 +493,7 @@ mod tests {
         let mut cards = Vec::new();
         for (n, managed) in [(1, false), (2, true)] {
             let (id, answer) = (format!("ask-{n}"), format!("{at}-{n:016x}"));
-            let asked = picture(&state.join(IMAGES_DIR).join(&id), &format!("asked {n}"));
+            let asked = picture(&state.join("images").join(&id), &format!("asked {n}"));
             let sent = picture(&kept.join(&answer), &format!("sent {n}"));
             let of = serde_json::json!({"kind": "answer", "source": "fleet", "id": id});
             std::fs::write(kept.join(&answer).join(owner_images::NOTE), of.to_string()).unwrap();
@@ -548,21 +537,20 @@ mod tests {
                 messages: &root.join("messages"),
                 requests: &root.join("requests"),
             };
-            owner_images::tick(&uploads, &kept, &records, now());
+            owner_images::tick(&uploads, kept, &records, now());
             prune(
                 &feeds,
                 std::time::SystemTime::now() + std::time::Duration::from_secs(3600),
             );
         };
         clean_up();
-        assert_eq!(names(&kept).len(), 2, "not while the records are there");
+        assert_eq!(names(kept).len(), 2, "not while the records are there");
 
-        keep_owners_images(&kept, &feeds, now());
         tick_all(&feeds);
         clean_up();
-        assert_eq!(names(&kept), [""; 0], "the clean-up removes the live ones");
+        assert_eq!(names(kept), [""; 0], "the clean-up removes the live ones");
         assert_eq!(names(&receipts::store(&source)), [""; 0]);
-        assert!(names(&state.join(IMAGES_DIR)).is_empty());
+        assert!(names(&state.join("images")).is_empty());
 
         let (page, _) = older(&feeds, None, now()).unwrap();
         for (id, answer, asked, sent) in cards {
@@ -573,8 +561,7 @@ mod tests {
             let (_, _, bytes) = chunk(&feeds, "fleet", &id, &asked, 0).unwrap();
             assert_eq!(hex(&Sha256::digest(&bytes)), asked);
             let (_, _, bytes) =
-                owner_images::chunk(&owners_images(&source), &answer, "fleet", &id, &sent, 0)
-                    .unwrap();
+                owner_images::chunk(owners(&feeds).away, &answer, "fleet", &id, &sent, 0).unwrap();
             assert_eq!(hex(&Sha256::digest(&bytes)), sent);
         }
         std::fs::remove_dir_all(root).unwrap();

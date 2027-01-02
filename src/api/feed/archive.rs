@@ -76,10 +76,14 @@ pub(super) fn month(at: i64) -> Option<String> {
 }
 
 /// The requests the cards put away were published for.
-pub(super) fn taken(source_dir: &Path) -> Vec<String> {
-    std::fs::read_to_string(root(source_dir).join(TAKEN))
-        .map(|text| text.lines().map(str::to_owned).collect())
-        .unwrap_or_default()
+pub(super) fn taken(source_dir: &Path) -> std::io::Result<Vec<String>> {
+    match std::fs::read_to_string(root(source_dir).join(TAKEN)) {
+        Ok(text) => Ok(text.lines().map(str::to_owned).collect()),
+        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Ok(Vec::new())
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn note_taken(source_dir: &Path, card: &str, now: OffsetDateTime) -> std::io::Result<()> {
@@ -91,7 +95,7 @@ fn note_taken(source_dir: &Path, card: &str, now: OffsetDateTime) -> std::io::Re
     };
     let path = root(source_dir).join(TAKEN);
     with_lock(&path.with_file_name(".taken.lock"), || {
-        let mut all = taken(source_dir);
+        let mut all = taken(source_dir)?;
         if all.contains(&token) {
             return Ok(());
         }
@@ -112,10 +116,17 @@ fn is_file(path: &Path) -> std::io::Result<bool> {
 }
 
 /// Gives the file `from` a second name `to`. One there already counts only when it holds the
-/// same. Nothing is done when `from` is gone: a tick that died, or another server, moved it.
+/// same, and one gone from `from` only when it is there: a tick that died, or another server,
+/// moved it. In neither place it may still be with a server that keeps its state elsewhere.
 fn second(from: &Path, to: &Path) -> std::io::Result<()> {
     if !is_file(from)? {
-        return Ok(());
+        return match is_file(to)? {
+            true => Ok(()),
+            false => Err(std::io::Error::new(
+                ErrorKind::NotFound,
+                format!("{} is missing", from.display()),
+            )),
+        };
     }
     if !is_file(to)? {
         // Another volume, or no links there.
@@ -174,14 +185,19 @@ pub(super) fn put_away(
         Err(err) if err.kind() == ErrorKind::NotFound => {}
         Err(err) => return Err(err),
     }
-    let sent: Vec<String> = serde_json::from_str::<serde_json::Value>(record.reply)
-        .ok()
-        .and_then(|reply| Some(reply["images"].as_array()?.clone()))
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|image| Some(image["sha256"].as_str()?.to_owned()))
-        .filter(|name| images::is_sha256(name))
-        .collect();
+    // A reply, or an image in it, that can't be read might name one that would be lost.
+    let reply: serde_json::Value = serde_json::from_str(record.reply)?;
+    let sent = reply["images"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|image| {
+            image["sha256"]
+                .as_str()
+                .filter(|name| images::is_sha256(name))
+                .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidData, "an image has no name"))
+        })
+        .collect::<std::io::Result<Vec<&str>>>()?;
     if !sent.is_empty() {
         let (kept, away) = (
             owners.kept.join(record.answer),
@@ -189,7 +205,7 @@ pub(super) fn put_away(
         );
         private_dir(owners.away)?;
         private_dir(&away)?;
-        for name in sent.iter().map(String::as_str).chain([owner_images::NOTE]) {
+        for name in sent.into_iter().chain([owner_images::NOTE]) {
             second(&kept.join(name), &away.join(name))?;
         }
     }
@@ -403,7 +419,7 @@ mod tests {
                 "{id}"
             );
         }
-        assert_eq!(taken(&source), ["1799999999-00000000000000aa"]);
+        assert_eq!(taken(&source).unwrap(), ["1799999999-00000000000000aa"]);
         let (_, known) = gather(&feeds, now(), 0, |_| ());
         assert!(known.has("1799999999-00000000000000aa"));
         std::fs::remove_dir_all(root).unwrap();
@@ -458,6 +474,21 @@ mod tests {
                 std::fs::remove_file(&broken).unwrap();
             }
         }
+
+        // Nor with an image in neither place, or a reply that can't be read.
+        let image = kept.join(&answer).join(&sent);
+        let _ = std::fs::remove_file(away.join(&answer).join(&sent));
+        std::fs::rename(&image, root.join("elsewhere")).unwrap();
+        tick(&source, &owners, now());
+        assert!(state.join(&card).is_file(), "an image is missing");
+        std::fs::rename(root.join("elsewhere"), &image).unwrap();
+        write(state.join(&reply), "{\"answer\":", at);
+        tick(&source, &owners, now());
+        assert!(state.join(&card).is_file(), "a reply cut short");
+        for left in [folder.join(&reply), state.join(&reply)] {
+            let _ = std::fs::remove_file(left);
+        }
+        write(state.join(&reply), &text.to_string(), at);
 
         // One cut short after its reply left goes on, and a missing image is put there.
         std::fs::create_dir_all(&folder).unwrap();

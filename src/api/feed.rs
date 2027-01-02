@@ -261,7 +261,11 @@ fn gather(
     let mut marks = std::collections::HashSet::new();
     for source in names(dir) {
         let source_dir = dir.join(&source);
-        for request in archive::taken(&source_dir) {
+        let put_away = archive::taken(&source_dir).unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "feed: the requests of old answers can't be read");
+            Vec::new()
+        });
+        for request in put_away {
             taken.add(request);
         }
         for (modified, mut card, answer) in scan_kept(&source_dir, &source) {

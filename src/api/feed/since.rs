@@ -5,23 +5,24 @@
 //! for its last listings one hash a card, in memory only: a revision it does not know, or no
 //! longer, is answered with every card.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
 
-use serde_json::value::RawValue;
 use sha2::{Digest as _, Sha256};
 
+use super::history;
 use crate::api::schema::{FeedCardInfo, FeedCardKey};
 
 // ponytail: a device that missed more than this many changes reads every card once.
 const KEPT: usize = 64;
 
-/// A card as listed: its source, its id and the hash of everything served of it.
-type Listed = (String, String, [u8; 32]);
+/// The hash of everything served under each source and id. That can be two cards, a question
+/// that waits and its publisher's own of the same name: they change, and are sent, together.
+type Listed = BTreeMap<(String, String), [u8; 32]>;
 
 /// The last listings served, oldest first.
 #[derive(Default)]
-pub(super) struct Listings(VecDeque<(String, Vec<Listed>)>);
+pub(super) struct Listings(VecDeque<(String, Listed)>);
 
 pub(super) static SERVED: Mutex<Listings> = Mutex::new(Listings(VecDeque::new()));
 
@@ -35,82 +36,78 @@ pub(super) struct Changes {
 
 impl Listings {
     /// What the client that has `known` needs to have `cards`.
-    pub(super) fn changes(&mut self, cards: Vec<FeedCardInfo>, known: Option<&str>) -> Changes {
-        let cards: Vec<FeedCardInfo> = cards.into_iter().map(history_once).collect();
-        let listed: Vec<Listed> = cards
-            .iter()
-            .map(|card| (card.source.clone(), card.id.clone(), hash(card)))
-            .collect();
-        let revision = revision(&listed);
-        let before = known.and_then(|known| {
-            let (_, before) = self.0.iter().find(|(kept, _)| kept == known)?;
-            Some((known.to_owned(), before.clone()))
-        });
-        // Named now, so it is the last to be forgotten.
-        self.0.retain(|(kept, _)| *kept != revision);
-        self.0.push_back((revision.clone(), listed.clone()));
-        while self.0.len() > KEPT {
-            self.0.pop_front();
+    pub(super) fn changes(&mut self, mut cards: Vec<FeedCardInfo>, known: Option<&str>) -> Changes {
+        for card in &mut cards {
+            if let Some(text) = card.card.as_deref().and_then(history::without) {
+                card.card = Some(text);
+            }
         }
-        let Some((since, before)) = before else {
-            // The cards it has are these, though herdr restarted since.
-            let same = known == Some(revision.as_str());
-            return Changes {
-                since: same.then(|| revision.clone()),
-                revision,
-                cards: if same { Vec::new() } else { cards },
-                gone: Vec::new(),
-            };
-        };
-        let had: HashSet<&Listed> = before.iter().collect();
-        let keys: HashSet<(&str, &str)> = listed
-            .iter()
-            .map(|(source, id, _)| (source.as_str(), id.as_str()))
-            .collect();
-        Changes {
-            revision,
-            since: Some(since),
-            cards: cards
-                .into_iter()
-                .zip(&listed)
-                .filter(|(_, listed)| !had.contains(listed))
-                .map(|(card, _)| card)
-                .collect(),
-            gone: before
-                .iter()
-                .filter(|(source, id, _)| !keys.contains(&(source.as_str(), id.as_str())))
-                .map(|(source, id, _)| FeedCardKey {
+        let listed = listed(&cards);
+        let revision = revision(&listed);
+        // After a restart none is kept, but the same cards still have the same revision.
+        let before = known.and_then(|known| {
+            if known == revision {
+                return Some(listed.clone());
+            }
+            let (_, before) = self.0.iter().find(|(kept, _)| kept == known)?;
+            Some(before.clone())
+        });
+        let mut gone = Vec::new();
+        if let Some(before) = &before {
+            cards.retain(|card| {
+                let key = key(card);
+                before.get(&key) != listed.get(&key)
+            });
+            gone = before
+                .keys()
+                .filter(|key| !listed.contains_key(*key))
+                .map(|(source, id)| FeedCardKey {
                     source: source.clone(),
                     id: id.clone(),
                 })
-                .collect(),
+                .collect();
+        }
+        // Named now, so it is the last to be forgotten.
+        self.0.retain(|(kept, _)| *kept != revision);
+        self.0.push_back((revision.clone(), listed));
+        while self.0.len() > KEPT {
+            self.0.pop_front();
+        }
+        Changes {
+            revision,
+            since: before.and(known.map(str::to_owned)),
+            cards,
+            gone,
         }
     }
 }
 
-/// The card without the `history` in its JSON, which it lists as `history`. Its other fields
-/// keep their bytes; a card that is no JSON object, or has no history, stays as it is.
-fn history_once(mut card: FeedCardInfo) -> FeedCardInfo {
-    if let Some(text) = &card.card {
-        if let Ok(mut fields) = serde_json::from_str::<BTreeMap<String, Box<RawValue>>>(text) {
-            if fields.remove("history").is_some() {
-                card.card = serde_json::to_string(&fields).ok().or(card.card);
-            }
-        }
-    }
-    card
+fn key(card: &FeedCardInfo) -> (String, String) {
+    (card.source.clone(), card.id.clone())
 }
 
-fn hash(card: &FeedCardInfo) -> [u8; 32] {
-    Sha256::digest(serde_json::to_vec(card).expect("a feed card serializes")).into()
+fn listed(cards: &[FeedCardInfo]) -> Listed {
+    let mut hashes: BTreeMap<(String, String), Vec<[u8; 32]>> = BTreeMap::new();
+    for card in cards {
+        let bytes = serde_json::to_vec(card).expect("a feed card serializes");
+        hashes
+            .entry(key(card))
+            .or_default()
+            .push(Sha256::digest(bytes).into());
+    }
+    hashes
+        .into_iter()
+        .map(|(key, mut hashes)| {
+            hashes.sort_unstable();
+            (key, Sha256::digest(hashes.concat()).into())
+        })
+        .collect()
 }
 
 /// The order the cards are listed in is not part of it: a client sorts them itself.
-fn revision(listed: &[Listed]) -> String {
-    let mut sorted: Vec<&Listed> = listed.iter().collect();
-    sorted.sort();
-    let bytes = serde_json::to_vec(&sorted).expect("card hashes serialize");
-    Sha256::digest(bytes)
+fn revision(listed: &Listed) -> String {
+    let sorted: Vec<_> = listed.iter().collect();
+    Sha256::digest(serde_json::to_vec(&sorted).expect("card hashes serialize"))
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
@@ -189,20 +186,43 @@ mod tests {
     }
 
     #[test]
+    fn two_cards_of_one_name_are_sent_together() {
+        let mut served = Listings::default();
+        let (asked, posted) = (card("a", "{}"), card("a", "[]"));
+        let one = served.changes(vec![asked.clone()], None).revision;
+        let two = served.changes(vec![posted, asked.clone()], Some(&one));
+        assert_eq!(ids(&two.cards), ["a", "a"]);
+        // The client has both by now: the one that stays is sent, so the other goes.
+        let back = served.changes(vec![asked], Some(&two.revision));
+        assert_eq!((ids(&back.cards), back.gone.len()), (vec!["a"], 0));
+        assert_eq!(back.revision, one);
+    }
+
+    #[test]
     fn history_is_sent_once_and_the_rest_of_the_card_as_written() {
-        let text = r#"{"title":"T","big":12345678901234567890123,"history":[{"at":"x"}],"body":"caf\u00e9"}"#;
-        let sent = history_once(card("a", text));
+        let sent = |text: &str| {
+            let sent = Listings::default().changes(vec![card("a", text)], None);
+            assert_eq!(
+                sent.cards[0].revision,
+                Some(super::super::revision(text)),
+                "the revision `feed.act_shown` takes stays the written card's"
+            );
+            sent.cards[0].card.clone().unwrap()
+        };
         assert_eq!(
-            sent.card.as_deref(),
-            Some(r#"{"big":12345678901234567890123,"body":"caf\u00e9","title":"T"}"#)
+            sent(
+                r#"{"title": "T", "big":12345678901234567890123, "history":[{"at":"x"}],"body":"caf\u00e9"}"#
+            ),
+            r#"{"title":"T","big":12345678901234567890123,"body":"caf\u00e9"}"#
         );
+        // A field given twice stays so, and a key that can't be decoded stops nothing.
         assert_eq!(
-            sent.revision,
-            Some(super::super::revision(text)),
-            "the revision `feed.act_shown` takes stays the written card's"
+            sent(r#"{"actions":[],"\ud800":1,"history":[],"actions":[1]}"#),
+            r#"{"actions":[],"\ud800":1,"actions":[1]}"#
         );
+        assert_eq!(sent(r#"{"history":[]}"#), "{}");
         for kept in [r#"{"title": "T"}"#, "[1]", "not json"] {
-            assert_eq!(history_once(card("a", kept)).card.as_deref(), Some(kept));
+            assert_eq!(sent(kept), kept);
         }
     }
 }

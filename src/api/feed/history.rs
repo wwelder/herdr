@@ -92,10 +92,47 @@ pub(super) fn of(card: &str) -> (Vec<FeedHistoryStep>, Option<String>) {
     (steps, error)
 }
 
+/// The card text `card` without its `history`, every other field as its publisher wrote it;
+/// none when it has none, or is no JSON object.
+pub(super) fn without(card: &str) -> Option<String> {
+    let mut kept = Vec::new();
+    let mut found = false;
+    fields(card, |key, value| {
+        if is_history(key) {
+            found = true;
+        } else {
+            kept.push(format!("{key}:{value}"));
+        }
+        Ok(())
+    })
+    .ok()?;
+    found.then(|| format!("{{{}}}", kept.join(",")))
+}
+
 /// The text of the card's `history` value, none when it has none, or why it can't be told.
 fn history_of(card: &str) -> Result<Option<&str>, &'static str> {
-    let mut rest = token(card, '{').ok_or(NO_OBJECT)?;
     let mut history = None;
+    fields(card, |key, value| {
+        if is_history(key) && history.replace(value).is_some() {
+            return Err("history is given more than once");
+        }
+        Ok(())
+    })?;
+    Ok(history)
+}
+
+/// A key that can't be decoded is no `history`.
+fn is_history(key: &str) -> bool {
+    serde_json::from_str::<String>(key).is_ok_and(|key| key == "history")
+}
+
+/// Calls `each` with the text of every field's key and value of the JSON object `card`, in
+/// order, until it fails.
+fn fields<'a>(
+    card: &'a str,
+    mut each: impl FnMut(&'a str, &'a str) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    let mut rest = token(card, '{').ok_or(NO_OBJECT)?;
     if let Some(after) = token(rest, '}') {
         rest = after;
     } else {
@@ -104,12 +141,7 @@ fn history_of(card: &str) -> Result<Option<&str>, &'static str> {
                 .filter(|(key, _)| key.starts_with('"'))
                 .ok_or(NO_OBJECT)?;
             let (found, after) = value(token(after, ':').ok_or(NO_OBJECT)?).ok_or(NO_OBJECT)?;
-            // A key that can't be decoded is no `history`.
-            if serde_json::from_str::<String>(key).is_ok_and(|key| key == "history")
-                && history.replace(found).is_some()
-            {
-                return Err("history is given more than once");
-            }
+            each(key, found)?;
             if let Some(next) = token(after, ',') {
                 rest = next;
             } else {
@@ -119,7 +151,7 @@ fn history_of(card: &str) -> Result<Option<&str>, &'static str> {
         }
     }
     if rest.trim_start_matches(SPACE).is_empty() {
-        Ok(history)
+        Ok(())
     } else {
         Err(NO_OBJECT)
     }

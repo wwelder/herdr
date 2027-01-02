@@ -233,8 +233,9 @@ pub enum ResponseResult {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         orders_error: Option<String>,
     },
-    /// `feed.list_since`: `feed.list` for a client that keeps the cards. It replaces or adds
-    /// `cards` by `source` and `id`, drops `gone`, and then has the listing named `revision`.
+    /// `feed.list_since`: `feed.list` for a client that keeps the cards. It drops
+    /// every card it has under a `source` and `id` in `gone` or `cards`, adds `cards`, and then
+    /// has the listing named `revision`.
     /// An older server does not know the method (`invalid_request`): read `feed.list` there.
     FeedListSince {
         /// The cards listed now. Equal for equal cards, also after the server restarts.

@@ -21035,7 +21035,7 @@
               "type": "object"
             },
             {
-              "description": "`feed.list_since`: `feed.list` for a client that keeps the cards. It replaces or adds\n`cards` by `source` and `id`, drops `gone`, and then has the listing named `revision`.\nAn older server does not know the method (`invalid_request`): read `feed.list` there.",
+              "description": "`feed.list_since`: `feed.list` for a client that keeps the cards. It drops\nevery card it has under a `source` and `id` in `gone` or `cards`, adds `cards`, and then\nhas the listing named `revision`.\nAn older server does not know the method (`invalid_request`): read `feed.list` there.",
               "properties": {
                 "cards": {
                   "description": "As in `feed.list`, except that `card` leaves out its own `history` field, listed\nas `history` beside it. A card's `revision` is still that of the card as written.",

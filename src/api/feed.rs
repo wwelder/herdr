@@ -50,6 +50,7 @@ mod orders;
 mod owner_images;
 mod receipts;
 mod requests;
+mod since;
 
 use changes::announce;
 pub(crate) use changes::event as changed_event;
@@ -70,9 +71,10 @@ use time::OffsetDateTime;
 
 use crate::api::schema::{
     ErrorBody, ErrorResponse, FeedActParams, FeedActShownParams, FeedAskWaitParams, FeedCardInfo,
-    FeedChangeKind, FeedCreateParams, FeedDiscussParams, FeedImageParams, FeedMarkParams,
-    FeedMessagesParams, FeedOrderParams, FeedReceiptParams, FeedRecoverParams, FeedReplyParams,
-    FeedUploadChunkParams, FeedUploadDiscardParams, FeedWake, ResponseResult, SuccessResponse,
+    FeedChangeKind, FeedCreateParams, FeedDiscussParams, FeedImageParams, FeedListSinceParams,
+    FeedMarkParams, FeedMessage, FeedMessagesParams, FeedOrder, FeedOrderParams, FeedReceiptParams,
+    FeedRecoverParams, FeedReplyParams, FeedRequest, FeedUploadChunkParams,
+    FeedUploadDiscardParams, FeedWake, ResponseResult, SuccessResponse,
 };
 use crate::api::EventHub;
 
@@ -1006,6 +1008,59 @@ pub(crate) fn messages_response(request_id: String, params: &FeedMessagesParams)
 /// `feed.list`, on the API connection thread like the other Feed requests, so reading the
 /// cards and the owner's messages about them ([`messages`]) never holds up the app loop.
 pub(crate) fn list_response(request_id: String) -> String {
+    let (cards, rest) = listing();
+    serde_json::to_string(&SuccessResponse {
+        id: request_id,
+        result: ResponseResult::FeedList {
+            cards,
+            messages: rest.messages,
+            messages_error: rest.messages_error,
+            requests: rest.requests,
+            requests_error: rest.requests_error,
+            orders: rest.orders,
+            orders_error: rest.orders_error,
+        },
+    })
+    .expect("feed.list response serializes")
+}
+
+/// `feed.list_since`: the same listing, its cards as what changed since the one the client has
+/// ([`since`]).
+pub(crate) fn list_since_response(request_id: String, params: &FeedListSinceParams) -> String {
+    let (cards, rest) = listing();
+    let changes = since::SERVED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .changes(cards, params.revision.as_deref());
+    serde_json::to_string(&SuccessResponse {
+        id: request_id,
+        result: ResponseResult::FeedListSince {
+            revision: changes.revision,
+            since: changes.since,
+            cards: changes.cards,
+            gone: changes.gone,
+            messages: rest.messages,
+            messages_error: rest.messages_error,
+            requests: rest.requests,
+            requests_error: rest.requests_error,
+            orders: rest.orders,
+            orders_error: rest.orders_error,
+        },
+    })
+    .expect("feed.list_since response serializes")
+}
+
+/// What a listing carries besides its cards.
+struct OwnersWords {
+    messages: Option<Vec<FeedMessage>>,
+    messages_error: Option<String>,
+    requests: Option<Vec<FeedRequest>>,
+    requests_error: Option<String>,
+    orders: Option<Vec<FeedOrder>>,
+    orders_error: Option<String>,
+}
+
+fn listing() -> (Vec<FeedCardInfo>, OwnersWords) {
     let dir = feeds_dir();
     let now = OffsetDateTime::now_utc();
     let (cards, taken) = list_and_taken(&dir, now);
@@ -1021,19 +1076,15 @@ pub(crate) fn list_response(request_id: String) -> String {
         deadline,
     );
     let (orders, orders_error) = orders::listed(&orders_dir(), deadline);
-    serde_json::to_string(&SuccessResponse {
-        id: request_id,
-        result: ResponseResult::FeedList {
-            cards,
-            messages,
-            messages_error,
-            requests,
-            requests_error,
-            orders,
-            orders_error,
-        },
-    })
-    .expect("feed.list response serializes")
+    let rest = OwnersWords {
+        messages,
+        messages_error,
+        requests,
+        requests_error,
+        orders,
+        orders_error,
+    };
+    (cards, rest)
 }
 
 /// `feed.create`, on the API connection thread like `feed.discuss`: keeps the owner's request

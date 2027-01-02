@@ -73,6 +73,22 @@ pub struct FeedCardInfo {
     pub revision: Option<String>,
 }
 
+/// Parameters for `feed.list_since`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedListSinceParams {
+    /// The `revision` of the last `feed_list_since` answer the client has put together. Left
+    /// out, or one this server does not know, every card is sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+}
+
+/// A card that is no longer listed, by the `source` and `id` it was listed with.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedCardKey {
+    pub source: String,
+    pub id: String,
+}
+
 /// One step of a card's history, as its publisher wrote it in the card's optional
 /// `history` list: `{"at", "kind", "text"?, "by"?, "generation"?, "re"?}`; other fields are
 /// ignored. A step that doesn't fit this is left out, and `history_error` says so. The

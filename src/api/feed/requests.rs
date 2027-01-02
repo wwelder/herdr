@@ -241,6 +241,16 @@ impl Taken {
     pub(super) fn note(&mut self, text: &str) {
         self.0.extend(taken_by(text));
     }
+
+    #[cfg(test)]
+    pub(super) fn has(&self, request: &str) -> bool {
+        self.0.contains(request)
+    }
+
+    /// Notes `request`, known from a card put away.
+    pub(super) fn add(&mut self, request: String) {
+        self.0.insert(request);
+    }
 }
 
 /// The request the card `text` was published for, when it names one: its token.

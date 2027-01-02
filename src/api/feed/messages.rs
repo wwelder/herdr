@@ -649,13 +649,18 @@ fn card_files(feeds: &Path, source: &str, id: &str) -> std::io::Result<Vec<PathB
     let waiting = |name: &str| name == card;
     let state = folder.join(STATE_DIR);
     let receipts = state.join(RECEIPTS);
-    let lists: [Lookup; 5] = [
+    let months = super::archive::months(&folder);
+    let mut lists: Vec<Lookup> = vec![
         (folder, &waiting, false),
         (receipts.join(QUESTIONS), &waiting, false),
         (state, &answer, false),
         (receipts.clone(), &answer, false),
         (receipts.join(CARDS), &of_card, true),
     ];
+    for (_, month) in &months {
+        lists.push((month.join(STATE_DIR), &answer, false));
+        lists.push((receipts::store(month), &answer, false));
+    }
     for (folder, matches, is_folder) in lists {
         for name in names(&folder)?.into_iter().filter(|name| matches(name)) {
             let path = folder.join(name);

@@ -521,6 +521,7 @@ fn named(records: &Records, listings: &mut Listings, of: &Of, token: &str) -> bo
             listings.any(&store, &of_token)
                 || listings.any(&store.join(super::receipts::CARDS), &of_token)
                 || listings.any(&source.join(super::STATE_DIR), &of_token)
+                || super::archive::any(&source, &|name| name.starts_with(&of_token))
                 || replied(
                     &source.join(format!("{}{}", of.id, super::REPLY_SUFFIX)),
                     token,

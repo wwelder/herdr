@@ -82,6 +82,14 @@ pub struct FeedListSinceParams {
     pub revision: Option<String>,
 }
 
+/// Parameters for `feed.older`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct FeedOlderParams {
+    /// The `before` of the page before this one. Left out for the first page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+}
+
 /// A card that is no longer listed, by the `source` and `id` it was listed with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FeedCardKey {

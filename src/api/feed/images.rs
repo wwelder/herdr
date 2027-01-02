@@ -483,6 +483,7 @@ fn has_record(source_dir: &Path, id: &str) -> bool {
         || any(&store.join(super::receipts::CARDS), &|name| {
             name.ends_with(&snapshot)
         })
+        || super::archive::any(source_dir, &|name| name.ends_with(&kept))
 }
 
 #[cfg(test)]

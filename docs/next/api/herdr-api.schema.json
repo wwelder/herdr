@@ -3830,6 +3830,19 @@
           ],
           "type": "object"
         },
+        "FeedOlderParams": {
+          "description": "Parameters for `feed.older`.",
+          "properties": {
+            "before": {
+              "description": "The `before` of the page before this one. Left out for the first page.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "FeedOrderParams": {
           "description": "Parameters for `feed.order`: the owner's order of the cards of source `source`, top first,\nas they dragged them, which replaces the order the source had. A source reads it\n(`feed.orders`, `feed.list`) and applies it to what it publishes; herdr decides nothing\nfrom it. `order` lists at most 1000 card ids, each once, as `feed.list` lists the\nsource's own cards (an answer's `<id>/<answer>` is no card id); ids of cards not on disk are\nkept as listed. An order whose record would be larger than 256 KiB is refused\n(`invalid_params`). `source` must be a source this machine's Feed has, or it is\n`feed_source_not_found`. The same order as the one there keeps it as it is, `order_at` and\nall, whatever `base_order_at` or `shown_none` says, so a request resent after its answer was\nlost succeeds.\nOtherwise, with `base_order_at`, the `order_at` of the order the owner was shown exactly as\nit was served, the order is set only over that one: an order set since (on another device,\nsay) is `feed_order_changed`, and so is any order at all when the source had none and this\nis given. With `shown_none`, sent when the owner was shown no order for the source, it is\nset only while there still is none: an order another device set first is\n`feed_order_changed`. Without either, the newest order sent wins; with both, it is\n`invalid_params`. herdr keeps orders in its own state folder, never a source's, until the\nowner sets another.",
           "properties": {
@@ -9682,6 +9695,23 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/FeedListSinceParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The cards `feed.list` leaves out, a page at a time.",
+          "properties": {
+            "method": {
+              "const": "feed.older",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/FeedOlderParams"
             }
           },
           "required": [
@@ -21025,6 +21055,50 @@
                 },
                 "type": {
                   "const": "feed_list",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "cards"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`feed.older`: cards `feed.list` leaves out, past its newest or answered long ago, newest\nfirst. An older server does not know the method (`invalid_request`).",
+              "properties": {
+                "before": {
+                  "description": "For the next page; absent when this is the last.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "cards": {
+                  "description": "As in `feed.list_since`.",
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/FeedCardInfo"
+                  },
+                  "type": "array"
+                },
+                "messages": {
+                  "description": "Those about these cards.",
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/FeedMessage"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
+                "messages_error": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "type": {
+                  "const": "feed_older",
                   "type": "string"
                 }
               },

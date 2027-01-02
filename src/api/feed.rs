@@ -73,15 +73,15 @@ use crate::api::schema::{
     ErrorBody, ErrorResponse, FeedActParams, FeedActShownParams, FeedAskWaitParams, FeedCardInfo,
     FeedChangeKind, FeedCreateParams, FeedDiscussParams, FeedImageParams, FeedListSinceParams,
     FeedMarkParams, FeedMessage, FeedMessagesParams, FeedOrder, FeedOrderParams, FeedReceiptParams,
-    FeedRecoverParams, FeedReplyParams, FeedRequest, FeedUploadChunkParams,
+    FeedRecoverParams, FeedReplyParams, FeedRequest, FeedState, FeedUploadChunkParams,
     FeedUploadDiscardParams, FeedWake, ResponseResult, SuccessResponse,
 };
 use crate::api::EventHub;
 
 /// A card is served whole, up to this size; a larger one is listed with an error.
 const CARD_MAX_BYTES: u64 = 256 * 1024;
-// ponytail: newest-written first with a flat cap, so a flood of info cards could push an
-// old unanswered one out; rank answerable cards first if that ever happens.
+/// The newest this many are listed, and besides them every question that waits and every
+/// answer that is still active.
 const MAX_CARDS: usize = 300;
 /// How long `on-reply` may run before it is stopped and the answer withdrawn.
 const HANDLER_TIMEOUT: Duration = Duration::from_secs(60);
@@ -89,7 +89,8 @@ const HANDLER_TIMEOUT: Duration = Duration::from_secs(60);
 const OUTPUT_MAX_CHARS: usize = 2000;
 const REPLY_SUFFIX: &str = ".reply.json";
 /// How long completed cards stay after their done receipt (legacy cards: the answer).
-const ANSWERED_KEEP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// Keeping more lists no more: see [`MAX_CARDS`].
+const ANSWERED_KEEP: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 /// herdr's own folder inside a source's folder. Hidden, so nothing in it is a card of the
 /// source, and it is exactly as private as the script made its folder.
 const STATE_DIR: &str = ".herdr";
@@ -181,7 +182,8 @@ pub(crate) fn start_ticker(hub: EventHub) {
 /// got when it was given. Not while the script's card still carries that answer (its reply
 /// file names the same id): then the card is the one served.
 /// Active answers do not age out. Done receipts and legacy answers are listed for
-/// [`ANSWERED_KEEP`]. The cap on ordinary timeline cards does not hide unresolved answers.
+/// [`ANSWERED_KEEP`]. The cap on ordinary timeline cards does not hide unresolved answers
+/// or questions that wait.
 ///
 /// Also the owner's requests some card on disk was published for ([`requests::Taken`]): any
 /// card, one too old or past [`MAX_CARDS`] to be listed too.
@@ -259,7 +261,8 @@ fn list_and_taken(dir: &Path, now: OffsetDateTime) -> (Vec<FeedCardInfo>, reques
                 true
             } else {
                 ordinary += 1;
-                ordinary <= MAX_CARDS
+                // A question that waits is listed however many newer cards there are.
+                ordinary <= MAX_CARDS || card.state == FeedState::Unanswered
             }
         })
         .map(|(_, mut card)| {
@@ -2638,15 +2641,15 @@ mod tests {
         answers.sort();
         assert_eq!(ids(NOW), answers);
 
-        assert_eq!(ids("2026-12-05T11:59:59Z"), answers);
-        assert!(ids("2026-12-05T12:00:00Z").is_empty(), "thirty days on");
+        assert_eq!(ids("2027-11-05T11:59:59Z"), answers);
+        assert!(ids("2027-11-05T12:00:00Z").is_empty(), "a year on");
 
         // A card its script keeps is no longer listed either, and the next answer deletes
         // what herdr kept.
         std::fs::write(kg.join("old.json"), CARD).unwrap();
         std::fs::write(kg.join("old.reply.json"), format!(r#"{{"at":"{NOW}"}}"#)).unwrap();
         std::fs::write(kg.join("r.json"), r#"{"input":"?"}"#).unwrap();
-        let later = "2026-12-06T12:00:00Z";
+        let later = "2027-11-06T12:00:00Z";
         act(
             &dir,
             &params("r", None, Some("yes")),

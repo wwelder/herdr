@@ -263,7 +263,8 @@ fn the_listing_leaves_out_a_request_any_card_on_disk_took_on() {
     let padded = card(&format!(" owner/{}\n", spaced.request));
     feed.write("spaced.json", &padded, old);
     // herdr's copies of answered cards, one answered too long ago to be listed.
-    for (request, id, answered) in [(&kept, "kept", -3600), (&aged, "aged", -40 * 24 * 3600)] {
+    let long_ago = -(crate::api::feed::ANSWERED_KEEP.as_secs() as i64) - 3600;
+    for (request, id, answered) in [(&kept, "kept", -3600), (&aged, "aged", long_ago)] {
         let answer = format!("{}-{:016x}", later(answered).unix_timestamp(), 1);
         let reply = serde_json::json!({"answer": answer, "at": stamp(later(answered))});
         let name = format!(".herdr/{answer}@{id}");
@@ -302,12 +303,16 @@ fn the_listing_leaves_out_a_request_any_card_on_disk_took_on() {
         .all(served));
     assert!(!served("aged"));
     assert_eq!(titles(&feed.listing(now()).0.unwrap()), ["waiting"]);
-    // Newer cards push every one of them out of the listing: the requests stay taken.
+    // Newer cards push every one of them out of the listing: the requests stay taken. Only a
+    // question that waits is never pushed out.
+    feed.write("question.json", r#"{"title":"q","input":"?"}"#, old);
     for n in 0..crate::api::feed::MAX_CARDS {
         feed.write(&format!("new{n}.json"), r#"{"title":"new"}"#, now());
     }
-    assert_eq!(cards().len(), crate::api::feed::MAX_CARDS);
-    assert!(cards().iter().all(|card| card.id.starts_with("new")));
+    assert_eq!(cards().len(), crate::api::feed::MAX_CARDS + 1);
+    assert!(cards()
+        .iter()
+        .all(|card| card.id.starts_with("new") || card.id == "question"));
     assert_eq!(titles(&feed.listing(now()).0.unwrap()), ["waiting"]);
     // `feed.requests` serves them all.
     assert_eq!(feed.all(now()).unwrap().len(), 6);

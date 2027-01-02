@@ -4,7 +4,8 @@ use super::agents::{AgentAnswerStatus, AgentInfo, AgentPromptDelivery};
 use super::common::{ClientWindowTitleReason, NotificationShowReason, NotificationsStatusState};
 use super::events::EventEnvelope;
 use super::feed::{
-    FeedCardImage, FeedCardInfo, FeedMessage, FeedOrder, FeedReceipt, FeedRequest, FeedWake,
+    FeedCardImage, FeedCardInfo, FeedCardKey, FeedMessage, FeedOrder, FeedReceipt, FeedRequest,
+    FeedWake,
 };
 use super::gram::GramMessageInfo;
 use super::integrations::{
@@ -229,6 +230,35 @@ pub enum ResponseResult {
         orders: Option<Vec<FeedOrder>>,
         /// Why `orders` is empty, when they can't be read or are busy past the listing's few
         /// seconds of waiting; absent when they are listed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        orders_error: Option<String>,
+    },
+    /// `feed.list_since`: `feed.list` for a client that keeps the cards. It drops
+    /// every card it has under a `source` and `id` in `gone` or `cards`, adds `cards`, and then
+    /// has the listing named `revision`.
+    /// An older server does not know the method (`invalid_request`): read `feed.list` there.
+    FeedListSince {
+        /// The cards listed now. Equal for equal cards, also after the server restarts.
+        revision: String,
+        /// The revision the client named, when `cards` are those that changed since it.
+        /// Absent when `cards` are all there are: the client keeps no other.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<String>,
+        /// As in `feed.list`, except that `card` leaves out its own `history` field, listed
+        /// as `history` beside it. A card's `revision` is still that of the card as written.
+        cards: Vec<FeedCardInfo>,
+        gone: Vec<FeedCardKey>,
+        /// This and the following are whole in every answer, as in `feed.list`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        messages: Option<Vec<FeedMessage>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        messages_error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requests: Option<Vec<FeedRequest>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        requests_error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        orders: Option<Vec<FeedOrder>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         orders_error: Option<String>,
     },

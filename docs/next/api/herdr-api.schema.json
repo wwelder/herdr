@@ -3782,6 +3782,19 @@
           ],
           "type": "object"
         },
+        "FeedListSinceParams": {
+          "description": "Parameters for `feed.list_since`.",
+          "properties": {
+            "revision": {
+              "description": "The `revision` of the last `feed_list_since` answer the client has put together. Left\nout, or one this server does not know, every card is sent.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "FeedMarkParams": {
           "description": "Parameters for `feed.mark` — the owner has read `cards`, or with `read: false` has not.\nMarks are shared by all devices. Send at most 1000 references per request (each name\nat most 256 bytes), in several requests for more. A missing card is not an error. Kept\nanswers (`<id>/<answer>`) are always read and need no mark.",
           "properties": {
@@ -9652,6 +9665,23 @@
             },
             "params": {
               "$ref": "#/schemas/request/$defs/EmptyParams"
+            }
+          },
+          "required": [
+            "method",
+            "params"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "`feed.list` as what changed since the listing the client has.",
+          "properties": {
+            "method": {
+              "const": "feed.list_since",
+              "type": "string"
+            },
+            "params": {
+              "$ref": "#/schemas/request/$defs/FeedListSinceParams"
             }
           },
           "required": [
@@ -16808,6 +16838,22 @@
           ],
           "type": "object"
         },
+        "FeedCardKey": {
+          "description": "A card that is no longer listed, by the `source` and `id` it was listed with.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "source": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "source",
+            "id"
+          ],
+          "type": "object"
+        },
         "FeedChangeKind": {
           "description": "What a `feed.changed` event says changed. A client refreshes what it shows on any of them,\nand on a kind it does not know. What herdr writes itself is said as it writes it, with the\ncard's `id`; what its watcher sees on disk is said by the folder it changed, mostly\nwithout one. What time alone changes (a question expiring, an answer overdue, a card aging\nout) is not said, nor a file of herdr's own rewritten in place by someone else: a client\nstill refreshes now and then while it shows the Feed.",
           "oneOf": [
@@ -20985,6 +21031,92 @@
               "required": [
                 "type",
                 "cards"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`feed.list_since`: `feed.list` for a client that keeps the cards. It drops\nevery card it has under a `source` and `id` in `gone` or `cards`, adds `cards`, and then\nhas the listing named `revision`.\nAn older server does not know the method (`invalid_request`): read `feed.list` there.",
+              "properties": {
+                "cards": {
+                  "description": "As in `feed.list`, except that `card` leaves out its own `history` field, listed\nas `history` beside it. A card's `revision` is still that of the card as written.",
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/FeedCardInfo"
+                  },
+                  "type": "array"
+                },
+                "gone": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/FeedCardKey"
+                  },
+                  "type": "array"
+                },
+                "messages": {
+                  "description": "This and the following are whole in every answer, as in `feed.list`.",
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/FeedMessage"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
+                "messages_error": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "orders": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/FeedOrder"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
+                "orders_error": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "requests": {
+                  "items": {
+                    "$ref": "#/schemas/success_response/$defs/FeedRequest"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
+                "requests_error": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "revision": {
+                  "description": "The cards listed now. Equal for equal cards, also after the server restarts.",
+                  "type": "string"
+                },
+                "since": {
+                  "description": "The revision the client named, when `cards` are those that changed since it.\nAbsent when `cards` are all there are: the client keeps no other.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "type": {
+                  "const": "feed_list_since",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "revision",
+                "cards",
+                "gone"
               ],
               "type": "object"
             },

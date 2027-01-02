@@ -196,6 +196,8 @@ operations::define_operations! {
     AgentKinds(EmptyParams) => "agent.kinds", false, false;
     FsListDir(FsListDirParams) => "fs.list_dir", false, false;
     FeedList(EmptyParams) => "feed.list", false, false;
+    /// `feed.list` as what changed since the listing the client has.
+    FeedListSince(FeedListSinceParams) => "feed.list_since", false, false;
     FeedAct(FeedActParams) => "feed.act", false, false;
     FeedAsk(FeedAskParams) => "feed.ask", false, false;
     FeedAskWait(FeedAskWaitParams) => "feed.ask_wait", false, false;
